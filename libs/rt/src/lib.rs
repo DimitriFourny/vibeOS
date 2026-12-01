@@ -23,6 +23,7 @@
 //! | [`io`] | `print!`, `println!`, `Stream` (byte stream over console / channel), `Read` / `Write` traits |
 //! | [`net`] | std-like sockets: `TcpStream`, `TcpListener`, `UdpSocket`, `PingSocket`, addresses, `ToSocketAddrs`, DNS resolver, interface info |
 //! | [`tty`] | terminal control channel: window size, Ctrl-C (`Control`, `Notice`) |
+//! | [`env`] | working directory and environment variables, inherited by children (`current_dir`, `var`, ...) |
 //! | [`cli`] | command-line programs: standard streams, buffered output, catching Ctrl-C |
 //! | [`sys`] | raw syscalls |
 //!
@@ -67,10 +68,13 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod channel;
 pub mod cli;
 pub mod display;
+pub mod env;
 pub mod error;
 pub mod fs;
 pub mod handle;

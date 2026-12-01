@@ -5,7 +5,8 @@
 //! `-i` (include response headers), `-s` (silent: no error messages), `-v` (show the
 //! connection, request and response headers), `-f` (fail with 22 on HTTP errors), `-X
 //! METHOD`, `-H 'Name: value'`, `-d DATA` (POST body), `--max-time SECS`, `-A AGENT`.
-//! Relative output paths are taken from `/data` (the shell's home) when it exists.
+//! Relative output paths are taken from the working directory (the shell's; `/data` by
+//! default).
 //!
 //! Exit codes follow curl: 1 unsupported protocol (`https://`: there is no TLS), 2 bad
 //! usage, 3 malformed URL, 6 could not resolve the host, 7 could not connect, 8 weird
@@ -25,7 +26,7 @@ use core::fmt::Write;
 use vibe_http::http::{self, Error as HErr, Options, Request, Trace};
 use vibe_http::url::{Scheme, Url};
 use vibe_rt::cli::Io;
-use vibe_rt::fs::{self, File};
+use vibe_rt::fs::File;
 use vibe_rt::net::{self, HttpConnector, HttpNetError};
 use vibe_rt::time::{Duration, Instant};
 use vibe_rt::{Error, process};
@@ -52,16 +53,9 @@ struct Opts {
     agent: String,
 }
 
+/// `p` against the working directory (inherited from the shell; `/data` by default).
 fn home_path(p: &str) -> String {
-    if p.starts_with('/') {
-        return String::from(p);
-    }
-    let home = if fs::metadata("/data").is_ok_and(|m| m.is_dir()) {
-        "/data"
-    } else {
-        "/"
-    };
-    fs::path::resolve(home, p)
+    vibe_rt::env::absolute(p).into_owned()
 }
 
 fn parse(args: &[&str]) -> Result<Opts, String> {

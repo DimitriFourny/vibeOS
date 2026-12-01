@@ -90,7 +90,10 @@ fn readdir() {
 fn errors() {
     check_eq!(File::open("/nope").err(), Some(Error::NOT_FOUND));
     check_eq!(File::open("/bin/init/x").err(), Some(Error::NOT_DIR));
-    check_eq!(File::open("bin/init").err(), Some(Error::INVALID));
+    // The kernel takes absolute paths only; vibe_rt resolves relative ones against the
+    // working directory (`/data` or `/` here, so `..` reaches `/`).
+    check_eq!(sys::fs_open("bin/init", vfs::READ).err(), Some(Error::INVALID));
+    check!(File::open("../bin/init").is_ok());
     check_eq!(File::open("").err(), Some(Error::INVALID));
     let long = alloc::string::String::from("/") + &"x".repeat(400);
     check_eq!(File::open(&long).err(), Some(Error::NAME_TOO_LONG));
