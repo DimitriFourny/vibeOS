@@ -62,6 +62,29 @@ impl Engine {
         self.damage.add(self.panel.rect);
     }
 
+    /// Only switcher tile `k` changed: repaint (and damage) that tile.
+    pub(crate) fn dirty_switcher_tile(&mut self, k: usize) {
+        if let (true, Some(t)) = (self.switcher.open, self.switcher.tile(k)) {
+            self.switcher.part = if self.switcher.part.is_empty() { t } else { self.switcher.part.union(&t) };
+            self.damage.add(t.translate(self.switcher.rect.x, self.switcher.rect.y));
+        }
+    }
+
+    /// Window `id`'s switcher tile changed (title, live thumbnail).
+    pub(crate) fn dirty_switcher_win(&mut self, id: u32) {
+        if let Some(k) = self.switcher.order.iter().position(|&w| w == id) {
+            self.dirty_switcher_tile(k);
+        }
+    }
+
+    /// Only panel item `h` changed: repaint (and damage) its band, not the whole panel.
+    pub(crate) fn dirty_panel_item(&mut self, h: crate::shell::PanelHit) {
+        if let Some(b) = self.panel.band(h) {
+            self.panel.part = if self.panel.part.is_empty() { b } else { self.panel.part.union(&b) };
+            self.damage.add(b.translate(self.panel.rect.x, self.panel.rect.y));
+        }
+    }
+
     /// Recomputes taskbar buttons (after windows appear, vanish or change order).
     pub(crate) fn relayout_panel(&mut self) {
         let look = self.look;
@@ -629,9 +652,10 @@ impl Engine {
         if n == 0 {
             return;
         }
+        let old = self.switcher.sel;
         self.switcher.sel = (self.switcher.sel as i32 + d).rem_euclid(n) as usize;
-        self.switcher.dirty = true;
-        self.damage.add(self.switcher.rect);
+        self.dirty_switcher_tile(old);
+        self.dirty_switcher_tile(self.switcher.sel);
     }
 
     /// The top-most drawn window is fullscreen: the panel hides.

@@ -144,8 +144,10 @@ impl Engine {
             _ => None,
         };
         if self.panel.hover != ph {
+            for h in [self.panel.hover, ph].into_iter().flatten() {
+                self.dirty_panel_item(h);
+            }
             self.panel.hover = ph;
-            self.dirty_panel();
         }
         let lh = match hit {
             Hit::Launcher(h @ (LauncherHit::App(_) | LauncherHit::Power)) => Some(h),
@@ -175,9 +177,10 @@ impl Engine {
             _ => None,
         };
         if self.switcher.open && self.switcher.hover != sh {
+            for k in [self.switcher.hover, sh].into_iter().flatten() {
+                self.dirty_switcher_tile(k);
+            }
             self.switcher.hover = sh;
-            self.switcher.dirty = true;
-            self.damage.add(self.switcher.rect);
         }
         // Title-bar button highlights.
         let ctl_hover = match (hit, self.grab) {
@@ -336,7 +339,7 @@ impl Engine {
             Hit::Panel(h) => {
                 if left {
                     self.panel.pressed = Some(h);
-                    self.dirty_panel();
+                    self.dirty_panel_item(h);
                     self.grab = Grab::Shell(ShellTarget::Panel(h));
                 }
             }
@@ -442,8 +445,8 @@ impl Engine {
             }
             Grab::Shell(t) => {
                 self.grab = Grab::None;
-                if self.panel.pressed.take().is_some() {
-                    self.dirty_panel();
+                if let Some(h) = self.panel.pressed.take() {
+                    self.dirty_panel_item(h);
                 }
                 let now_t = match self.hit(p) {
                     Hit::Panel(h) => Some(ShellTarget::Panel(h)),
