@@ -76,6 +76,8 @@ fn load_font(path: &str) -> Option<&'static Font<'static>> {
 struct Sampler {
     idle_ns: u64,
     at_ns: u64,
+    /// `perfpanel`: this sample is offset.
+    flip: bool,
 }
 
 impl Sampler {
@@ -366,7 +368,13 @@ impl Compositor {
             self.next_clock_sync = now + 60_000;
         }
         if now >= self.next_status && self.eng.panel_visible() {
-            if let Some(s) = self.sampler.sample() {
+            if let Some(mut s) = self.sampler.sample() {
+                if self.opts.perf_panel {
+                    self.sampler.flip = !self.sampler.flip;
+                    if self.sampler.flip {
+                        s.cpu = (s.cpu + 37) % 100;
+                    }
+                }
                 self.eng.set_status(s);
             }
             self.next_status = now + STATUS_PERIOD_MS;

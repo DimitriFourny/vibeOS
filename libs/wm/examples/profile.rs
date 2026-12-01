@@ -31,6 +31,8 @@ struct Opts {
     rounds: usize,
     cold: bool,
     sw: bool,
+    /// Sleep this long before every timed frame (what an idle desktop does between ticks).
+    idle_ms: u64,
 }
 
 /// One timed frame: duration (ns) and damaged area.
@@ -59,6 +61,9 @@ fn frame(s: &mut Sim, o: &Opts, out: &mut Vec<F>) {
     if s.eng.frame_due(s.now) {
         if o.cold {
             evict();
+        }
+        if o.idle_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(o.idle_ms));
         }
         let t = Instant::now();
         let d = s.eng.render(s.now, &mut s.fb.canvas());
@@ -343,6 +348,7 @@ fn main() {
         rounds: 9,
         cold: false,
         sw: false,
+        idle_ms: 0,
     };
     let mut filter = Vec::new();
     let mut lp: Option<(String, u16, f64)> = None;
@@ -352,6 +358,7 @@ fn main() {
             "--rounds" => o.rounds = it.next().and_then(|v| v.parse().ok()).unwrap_or(9),
             "--cold" => o.cold = true,
             "--sw" => o.sw = true,
+            "--idle" => o.idle_ms = it.next().and_then(|v| v.parse().ok()).unwrap_or(2000),
             "--loop" => {
                 let n = it.next().cloned().unwrap_or_default();
                 let sc = it.next().and_then(|v| v.parse().ok()).unwrap_or(100);
