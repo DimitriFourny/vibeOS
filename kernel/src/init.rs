@@ -21,6 +21,10 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::smp::init,
     },
     InitStage {
+        name: "pci",
+        run: crate::drivers::pci::init,
+    },
+    InitStage {
         name: "virtio",
         run: crate::drivers::virtio::init,
     },

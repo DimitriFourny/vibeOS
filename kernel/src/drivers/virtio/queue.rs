@@ -28,7 +28,6 @@ use crate::mm::mmio::MmioRegion;
 use crate::sync::{SpinLock, WaitQueue};
 
 use super::dma::DmaBuf;
-use super::mmio::QUEUE_NOTIFY;
 
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
@@ -106,11 +105,36 @@ struct State {
     irq_off: bool,
 }
 
+/// Where a queue's available-buffer notification goes: the one register the transport gave
+/// it (virtio-mmio: `QueueNotify`, 32-bit; virtio-pci: the queue's slot in the notify
+/// structure, 16-bit). The hot path is one store, whatever the transport.
+#[derive(Clone, Copy, Debug)]
+pub struct Notify {
+    reg: MmioRegion,
+    wide: bool,
+}
+
+impl Notify {
+    /// `reg` holds the register at offset 0; `wide`: 32-bit store, else 16-bit.
+    pub(crate) fn new(reg: MmioRegion, wide: bool) -> Notify {
+        Notify { reg, wide }
+    }
+
+    #[inline]
+    fn send(&self, queue: u16) {
+        if self.wide {
+            self.reg.write32(0, queue as u32);
+        } else {
+            self.reg.write16(0, queue);
+        }
+    }
+}
+
 pub struct Virtqueue {
     index: u16,
     size: u16,
     event_idx: bool,
-    notify: Option<MmioRegion>,
+    notify: Option<Notify>,
     mem: DmaBuf,
     avail_off: usize,
     used_off: usize,
@@ -120,13 +144,14 @@ pub struct Virtqueue {
 }
 
 impl Virtqueue {
-    /// Allocates a queue of `size` (power of two) entries. `notify` is the transport register
-    /// window (`None` only for loopback self-tests where the test plays the device).
+    /// Allocates a queue of `size` (power of two) entries. `notify` is the transport's
+    /// notification register (`None` only for loopback self-tests where the test plays the
+    /// device).
     pub(crate) fn new(
         index: u16,
         size: u16,
         event_idx: bool,
-        notify: Option<MmioRegion>,
+        notify: Option<Notify>,
     ) -> Option<Self> {
         assert!(
             size.is_power_of_two(),
@@ -329,8 +354,8 @@ impl Virtqueue {
                 self.mem.read::<u16>(self.used_off) & USED_F_NO_NOTIFY == 0
             }
         };
-        if need && let Some(regs) = &self.notify {
-            regs.write32(QUEUE_NOTIFY, self.index as u32);
+        if need && let Some(n) = &self.notify {
+            n.send(self.index);
         }
         need
     }

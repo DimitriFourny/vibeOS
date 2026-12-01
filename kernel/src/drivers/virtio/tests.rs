@@ -8,12 +8,17 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use super::dma::DmaBuf;
+use super::mmio::{MmioTransport, feature};
+use super::pci::PciTransport;
 use super::queue::{Buf, Virtqueue, VqError, need_event};
+use super::transport::Transport;
 use crate::drivers::block::{self, BlockError};
 use crate::drivers::display::{self, CURSOR_SIZE, DisplayError, Rect};
 use crate::drivers::input::{self, AbsInfo, DeviceKind, InputEvent, ev};
 use crate::drivers::{entropy, observer::Observer};
+use crate::dtb::{IrqSpec, Trigger};
 use crate::mm::PhysAddr;
+use crate::mm::mmio::MmioRegion;
 use crate::time::Instant;
 use crate::{kprint, ktest, sched};
 
@@ -659,5 +664,174 @@ ktest!(
         assert_eq!(entropy::fill(&mut a), 600);
         assert_eq!(entropy::fill(&mut b), 64);
         assert!(a.iter().any(|&x| x != 0) && a[..64] != b);
+    }
+);
+
+// --- transports against fake register files ------------------------------------------------
+
+/// Plain memory standing in for a device's registers: what the driver writes stays, so the
+/// test checks the final register state (the real devices are exercised by the tests below).
+fn fake_regs(len: usize) -> (&'static DmaBuf, MmioRegion) {
+    let mem: &'static DmaBuf = super::leak(DmaBuf::new(len).expect("dma"));
+    // SAFETY: `mem` is leaked kernel RAM, mapped for the kernel's lifetime; byte/half/word
+    // accesses to normal memory are fine.
+    let r = unsafe { MmioRegion::from_raw(mem.va(0), len) };
+    (mem, r)
+}
+
+const NO_IRQ: IrqSpec = IrqSpec {
+    intid: 1019,
+    trigger: Trigger::Level,
+};
+
+ktest!(
+    fn transport_mmio_fake_device() {
+        let (m, regs) = fake_regs(0x200);
+        assert!(matches!(
+            MmioTransport::from_regs(regs, NO_IRQ, 0),
+            Err(super::VirtioError::NotVirtio)
+        ));
+        m.write::<u32>(0x000, 0x7472_6976);
+        m.write::<u32>(0x004, 2);
+        m.write::<u32>(0x008, 4);
+        // Every feature window reads 1: bit 0 and VERSION_1 (bit 32).
+        m.write::<u32>(0x010, 1);
+        m.write::<u32>(0x034, 64);
+        m.write::<u32>(0x100, 0xdead_beef);
+        let mut t = MmioTransport::from_regs(regs, NO_IRQ, 0)
+            .expect("probe")
+            .expect("device");
+        assert_eq!(t.device_id(), 4);
+        assert_eq!(t.negotiate(feature::RING_EVENT_IDX), Ok(feature::VERSION_1));
+        assert_eq!(
+            m.read::<u32>(0x070),
+            1 | 2 | 8,
+            "ACKNOWLEDGE|DRIVER|FEATURES_OK"
+        );
+        assert_eq!(m.read::<u32>(0x020), 1, "driver features, high word");
+        let q0 = t.setup_queue(0, 256).expect("queue 0");
+        assert_eq!(q0.size(), 64, "device maximum wins");
+        assert_eq!(m.read::<u32>(0x038), 64);
+        assert_eq!(m.read::<u32>(0x080) as u64, q0.desc_pa() & 0xffff_ffff);
+        assert_eq!(m.read::<u32>(0x094) as u64, q0.avail_pa() >> 32);
+        assert_eq!(m.read::<u32>(0x0a0) as u64, q0.used_pa() & 0xffff_ffff);
+        assert_eq!(m.read::<u32>(0x044), 1, "queue ready");
+        assert_eq!(
+            t.setup_queue(0, 8).err(),
+            Some(super::VirtioError::QueueUnavailable),
+            "a live queue is not set up twice"
+        );
+        m.write::<u32>(0x044, 0);
+        let q1 = t.setup_queue(1, 4).expect("queue 1");
+        assert_eq!(q1.size(), 4);
+        q1.add(&[b(0x1000, 4, false)], 0).expect("add");
+        assert!(q1.kick());
+        assert_eq!(m.read::<u32>(0x050), 1, "QueueNotify = queue index");
+        t.driver_ok();
+        assert_eq!(m.read::<u32>(0x070) & 4, 4);
+        assert_eq!(t.config_read32(0), 0xdead_beef);
+        assert_eq!(
+            t.config_read16(0x100),
+            0,
+            "beyond the config window: zero, no fault"
+        );
+        drop((q0, q1));
+        drop(t);
+        assert_eq!(
+            m.read::<u32>(0x070),
+            0,
+            "dropping a transport resets the device"
+        );
+    }
+);
+
+static FAKE_ACK: AtomicU64 = AtomicU64::new(0);
+
+fn fake_handler(_intid: u32, ctx: usize) {
+    // SAFETY: the test passes a leaked `Transport`.
+    let t: &Transport = unsafe { super::irq_ctx(ctx) };
+    FAKE_ACK.store(t.ack_interrupt() as u64 | 1 << 32, Ordering::Relaxed);
+}
+
+ktest!(
+    fn transport_pci_fake_device() {
+        let (cm, common) = fake_regs(0x40);
+        let (nm, notify) = fake_regs(0x40);
+        let (im, isr) = fake_regs(4);
+        let (dm, dev) = fake_regs(0x10);
+        cm.write::<u32>(0x04, 1); // device features: bit 0 and VERSION_1
+        cm.write::<u16>(0x12, 2); // num_queues
+        cm.write::<u16>(0x18, 128); // queue_size (max)
+        cm.write::<u16>(0x1e, 3); // queue_notify_off
+        dm.write::<u32>(0, 0x1234_5678);
+        dm.write::<u32>(4, 0x9abc_def0);
+        let mut t = PciTransport::from_regions(common, notify, 4, isr, Some(dev), 1, NO_IRQ);
+        assert_eq!(t.negotiate(0), Ok(feature::VERSION_1));
+        assert_eq!(cm.read::<u8>(0x14), 1 | 2 | 8);
+        assert_eq!(t.config_read64(0), 0x9abc_def0_1234_5678);
+        assert_eq!(t.config_read32(0x10), 0, "past the device config: zero");
+        let q = t.setup_queue(1, 64).expect("queue 1");
+        assert_eq!(
+            (q.size(), cm.read::<u16>(0x16), cm.read::<u16>(0x18)),
+            (64, 1, 64)
+        );
+        let lohi = |off| cm.read::<u32>(off) as u64 | (cm.read::<u32>(off + 4) as u64) << 32;
+        assert_eq!(lohi(0x20), q.desc_pa());
+        assert_eq!(lohi(0x28), q.avail_pa());
+        assert_eq!(lohi(0x30), q.used_pa());
+        assert_eq!(cm.read::<u16>(0x1c), 1, "queue enabled");
+        q.add(&[b(0x1000, 4, false)], 0).expect("add");
+        q.kick();
+        // queue_notify_off 3 x notify_off_multiplier 4: a 16-bit store at 12.
+        assert_eq!(nm.read::<u32>(12), 1);
+        assert_eq!(
+            nm.read::<u32>(8) | nm.read::<u32>(16),
+            0,
+            "nothing else written"
+        );
+        // Hostile notify offset, queue beyond num_queues: refused.
+        cm.write::<u16>(0x1c, 0);
+        cm.write::<u16>(0x1e, 0xffff);
+        assert_eq!(
+            t.setup_queue(0, 8).err(),
+            Some(super::VirtioError::QueueUnavailable)
+        );
+        assert_eq!(
+            t.setup_queue(2, 8).err(),
+            Some(super::VirtioError::QueueUnavailable)
+        );
+        drop(q);
+        // INTx on a shared line: the trampoline reads the ISR; zero means another device's.
+        let t: &'static Transport = super::leak(t);
+        let super::transport::Bus::Pci(p) = &t.bus else {
+            unreachable!()
+        };
+        let tr = |cause| {
+            super::leak(super::pci::Trampoline {
+                t: p,
+                handler: fake_handler,
+                ctx: t as *const Transport as usize,
+                cause,
+            }) as *const super::pci::Trampoline as usize
+        };
+        let intx = tr(0);
+        FAKE_ACK.store(0, Ordering::Relaxed);
+        super::pci::trampoline(40, intx);
+        assert_eq!(
+            FAKE_ACK.load(Ordering::Relaxed),
+            0,
+            "not ours: handler not called"
+        );
+        im.write::<u8>(0, 3);
+        super::pci::trampoline(40, intx);
+        assert_eq!(
+            FAKE_ACK.load(Ordering::Relaxed),
+            1 << 32 | 3,
+            "used + config"
+        );
+        // MSI-X style vectors carry their cause; the ISR is not read.
+        super::pci::trampoline(81, tr(super::transport::INT_USED_BUFFER));
+        assert_eq!(FAKE_ACK.load(Ordering::Relaxed), 1 << 32 | 1);
+        assert_eq!(t.ack_interrupt(), 0, "taken");
     }
 );

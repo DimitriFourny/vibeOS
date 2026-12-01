@@ -9,10 +9,14 @@
 //!   [`partition`] for vibeOS GPT partitions (the data volume of a UEFI boot disk).
 //! * [`entropy`] — random bytes from the host (virtio-rng), when present.
 //! * [`rtc`] — wall-clock time from the PL031 real-time clock, when present.
-//! * [`virtio`] — the virtio-mmio transport, split virtqueues and the per-device drivers.
+//! * [`pci`] — PCI host bridges (ECAM), enumeration, BAR assignment, INTx and MSI-X.
+//! * [`virtio`] — the virtio-mmio and virtio-pci transports, split virtqueues and the
+//!   per-device drivers.
 //!
-//! Everything here is brought up by the `virtio` late-init stage ([`virtio::init`]), then the
-//! `display` stage ([`display::init`]) picks a framebuffer fallback if virtio-gpu is absent.
+//! Everything here is brought up by the `pci` late-init stage ([`pci::init`]: scan and resource
+//! assignment, no drivers), then the `virtio` stage ([`virtio::init`]: devices on both buses),
+//! then the `display` stage ([`display::init`]) picks a framebuffer fallback if virtio-gpu is
+//! absent.
 
 pub mod block;
 pub mod display;
@@ -25,5 +29,6 @@ pub mod lfb;
 pub mod net;
 pub mod observer;
 pub mod partition;
+pub mod pci;
 pub mod rtc;
 pub mod virtio;
