@@ -16,6 +16,13 @@
 //!   and input handles (the kernel has already reset the cursor); a clean exit is not. The
 //!   shell exiting powers off.
 //!
+//! Before anything but the test suite runs, init applies the saved network configuration
+//! (`/data/etc/net.conf`, written by Settings → Network) unless the kernel command line
+//! configures the network itself (`ip=`, `net=off`): defaults (DHCP, already running) < the
+//! file < the command line. A missing file changes nothing; an unreadable or invalid one is
+//! reported in one line and DHCP stays. It is one small read and, for a static
+//! configuration, one syscall: the desktop's start does not wait for the network.
+//!
 //! A session receives the display, the input queue and a duplicate of the root resource (so
 //! the desktop's power menu can power off / reboot), and as arguments the values of its flag
 //! (`flag=a,b` passes `a` and `b`) followed by the whole kernel command line, which is how
@@ -102,17 +109,60 @@ fn poweroff(root: &Option<Handle>) -> ! {
     }
 }
 
+/// Applies `/data/etc/net.conf` (see the module docs).
+fn apply_net_conf(args: &[&str], root: &Option<Handle>) {
+    use vibe_rt::net;
+    if value(args, "ip").is_some() || value(args, "net") == Some("off") {
+        if vibe_rt::fs::exists(net::conf::PATH) {
+            println!(
+                "init: {} not applied: the kernel command line configures the network",
+                net::conf::PATH
+            );
+        }
+        return;
+    }
+    let t0 = Instant::now();
+    let c = match net::load_conf() {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(why) => {
+            println!("init: {}: {}; using DHCP", net::conf::PATH, why);
+            return;
+        }
+    };
+    let (Some(r), net::conf::NetConf::Static(_)) = (root, &c) else {
+        // DHCP is what the kernel started with.
+        return;
+    };
+    match net::apply_conf(r, &c) {
+        Ok(()) => println!(
+            "init: network configured from {} ({} us)",
+            net::conf::PATH,
+            t0.elapsed().as_micros()
+        ),
+        Err(vibe_rt::Error::NET_DOWN) => {
+            println!("init: {} not applied: no network adapter", net::conf::PATH)
+        }
+        Err(e) => println!(
+            "init: {}: cannot apply ({:?}); using DHCP",
+            net::conf::PATH,
+            e
+        ),
+    }
+}
+
 fn run_tests(root: &Option<Handle>, dev: &Devices, filter: &str) -> ! {
     let t0 = Instant::now();
     let mut cmd = Command::new("/bin/tests");
     if !filter.is_empty() {
         cmd = cmd.arg(filter);
     }
-    // The suite may open processes by pid (`process_open` tests) but not power off.
-    if let Some(r) = root
-        .as_ref()
-        .and_then(|r| r.duplicate(rights::BASIC | rights::OPEN_PROCESS).ok())
-    {
+    // The suite may open processes by pid (`process_open` tests) and change the network
+    // configuration (`net` tests) but not power off.
+    if let Some(r) = root.as_ref().and_then(|r| {
+        r.duplicate(rights::BASIC | rights::OPEN_PROCESS | rights::NET_ADMIN)
+            .ok()
+    }) {
         cmd = cmd.handle(r);
     }
     let verdict = match dev.lend(cmd).spawn().and_then(|p| p.wait()) {
@@ -225,6 +275,7 @@ fn main() {
     if let Some(filter) = value(&args, "utest") {
         run_tests(root, &dev, filter);
     }
+    apply_net_conf(&args, root);
     if let Some(prog) = value(&args, "run").filter(|p| !p.is_empty()) {
         match dev.lend(Command::new(prog)).spawn().and_then(|p| p.wait()) {
             Ok(code) => println!("init: {} exited with {}", prog, code),

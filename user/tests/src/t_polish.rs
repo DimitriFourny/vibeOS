@@ -450,8 +450,9 @@ fn scattered_map_unmap_threads() {
 
 // ---- process_open ---------------------------------------------------------------------------
 
-/// The resource init lends the suite (`BASIC | OPEN_PROCESS`, no power off), taken once.
-fn resource() -> Option<&'static Handle> {
+/// The resource init lends the suite (`BASIC | OPEN_PROCESS | NET_ADMIN`, no power off),
+/// taken once.
+pub(crate) fn resource() -> Option<&'static Handle> {
     static RES: vibe_rt::sync::Mutex<Option<&'static Handle>> = vibe_rt::sync::Mutex::new(None);
     static TAKEN: AtomicBool = AtomicBool::new(false);
     let mut g = RES.lock();

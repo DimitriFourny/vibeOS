@@ -15,7 +15,7 @@ use vibe_abi::{
 use vibe_net::{Error as NErr, IpAddr, Ipv4Addr, Kind, Shutdown, SocketAddr, Stack, tcp};
 
 use super::SysResult;
-use crate::net::{self, Socket};
+use crate::net::{self, NetWatch, Socket};
 use crate::object::signal::{self, WaitOutcome};
 use crate::object::{Error, KResult, ObjRef, Resource};
 use crate::proc;
@@ -53,8 +53,9 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::SOCKET_RECVFROM => recv(hv(a[0])?, a[1], a[2], Some(a[3]), a[4], a[5]),
         sys::SOCKET_SHUTDOWN => shutdown(hv(a[0])?, a[1]),
         sys::SOCKET_INFO => socket_info(hv(a[0])?, a[1], a[2]),
-        sys::NET_INFO => net_info(a[0], a[1]),
+        sys::NET_INFO => net_info(a[0], a[1], hv(a[2])?),
         sys::NET_CONFIGURE => net_configure(hv(a[0])?, a[1], a[2]),
+        sys::NET_WATCH => net_watch(),
         _ => Err(Error::NOSYS),
     }
 }
@@ -458,20 +459,57 @@ pub fn info() -> NetInfo {
     ni.tcp_connections = i.tcp_connections as u32;
     ni.buffer_bytes = i.buffer_bytes as u64;
     ni.tcp_retransmits = c.tcp_retransmits;
+    ni.generation = n.generation();
     ni
 }
 
-fn net_info(out: u64, len: u64) -> SysResult {
+fn net_info(out: u64, len: u64, watch: u32) -> SysResult {
     if (len as usize) < core::mem::size_of::<NetInfo>() {
         return Err(Error::BUFFER_TOO_SMALL);
     }
     check_range(out as usize, core::mem::size_of::<NetInfo>())?;
+    if watch != 0 {
+        // Cleared before the snapshot: a change made after it asserts the signal again.
+        proc::current()
+            .get::<NetWatch>(watch, rights::READ)?
+            .clear();
+    }
     write_user(out as usize, &info())?;
     Ok(core::mem::size_of::<NetInfo>() as u64)
 }
 
+const WATCH_RIGHTS: u32 = rights::BASIC | rights::READ;
+
+fn net_watch() -> SysResult {
+    let p = proc::current();
+    if !p.with_handles(|t| t.has_room(1)) {
+        return Err(Error::LIMIT);
+    }
+    p.add_handle(NetWatch::new(), WATCH_RIGHTS).map(u64::from)
+}
+
+/// `NET_CONFIGURE` authority: a resource with `MANAGE` (root) or `NET_ADMIN` (the reduced
+/// handle given to the Settings app), checked in the usual order (handle, type, rights).
+fn require_net_admin(res: u32) -> KResult<()> {
+    let (is_resource, r) = proc::current().with_handles(|t| {
+        t.get(res).map(|e| {
+            (
+                crate::object::downcast_ref::<Resource>(&e.obj).is_some(),
+                e.rights,
+            )
+        })
+    })?;
+    if !is_resource {
+        return Err(Error::WRONG_TYPE);
+    }
+    if r & (rights::MANAGE | rights::NET_ADMIN) == 0 {
+        return Err(Error::ACCESS);
+    }
+    Ok(())
+}
+
 fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {
-    proc::current().get::<Resource>(res, rights::MANAGE)?;
+    require_net_admin(res)?;
     if (len as usize) < core::mem::size_of::<NetConfig>() {
         return Err(Error::INVALID);
     }

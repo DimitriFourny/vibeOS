@@ -90,6 +90,18 @@ pub static TESTS: &[Test] = &[
         name: "soak::net",
         f: soak,
     },
+    Test {
+        name: "net::config_capability",
+        f: config_capability,
+    },
+    Test {
+        name: "net::watch_and_configure",
+        f: watch_and_configure,
+    },
+    Test {
+        name: "net::conf_file",
+        f: conf_file,
+    },
 ];
 
 const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -610,7 +622,7 @@ fn hostile() {
             _ => {}
         }
         let r = raw(n, a);
-        if (n == nr::SOCKET_CREATE || n == nr::SOCKET_ACCEPT) && r > 0 {
+        if (n == nr::SOCKET_CREATE || n == nr::SOCKET_ACCEPT || n == nr::NET_WATCH) && r > 0 {
             let _ = sys::handle_close(r as u32);
         }
     }
@@ -1081,4 +1093,262 @@ fn soak() {
         s1.irqs - s0.irqs
     );
     check!(s1.irqs - s0.irqs < 40);
+}
+
+// ---- configuration authority, change notification, net.conf ------------------------------
+
+/// `tests child:netadmin` with an optional resource handle: tries a harmless
+/// `NET_CONFIGURE` (link up, already up) with the startup resource, or with every small
+/// handle number if it was given none. Exit code: 0 = allowed, else the error code.
+pub fn admin_child() -> i32 {
+    match process::take_startup_handle_of_type(vibe_rt::abi::obj::RESOURCE) {
+        Some(r) => match net::set_link(&r, true) {
+            Ok(()) => 0,
+            Err(e) => e.0 as i32,
+        },
+        None => {
+            for h in 1..64u32 {
+                let c = vibe_rt::abi::NetConfig {
+                    op: nabi::CONFIG_LINK_UP,
+                    ..Default::default()
+                };
+                if sys::net_configure(h, &c).is_ok() {
+                    return 0;
+                }
+            }
+            err::ACCESS as i32
+        }
+    }
+}
+
+/// `NET_CONFIGURE` needs `MANAGE` or `NET_ADMIN`; a `NET_ADMIN` handle does nothing else and
+/// cannot be widened.
+fn config_capability() {
+    use vibe_rt::abi::rights;
+    let Some(res) = crate::t_polish::resource() else {
+        check!(false, "init did not lend the suite a resource");
+        return;
+    };
+    let present = net::interface().unwrap().present;
+    let up = |h: &vibe_rt::Handle| net::set_link(h, true);
+    let admin = res.duplicate(rights::BASIC | rights::NET_ADMIN).unwrap();
+    let weak = res.duplicate(rights::BASIC | rights::OPEN_PROCESS).unwrap();
+    if present {
+        check_eq!(up(res), Ok(()));
+        check_eq!(up(&admin), Ok(()));
+    } else {
+        // Allowed, but there is nothing to configure.
+        check_eq!(up(&admin), Err(Error::NET_DOWN));
+    }
+    check_eq!(up(&weak), Err(Error::ACCESS));
+    check_eq!(
+        up(&res.duplicate(rights::BASIC).unwrap()),
+        Err(Error::ACCESS)
+    );
+    // Other object types are not authority.
+    let v = vibe_rt::vmo::Vmo::create(4096).unwrap();
+    let c = vibe_rt::abi::NetConfig {
+        op: nabi::CONFIG_LINK_UP,
+        ..Default::default()
+    };
+    check_eq!(
+        sys::net_configure(v.as_handle().raw(), &c),
+        Err(Error::WRONG_TYPE)
+    );
+    let w = net::Watch::new().unwrap();
+    check_eq!(
+        sys::net_configure(w.as_handle().raw(), &c),
+        Err(Error::WRONG_TYPE)
+    );
+    check_eq!(sys::net_configure(0, &c), Err(Error::BAD_HANDLE));
+    // The reduced handle: no power off, no opening processes, no widening.
+    check_eq!(sys::sys_poweroff(admin.raw(), 0), Err(Error::ACCESS));
+    check_eq!(
+        process::Process::open(&admin, process::pid(), rights::SAME).err(),
+        Some(Error::ACCESS)
+    );
+    for wider in [rights::MANAGE, rights::OPEN_PROCESS, rights::WRITE] {
+        check_eq!(
+            admin
+                .duplicate(rights::BASIC | rights::NET_ADMIN | wider)
+                .err(),
+            Some(Error::INVALID)
+        );
+    }
+    check_eq!(
+        admin.info().unwrap().rights,
+        rights::BASIC | rights::NET_ADMIN
+    );
+    // Other processes: refused without the right (with a weak handle or with none, whatever
+    // handle numbers it tries), allowed with it.
+    let run = |h: Option<vibe_rt::Handle>| {
+        crate::child("netadmin", &[], h.into_iter().collect(), None)
+            .wait()
+            .unwrap()
+    };
+    check_eq!(run(None), err::ACCESS);
+    check_eq!(
+        run(Some(weak.duplicate(rights::SAME).unwrap())),
+        err::ACCESS
+    );
+    let want = if present { 0 } else { err::NET_DOWN };
+    check_eq!(run(Some(admin.duplicate(rights::SAME).unwrap())), want);
+}
+
+/// Waits up to `ms` for the watch; true if it fired.
+fn fired(w: &net::Watch, ms: u64) -> bool {
+    let mut it = [wait_item(w, net::Watch::SIGNAL)];
+    wait_many(&mut it, Some(Instant::after(Duration::from_millis(ms)))).is_ok()
+}
+
+/// Follows the watch (each change re-read) until `ok(interface)` or `ms` passed.
+fn follow(w: &net::Watch, ms: u64, ok: impl Fn(&net::Interface) -> bool) -> net::Interface {
+    let end = Instant::after(Duration::from_millis(ms));
+    let mut i = w.interface().unwrap();
+    while !ok(&i) && Instant::now() < end {
+        let mut it = [wait_item(w, net::Watch::SIGNAL)];
+        let _ = wait_many(&mut it, Some(end));
+        i = w.interface().unwrap();
+    }
+    i
+}
+
+/// A net watch fires on configuration and link changes (each watch on its own), not on
+/// traffic nor while idle; configure → `interface()` shows it → back to DHCP.
+fn watch_and_configure() {
+    let Some(res) = crate::t_polish::resource() else {
+        check!(false, "no resource");
+        return;
+    };
+    let w = net::Watch::new().unwrap();
+    let w2 = net::Watch::new().unwrap();
+    let i0 = w.interface().unwrap();
+    let _ = w2.interface().unwrap();
+    // Idle (and loopback traffic): nothing fires, and the waiting thread is not woken early.
+    let s0 = sysinfo::system().unwrap();
+    let t0 = Instant::now();
+    let u = UdpSocket::bind(SocketAddr::v4(LO, 0)).unwrap();
+    let me = u.local_addr().unwrap();
+    for _ in 0..50 {
+        u.send_to(b"traffic", me).unwrap();
+        let mut b = [0u8; 16];
+        u.recv(&mut b).unwrap();
+    }
+    check!(!fired(&w, 300), "a net watch fired with nothing changing");
+    let s1 = sysinfo::system().unwrap();
+    check!(t0.elapsed() >= Duration::from_millis(300));
+    check_eq!(w.interface().unwrap().raw.generation, i0.raw.generation);
+    println!(
+        "  idle 300 ms on a watch: {} interrupts machine-wide",
+        s1.irqs - s0.irqs
+    );
+    if !i0.present {
+        let st = net::conf::NetConf::Static(net::conf::Static {
+            addr: [10, 0, 2, 20],
+            prefix: 24,
+            gateway: None,
+            dns: Vec::new(),
+        });
+        check_eq!(net::apply_conf(res, &st), Err(Error::NET_DOWN));
+        check!(!fired(&w, 50));
+        println!("  skipped the rest: no network device");
+        return;
+    }
+    let dhcp_at_start = i0.dhcp.is_some();
+    // Static: both watches fire; the interface shows it; reading re-arms.
+    let st = net::conf::NetConf::Static(net::conf::Static {
+        addr: [10, 0, 2, 20],
+        prefix: 24,
+        gateway: Some([10, 0, 2, 2]),
+        dns: vec![[10, 0, 2, 3]],
+    });
+    net::apply_conf(res, &st).unwrap();
+    check!(
+        fired(&w, 2000),
+        "no notification for a static configuration"
+    );
+    check!(fired(&w2, 2000));
+    let i = w.interface().unwrap();
+    check_eq!(i.addr, Some((Ipv4Addr::new(10, 0, 2, 20), 24)));
+    check_eq!(i.gateway, Some(HOST));
+    check_eq!(i.dns, vec![Ipv4Addr::new(10, 0, 2, 3)]);
+    check_eq!(i.dhcp, None);
+    check!(i.raw.generation != i0.raw.generation);
+    check!(!fired(&w, 100), "the watch stayed signalled after NET_INFO");
+    check!(fired(&w2, 0), "w2 lost its notification when w was read");
+    // The same configuration again: no change, no notification.
+    let _ = w2.interface();
+    net::apply_conf(res, &st).unwrap();
+    check!(!fired(&w, 200));
+    // The static address works: the host's gateway answers a ping.
+    if servers().is_some() {
+        let p = PingSocket::new().unwrap();
+        p.send_echo(HOST, 1, b"static").unwrap();
+        let r = p.recv_echo(Some(Instant::after(Duration::from_secs(3))));
+        check!(
+            r.is_ok(),
+            "no ping reply from the static address: {:?}",
+            r.err()
+        );
+    }
+    // Link down and up.
+    net::set_link(res, false).unwrap();
+    let i = follow(&w, 2000, |i| !i.link_up);
+    check!(!i.link_up, "link still up");
+    net::set_link(res, true).unwrap();
+    let i = follow(&w, 2000, |i| i.link_up);
+    check!(i.link_up, "link still down");
+    // Back to DHCP: notified as it starts, then again when it binds the lease.
+    net::apply_conf(res, &net::conf::NetConf::Dhcp).unwrap();
+    check!(fired(&w, 2000));
+    let i = follow(&w, 10_000, |i| {
+        i.dhcp == Some("bound") && i.addr == Some((Ipv4Addr::new(10, 0, 2, 15), 24))
+    });
+    check_eq!(i.addr, Some((Ipv4Addr::new(10, 0, 2, 15), 24)));
+    check_eq!(i.dhcp, Some("bound"));
+    check_eq!(i.gateway, Some(HOST));
+    check!(dhcp_at_start);
+    // Settled: idle again.
+    check!(!fired(&w, 200));
+}
+
+/// `net.conf` written by `save_conf` reads back; hostile contents are refused whole.
+fn conf_file() {
+    use net::conf::{self, NetConf, Static};
+    if !vibe_rt::fs::exists("/data") {
+        check_eq!(net::save_conf(&NetConf::Dhcp).err(), Some(Error::NOT_FOUND));
+        println!("  no /data, skipped the rest");
+        return;
+    }
+    let _ = vibe_rt::fs::remove_file(conf::PATH);
+    check_eq!(net::load_conf(), Ok(None));
+    let st = NetConf::Static(Static {
+        addr: [192, 168, 7, 9],
+        prefix: 20,
+        gateway: Some([192, 168, 0, 1]),
+        dns: vec![[1, 1, 1, 1], [9, 9, 9, 9]],
+    });
+    for c in [NetConf::Dhcp, st] {
+        net::save_conf(&c).unwrap();
+        check_eq!(net::load_conf(), Ok(Some(c)));
+        check!(!vibe_rt::fs::exists("/data/etc/net.conf.tmp"));
+    }
+    let hostile: [&[u8]; 5] = [
+        b"\x00\xff\xfe binary",
+        b"mode = static\n",
+        b"mode = static\naddress = 10.0.2.20/24\ngateway = 192.168.0.1\n",
+        b"mode = dhcp\nmode = ???\n",
+        &[b'#'; 5000],
+    ];
+    for h in hostile {
+        vibe_rt::fs::write(conf::PATH, h).unwrap();
+        let r = net::load_conf();
+        check!(
+            r.is_err(),
+            "accepted {:?}: {:?}",
+            String::from_utf8_lossy(h),
+            r
+        );
+    }
+    vibe_rt::fs::remove_file(conf::PATH).unwrap();
 }

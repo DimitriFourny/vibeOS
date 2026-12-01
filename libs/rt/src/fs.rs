@@ -524,6 +524,23 @@ pub fn write(path: &str, data: impl AsRef<[u8]>) -> Result<()> {
     File::create(path)?.write_all(data.as_ref())
 }
 
+/// Replaces a small file atomically and durably (settings files): writes `PATH.tmp`, renames
+/// it over `path` (creating the parent directories), then commits the volume, so a reader
+/// or a power cut sees the old contents or the new ones, never a mix.
+pub fn write_atomic(path: &str, data: impl AsRef<[u8]>) -> Result<()> {
+    if let Some((dir, _)) = path.rsplit_once('/')
+        && !dir.is_empty()
+    {
+        create_dir_all(dir)?;
+    }
+    let tmp = alloc::format!("{path}.tmp");
+    let f = File::create(&tmp)?;
+    f.write_all(data.as_ref())?;
+    drop(f);
+    rename(&tmp, path)?;
+    sync()
+}
+
 /// Appends `data` to a file (created if missing).
 pub fn append(path: &str, data: impl AsRef<[u8]>) -> Result<()> {
     File::options()

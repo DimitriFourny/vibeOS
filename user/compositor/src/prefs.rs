@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use vibe_proto::{Setting, Settings};
-use vibe_rt::fs::{self, File};
+use vibe_rt::fs;
 use vibe_rt::sync::{Condvar, Mutex};
 use vibe_rt::time::Instant;
 use vibe_rt::{Error, println};
@@ -28,9 +28,6 @@ use vibe_wm::prefs::{self, Overrides, Prefs};
 /// Quiet time after the last change before the file is written (a slider being dragged
 /// writes once, when it stops).
 pub const DEBOUNCE_MS: u64 = 400;
-
-const DIR: &str = "/data/etc";
-const TMP: &str = "/data/etc/desktop.conf.tmp";
 
 /// Startup settings: defaults < `hosttz=` < the file < the command line.
 pub fn load<'a>(args: impl Iterator<Item = &'a str>) -> (Settings, Store) {
@@ -216,12 +213,7 @@ fn write_atomic(text: &str) -> Result<(), Error> {
     if !fs::exists("/data") {
         return Err(Error::NOT_FOUND);
     }
-    fs::create_dir_all(DIR)?;
-    let f = File::create(TMP)?;
-    f.write_all(text.as_bytes())?;
-    drop(f);
-    fs::rename(TMP, prefs::PATH)?;
     // Durable now rather than at the next background commit: we are off the frame loop, and
     // a setting the user just changed should survive a power cut.
-    fs::sync()
+    fs::write_atomic(prefs::PATH, text)
 }
