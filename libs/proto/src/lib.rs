@@ -147,7 +147,7 @@ pub const MIN_LOGICAL_W: u32 = 800;
 /// Smallest logical screen height a scale may leave ([`scale_allowed`]).
 pub const MIN_LOGICAL_H: u32 = 480;
 /// The common display modes offered for [`Setting::Resolution`] (see [`resolution_choices`]).
-pub const MODES: [Resolution; 9] = [
+pub const MODES: [Resolution; 11] = [
     Resolution::new(1024, 768),
     Resolution::new(1280, 720),
     Resolution::new(1280, 800),
@@ -157,10 +157,12 @@ pub const MODES: [Resolution; 9] = [
     Resolution::new(1920, 1200),
     Resolution::new(2560, 1440),
     Resolution::new(2560, 1600),
+    Resolution::new(3440, 1440),
+    Resolution::new(3840, 2160),
 ];
-/// Largest mode area offered or accepted (2560 × 1600; a framebuffer is 16 MiB there, and the
-/// compositor keeps a wallpaper copy of the same size).
-pub const MAX_MODE_PIXELS: u32 = 2560 * 1600;
+/// Largest mode area offered or accepted (3840 × 2160, "4K"; a framebuffer is 32 MiB there, and
+/// the compositor keeps a wallpaper copy of the same size).
+pub const MAX_MODE_PIXELS: u32 = 3840 * 2160;
 /// Largest mode side accepted.
 pub const MAX_MODE_SIDE: u16 = 4096;
 
@@ -661,6 +663,9 @@ pub struct Settings {
     pub resolution: Resolution,
     /// The mode the display started in (always offered by [`resolution_choices`]).
     pub boot_resolution: Resolution,
+    /// The display cannot change mode (a firmware framebuffer): only the current resolution
+    /// is offered, and [`Setting::Resolution`] accepts nothing else.
+    pub fixed_resolution: bool,
 }
 
 impl Default for Settings {
@@ -676,6 +681,7 @@ impl Default for Settings {
             scale: 100,
             resolution: Resolution::default(),
             boot_resolution: Resolution::default(),
+            fixed_resolution: false,
         }
     }
 }
@@ -696,6 +702,9 @@ impl Settings {
 
     /// The resolution choices for these settings ([`resolution_choices`]).
     pub fn resolution_choices(&self) -> Vec<Resolution> {
+        if self.fixed_resolution {
+            return alloc::vec![self.resolution];
+        }
         resolution_choices(self.resolution, self.boot_resolution)
     }
 }
@@ -1663,6 +1672,7 @@ impl Event {
                 w.u16(settings.resolution.height);
                 w.u16(settings.boot_resolution.width);
                 w.u16(settings.boot_resolution.height);
+                w.bool(settings.fixed_resolution);
             }
         }
         Ok(())
@@ -1732,6 +1742,7 @@ impl Event {
                     scale: r.u16()?,
                     resolution: Resolution::new(r.u16()?, r.u16()?),
                     boot_resolution: Resolution::new(r.u16()?, r.u16()?),
+                    fixed_resolution: r.bool()?,
                 },
             },
             op => return Err(DecodeError::UnknownOpcode(op)),

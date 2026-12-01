@@ -167,7 +167,7 @@ struct Compositor {
 
 fn main() -> i32 {
     let start_ns = Instant::now().as_nanos();
-    let opts = Options::parse(process::args().skip(1));
+    let mut opts = Options::parse(process::args().skip(1));
     let (Some(display), Some(input)) = (Display::take_startup(), InputQueue::take_startup()) else {
         println!("compositor: needs the display and input handles");
         return 1;
@@ -180,6 +180,9 @@ fn main() -> i32 {
             return 1;
         }
     };
+    // A plain framebuffer has no hardware cursor (draw it) and may have a fixed mode.
+    opts.sw_cursor |= info.flags & vibe_rt::abi::display::FLAG_NO_HW_CURSOR != 0;
+    let fixed = info.flags & vibe_rt::abi::display::FLAG_FIXED_MODE != 0;
     let fonts = match (
         load_font("/fonts/Lato-Regular.ttf"),
         load_font("/fonts/Lato-Light.ttf"),
@@ -199,7 +202,12 @@ fn main() -> i32 {
     let mut screen = Size::new(info.width as i32, info.height as i32);
     let want = settings.resolution;
     if want.width > 0 && want != boot {
-        if vibe_proto::resolution_allowed(want, boot, boot) {
+        if fixed {
+            println!(
+                "compositor: resolution {} not offered (fixed mode), keeping {}",
+                want, boot
+            );
+        } else if vibe_proto::resolution_allowed(want, boot, boot) {
             match display.set_mode(want.width as u32, want.height as u32) {
                 Ok(()) => screen = Size::new(want.width as i32, want.height as i32),
                 Err(e) => println!(
@@ -236,6 +244,7 @@ fn main() -> i32 {
         screen,
         scale: settings.scale,
         boot_screen: Some(Size::new(info.width as i32, info.height as i32)),
+        fixed_resolution: fixed,
         dark: settings.dark,
         layout: vibe_wm::Layout::from_code(&settings.layout).unwrap_or_default(),
         reduce_motion: settings.reduce_motion,
@@ -249,7 +258,7 @@ fn main() -> i32 {
     let eng = Engine::new(cfg, fonts);
     let t_engine = Instant::now().as_nanos();
     println!(
-        "compositor: {}x{}, {} apps, layout {}, {} theme, tz {:+} min, scale {} %{}{} (setup {} us, engine {} us)",
+        "compositor: {}x{}, {} apps, layout {}, {} theme, tz {:+} min, scale {} %{}{}{} (setup {} us, engine {} us)",
         screen.w,
         screen.h,
         napps,
@@ -262,6 +271,7 @@ fn main() -> i32 {
         } else {
             ""
         },
+        if fixed { ", fixed mode" } else { "" },
         if root.is_some() {
             ""
         } else {

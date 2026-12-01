@@ -317,3 +317,43 @@ ktest!(
         assert_eq!(b.free_count(), 0);
     }
 );
+
+ktest!(
+    fn reserved_memory_never_free() {
+        // Everything the device tree says is not ours (memreserve, /reserved-memory, firmware
+        // framebuffers) plus what the boot handed over (kernel image, DTB, initrd).
+        let fdt = crate::dtb::get();
+        let mut ranges: Vec<(u64, u64)> = fdt
+            .mem_reservations()
+            .chain(fdt.reserved_memory())
+            .chain(
+                fdt.find_compatible("simple-framebuffer")
+                    .flat_map(|n| n.reg().take(1)),
+            )
+            .map(|(b, s)| (b, b.saturating_add(s)))
+            .collect();
+        ranges.extend(fdt.initrd());
+        let dtb_pa = (fdt.as_ptr() as usize - crate::mm::layout::DIRECT_MAP_BASE) as u64;
+        ranges.push((dtb_pa, dtb_pa + fdt.total_size() as u64));
+        let kpa = crate::mm::kernel_virt_to_phys(crate::mm::layout::KERNEL_VBASE) as u64;
+        ranges.push((kpa, kpa + crate::mm::kernel_image_size() as u64));
+        let (mut blocks, mut bad, mut first) = (0usize, 0usize, None);
+        frame::for_each_free_block(|pfn, n| {
+            blocks += 1;
+            let (s, e) = ((pfn * PAGE_SIZE) as u64, ((pfn + n) * PAGE_SIZE) as u64);
+            for &(rs, re) in &ranges {
+                if s < re && rs < e {
+                    bad += 1;
+                    first.get_or_insert((s, e, rs, re));
+                }
+            }
+        });
+        crate::kprint!(
+            "  {} reserved ranges, {} free blocks checked\n",
+            ranges.len(),
+            blocks
+        );
+        assert!(blocks > 0);
+        assert_eq!(bad, 0, "free block overlaps a reserved range: {:x?}", first);
+    }
+);

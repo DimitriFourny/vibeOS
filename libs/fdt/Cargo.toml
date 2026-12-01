@@ -1,0 +1,6 @@
+[package]
+name = "vibe-fdt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

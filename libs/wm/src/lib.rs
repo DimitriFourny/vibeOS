@@ -233,6 +233,8 @@ pub struct Config {
     pub scale: u16,
     /// The mode the display booted in (offered by the Settings app; default: `screen`).
     pub boot_screen: Option<Size>,
+    /// The display cannot change mode (firmware framebuffer): only `screen` is offered.
+    pub fixed_resolution: bool,
     /// Minimum time between frames (ms); 16 ≈ 60 Hz.
     pub frame_interval_ms: u32,
     /// Show the clock (wakes the engine once a minute).
@@ -261,6 +263,7 @@ impl Default for Config {
             cursor_size: 32,
             scale: 100,
             boot_screen: None,
+            fixed_resolution: false,
             frame_interval_ms: 16,
             clock: true,
             tz_minutes: 0,

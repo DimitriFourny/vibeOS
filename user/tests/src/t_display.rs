@@ -96,6 +96,29 @@ fn h(x: &impl AsHandle) -> u64 {
     x.raw() as u64
 }
 
+/// The cursor state bits of `DisplayInfo::flags` (the others describe the device).
+fn cursor_state(flags: u32) -> u32 {
+    flags & (dabi::FLAG_CURSOR_VISIBLE | dabi::FLAG_CURSOR_TRACKING)
+}
+
+/// True (after checking the clean refusals) if the display has no hardware cursor: a plain
+/// framebuffer, where the compositor draws the pointer itself.
+fn no_hw_cursor(d: &Display) -> bool {
+    if d.info().unwrap().flags & dabi::FLAG_NO_HW_CURSOR == 0 {
+        return false;
+    }
+    check_eq!(d.set_cursor(&arrow(), 0, 0).err(), Some(Error::UNSUPPORTED));
+    check_eq!(d.track_cursor(true).err(), Some(Error::UNSUPPORTED));
+    check!(!d.track_cursor(false).unwrap());
+    d.move_cursor(10, 20).unwrap();
+    let j = d.info().unwrap();
+    check_eq!((j.cursor_x, j.cursor_y), (10, 20));
+    d.hide_cursor().unwrap();
+    check_eq!(cursor_state(d.info().unwrap().flags), 0);
+    vibe_rt::println!("  (no hardware cursor: refusals checked, cursor tests skipped)");
+    true
+}
+
 fn info() {
     let Some(d) = display() else { return };
     let i = d.info().unwrap();
@@ -275,6 +298,9 @@ pub fn arrow() -> Vec<u32> {
 
 fn cursor_and_tracking() {
     let Some(d) = display() else { return };
+    if no_hw_cursor(d) {
+        return;
+    }
     let i = d.info().unwrap();
     d.set_cursor(&arrow(), 0, 0).unwrap();
     check_eq!(
@@ -296,7 +322,7 @@ fn cursor_and_tracking() {
     check!(d.track_cursor(false).unwrap());
     check!(!d.track_cursor(false).unwrap());
     d.hide_cursor().unwrap();
-    check_eq!(d.info().unwrap().flags, 0);
+    check_eq!(cursor_state(d.info().unwrap().flags), 0);
     check_eq!(
         raw(nr::DISPLAY_TRACK_CURSOR, [h(d), 2, 0, 0, 0, 0]),
         err(Error::INVALID.0)
@@ -330,6 +356,9 @@ pub fn display_child(how: &str) -> i32 {
 
 fn controller_death_resets() {
     let Some(d) = display() else { return };
+    if no_hw_cursor(d) {
+        return;
+    }
     for how in ["exit", "hang", "fault"] {
         let p = child(
             "display",
@@ -340,7 +369,8 @@ fn controller_death_resets() {
         if how == "hang" {
             // Wait until it took over (cursor visible + tracking), then kill it.
             let t0 = Instant::now();
-            while d.info().unwrap().flags != dabi::FLAG_CURSOR_VISIBLE | dabi::FLAG_CURSOR_TRACKING
+            while cursor_state(d.info().unwrap().flags)
+                != dabi::FLAG_CURSOR_VISIBLE | dabi::FLAG_CURSOR_TRACKING
             {
                 check!(
                     t0.elapsed() < Duration::from_secs(5),
@@ -357,7 +387,7 @@ fn controller_death_resets() {
             _ => check_eq!(code, EXIT_FAULT),
         }
         // The kernel reset the cursor when the controller died; we can take over at once.
-        check_eq!(d.info().unwrap().flags, 0);
+        check_eq!(cursor_state(d.info().unwrap().flags), 0);
         let s = d.present(&[Rect::new(0, 0, 64, 1)]).unwrap();
         d.wait_present_done(Some(Instant::after(Duration::from_secs(2))))
             .unwrap();
@@ -382,6 +412,12 @@ fn controller_death_resets() {
 fn mode_change() {
     let Some(d) = display() else { return };
     let orig = d.info().unwrap();
+    if orig.flags & dabi::FLAG_FIXED_MODE != 0 {
+        check_eq!(d.set_mode(800, 600).err(), Some(Error::UNSUPPORTED));
+        check_eq!(d.info().unwrap().mode_serial, orig.mode_serial);
+        vibe_rt::println!("  (fixed mode: refusal checked, mode change skipped)");
+        return;
+    }
     let mut old = d.map_framebuffer().unwrap();
     d.set_mode(800, 600).unwrap();
     check!(d.as_handle().signals().unwrap() & signals::MODE_CHANGED != 0);
@@ -618,7 +654,7 @@ fn fuzz_children() {
     }
     // Every fuzzer is gone: no cursor or tracking left behind, the display still works.
     let i = d.info().unwrap();
-    check_eq!(i.flags, 0);
+    check_eq!(cursor_state(i.flags), 0);
     check_eq!((i.width, i.height), (i.width.max(1), i.height.max(1)));
     let s = d.present(&[Rect::new(0, 0, i.width, i.height)]).unwrap();
     d.wait_present_done(Some(Instant::after(Duration::from_secs(2))))

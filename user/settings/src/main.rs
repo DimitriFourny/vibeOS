@@ -283,6 +283,19 @@ impl SettingsApp {
             }
             ui.set_visible(self.ids.display_error, failed);
         }
+        if s.fixed_resolution {
+            // The dropdown offers only the current mode: say why.
+            ui.set_text(
+                self.ids.display_error,
+                "This display's resolution is set by the firmware and cannot be changed here.",
+            );
+            ui.set_visible(self.ids.display_error, true);
+            static NOTED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                vibe_rt::println!("settings: resolution fixed at {}x{}", res.width, res.height);
+            }
+        }
     }
 
     fn tile_event(&mut self, ui: &mut Ui<Msg>, dark: bool, ev: CanvasEvent) {

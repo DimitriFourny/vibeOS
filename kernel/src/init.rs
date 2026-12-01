@@ -25,6 +25,14 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::virtio::init,
     },
     InitStage {
+        name: "partitions",
+        run: crate::drivers::partition::init,
+    },
+    InitStage {
+        name: "display",
+        run: crate::drivers::display::init,
+    },
+    InitStage {
         name: "rtc",
         run: crate::drivers::rtc::init,
     },

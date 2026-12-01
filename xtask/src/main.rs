@@ -5,16 +5,20 @@ mod e2e;
 mod e2e_apps;
 mod e2e_desktop;
 mod e2e_display;
+mod e2e_display_fixed;
 mod e2e_editor;
 mod e2e_files;
 mod e2e_settings;
 mod e2e_terminal;
 mod e2e_user;
+mod fat;
 mod fstest;
+mod gpt;
 mod image;
 mod qemu;
 mod qmp;
 mod screenshot;
+mod uefi;
 mod userland;
 
 use std::io::{BufRead, BufReader, Write};
@@ -24,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use qemu::{Accel, Display, QemuConfig};
+use qemu::{Accel, Display, Gpu, QemuConfig};
 
 const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
@@ -44,6 +48,11 @@ usage: cargo xtask <command> [options]
 commands:
   build                 build the kernel image (target/vibeos/<profile>/kernel.bin) and the
                         system image (system.img)
+  image                 build the UEFI-bootable disk image target/vibeos/<profile>/vibeos.img
+                        (GPT: FAT32 ESP with EFI/BOOT/BOOTAA64.EFI, the kernel, system.img and
+                        cmdline.txt from --append and the desktop options; a blank vibeOS
+                        data partition); `--check` re-reads it and runs the host's tools,
+                        `--data-mib N` sizes the data partition (default 256)
   run                   build and boot in QEMU (window + serial on stdio)
   test                  build and run the in-kernel self-tests headless (with test disks)
   screenshot OUT.png    boot headless, optionally inject input, save the screen
@@ -77,6 +86,13 @@ options:
                         preferences (`res=`)
   --scale PCT           desktop UI scale: 100, 125, 150, 175 or 200 (`scale=`; it must
                         leave at least 800x480 logical pixels, else it is lowered)
+  --uefi                run/test/e2e/screenshot: boot EDK2 from the disk image (like `image`)
+                        instead of -kernel/-initrd (combine with --gpu ramfb for the GOP
+                        framebuffer path)
+  --gpu virtio|ramfb|none
+                        display device (default virtio): `ramfb` is a plain framebuffer
+                        (no hardware cursor; the desktop draws the pointer), `none` boots
+                        to the serial shell without a display
   --tz MINUTES          desktop time zone, minutes east of UTC (`tz=`; without it `run`
                         passes the host's offset as `hosttz=`, a default the zone saved
                         in /data/etc/desktop.conf overrides)
@@ -108,6 +124,8 @@ struct Opts {
     tz_given: bool,
     /// virtio-gpu boot mode (`--res`).
     screen: (u32, u32),
+    gpu: Gpu,
+    uefi: bool,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -127,6 +145,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         desktop: Vec::new(),
         tz_given: false,
         screen: qemu::SCREEN,
+        gpu: Gpu::Virtio,
+        uefi: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -149,7 +169,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--qemu-log" => o.qemu_log = Some(val("--qemu-log")?),
             "--disk" => o.disk = Some(val("--disk")?),
+            "--gpu" => {
+                let v = val("--gpu")?;
+                o.gpu = Gpu::parse(&v)
+                    .ok_or_else(|| format!("bad --gpu {v} (virtio, ramfb or none)"))?;
+            }
             "--no-disk" => o.no_disk = true,
+            "--uefi" => o.uefi = true,
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
@@ -238,6 +264,121 @@ fn build(o: &Opts) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// Builds the UEFI loader (always optimised: it is small and runs once per boot).
+fn build_loader() -> Result<Vec<u8>, String> {
+    let root = root();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let st = Command::new(cargo)
+        .current_dir(&root)
+        .args([
+            "build",
+            "-p",
+            "vibe-efi",
+            "--bin",
+            "vibe-efi",
+            "--target",
+            "aarch64-unknown-uefi",
+            "--release",
+        ])
+        .status()
+        .map_err(|e| format!("cargo: {e}"))?;
+    if !st.success() {
+        return Err("UEFI loader build failed".into());
+    }
+    let p = root.join("target/aarch64-unknown-uefi/release/vibe-efi.efi");
+    std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Writes the bootable disk image for `kernel` + the system image with `cmdline`.
+fn write_uefi_image(
+    o: &Opts,
+    kernel: &Path,
+    cmdline: &str,
+    out: &Path,
+    data_mib: u64,
+) -> Result<(), String> {
+    let loader = build_loader()?;
+    let kernel = std::fs::read(kernel).map_err(|e| format!("{}: {e}", kernel.display()))?;
+    let sys_path = userland::image_path(&root(), o.release);
+    let system = std::fs::read(&sys_path).map_err(|e| format!("{}: {e}", sys_path.display()))?;
+    let c = uefi::Contents {
+        loader: &loader,
+        kernel: &kernel,
+        system: &system,
+        cmdline,
+    };
+    let used = uefi::write_image(out, &c, data_mib)?;
+    eprintln!(
+        "xtask: UEFI disk image {} (loader {} KiB, ESP {} KiB used of {} MiB, data partition {} MiB)",
+        out.display(),
+        loader.len().div_ceil(1024),
+        used / 1024,
+        uefi::ESP_MIB,
+        data_mib
+    );
+    Ok(())
+}
+
+/// The command line options and desktop settings joined (what `-append` or cmdline.txt get).
+fn cmdline(o: &Opts, append: &str) -> String {
+    let mut cmdline = append.to_string();
+    for a in std::iter::once(&o.append).chain(&o.desktop) {
+        if a.is_empty() {
+            continue;
+        }
+        if !cmdline.is_empty() {
+            cmdline.push(' ');
+        }
+        cmdline.push_str(a);
+    }
+    cmdline
+}
+
+/// `cargo xtask image [--check] [--data-mib N]`.
+fn image_cmd(args: &[String]) -> Result<ExitCode, String> {
+    let mut check = false;
+    let mut data_mib = uefi::DATA_MIB;
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--check" => check = true,
+            "--data-mib" => {
+                data_mib = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&v| v >= 16)
+                    .ok_or("--data-mib needs a size in MiB (>= 16)")?
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    let o = parse(&rest)?;
+    let kernel = build(&o)?;
+    let out = kernel.with_file_name(if selftest() {
+        "vibeos-selftest.img"
+    } else {
+        "vibeos.img"
+    });
+    let cmd = cmdline(&o, "");
+    write_uefi_image(&o, &kernel, &cmd, &out, data_mib)?;
+    if check {
+        let c = uefi::Contents {
+            loader: &build_loader()?,
+            kernel: &std::fs::read(&kernel).map_err(|e| e.to_string())?,
+            system: &std::fs::read(userland::image_path(&root(), o.release))
+                .map_err(|e| e.to_string())?,
+            cmdline: &cmd,
+        };
+        uefi::verify_image(&out, &c)?;
+        eprintln!("xtask: image re-read: GPT (both copies) and every ESP file match");
+        for n in uefi::host_check(&out)? {
+            eprintln!("xtask: {n}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> QemuConfig {
     let accel = if o.tcg { Accel::Tcg } else { Accel::detect() };
     let mut extra = Vec::new();
@@ -250,16 +391,26 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         ]);
     }
     extra.extend(o.extra.iter().cloned());
-    let mut cmdline = append.to_string();
-    for a in std::iter::once(&o.append).chain(&o.desktop) {
-        if a.is_empty() {
-            continue;
-        }
-        if !cmdline.is_empty() {
-            cmdline.push(' ');
-        }
-        cmdline.push_str(a);
-    }
+    let cmdline = cmdline(o, append);
+    let uefi = o.uefi.then(|| {
+        let dir = kernel.parent().unwrap_or(Path::new("."));
+        let (disk, vars) = if selftest() {
+            ("uefi-boot-selftest.img", "uefi-vars-selftest.fd")
+        } else {
+            ("uefi-boot.img", "uefi-vars.fd")
+        };
+        let (disk, vars) = (dir.join(disk), dir.join(vars));
+        let r = uefi::firmware().and_then(|(code, tmpl)| {
+            // A fresh variable store each boot: no boot entries left over from earlier runs.
+            std::fs::copy(&tmpl, &vars).map_err(|e| format!("{}: {e}", vars.display()))?;
+            write_uefi_image(o, &kernel, &cmdline, &disk, 64)?;
+            Ok(qemu::UefiBoot { code, vars, disk })
+        });
+        r.unwrap_or_else(|e| {
+            eprintln!("xtask: --uefi: {e}");
+            std::process::exit(1)
+        })
+    });
     QemuConfig {
         kernel,
         initrd: Some(userland::image_path(&root(), o.release)).filter(|p| p.exists()),
@@ -280,6 +431,8 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
             })
             .collect(),
         screen: o.screen,
+        gpu: o.gpu,
+        uefi,
     }
 }
 
@@ -454,6 +607,7 @@ fn main() -> ExitCode {
         "e2e" => Some(e2e::main(&args[1..])),
         "fstest" => Some(fstest::main(&args[1..])),
         "disk" => Some(disk::main(&args[1..])),
+        "image" => Some(image_cmd(&args[1..])),
         _ => None,
     };
     if let Some(r) = own {

@@ -229,7 +229,7 @@ impl Qmp {
         let mut q = Qmp { w: s, r };
         let greeting = q.read_msg()?;
         if greeting.get("QMP").is_none() {
-            return Err("QMP: unexpected greeting".into());
+            return Err(format!("QMP: unexpected greeting {greeting:?}"));
         }
         q.execute("qmp_capabilities", None)?;
         Ok(q)

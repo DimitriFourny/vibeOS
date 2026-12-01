@@ -83,6 +83,8 @@ pub struct Engine {
     pub(crate) cursor_base: i32,
     /// The mode the display booted in.
     pub(crate) boot_screen: Size,
+    /// [`Config::fixed_resolution`].
+    pub(crate) fixed_resolution: bool,
 
     /// Windows, bottom to top.
     pub(crate) wins: Vec<Window>,
@@ -217,6 +219,7 @@ impl Engine {
             cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
             cursor_base: cfg.cursor_size,
             boot_screen: cfg.boot_screen.unwrap_or(screen),
+            fixed_resolution: cfg.fixed_resolution,
             wins: Vec::new(),
             next_win: 1,
             next_seq: 0,
@@ -523,6 +526,7 @@ impl Engine {
             scale: self.look.s.percent(),
             resolution: res_of(self.screen),
             boot_resolution: res_of(self.boot_screen),
+            fixed_resolution: self.fixed_resolution,
         }
     }
 
@@ -570,6 +574,9 @@ impl Engine {
             Setting::Resolution { w, h } => {
                 let r = vibe_proto::Resolution::new(*w, *h);
                 if !vibe_proto::resolution_allowed(r, res_of(self.screen), res_of(self.boot_screen)) {
+                    return false;
+                }
+                if self.fixed_resolution && r != res_of(self.screen) {
                     return false;
                 }
                 if r != res_of(self.screen) {

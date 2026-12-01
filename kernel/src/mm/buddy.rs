@@ -105,6 +105,17 @@ impl Buddy {
         self.set_st(pfn, NOT_FREE);
     }
 
+    /// Calls `f(first_pfn, pages)` for every free block (self-tests).
+    #[cfg(feature = "selftest")]
+    pub fn for_each_free(&self, mut f: impl FnMut(usize, usize)) {
+        for pfn in self.base_pfn..self.end_pfn {
+            let o = self.st(pfn);
+            if o != NOT_FREE {
+                f(pfn, 1 << o);
+            }
+        }
+    }
+
     /// Hands `[start, end)` (PFNs) to the allocator.
     pub fn add_range(&mut self, start: usize, end: usize) {
         let (s, e) = (start.max(self.base_pfn), end.min(self.end_pfn));

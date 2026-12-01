@@ -12,6 +12,12 @@
 //!    boots in that mode; launcher → Terminal: the window is the 100 % size times the scale,
 //!    the terminal keeps its 80x24 grid with scaled cells, its prompt is drawn, clean log.
 //!
+//! On a display whose mode is fixed by firmware (`--uefi --gpu ramfb`: the GOP framebuffer
+//! handed over as a `simple-framebuffer`), boot 1 instead checks that the desktop says so
+//! (startup line, Settings explains it and offers only the current resolution), that picking
+//! from the list changes nothing, and that the UI scale still works; boots 2-4 (resolution
+//! persistence, booting in another mode) do not apply there and are reported as skipped.
+//!
 //! Positions come from `wmlog` and the scale; screenshots: `target/e2e/display-*.png`.
 
 use std::path::{Path, PathBuf};
@@ -22,7 +28,7 @@ use crate::screenshot::{Session, SessionOpts};
 
 const READY: &str = "compositor: ready";
 
-fn sleep(ms: u64) {
+pub(crate) fn sleep(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
@@ -77,7 +83,7 @@ fn wait_window(s: &mut Session, title: &str) -> Result<(R, R), String> {
     geom(&line).ok_or_else(|| format!("bad wmlog line {line:?}"))
 }
 
-fn click(s: &mut Session, x: i32, y: i32) -> Result<(), String> {
+pub(crate) fn click(s: &mut Session, x: i32, y: i32) -> Result<(), String> {
     s.move_to(x.max(0) as u32, y.max(0) as u32)?;
     sleep(30);
     s.button("left", true)?;
@@ -129,15 +135,15 @@ fn drawn(img: &Image, x0: i32, y0: i32, w: i32, h: i32) -> u32 {
 }
 
 /// Width of the panel's launcher icon (the accent grid) at `scale`.
-fn launcher_icon(img: &Image, scale: i32) -> i32 {
+pub(crate) fn launcher_icon(img: &Image, scale: i32) -> i32 {
     let h = img.h as i32;
     teal(img, 0, h - px(64, scale), px(62, scale), px(64, scale))
 }
 
-struct Phase<'a> {
+pub(crate) struct Phase<'a> {
     rest: &'a [String],
     quiet: bool,
-    out: &'a Path,
+    pub(crate) out: &'a Path,
     disk: PathBuf,
     bad: usize,
 }
@@ -161,7 +167,7 @@ impl Phase<'_> {
         })
     }
 
-    fn finish(&mut self, s: Session, name: &str) -> Vec<String> {
+    pub(crate) fn finish(&mut self, s: Session, name: &str) -> Vec<String> {
         let log = s.serial_lines();
         let _ = std::fs::write(
             self.out.join(format!("serial-display-{name}.log")),
@@ -271,6 +277,11 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     let mut s = p.boot(&[], true)?;
     let (f0, c0) = launch(&mut s, "sett", "settings: window shown", "Settings")?;
     let before = shot(&mut s, "display-01-100", out)?;
+    if s.find_serial(", fixed mode").is_some() {
+        crate::e2e_display_fixed::run(&mut p, &mut r, s, (c0.x, c0.y))?;
+        let bad = p.bad;
+        return Ok((r, bad));
+    }
     // Sidebar entry 1 (Display); its rows are 38 px under a 71 px header at 100 %.
     click(&mut s, c0.x + 80, c0.y + 71 + 38)?;
     sleep(400);

@@ -87,6 +87,7 @@ fn events() -> Vec<Event> {
                 scale: 175,
                 resolution: Resolution::new(2560, 1600),
                 boot_resolution: Resolution::new(1280, 800),
+                fixed_resolution: true,
             },
         },
     ]
@@ -307,6 +308,7 @@ fn settings_messages() {
             scale: 125,
             resolution: Resolution::new(1440, 900),
             boot_resolution: Resolution::default(),
+            fixed_resolution: false,
         }
     );
     // Settings events are not about a window.
@@ -329,9 +331,13 @@ fn display_settings() {
     assert_eq!(b.len(), 1 + 1 + 2 + 2 + 4 + 1 + 1);
     assert_eq!(Event::decode(&b, &[]), Ok(Event::Settings { settings: Settings::default() }));
     Event::FullSettings { settings: s.clone() }.encode(&mut b, &mut h).unwrap();
-    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: s }));
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: s.clone() }));
     // Truncated FullSettings.
     assert!(Event::decode(&b[..b.len() - 1], &[]).is_err());
+    // A fixed-mode display offers only its current resolution.
+    let f = Settings { fixed_resolution: true, ..s.clone() };
+    assert_eq!(f.resolution_choices(), [Resolution::new(2560, 1600)]);
+    assert!(s.resolution_choices().len() > 1);
 }
 
 #[test]
