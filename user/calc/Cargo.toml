@@ -1,0 +1,23 @@
+[package]
+name = "calc"
+version.workspace = true
+edition.workspace = true
+
+# The arithmetic (decimal numbers, expression evaluation) is a `no_std` library tested on the
+# host with `cargo test -p calc`; the window is the binary, built for vibeOS only.
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[[bin]]
+name = "calc"
+path = "src/main.rs"
+test = false
+bench = false
+
+[target.'cfg(target_os = "none")'.dependencies]
+vibe-rt = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-app = { workspace = true }

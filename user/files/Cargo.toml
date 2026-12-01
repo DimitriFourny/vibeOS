@@ -1,0 +1,23 @@
+[package]
+name = "files"
+version.workspace = true
+edition.workspace = true
+
+# The pure logic (formatting, names, sorting, history, paste planning, the list model) is a
+# library so it is unit-tested on the host: `cargo test -p files --lib`.
+[lib]
+name = "files_core"
+path = "src/lib.rs"
+test = true
+doctest = false
+
+[[bin]]
+name = "files"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-app = { workspace = true }

@@ -1,0 +1,6 @@
+[package]
+name = "vibe-gfx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -1,0 +1,7 @@
+/target
+*.img
+*.png
+*.ppm
+.DS_Store
+/.wt
+*.merge-conflict

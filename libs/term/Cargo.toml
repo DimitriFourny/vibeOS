@@ -1,0 +1,7 @@
+[package]
+name = "vibe-term"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vibe-gfx = { workspace = true }

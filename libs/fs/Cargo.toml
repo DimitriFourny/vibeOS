@@ -1,0 +1,15 @@
+[package]
+name = "vibe-fs"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Host-side helpers (file-backed block device, host directory import/export, the `vibefs`
+# CLI logic). Never enabled in the kernel.
+std = []
+
+[dependencies]
+
+[[example]]
+name = "vibefs"
+required-features = ["std"]

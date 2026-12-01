@@ -1,0 +1,9 @@
+[package]
+name = "vibe-wm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vibe-gfx = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-proto = { workspace = true }

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["kernel", "xtask", "libs/abi", "libs/gfx", "libs/ui", "libs/proto", "libs/wm", "libs/term", "libs/fs", "libs/rt", "libs/app", "user/*"]
+default-members = ["xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+vibe-abi = { path = "libs/abi" }
+vibe-gfx = { path = "libs/gfx" }
+vibe-ui = { path = "libs/ui" }
+vibe-proto = { path = "libs/proto" }
+vibe-wm = { path = "libs/wm" }
+vibe-term = { path = "libs/term" }
+vibe-fs = { path = "libs/fs" }
+vibe-rt = { path = "libs/rt" }
+vibe-app = { path = "libs/app" }
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"

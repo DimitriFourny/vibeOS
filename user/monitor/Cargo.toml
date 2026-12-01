@@ -1,0 +1,25 @@
+[package]
+name = "monitor"
+version.workspace = true
+edition.workspace = true
+
+# Sampling arithmetic, history and the process table model are a `no_std` library tested on
+# the host with `cargo test -p monitor`; the window is the binary, built for vibeOS only.
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[[bin]]
+name = "monitor"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-ui = { workspace = true }
+vibe-gfx = { workspace = true }
+
+[target.'cfg(target_os = "none")'.dependencies]
+vibe-rt = { workspace = true }
+vibe-app = { workspace = true }

@@ -1,0 +1,10 @@
+[package]
+name = "vibe-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-proto = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-gfx = { workspace = true }

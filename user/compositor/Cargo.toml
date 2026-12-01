@@ -1,0 +1,16 @@
+[package]
+name = "compositor"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "compositor"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-proto = { workspace = true }
+vibe-wm = { workspace = true }

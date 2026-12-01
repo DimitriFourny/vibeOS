@@ -1,0 +1,7 @@
+[package]
+name = "vibe-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vibe-gfx = { workspace = true }

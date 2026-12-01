@@ -1,0 +1,16 @@
+[package]
+name = "terminal"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "terminal"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-gfx = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-app = { workspace = true }
+vibe-term = { workspace = true }

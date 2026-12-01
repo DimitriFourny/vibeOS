@@ -1,0 +1,749 @@
+//! [`Engine`]: the compositor engine and its host API (see the crate docs for the contract).
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use vibe_gfx::{Canvas, GlyphCache, Point, Rect, Region, ShadowCache, Size, Surface};
+use vibe_proto::{Event, Request};
+use vibe_ui::{Fonts, IconCache};
+
+use crate::cursor::{CursorImage, CursorKind, CursorSet};
+use crate::keymap::{Keyboard, Layout};
+use crate::look::{wallpaper, Look, PANEL_RESERVE};
+use crate::shell::{ClockFace, Launcher, Menu, Panel, Switcher};
+use crate::window::{Ctl, Window};
+use crate::{AppEntry, ClientId, ClientMemory, Config, HostAction, Status};
+
+/// Pointer grab: who receives pointer events while buttons are held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grab {
+    None,
+    /// A button went down in a window's content: it gets all motion until release.
+    Client { win: u32 },
+    /// Dragging a window by its title bar.
+    Move { win: u32, off: Point, start: Point, moved: bool },
+    /// Resizing from `edges`.
+    Resize { win: u32, edges: u8, start: Point, frame: Rect },
+    /// A title-bar button is held.
+    Ctl { win: u32, ctl: Ctl },
+    /// A shell item is held (activated on release over the same item).
+    Shell(crate::input::ShellTarget),
+}
+
+/// Per-client state.
+pub(crate) struct Client {
+    pub id: ClientId,
+    pub greeted: bool,
+    pub name: String,
+    pub icon: vibe_ui::Icon,
+    pub windows: u32,
+    pub queued: u32,
+    pub errors: u32,
+    /// Sent `GetSettings`: gets every settings change.
+    pub settings_sub: bool,
+}
+
+/// Counters for tests and benchmarks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Frames rendered.
+    pub frames: u64,
+    /// Pixels composited (sum of damaged areas).
+    pub pixels: u64,
+    /// Client commits processed.
+    pub commits: u64,
+    /// Pixels copied from client buffers.
+    pub copied: u64,
+}
+
+/// The compositor engine: scene, window management, input routing, client protocol, shell
+/// and damage-tracked rendering. Pure: it never blocks, reads no clock and performs no I/O.
+pub struct Engine {
+    pub(crate) screen: Size,
+    pub(crate) frame_interval: u64,
+    pub(crate) reduce_motion: bool,
+    pub(crate) sw_cursor: bool,
+    pub(crate) show_clock: bool,
+    pub(crate) tz_minutes: i32,
+    pub(crate) clock_24h: bool,
+
+    pub(crate) fonts: Fonts,
+    pub(crate) look: Look,
+    pub(crate) glyphs: GlyphCache,
+    pub(crate) icons: IconCache,
+    pub(crate) shadows: ShadowCache,
+    pub(crate) wallpaper: Surface<'static>,
+    /// Coverage of a bottom-left content corner (`corner_r²`).
+    pub(crate) corner: Vec<u8>,
+    pub(crate) corner_r: i32,
+    pub(crate) cursors: CursorSet,
+
+    /// Windows, bottom to top.
+    pub(crate) wins: Vec<Window>,
+    pub(crate) next_win: u32,
+    pub(crate) next_seq: u32,
+    pub(crate) focus: Option<u32>,
+    /// Most recently focused first.
+    pub(crate) mru: Vec<u32>,
+    pub(crate) clients: Vec<Client>,
+    pub(crate) next_client: u32,
+
+    pub(crate) kbd: Keyboard,
+    pub(crate) pointer: Point,
+    pub(crate) buttons: u8,
+    pub(crate) grab: Grab,
+    pub(crate) pointer_win: Option<u32>,
+    pub(crate) last_title_click: Option<(u64, Point, u32)>,
+    pub(crate) cursor: Option<CursorKind>,
+    pub(crate) cursor_changed: bool,
+    pub(crate) snap: Option<(crate::window::Mode, Rect)>,
+    pub(crate) consumed: [u64; 4],
+    pub(crate) logo_alone: bool,
+
+    pub(crate) apps: Vec<AppEntry>,
+    pub(crate) status: Status,
+    pub(crate) wall_offset: Option<i64>,
+    pub(crate) clock_face: ClockFace,
+    pub(crate) panel: Panel,
+    pub(crate) launcher: Launcher,
+    pub(crate) menu: Menu,
+    pub(crate) switcher: Switcher,
+    pub(crate) clipboard: String,
+
+    pub(crate) now: u64,
+    /// Panel visibility at the last frame (it hides under a top fullscreen window).
+    pub(crate) panel_was_hidden: bool,
+    pub(crate) damage: Region,
+    pub(crate) last_frame: Option<u64>,
+    pub(crate) events: VecDeque<(ClientId, Event)>,
+    pub(crate) actions: VecDeque<HostAction>,
+    pub(crate) stats: Stats,
+}
+
+/// Snapshot of a window for the host / tests ([`Engine::windows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Owning client.
+    pub client: ClientId,
+    /// The client's id for the window.
+    pub id: u32,
+    /// Title.
+    pub title: String,
+    /// Outer frame (decorations included), screen coordinates.
+    pub frame: Rect,
+    /// Content area, screen coordinates.
+    pub content: Rect,
+    /// Geometry mode.
+    pub mode: crate::Mode,
+    /// Minimized?
+    pub minimized: bool,
+    /// Has keyboard focus?
+    pub focused: bool,
+    /// Visible (mapped: the client committed at least once)?
+    pub mapped: bool,
+}
+
+fn corner_mask(r: i32) -> Vec<u8> {
+    let mut v = Vec::with_capacity((r * r) as usize);
+    let rf = r as f32;
+    for y in 0..r {
+        for x in 0..r {
+            let dx = rf - (x as f32 + 0.5);
+            let dy = y as f32 + 0.5;
+            let d2 = dx * dx + dy * dy;
+            // Signed distance to the circle edge, via a cheap sqrt (Newton from a guess).
+            let mut s = if d2 > 0.0 { (d2 + rf * rf) / (2.0 * rf) } else { 0.0 };
+            for _ in 0..3 {
+                if s > 0.0 {
+                    s = 0.5 * (s + d2 / s);
+                }
+            }
+            let cov = (0.5 - (s - rf)).clamp(0.0, 1.0);
+            v.push((cov * 255.0 + 0.5) as u8);
+        }
+    }
+    v
+}
+
+impl Engine {
+    /// Creates the engine for a screen of `cfg.screen` pixels. `fonts` are the desktop fonts
+    /// (as for vibe-ui). Renders the wallpaper and rasterizes the cursors (a few ms).
+    pub fn new(cfg: Config, fonts: Fonts) -> Engine {
+        let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
+        let look = Look::new(fonts, cfg.dark);
+        let corner_r = look.radius - 1;
+        let mut kbd = Keyboard::new(cfg.layout);
+        kbd.repeat_delay = cfg.repeat_delay_ms;
+        kbd.repeat_interval = cfg.repeat_interval_ms;
+        let mut e = Engine {
+            screen,
+            frame_interval: cfg.frame_interval_ms.max(1) as u64,
+            reduce_motion: cfg.reduce_motion,
+            sw_cursor: cfg.software_cursor,
+            show_clock: cfg.clock,
+            tz_minutes: cfg.tz_minutes,
+            clock_24h: cfg.clock_24h,
+            fonts,
+            look,
+            glyphs: GlyphCache::new(512 * 1024),
+            icons: IconCache::new(),
+            shadows: ShadowCache::new(6),
+            wallpaper: wallpaper(screen, cfg.dark),
+            corner: corner_mask(corner_r),
+            corner_r,
+            cursors: CursorSet::new(cfg.cursor_size),
+            wins: Vec::new(),
+            next_win: 1,
+            next_seq: 0,
+            focus: None,
+            mru: Vec::new(),
+            clients: Vec::new(),
+            next_client: 1,
+            kbd,
+            pointer: Point::new(screen.w / 2, screen.h / 2),
+            buttons: 0,
+            grab: Grab::None,
+            pointer_win: None,
+            last_title_click: None,
+            cursor: Some(CursorKind::Arrow),
+            cursor_changed: true,
+            snap: None,
+            consumed: [0; 4],
+            logo_alone: false,
+            apps: cfg.apps,
+            status: Status::default(),
+            wall_offset: None,
+            clock_face: ClockFace::Uptime(0),
+            panel: Panel::new(screen),
+            launcher: Launcher::new(),
+            menu: Menu::new(),
+            switcher: Switcher::new(),
+            clipboard: String::new(),
+            now: 0,
+            panel_was_hidden: false,
+            damage: Region::new(),
+            last_frame: None,
+            events: VecDeque::new(),
+            actions: VecDeque::new(),
+            stats: Stats::default(),
+        };
+        e.launcher.place(e.panel.rect);
+        let apps = core::mem::take(&mut e.apps);
+        e.launcher.filter(&apps);
+        e.apps = apps;
+        e.damage_all();
+        e
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Configuration
+
+    /// Screen size.
+    pub fn screen_size(&self) -> Size {
+        self.screen
+    }
+
+    /// The area windows maximize into (the screen minus the panel).
+    pub fn work_area(&self) -> Rect {
+        Rect::new(0, 0, self.screen.w, self.screen.h - PANEL_RESERVE)
+    }
+
+    /// Changes the screen size (mode change): re-renders the wallpaper, re-fits maximized,
+    /// tiled and fullscreen windows, keeps the others reachable, repaints everything.
+    pub fn resize_screen(&mut self, size: Size) {
+        let size = Size::new(size.w.clamp(64, vibe_gfx::MAX_DIM), size.h.clamp(64, vibe_gfx::MAX_DIM));
+        if size == self.screen {
+            return;
+        }
+        self.screen = size;
+        self.wallpaper = wallpaper(size, self.look.dark);
+        self.panel.place(size);
+        self.launcher.place(self.panel.rect);
+        self.launcher.dirty = true;
+        self.menu.open = false;
+        self.switcher.open = false;
+        for i in 0..self.wins.len() {
+            let mode = self.wins[i].mode;
+            let id = self.wins[i].id;
+            if mode != crate::Mode::Normal {
+                let f = self.mode_frame(id, mode);
+                self.wins[i].frame = f;
+                self.wins[i].geo = None;
+                self.wins[i].title_dirty = true;
+            } else {
+                let f = self.constrain(self.wins[i].frame);
+                self.wins[i].frame = f;
+            }
+            self.configure(i, false);
+        }
+        self.relayout_panel();
+        self.pointer = Point::new(self.pointer.x.min(size.w - 1), self.pointer.y.min(size.h - 1));
+        self.damage_all();
+    }
+
+    /// True if the dark theme is active.
+    pub fn dark(&self) -> bool {
+        self.look.dark
+    }
+
+    /// Switches between the light and dark theme (repaints everything and tells clients).
+    pub fn set_dark(&mut self, dark: bool) {
+        if dark == self.look.dark {
+            return;
+        }
+        self.look = Look::new(self.fonts, dark);
+        self.wallpaper = wallpaper(self.screen, dark);
+        for w in &mut self.wins {
+            w.title_dirty = true;
+            w.snap_dirty = true;
+        }
+        self.panel.dirty = true;
+        self.launcher.dirty = true;
+        self.menu.dirty = true;
+        self.switcher.dirty = true;
+        let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.greeted).map(|c| c.id).collect();
+        for c in ids {
+            self.send(c, Event::ThemeChanged { dark });
+        }
+        self.damage_all();
+        self.broadcast_settings();
+    }
+
+    /// The active keyboard layout.
+    pub fn layout(&self) -> Layout {
+        self.kbd.layout()
+    }
+
+    /// Changes the keyboard layout.
+    pub fn set_layout(&mut self, l: Layout) {
+        if l != self.kbd.layout() {
+            self.kbd.set_layout(l);
+            self.dirty_panel();
+            self.menu.dirty = true;
+            if self.menu.open {
+                self.damage.add(self.menu.rect);
+            }
+            self.broadcast_settings();
+        }
+    }
+
+    /// Turns animations off (`true`) or on.
+    pub fn set_reduce_motion(&mut self, on: bool) {
+        if on == self.reduce_motion {
+            return;
+        }
+        self.reduce_motion = on;
+        self.menu.dirty = true;
+        if self.menu.open {
+            self.damage.add(self.menu.rect);
+        }
+        self.broadcast_settings();
+    }
+
+    /// True if animations are off.
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
+    /// The time zone (minutes east of UTC) the host's wall clock is shifted by.
+    pub fn timezone(&self) -> i32 {
+        self.tz_minutes
+    }
+
+    /// Changes the time zone (clamped to ±24 h). The wall clock given to
+    /// [`Engine::set_wall_clock`] is assumed to be shifted by the old zone: it is re-shifted
+    /// at once (the panel clock updates now), and the host must shift later wall clock
+    /// samples by [`Engine::timezone`].
+    pub fn set_timezone(&mut self, minutes: i32) {
+        let m = minutes.clamp(-24 * 60, 24 * 60);
+        if m == self.tz_minutes {
+            return;
+        }
+        if let Some(off) = self.wall_offset.as_mut() {
+            *off += (m - self.tz_minutes) as i64 * 60_000;
+        }
+        self.tz_minutes = m;
+        self.update_clock(self.now);
+        self.broadcast_settings();
+    }
+
+    /// True if the panel clock shows 24-hour time.
+    pub fn clock_24h(&self) -> bool {
+        self.clock_24h
+    }
+
+    /// 24-hour (`true`) or 12-hour panel clock.
+    pub fn set_clock_24h(&mut self, on: bool) {
+        if on == self.clock_24h {
+            return;
+        }
+        self.clock_24h = on;
+        self.update_clock(self.now);
+        self.broadcast_settings();
+    }
+
+    /// The current desktop settings.
+    pub fn settings(&self) -> vibe_proto::Settings {
+        vibe_proto::Settings {
+            dark: self.look.dark,
+            layout: String::from(self.kbd.layout().code()),
+            tz_minutes: self.tz_minutes,
+            reduce_motion: self.reduce_motion,
+            clock_24h: self.clock_24h,
+        }
+    }
+
+    /// Validates and applies a setting as a change made by the user (or a client): returns
+    /// false (nothing changed) for an invalid value. A real change emits
+    /// [`HostAction::SettingChanged`] for the host to persist.
+    pub fn change_setting(&mut self, s: vibe_proto::Setting) -> bool {
+        use vibe_proto::Setting;
+        let changed = match &s {
+            Setting::Dark(v) => {
+                let c = *v != self.look.dark;
+                self.set_dark(*v);
+                c
+            }
+            Setting::Layout(name) => {
+                let Some(l) = Layout::from_code(name) else { return false };
+                let c = l != self.kbd.layout();
+                self.set_layout(l);
+                c
+            }
+            Setting::TzMinutes(m) => {
+                if !(vibe_proto::TZ_MIN_MINUTES..=vibe_proto::TZ_MAX_MINUTES).contains(m) {
+                    return false;
+                }
+                let c = *m != self.tz_minutes;
+                self.set_timezone(*m);
+                c
+            }
+            Setting::ReduceMotion(v) => {
+                let c = *v != self.reduce_motion;
+                self.set_reduce_motion(*v);
+                c
+            }
+            Setting::Clock24h(v) => {
+                let c = *v != self.clock_24h;
+                self.set_clock_24h(*v);
+                c
+            }
+        };
+        if changed {
+            // Normalized (e.g. "AZERTY" → "fr") so the host persists the canonical value.
+            let setting = match s {
+                Setting::Layout(_) => Setting::Layout(String::from(self.kbd.layout().code())),
+                other => other,
+            };
+            self.actions.push_back(HostAction::SettingChanged { setting });
+        }
+        true
+    }
+
+    /// Sends the current settings to every subscribed client.
+    pub(crate) fn broadcast_settings(&mut self) {
+        if !self.clients.iter().any(|c| c.settings_sub) {
+            return;
+        }
+        let settings = self.settings();
+        let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.settings_sub).map(|c| c.id).collect();
+        for c in ids {
+            self.send(c, Event::Settings { settings: settings.clone() });
+        }
+    }
+
+    /// Replaces the launcher's app list.
+    pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
+        self.apps = apps;
+        self.launcher.filter(&self.apps);
+        if self.launcher.open {
+            self.damage.add(self.launcher.rect);
+        }
+    }
+
+    /// Updates the panel's CPU / memory indicators (repaints only if a gauge visibly moves).
+    pub fn set_status(&mut self, s: Status) {
+        let old = self.status;
+        self.status = s;
+        let pct = |u: u64, t: u64| u.min(t).saturating_mul(100).checked_div(t).unwrap_or(0);
+        if old.cpu != s.cpu || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
+            self.dirty_panel();
+        }
+    }
+
+    /// Sets the wall clock: `unix_ms` is the Unix time (ms, already shifted to the local time
+    /// zone) at monotonic time `now`. `None` (the default, e.g. no RTC yet) makes the clock
+    /// show uptime.
+    pub fn set_wall_clock(&mut self, now: u64, unix_ms: Option<i64>) {
+        self.wall_offset = unix_ms.map(|u| u - now as i64);
+        self.update_clock(now);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Time, frames
+
+    /// When the engine next needs [`Engine::tick`] or a frame (absolute monotonic ms), or
+    /// `None` when idle (nothing animates, no key repeats and the clock is off): the host may
+    /// sleep until the next input or client message.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let mut d: Option<u64> = None;
+        let mut min = |t: u64| d = Some(d.map_or(t, |x: u64| x.min(t)));
+        if self.wants_frame() {
+            min(self.last_frame.map_or(self.now, |t| (t + self.frame_interval).max(self.now)));
+        }
+        if let Some(t) = self.kbd.next_repeat() {
+            min(t);
+        }
+        if self.show_clock {
+            let wall = self.now as i64 + self.wall_offset.unwrap_or(0);
+            let next = 60_000 - wall.rem_euclid(60_000);
+            min(self.now + next as u64);
+        }
+        d
+    }
+
+    /// Advances timers to `now` (key repeat, clock). Cheap; call it whenever a deadline passes
+    /// (calling it more often is harmless).
+    pub fn tick(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        while let Some(ev) = self.kbd.repeat(self.now) {
+            self.key_event(ev);
+            if self.kbd.next_repeat().is_none_or(|t| t > self.now) {
+                break;
+            }
+        }
+        self.update_clock(self.now);
+    }
+
+    fn update_clock(&mut self, now: u64) {
+        let face = match self.wall_offset {
+            Some(off) if !self.clock_24h => ClockFace::Wall12((now as i64 + off).div_euclid(60_000)),
+            Some(off) => ClockFace::Wall((now as i64 + off).div_euclid(60_000)),
+            None => ClockFace::Uptime((now / 60_000) as i64),
+        };
+        if face != self.clock_face {
+            self.clock_face = face;
+            if self.show_clock {
+                self.dirty_panel();
+            }
+        }
+    }
+
+    pub(crate) fn anims_active(&self) -> bool {
+        self.launcher.anim.is_some() || self.wins.iter().any(|w| w.anim.is_some() || w.geo.is_some())
+    }
+
+    /// True if a frame should be rendered (damage, animation or owed frame callbacks).
+    pub fn wants_frame(&self) -> bool {
+        !self.damage.is_empty() || self.anims_active() || self.wins.iter().any(|w| w.frame_cb)
+    }
+
+    /// True if a frame is wanted and the frame interval since the last one has passed.
+    pub fn frame_due(&self, now: u64) -> bool {
+        self.wants_frame() && self.last_frame.is_none_or(|t| now >= t + self.frame_interval)
+    }
+
+    /// Renders a frame into `target` (the framebuffer, `screen_size()` pixels): advances
+    /// animations to `now`, composites only the damaged area and returns it (present exactly
+    /// these rectangles). Sends [`Event::FrameDone`] to windows that committed since the last
+    /// frame. Returns an empty region (touching no pixel) when nothing changed.
+    pub fn render(&mut self, now: u64, target: &mut Canvas<'_>) -> Region {
+        self.now = self.now.max(now);
+        self.step_anims();
+        let hidden = self.panel_hidden();
+        if hidden != self.panel_was_hidden {
+            self.panel_was_hidden = hidden;
+            self.damage.add(self.panel.rect.outset(crate::render::OVERLAY_REACH));
+        }
+        self.prepare();
+        let mut damage = core::mem::take(&mut self.damage);
+        damage.clip_to(&Rect::new(0, 0, self.screen.w, self.screen.h));
+        self.compose(target, &damage);
+        self.stats.frames += 1;
+        self.stats.pixels += damage.area();
+        let now = self.now;
+        for i in 0..self.wins.len() {
+            if self.wins[i].frame_cb {
+                self.wins[i].frame_cb = false;
+                let (c, id) = (self.wins[i].client, self.wins[i].cid);
+                self.send(c, Event::FrameDone { window: id, time_ms: now });
+            }
+        }
+        // Frames stay on the interval grid: one that is late by less than an interval counts
+        // from when it was due, so host timer slack does not add up into a lower frame rate.
+        let due = self.last_frame.map(|t| t + self.frame_interval);
+        self.last_frame = Some(match due {
+            Some(d) if now >= d && now < d + self.frame_interval => d,
+            _ => now,
+        });
+        damage
+    }
+
+    /// Repaints the whole screen into `target` from the current state, re-rendering every
+    /// cached element first, without any side effect on frame pacing or clients. Used to
+    /// verify incremental rendering (the result must equal the incrementally maintained
+    /// framebuffer) and for screenshots.
+    pub fn render_full(&mut self, target: &mut Canvas<'_>) {
+        for w in &mut self.wins {
+            w.title_dirty = true;
+            w.snap_dirty = true;
+        }
+        self.panel.dirty = true;
+        self.launcher.dirty = true;
+        self.menu.dirty = true;
+        if self.switcher.open {
+            self.switcher.dirty = true;
+            self.switcher.thumbs_dirty = true;
+        }
+        self.prepare();
+        let mut all = Region::new();
+        all.add(Rect::new(0, 0, self.screen.w, self.screen.h));
+        self.compose(target, &all);
+    }
+
+    /// Marks the whole screen for repainting (e.g. the framebuffer was lost).
+    pub fn damage_all(&mut self) {
+        self.damage.add(Rect::new(0, 0, self.screen.w, self.screen.h));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Outputs
+
+    /// The next message for a client, if any. Drain until `None` after every batch of input
+    /// and after `render`.
+    pub fn next_event(&mut self) -> Option<(ClientId, Event)> {
+        let (c, e) = self.events.pop_front()?;
+        if let Some(cl) = self.clients.iter_mut().find(|x| x.id == c) {
+            cl.queued = cl.queued.saturating_sub(1);
+        }
+        Some((c, e))
+    }
+
+    /// The next action for the host (launch an app, power off, release a buffer, ...).
+    pub fn next_action(&mut self) -> Option<HostAction> {
+        self.actions.pop_front()
+    }
+
+    /// The cursor image changed since the last call: `Some(Some(kind))` → show
+    /// [`Engine::cursor_image`]`(kind)`, `Some(None)` → hide the cursor.
+    pub fn take_cursor(&mut self) -> Option<Option<CursorKind>> {
+        if !self.cursor_changed {
+            return None;
+        }
+        self.cursor_changed = false;
+        Some(self.cursor)
+    }
+
+    /// The current cursor image, if visible.
+    pub fn cursor(&self) -> Option<CursorKind> {
+        self.cursor
+    }
+
+    /// The rasterized image of a cursor kind.
+    pub fn cursor_image(&self, kind: CursorKind) -> &CursorImage {
+        self.cursors.get(kind)
+    }
+
+    /// The pointer position (screen pixels): move the hardware cursor so that its hotspot
+    /// lands here.
+    pub fn pointer(&self) -> Point {
+        self.pointer
+    }
+
+    /// Counters (frames, composited pixels, commits, copied pixels).
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Introspection
+
+    /// Every window, bottom to top (closing windows excluded).
+    pub fn windows(&self) -> Vec<WindowInfo> {
+        self.wins
+            .iter()
+            .filter(|w| !w.dying)
+            .map(|w| WindowInfo {
+                client: w.client,
+                id: w.cid,
+                title: w.title.clone(),
+                frame: w.frame,
+                content: w.content_rect(&self.look),
+                mode: w.mode,
+                minimized: w.minimized,
+                focused: self.focus == Some(w.id),
+                mapped: w.mapped,
+            })
+            .collect()
+    }
+
+    /// The focused window as `(client, window id)`.
+    pub fn focused(&self) -> Option<(ClientId, u32)> {
+        let id = self.focus?;
+        self.wins.iter().find(|w| w.id == id).map(|w| (w.client, w.cid))
+    }
+
+    /// Is the launcher open?
+    pub fn launcher_open(&self) -> bool {
+        self.launcher.open
+    }
+
+    /// Is the Alt-Tab switcher shown?
+    pub fn switcher_open(&self) -> bool {
+        self.switcher.open
+    }
+
+    /// Is the quick-settings / power menu open?
+    pub fn menu_open(&self) -> bool {
+        self.menu.open
+    }
+
+    /// Is the panel on screen (it hides under a fullscreen window)? The host only needs to
+    /// sample [`Engine::set_status`] data while it is.
+    pub fn panel_visible(&self) -> bool {
+        !self.panel_hidden()
+    }
+
+    /// Screen rect of a window's taskbar button, if it has one.
+    pub fn taskbar_button(&self, client: ClientId, id: u32) -> Option<Rect> {
+        let i = self.idx_of(client, id)?;
+        self.panel.task_rect(self.wins[i].id)
+    }
+
+    /// Number of connected clients.
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Clients (thin wrappers; logic in clients.rs)
+
+    /// A client connected: returns its id. `None` if [`crate::MAX_CLIENTS`] are connected
+    /// (refuse the connection).
+    pub fn client_connected(&mut self) -> Option<ClientId> {
+        if self.clients.len() >= crate::MAX_CLIENTS {
+            return None;
+        }
+        let id = ClientId(self.next_client);
+        self.next_client = self.next_client.wrapping_add(1).max(1);
+        self.clients.push(Client { id, greeted: false, name: String::new(), icon: vibe_ui::Icon::Grid, windows: 0, queued: 0, errors: 0, settings_sub: false });
+        Some(id)
+    }
+
+    /// Decodes and handles one message from a client. A message that does not decode is
+    /// answered with [`vibe_proto::Event::Error`] and counted; too many errors queue
+    /// [`HostAction::Disconnect`]. See [`Engine::client_request`] for buffers.
+    pub fn client_message(&mut self, now: u64, client: ClientId, bytes: &[u8], handles: &[u32], mem: &dyn ClientMemory) {
+        match Request::decode(bytes, handles) {
+            Ok(req) => self.client_request(now, client, req, mem),
+            Err(_) => {
+                // The handles of a rejected message are not ours: give them back to the host.
+                for &h in handles {
+                    self.actions.push_back(HostAction::ReleaseBuffer { client, buffer: h });
+                }
+                self.protocol_error(client, vibe_proto::ErrorCode::Malformed, 0);
+            }
+        }
+    }
+}

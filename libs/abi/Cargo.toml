@@ -1,0 +1,6 @@
+[package]
+name = "vibe-abi"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

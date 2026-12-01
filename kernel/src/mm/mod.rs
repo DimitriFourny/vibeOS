@@ -1,0 +1,251 @@
+//! Memory management: physical frames (buddy), kernel heap, page tables, address spaces.
+//!
+//! Public entry points for other subsystems:
+//! * frames: [`frame::alloc_pages`], [`frame::free_pages`], [`frame::alloc_order`],
+//!   [`frame::PhysPages`] (RAII, DMA-friendly)
+//! * MMIO: [`ioremap`] -> [`mmio::MmioRegion`]
+//! * kernel mappings: [`kernel_space`] (+ [`vm::vmap_reserve`] for VA)
+//! * user address spaces: [`AddressSpace`] (TTBR0 + ASID)
+//! * page tables: [`PageTable`], [`MapFlags`]
+
+pub mod addr;
+pub mod asid;
+pub mod buddy;
+pub mod frame;
+pub mod heap;
+pub mod kstack;
+pub mod layout;
+pub mod mmio;
+pub mod vm;
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+#[allow(unused_imports)]
+pub use crate::arch::mmu::{MapError, MapFlags, PAGE_SIZE, PageTable};
+pub use addr::{PhysAddr, VirtAddr};
+#[allow(unused_imports)]
+pub use vm::{AddressSpace, ioremap, kernel_space, virt_to_phys};
+
+use crate::arch::mmu;
+use crate::dtb::Fdt;
+use layout::{DIRECT_MAP_BASE, KERNEL_VBASE};
+
+mod sym {
+    unsafe extern "C" {
+        pub safe static __kernel_start: u8;
+        pub safe static __text_end: u8;
+        pub safe static __rodata_end: u8;
+        pub safe static __kernel_end: u8;
+    }
+}
+
+static KERNEL_PA: AtomicUsize = AtomicUsize::new(0);
+
+fn kstart() -> usize {
+    &raw const sym::__kernel_start as usize
+}
+fn text_end() -> usize {
+    &raw const sym::__text_end as usize
+}
+fn rodata_end() -> usize {
+    &raw const sym::__rodata_end as usize
+}
+fn kend() -> usize {
+    &raw const sym::__kernel_end as usize
+}
+
+/// Size of the loaded kernel image in memory (including .bss).
+pub fn kernel_image_size() -> usize {
+    kend() - kstart()
+}
+
+/// Physical address of a kernel image virtual address.
+pub fn kernel_virt_to_phys(va: usize) -> usize {
+    va - KERNEL_VBASE + KERNEL_PA.load(Ordering::Relaxed)
+}
+
+/// Small fixed-capacity list of physical ranges (no heap during early boot).
+struct Ranges<const N: usize> {
+    items: [(usize, usize); N],
+    len: usize,
+}
+
+impl<const N: usize> Ranges<N> {
+    const fn new() -> Self {
+        Self {
+            items: [(0, 0); N],
+            len: 0,
+        }
+    }
+    fn push(&mut self, start: usize, end: usize) {
+        if start < end && self.len < N {
+            self.items[self.len] = (start, end);
+            self.len += 1;
+        } else if self.len >= N {
+            crate::warn!(
+                "mm: too many memory ranges, ignoring {:#x}..{:#x}",
+                start,
+                end
+            );
+        }
+    }
+    fn as_slice(&self) -> &[(usize, usize)] {
+        &self.items[..self.len]
+    }
+    fn sort(&mut self) {
+        self.items[..self.len].sort_unstable();
+    }
+}
+
+/// Calls `f` for every piece of `[start, end)` not covered by `holes` (sorted).
+fn subtract(start: usize, end: usize, holes: &[(usize, usize)], mut f: impl FnMut(usize, usize)) {
+    let mut cur = start;
+    for &(hs, he) in holes {
+        if he <= cur {
+            continue;
+        }
+        if hs >= end {
+            break;
+        }
+        if hs > cur {
+            f(cur, hs);
+        }
+        cur = cur.max(he);
+    }
+    if cur < end {
+        f(cur, end);
+    }
+}
+
+const fn align_up(v: usize, a: usize) -> usize {
+    (v + a - 1) & !(a - 1)
+}
+const fn align_down(v: usize, a: usize) -> usize {
+    v & !(a - 1)
+}
+
+/// Builds the final kernel page tables, switches to them, and brings up the frame allocator
+/// (the heap works as soon as this returns).
+pub fn init(fdt: &Fdt, kernel_pa: usize) {
+    KERNEL_PA.store(kernel_pa, Ordering::Relaxed);
+    let kernel_end_pa = kernel_pa + kernel_image_size();
+
+    let mut ram = Ranges::<16>::new();
+    for (base, size) in fdt.memory_regions() {
+        ram.push(
+            align_up(base as usize, PAGE_SIZE),
+            align_down((base + size) as usize, PAGE_SIZE),
+        );
+    }
+    ram.sort();
+    assert!(ram.len > 0, "no RAM in device tree");
+
+    let mut reserved = Ranges::<40>::new();
+    let page_out = |s: u64, e: u64| {
+        (
+            align_down(s as usize, PAGE_SIZE),
+            align_up(e as usize, PAGE_SIZE),
+        )
+    };
+    reserved.push(kernel_pa, kernel_end_pa);
+    let dtb_pa = fdt.as_ptr() as usize - DIRECT_MAP_BASE;
+    let (s, e) = page_out(dtb_pa as u64, (dtb_pa + fdt.total_size()) as u64);
+    reserved.push(s, e);
+    if let Some((is, ie)) = fdt.initrd() {
+        let (s, e) = page_out(is, ie);
+        reserved.push(s, e);
+    }
+    for (b, sz) in fdt.mem_reservations().chain(fdt.reserved_memory()) {
+        let (s, e) = page_out(b, b + sz);
+        reserved.push(s, e);
+    }
+    reserved.sort();
+
+    // Early bump allocator: right after the image, inside the boot-mapped 1 GiB block, below
+    // the next reserved range and inside the RAM region holding the kernel.
+    let early_start = align_up(kernel_end_pa, PAGE_SIZE);
+    let mut early_limit = align_down(kernel_pa, 1 << 30) + (1 << 30);
+    if let Some(&(_, e)) = ram
+        .as_slice()
+        .iter()
+        .find(|&&(s, e)| (s..e).contains(&kernel_pa))
+    {
+        early_limit = early_limit.min(e);
+    }
+    for &(s, _) in reserved.as_slice() {
+        if s >= early_start {
+            early_limit = early_limit.min(s);
+        }
+    }
+    frame::early_init(early_start, early_limit);
+
+    // Final kernel page tables.
+    let mut kpt = PageTable::new_kernel().expect("mm: no memory for kernel page table");
+    let ro_end_pa = kernel_pa + (rodata_end() - kstart());
+    for &(s, e) in ram.as_slice() {
+        let mut map = |s: usize, e: usize, flags| {
+            if s < e {
+                kpt.map_huge(PhysAddr::new(s).to_virt(), PhysAddr::new(s), e - s, flags)
+                    .expect("mm: direct map");
+            }
+        };
+        // Kernel text/rodata are aliased read-only in the direct map (W^X across aliases).
+        map(s, e.min(kernel_pa), MapFlags::RW);
+        map(s.max(kernel_pa), e.min(ro_end_pa), MapFlags::READ);
+        map(s.max(ro_end_pa), e, MapFlags::RW);
+    }
+    let sections = [
+        (kstart(), text_end(), MapFlags::RX),
+        (text_end(), rodata_end(), MapFlags::READ),
+        (rodata_end(), kend(), MapFlags::RW),
+    ];
+    for (vs, ve, flags) in sections {
+        let pa = PhysAddr::new(kernel_virt_to_phys(vs));
+        kpt.map(VirtAddr::new(vs), pa, ve - vs, flags)
+            .expect("mm: kernel image map");
+    }
+    let kernel_ttbr = kpt.ttbr();
+    vm::set_kernel_space(kpt);
+
+    let (upa, ulen) = crate::console::uart_from_dtb(fdt).unwrap_or((0x0900_0000, 0x1000));
+    let uart = vm::ioremap(upa, ulen.max(0x1000)).expect("mm: ioremap console");
+    let empty = frame::alloc_zeroed_frame().expect("mm: no memory for empty TTBR0");
+    vm::set_empty_ttbr0(empty.as_u64());
+    crate::console::swap_uart(uart, || {
+        // SAFETY: the new table maps the kernel image, the direct map (stacks, per-CPU data)
+        // and the console at the addresses in use; TTBR0 identity mapping is no longer needed.
+        unsafe { mmu::set_ttbr1(kernel_ttbr) };
+        mmu::set_ttbr0(empty.as_u64());
+    });
+
+    // Buddy allocator over the whole RAM span.
+    let lo = ram.as_slice()[0].0 / PAGE_SIZE;
+    let hi = ram.as_slice().iter().map(|r| r.1).max().unwrap_or(0) / PAGE_SIZE;
+    let meta = frame::alloc_pages((hi - lo).div_ceil(PAGE_SIZE))
+        .expect("mm: no memory for frame metadata");
+    // SAFETY: `meta` is a permanent early allocation of (hi - lo) bytes; RAM pages added below
+    // are unused by anything else (reserved ranges are excluded) and direct-mapped.
+    let mut buddy = unsafe { buddy::Buddy::new(lo, hi, meta.to_virt().as_mut_ptr()) };
+    let (es, ee) = frame::early_finish();
+    reserved.push(es, ee);
+    reserved.sort();
+    for &(s, e) in ram.as_slice() {
+        subtract(s, e, reserved.as_slice(), |a, b| {
+            buddy.add_range(a / PAGE_SIZE, b / PAGE_SIZE)
+        });
+    }
+    let (free, managed) = (buddy.free_count(), buddy.managed_count());
+    frame::install(buddy);
+
+    let total: usize = ram.as_slice().iter().map(|r| r.1 - r.0).sum();
+    crate::info!(
+        "mm: {} MiB RAM, {} KiB free in buddy ({} pages managed), kernel {:#x}..{:#x} ({} KiB), early tables {} KiB",
+        total >> 20,
+        free * 4,
+        managed,
+        kernel_pa,
+        kernel_end_pa,
+        kernel_image_size() >> 10,
+        (ee - es) >> 10
+    );
+}

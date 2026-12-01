@@ -1,0 +1,459 @@
+//! vibeOS build tool: `cargo xtask <build|run|test> [options]`.
+
+mod disk;
+mod e2e;
+mod e2e_apps;
+mod e2e_desktop;
+mod e2e_editor;
+mod e2e_files;
+mod e2e_settings;
+mod e2e_terminal;
+mod e2e_user;
+mod fstest;
+mod image;
+mod qemu;
+mod qmp;
+mod screenshot;
+mod userland;
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use qemu::{Accel, Display, QemuConfig};
+
+const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
+
+/// Build the test configuration: kernel with the `selftest` feature (self-tests, `gfxdemo`),
+/// `/bin/tests` in the system image. Set by `test`, `e2e`, `fstest` and `--selftest`; the
+/// outputs get their own names (`kernel-selftest.bin`, `system-selftest.img`) so the two
+/// configurations never overwrite each other.
+static SELFTEST: AtomicBool = AtomicBool::new(false);
+
+pub fn selftest() -> bool {
+    SELFTEST.load(Ordering::Relaxed)
+}
+
+const USAGE: &str = "\
+usage: cargo xtask <command> [options]
+
+commands:
+  build                 build the kernel image (target/vibeos/<profile>/kernel.bin) and the
+                        system image (system.img)
+  run                   build and boot in QEMU (window + serial on stdio)
+  test                  build and run the in-kernel self-tests headless (with test disks)
+  screenshot OUT.png    boot headless, optionally inject input, save the screen
+                        (`cargo xtask screenshot --help` for the script syntax)
+  e2e                   end-to-end display/input checks: the kernel `gfxdemo` boot mode, the
+                        userspace path (`ugfx`: init -> /bin/gfxdemo), then the desktop
+                        (compositor + apps), terminal, apps, files, editor, settings;
+                        `--only kernel|user|desktop|terminal|apps|files|editor|settings`
+  fstest                persistent filesystem: persistence across reboot, foreign/no disk,
+                        power cuts at random moments + host fsck (`--iterations N`,
+                        `--bench` for throughput numbers); scratch images only
+  disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`
+                        tool: ls, cat, put, get, fsck, mkfs, ...; `cargo xtask disk help`)
+
+options:
+  --release             release profile
+  --selftest            build/run/screenshot: the test configuration (kernel self-tests and
+                        `gfxdemo`, /bin/tests in the image); always on for test, e2e, fstest
+  --tcg                 force TCG emulation (default: HVF/KVM when available)
+  --headless            run: no window, serial console only
+  --smp N               number of CPUs (default 1)
+  --mem MB              RAM size in MiB (default 512)
+  --gic 2|3             GIC version (default 3; HVF supports only 3)
+  --append ARGS         extra kernel command line
+  --kbd us|fr           desktop keyboard layout (kernel cmdline `kbd=`)
+  --theme light|dark    desktop theme (`theme=`)
+  --swcursor            desktop draws the pointer itself (visible in screenshots)
+  --tz MINUTES          desktop time zone, minutes east of UTC (`tz=`; without it `run`
+                        passes the host's offset as `hosttz=`, a default the zone saved
+                        in /data/etc/desktop.conf overrides)
+  --disk FILE           attach FILE as a virtio-blk disk (created, 64 MiB, if missing);
+                        `run` attaches target/vibeos/disk.img (256 MiB, mounted at /data)
+                        by default
+  --no-disk             run: boot without the default disk
+  --timeout SECS        kill QEMU after SECS (test default 60)
+  --qemu-log FILE       TCG: log interrupts and guest errors to FILE
+  -- ARGS...            extra raw QEMU arguments
+";
+
+#[derive(Clone)]
+struct Opts {
+    release: bool,
+    tcg: bool,
+    headless: bool,
+    smp: u32,
+    mem_mb: u32,
+    gic: u32,
+    append: String,
+    timeout: Option<u64>,
+    qemu_log: Option<String>,
+    extra: Vec<String>,
+    disk: Option<String>,
+    no_disk: bool,
+    /// Desktop boot options (`kbd=fr`, `theme=dark`, ...), appended to the command line.
+    desktop: Vec<String>,
+    tz_given: bool,
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        release: false,
+        tcg: false,
+        headless: false,
+        smp: 1,
+        mem_mb: 512,
+        gic: 3,
+        append: String::new(),
+        timeout: None,
+        qemu_log: None,
+        extra: Vec::new(),
+        disk: None,
+        no_disk: false,
+        desktop: Vec::new(),
+        tz_given: false,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match a.as_str() {
+            "--release" => o.release = true,
+            "--selftest" => SELFTEST.store(true, Ordering::Relaxed),
+            "--tcg" => o.tcg = true,
+            "--headless" => o.headless = true,
+            "--smp" => o.smp = val("--smp")?.parse().map_err(|_| "bad --smp")?,
+            "--mem" => o.mem_mb = val("--mem")?.parse().map_err(|_| "bad --mem")?,
+            "--gic" => o.gic = val("--gic")?.parse().map_err(|_| "bad --gic")?,
+            "--append" => o.append = val("--append")?,
+            "--timeout" => {
+                o.timeout = Some(val("--timeout")?.parse().map_err(|_| "bad --timeout")?)
+            }
+            "--qemu-log" => o.qemu_log = Some(val("--qemu-log")?),
+            "--disk" => o.disk = Some(val("--disk")?),
+            "--no-disk" => o.no_disk = true,
+            "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
+            "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
+            "--swcursor" => o.desktop.push("swcursor".into()),
+            "--tz" => {
+                let v: i32 = val("--tz")?.parse().map_err(|_| "bad --tz")?;
+                o.desktop.push(format!("tz={v}"));
+                o.tz_given = true;
+            }
+            "--" => {
+                o.extra.extend(it.by_ref().cloned());
+            }
+            other => return Err(format!("unknown option '{other}'")),
+        }
+    }
+    Ok(o)
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn profile(o: &Opts) -> &'static str {
+    if o.release { "release" } else { "debug" }
+}
+
+/// Builds the kernel and returns the path of the bootable image.
+fn build(o: &Opts) -> Result<PathBuf, String> {
+    let root = root();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(&root)
+        .args(["build", "-p", "vibe-kernel", "--target", KERNEL_TARGET]);
+    if o.release {
+        cmd.arg("--release");
+    }
+    if selftest() {
+        cmd.args(["--features", "selftest"]);
+    }
+    let st = cmd.status().map_err(|e| format!("cargo: {e}"))?;
+    if !st.success() {
+        return Err("kernel build failed".into());
+    }
+    let elf_path = root
+        .join("target")
+        .join(KERNEL_TARGET)
+        .join(profile(o))
+        .join("vibe-kernel");
+    let elf = std::fs::read(&elf_path).map_err(|e| format!("{}: {e}", elf_path.display()))?;
+    let flat = image::elf_to_flat(&elf)?;
+    let out_dir = root.join("target").join("vibeos").join(profile(o));
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let out = out_dir.join(if selftest() {
+        "kernel-selftest.bin"
+    } else {
+        "kernel.bin"
+    });
+    std::fs::write(&out, &flat).map_err(|e| e.to_string())?;
+    userland::build(&root, o.release)?;
+    eprintln!(
+        "xtask: kernel image {} ({} KiB)",
+        out.display(),
+        flat.len().div_ceil(1024)
+    );
+    Ok(out)
+}
+
+fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> QemuConfig {
+    let accel = if o.tcg { Accel::Tcg } else { Accel::detect() };
+    let mut extra = Vec::new();
+    if let Some(log) = &o.qemu_log {
+        extra.extend([
+            "-d".into(),
+            "int,guest_errors,unimp".into(),
+            "-D".into(),
+            log.clone(),
+        ]);
+    }
+    extra.extend(o.extra.iter().cloned());
+    let mut cmdline = append.to_string();
+    for a in std::iter::once(&o.append).chain(&o.desktop) {
+        if a.is_empty() {
+            continue;
+        }
+        if !cmdline.is_empty() {
+            cmdline.push(' ');
+        }
+        cmdline.push_str(a);
+    }
+    QemuConfig {
+        kernel,
+        initrd: Some(userland::image_path(&root(), o.release)).filter(|p| p.exists()),
+        append: cmdline,
+        accel,
+        smp: o.smp,
+        mem_mb: o.mem_mb,
+        display,
+        gic: o.gic,
+        extra,
+        drives: o
+            .disk
+            .iter()
+            .filter_map(|d| {
+                disk::user_drive(d)
+                    .map_err(|e| eprintln!("xtask: {e}"))
+                    .ok()
+            })
+            .collect(),
+    }
+}
+
+/// The host's current offset from UTC in minutes (`date +%z`), if it can be read.
+fn host_utc_offset() -> Option<i32> {
+    let out = Command::new("date").arg("+%z").output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (sign, digits) = match s.as_bytes().first()? {
+        b'-' => (-1, &s[1..]),
+        b'+' => (1, &s[1..]),
+        _ => (1, &s[..]),
+    };
+    if digits.len() != 4 {
+        return None;
+    }
+    let h: i32 = digits[..2].parse().ok()?;
+    let m: i32 = digits[2..].parse().ok()?;
+    Some(sign * (h * 60 + m))
+}
+
+fn run(o: &Opts) -> Result<ExitCode, String> {
+    let mut o = o.clone();
+    if !o.tz_given
+        && let Some(tz) = host_utc_offset()
+    {
+        // A default only: the zone saved in the desktop preferences wins over it.
+        o.desktop.push(format!("hosttz={tz}"));
+    }
+    if o.disk.is_none() && !o.no_disk {
+        o.disk = Some(disk::default_drive()?.path.display().to_string());
+    }
+    let o = &o;
+    let kernel = build(o)?;
+    let display = if o.headless {
+        Display::Headless
+    } else {
+        Display::Window
+    };
+    let cfg = qemu_config(o, kernel, display, "");
+    eprintln!(
+        "xtask: {:?} accel, {} CPU(s), {} MiB, GICv{}",
+        cfg.accel, cfg.smp, cfg.mem_mb, cfg.gic
+    );
+    let mut child = cfg
+        .command()
+        .spawn()
+        .map_err(|e| format!("qemu-system-aarch64: {e}"))?;
+    let deadline = o.timeout.map(|s| Instant::now() + Duration::from_secs(s));
+    loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(if st.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("\nxtask: timeout, QEMU killed");
+            return Ok(ExitCode::SUCCESS);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn test(o: &Opts) -> Result<ExitCode, String> {
+    let kernel = build(o)?;
+    let mut cfg = qemu_config(o, kernel, Display::Headless, "test utest data=vdc");
+    cfg.drives.splice(0..0, disk::test_drives()?);
+    let timeout = Duration::from_secs(o.timeout.unwrap_or(60));
+    eprintln!(
+        "xtask: testing with {:?}, {} CPU(s), GICv{}, timeout {}s",
+        cfg.accel,
+        cfg.smp,
+        cfg.gic,
+        timeout.as_secs()
+    );
+    let mut child = cfg
+        .command()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("qemu-system-aarch64: {e}"))?;
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).split(b'\n') {
+            match line {
+                Ok(l) => {
+                    if tx
+                        .send(
+                            String::from_utf8_lossy(&l)
+                                .trim_end_matches('\r')
+                                .to_string(),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut verdict: Option<bool> = None;
+    let mut out = std::io::stdout();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(line) => {
+                let _ = writeln!(out, "{line}");
+                if line.contains("VIBEOS-TEST: PASS") && verdict.is_none() {
+                    verdict = Some(true);
+                } else if line.contains("VIBEOS-TEST: FAIL") || line.contains("VIBEOS-PANIC") {
+                    verdict = Some(false);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break, // QEMU exited
+        }
+    }
+    // Give QEMU a moment to power off by itself, then make sure it is gone.
+    let grace = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let secs = start.elapsed().as_secs_f64();
+    match verdict {
+        Some(true) => {
+            eprintln!("xtask: tests PASSED in {secs:.2}s");
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(false) => {
+            eprintln!("xtask: tests FAILED after {secs:.2}s");
+            Ok(ExitCode::FAILURE)
+        }
+        None if Instant::now() >= deadline => {
+            eprintln!(
+                "xtask: TIMEOUT after {}s without a verdict",
+                timeout.as_secs()
+            );
+            Ok(ExitCode::FAILURE)
+        }
+        None => {
+            eprintln!("xtask: QEMU exited without a verdict after {secs:.2}s");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first() else {
+        eprint!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    if matches!(cmd.as_str(), "test" | "e2e" | "fstest") {
+        SELFTEST.store(true, Ordering::Relaxed);
+    }
+    // Commands with their own positional arguments (they use `parse` for the common options).
+    let own = match cmd.as_str() {
+        "screenshot" => Some(screenshot::main(&args[1..])),
+        "e2e" => Some(e2e::main(&args[1..])),
+        "fstest" => Some(fstest::main(&args[1..])),
+        "disk" => Some(disk::main(&args[1..])),
+        _ => None,
+    };
+    if let Some(r) = own {
+        return r.unwrap_or_else(|e| {
+            eprintln!("xtask: {e}");
+            ExitCode::FAILURE
+        });
+    }
+    let opts = match parse(&args[1..]) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("xtask: {e}\n\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let r = match cmd.as_str() {
+        "build" => build(&opts).map(|_| ExitCode::SUCCESS),
+        "run" => run(&opts),
+        "test" => test(&opts),
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!("unknown command '{other}'\n\n{USAGE}")),
+    };
+    match r {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

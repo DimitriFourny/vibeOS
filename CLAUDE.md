@@ -1,0 +1,133 @@
+# vibeOS
+
+A from-scratch operating system for **arm64**, written in **Rust**, booted with **QEMU** (`virt` machine).
+It has a graphical UI. It must stay **light and fast**: today it is a fun project, tomorrow it may be the
+base of other projects, so the foundations have to be clean.
+
+This file is the contract every contributor (human or agent) works from. If code and this file disagree,
+fix one of them in the same change.
+
+## Hard rules
+
+1. **Zero third-party crates.** Kernel, libraries, userland and `xtask` depend only on `core`, `alloc`
+   (and `std` for host-side tools/tests). No crates.io dependencies, no vendored code.
+2. **Stable Rust only.** No nightly features, no `build-std`. Toolchain is pinned in `rust-toolchain.toml`.
+3. **Light and fast.** Prefer simple data structures and few allocations. No busy-waiting: idle CPUs sleep
+   in `wfi`. No polling loops for I/O: everything is interrupt/event driven. Boot to desktop target: < 1 s.
+4. **`unsafe` is confined and justified.** Every `unsafe` block has a `// SAFETY:` comment. Wrap raw
+   hardware/pointer access behind small safe APIs; the rest of the code stays safe.
+5. **SMP-ready from day one.** All shared kernel state is behind locks or per-CPU. No `static mut`.
+6. **Everything is verified in QEMU.** A change is not done until `cargo xtask test` passes.
+7. **Stay inside the directories you were assigned.** Shared files (root `Cargo.toml`, this file,
+   `libs/abi`) change only when your brief says so.
+
+## Layout
+
+```
+kernel/        vibe-kernel   the kernel (target aarch64-unknown-none-softfloat, no FP in kernel)
+libs/abi/      vibe-abi      kernel<->user ABI: syscall numbers, error codes, shared structs (no_std)
+libs/gfx/      vibe-gfx      2D graphics: surfaces, blitting, shapes, TrueType text (no_std + alloc, host-testable)
+libs/ui/       vibe-ui       widget toolkit on top of vibe-gfx (retained tree, typed messages, "Lagoon" theme)
+libs/proto/    vibe-proto    client <-> compositor wire protocol (no deps)
+libs/wm/       vibe-wm       compositor engine + desktop shell as a pure library (host-testable)
+libs/term/     vibe-term     terminal emulator core: VT parser, screen model, renderer (host-testable)
+libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
+libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads
+libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
+                             shared dialogs (file chooser, message box), desktop settings
+user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
+                             files, editor, calc, monitor, settings), tests, gfxdemo; every crate here is
+                             built and installed as /bin/<name> in the system image
+xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
+```
+
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`) never make syscalls: OS glue feeds them events and time.
+That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
+
+```
+assets/                      fonts (OFL-licensed) and other data baked into the image (same paths,
+                             e.g. assets/etc/apps.conf -> /etc/apps.conf, the launcher's app list;
+                             its optional 4th field `process` gives that app a resource handle that
+                             can only open processes by pid — the System Monitor's "End process")
+```
+
+Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for
+`aarch64-unknown-none-softfloat` so kernel entry/exit never touches FP state; FP/NEON registers are saved
+only on context switch between user threads.
+
+## Platform
+
+- QEMU `virt`, 1+ CPUs, RAM from the device tree (never hard-code RAM size). HVF acceleration on Apple
+  Silicon (`-accel hvf -cpu host`), TCG fallback (`-cpu cortex-a72`) — the kernel must work under both.
+- Hardware discovery through the **device tree** passed by QEMU. No hard-coded MMIO addresses outside
+  the earliest boot console.
+- Devices: PL011 UART (serial console / log), GIC (v2 and/or v3, whatever HVF + TCG require), ARM generic
+  timer, PSCI (power off, reset, secondary CPUs), virtio-mmio transport with virtio-gpu, virtio-input
+  (keyboard + tablet), virtio-blk, virtio-rng, PL031 RTC. Later: virtio-net, virtio-sound.
+
+## Kernel architecture
+
+Small monolithic kernel with a handle-based object model (drivers live in the kernel; policy lives in
+userspace).
+
+- **Memory**: 4 KiB pages, 48-bit VA. Kernel in the upper half (TTBR1) with a direct map of physical RAM;
+  each process owns a lower-half address space (TTBR0, ASID-tagged). Physical frame allocator + kernel heap.
+  W^X everywhere; kernel text read-only.
+- **Scheduling**: preemptive, per-CPU run queues ordered by fair-share virtual runtime, tickless (one-shot
+  timer deadlines, no periodic balancer). Threads migrate unless pinned: placement at wake-up, idle stealing,
+  push at slice expiry (invariants in `kernel/src/sched/mod.rs`; "current CPU" is stable only with IRQs
+  masked or in a pinned thread). Kernel threads and user threads share one `Thread` type.
+- **Objects and handles** (userspace sees `u32` handles with rights):
+  `Process`, `Thread`, `Vmo` (memory object, mappable and shareable — this is how window surfaces and the
+  framebuffer are shared), `Channel` (message pipe carrying bytes + handles), `File`, `Display`, `InputQueue`.
+  One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
+  one (init) powers off (`MANAGE`) and opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`).
+- **Syscalls**: `svc #0`, number in `x8`, arguments in `x0..x5`, result in `x0` (negative = `-errno`).
+  Numbers and structs live in `libs/abi` and nowhere else.
+- **Filesystem**: read-only system image at `/` (loaded by QEMU `-initrd`, files mapped zero-copy) and the
+  persistent `vibe-fs` volume on virtio-blk at `/data` (`kernel/src/fs/disk.rs`; copy-on-write, committed in
+  the background, on sync and at power off). A small VFS with a mount table in the kernel. Userspace uses
+  the std-like API in `libs/rt/src/fs.rs`.
+
+## Graphics and UI
+
+- Pixel format everywhere: `u32` `0xAARRGGBB`, **premultiplied alpha** (matches virtio-gpu `B8G8R8A8`).
+- The kernel exposes the display as a `Display` object (mode info, framebuffer `Vmo`, `present(rects)`).
+- The **compositor is a userspace process**. Clients render into shared `Vmo` surfaces and talk to the
+  compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
+- `vibe-gfx` is pure computation (no syscalls, no globals) so it is unit-tested and benchmarked on the host.
+
+## Build, run, test
+
+```sh
+cargo xtask build            # build kernel (+ userland + image when they exist)
+cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN)
+cargo xtask run --headless   # serial console only
+cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail
+cargo xtask fstest           # persistence across reboot + power-cut tests on scratch disk images
+cargo xtask disk ls /        # inspect the persistent disk image (target/vibeos/disk.img) from the host
+cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
+cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
+cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto)
+```
+
+`cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile.
+`run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
+(or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
+
+## Conventions
+
+- Rust 2024, `rustfmt` defaults, `cargo clippy` clean. Modules small and named after what they own.
+- Errors are values (`Result<T, Error>`); kernel panics only on broken invariants, never on bad user input.
+- Log through the kernel `log` macros (`info!`, `warn!`, `debug!`) — never raw UART writes outside the
+  console driver.
+- Comments explain *why* (hardware quirks, invariants), not what the next line does.
+- Keep binaries small: no formatting machinery in hot paths, no generic bloat, check sizes when in doubt.
+
+## Working here as an agent
+
+- Read this file and the code you depend on before writing. Do not re-architect outside your brief;
+  if the brief conflicts with reality, say so in your report instead of improvising a redesign.
+- Test in QEMU yourself (always with a timeout so a hung guest cannot hang you) under **both HVF and TCG**.
+- Finish with a short report: what works (and how you verified it), what does not, public APIs others
+  will build on, and anything surprising you learned about QEMU/the platform.

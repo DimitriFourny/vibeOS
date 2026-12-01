@@ -1,0 +1,516 @@
+//! Raw system calls: one thin `unsafe`-free function per syscall (pointers are passed as
+//! integers; the kernel validates them). Prefer the typed wrappers in the other modules.
+
+use core::arch::asm;
+
+use vibe_abi::sys;
+
+use crate::error::{Error, Result};
+
+#[inline(always)]
+fn raw(n: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let r: i64;
+    // SAFETY: `svc #0` enters the kernel, which validates every argument (bad pointers give
+    // FAULT) and preserves every register but x0.
+    unsafe {
+        asm!("svc #0",
+             inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, in("x3") a3, in("x4") a4,
+             in("x5") a5, in("x8") n, options(nostack));
+    }
+    r
+}
+
+#[inline(always)]
+fn ret(r: i64) -> Result<u64> {
+    if r < 0 { Err(Error(-r)) } else { Ok(r as u64) }
+}
+
+/// Raw syscall returning the unprocessed result (tests use it to pass hostile arguments).
+#[inline(always)]
+pub fn syscall(n: u64, a: [u64; 6]) -> i64 {
+    raw(n, a[0], a[1], a[2], a[3], a[4], a[5])
+}
+
+pub fn nop() -> i64 {
+    raw(sys::NOP, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn debug_write(b: &[u8]) -> Result<u64> {
+    ret(raw(
+        sys::DEBUG_WRITE,
+        b.as_ptr() as u64,
+        b.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn clock_get() -> u64 {
+    raw(sys::CLOCK_GET, 0, 0, 0, 0, 0, 0) as u64
+}
+
+pub fn handle_close(h: u32) -> Result<u64> {
+    ret(raw(sys::HANDLE_CLOSE, h as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn handle_duplicate(h: u32, rights: u32) -> Result<u32> {
+    ret(raw(
+        sys::HANDLE_DUPLICATE,
+        h as u64,
+        rights as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn object_info(h: u32, topic: u32, buf: *mut u8, len: usize) -> Result<u64> {
+    ret(raw(
+        sys::OBJECT_INFO,
+        h as u64,
+        topic as u64,
+        buf as u64,
+        len as u64,
+        0,
+        0,
+    ))
+}
+
+pub fn object_wait_many(
+    items: *mut vibe_abi::WaitItem,
+    count: usize,
+    deadline: u64,
+) -> Result<u64> {
+    ret(raw(
+        sys::OBJECT_WAIT_MANY,
+        items as u64,
+        count as u64,
+        deadline,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn process_spawn(args: &vibe_abi::SpawnArgs) -> Result<u32> {
+    ret(raw(
+        sys::PROCESS_SPAWN,
+        args as *const _ as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn process_exit(code: i64) -> ! {
+    raw(sys::PROCESS_EXIT, code as u64, 0, 0, 0, 0, 0);
+    unreachable_exit()
+}
+
+pub fn process_kill(h: u32) -> Result<u64> {
+    ret(raw(sys::PROCESS_KILL, h as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn process_open(resource: u32, pid: u64, rights: u32) -> Result<u32> {
+    ret(raw(
+        sys::PROCESS_OPEN,
+        resource as u64,
+        pid,
+        rights as u64,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn thread_create(entry: u64, sp: u64, arg: u64, cpu: u32) -> Result<u32> {
+    ret(raw(sys::THREAD_CREATE, entry, sp, arg, cpu as u64, 0, 0)).map(|v| v as u32)
+}
+
+pub fn thread_exit(code: i64, unmap_addr: usize, unmap_len: usize) -> ! {
+    raw(
+        sys::THREAD_EXIT,
+        code as u64,
+        unmap_addr as u64,
+        unmap_len as u64,
+        0,
+        0,
+        0,
+    );
+    unreachable_exit()
+}
+
+pub fn thread_yield() {
+    raw(sys::THREAD_YIELD, 0, 0, 0, 0, 0, 0);
+}
+
+pub fn vmo_create(size: usize) -> Result<u32> {
+    ret(raw(sys::VMO_CREATE, size as u64, 0, 0, 0, 0, 0)).map(|v| v as u32)
+}
+
+pub fn vm_map(vmo: u32, offset: usize, len: usize, flags: u32, addr: usize) -> Result<usize> {
+    ret(raw(
+        sys::VM_MAP,
+        vmo as u64,
+        offset as u64,
+        len as u64,
+        flags as u64,
+        addr as u64,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn vm_unmap(addr: usize, len: usize) -> Result<u64> {
+    ret(raw(sys::VM_UNMAP, addr as u64, len as u64, 0, 0, 0, 0))
+}
+
+pub fn vm_protect(addr: usize, len: usize, flags: u32) -> Result<u64> {
+    ret(raw(
+        sys::VM_PROTECT,
+        addr as u64,
+        len as u64,
+        flags as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn channel_create() -> Result<(u32, u32)> {
+    let mut out = [0u32; 2];
+    ret(raw(
+        sys::CHANNEL_CREATE,
+        out.as_mut_ptr() as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ))?;
+    Ok((out[0], out[1]))
+}
+
+pub fn channel_write(h: u32, bytes: &[u8], handles: &[u32]) -> Result<u64> {
+    ret(raw(
+        sys::CHANNEL_WRITE,
+        h as u64,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+        handles.as_ptr() as u64,
+        handles.len() as u64,
+        0,
+    ))
+}
+
+pub fn channel_read(
+    h: u32,
+    bytes: &mut [u8],
+    handles: &mut [u32],
+    actual: &mut vibe_abi::ReadResult,
+) -> Result<u64> {
+    ret(raw(
+        sys::CHANNEL_READ,
+        h as u64,
+        bytes.as_mut_ptr() as u64,
+        bytes.len() as u64,
+        handles.as_mut_ptr() as u64,
+        handles.len() as u64,
+        actual as *mut _ as u64,
+    ))
+}
+
+pub fn service_register(name: &str) -> Result<u32> {
+    ret(raw(
+        sys::SERVICE_REGISTER,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn service_connect(name: &str) -> Result<u32> {
+    ret(raw(
+        sys::SERVICE_CONNECT,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn futex_wait(addr: *const u32, expected: u32, deadline: u64) -> Result<u64> {
+    ret(raw(
+        sys::FUTEX_WAIT,
+        addr as u64,
+        expected as u64,
+        deadline,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn futex_wake(addr: *const u32, count: u32) -> Result<u64> {
+    ret(raw(sys::FUTEX_WAKE, addr as u64, count as u64, 0, 0, 0, 0))
+}
+
+pub fn timer_create() -> Result<u32> {
+    ret(raw(sys::TIMER_CREATE, 0, 0, 0, 0, 0, 0)).map(|v| v as u32)
+}
+
+pub fn timer_set(h: u32, deadline: u64) -> Result<u64> {
+    ret(raw(sys::TIMER_SET, h as u64, deadline, 0, 0, 0, 0))
+}
+
+pub fn fs_open(path: &str, flags: u32) -> Result<u32> {
+    ret(raw(
+        sys::FS_OPEN,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        flags as u64,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn file_read(h: u32, buf: &mut [u8]) -> Result<usize> {
+    ret(raw(
+        sys::FILE_READ,
+        h as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn file_write(h: u32, buf: &[u8]) -> Result<usize> {
+    ret(raw(
+        sys::FILE_WRITE,
+        h as u64,
+        buf.as_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn file_seek(h: u32, offset: i64, whence: u32) -> Result<u64> {
+    ret(raw(
+        sys::FILE_SEEK,
+        h as u64,
+        offset as u64,
+        whence as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn file_readdir(h: u32, out: &mut [vibe_abi::DirEntry]) -> Result<usize> {
+    ret(raw(
+        sys::FILE_READDIR,
+        h as u64,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn file_get_vmo(h: u32) -> Result<u32> {
+    ret(raw(sys::FILE_GET_VMO, h as u64, 0, 0, 0, 0, 0)).map(|v| v as u32)
+}
+
+pub fn sys_info(topic: u32, buf: *mut u8, len: usize) -> Result<u64> {
+    ret(raw(
+        sys::SYS_INFO,
+        topic as u64,
+        buf as u64,
+        len as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn sys_poweroff(resource: u32, mode: u32) -> Result<u64> {
+    ret(raw(
+        sys::SYS_POWEROFF,
+        resource as u64,
+        mode as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn display_info(h: u32, out: &mut vibe_abi::DisplayInfo) -> Result<u64> {
+    ret(raw(
+        sys::DISPLAY_INFO,
+        h as u64,
+        out as *mut _ as u64,
+        core::mem::size_of::<vibe_abi::DisplayInfo>() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn display_framebuffer(h: u32, cache: u32) -> Result<u32> {
+    ret(raw(
+        sys::DISPLAY_FRAMEBUFFER,
+        h as u64,
+        cache as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn display_present(h: u32, rects: &[vibe_abi::DisplayRect]) -> Result<u64> {
+    ret(raw(
+        sys::DISPLAY_PRESENT,
+        h as u64,
+        rects.as_ptr() as u64,
+        rects.len() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+/// `image` must hold `CURSOR_SIZE * CURSOR_SIZE` pixels (`INVALID` otherwise).
+pub fn display_set_cursor(h: u32, image: &[u32], hot_x: u32, hot_y: u32) -> Result<u64> {
+    let n = (vibe_abi::display::CURSOR_SIZE * vibe_abi::display::CURSOR_SIZE) as usize;
+    if image.len() != n {
+        return Err(Error::INVALID);
+    }
+    ret(raw(
+        sys::DISPLAY_SET_CURSOR,
+        h as u64,
+        image.as_ptr() as u64,
+        hot_x as u64,
+        hot_y as u64,
+        0,
+        0,
+    ))
+}
+
+pub fn display_move_cursor(h: u32, x: i32, y: i32) -> Result<u64> {
+    ret(raw(
+        sys::DISPLAY_MOVE_CURSOR,
+        h as u64,
+        x as u32 as u64,
+        y as u32 as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn display_hide_cursor(h: u32) -> Result<u64> {
+    ret(raw(sys::DISPLAY_HIDE_CURSOR, h as u64, 0, 0, 0, 0, 0))
+}
+
+pub fn display_track_cursor(h: u32, enable: bool) -> Result<bool> {
+    ret(raw(
+        sys::DISPLAY_TRACK_CURSOR,
+        h as u64,
+        enable as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v != 0)
+}
+
+pub fn display_set_mode(h: u32, width: u32, height: u32) -> Result<u64> {
+    ret(raw(
+        sys::DISPLAY_SET_MODE,
+        h as u64,
+        width as u64,
+        height as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn input_read(h: u32, out: &mut [vibe_abi::InputEvent]) -> Result<usize> {
+    ret(raw(
+        sys::INPUT_READ,
+        h as u64,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn input_devices(h: u32, out: &mut [vibe_abi::InputDeviceInfo]) -> Result<usize> {
+    ret(raw(
+        sys::INPUT_DEVICES,
+        h as u64,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn input_info(h: u32, out: &mut vibe_abi::InputQueueInfo) -> Result<u64> {
+    ret(raw(
+        sys::INPUT_INFO,
+        h as u64,
+        out as *mut _ as u64,
+        core::mem::size_of::<vibe_abi::InputQueueInfo>() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+/// Nanoseconds since the Unix epoch (UTC); `UNSUPPORTED` without an RTC.
+pub fn clock_wall() -> Result<u64> {
+    ret(raw(sys::CLOCK_WALL, 0, 0, 0, 0, 0, 0))
+}
+
+#[cold]
+fn unreachable_exit() -> ! {
+    // The kernel never returns from an exit; if it somehow did, stop here.
+    // SAFETY: an undefined instruction kills the process.
+    unsafe { asm!("udf #0", options(noreturn)) }
+}

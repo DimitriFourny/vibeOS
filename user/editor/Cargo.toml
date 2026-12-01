@@ -1,0 +1,21 @@
+[package]
+name = "editor"
+version.workspace = true
+edition.workspace = true
+
+# The pure document logic (encoding, line endings, search, save planning) is a library so it
+# runs as host unit tests: `cargo test -p editor --lib`.
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "editor"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-ui = { workspace = true }
+vibe-app = { workspace = true }
