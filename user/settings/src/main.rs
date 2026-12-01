@@ -1,4 +1,5 @@
-//! settings: the vibeOS Settings app — appearance, keyboard, date & time, storage, about.
+//! settings: the vibeOS Settings app — appearance, display, network, keyboard, date & time,
+//! storage, about.
 //!
 //! Every control talks to the compositor through `vibe_app`'s settings API: a change is a
 //! `SetSetting` request, applied to the whole desktop at once and saved by the compositor in
@@ -6,6 +7,9 @@
 //! back (`watch_settings`), so they stay right when the shell's quick menu changes something.
 //! There is no Apply button. The live clock ticks once a second, aligned to the second, and
 //! only while the Date & time page is shown and the window is not minimized.
+//!
+//! The Network page (`network`) is the exception to "no Apply button": it talks to the kernel,
+//! not the compositor, and a half-typed address must not be applied (see its module docs).
 
 #![no_std]
 #![no_main]
@@ -13,6 +17,7 @@
 extern crate alloc;
 
 mod clock;
+mod network;
 mod pages;
 mod preview;
 
@@ -29,16 +34,18 @@ use pages::Ids;
 vibe_rt::entry!(main);
 
 /// Sidebar sections, in order.
-pub const SECTIONS: [(&str, Icon); 6] = [
+pub const SECTIONS: [(&str, Icon); 7] = [
     ("Appearance", Icon::Sun),
     ("Display", Icon::Grid),
+    ("Network", Icon::Wifi),
     ("Keyboard", Icon::Edit),
     ("Date & time", Icon::Clock),
     ("Storage", Icon::Folder),
     ("About", Icon::Info),
 ];
-const DATE_TIME: usize = 3;
-const STORAGE: usize = 4;
+const NETWORK: usize = 2;
+const DATE_TIME: usize = 4;
+const STORAGE: usize = 5;
 
 #[derive(Clone)]
 pub enum Msg {
@@ -57,6 +64,7 @@ pub enum Msg {
     OpenAbout,
     Resolution(usize),
     Scale(usize),
+    Net(network::NetMsg),
 }
 
 struct SettingsApp {
@@ -75,6 +83,7 @@ struct SettingsApp {
     modes: alloc::vec::Vec<Resolution>,
     /// A resolution was asked for and the compositor has not answered yet.
     pending_res: Option<Resolution>,
+    net: network::NetPage,
 }
 
 impl SettingsApp {
@@ -88,7 +97,8 @@ impl SettingsApp {
             dark: cx.dark(),
             ..Settings::default()
         };
-        let ids = pages::build(ui, &settings);
+        let mut ids = pages::build(ui, &settings);
+        let net = network::NetPage::new(core::mem::take(&mut ids.net), cx);
         cx.watch_settings(|s| Msg::Settings(s.clone()));
         cx.on_visibility(Msg::Visible);
         let mut a = SettingsApp {
@@ -105,7 +115,9 @@ impl SettingsApp {
             ticking: false,
             modes: alloc::vec::Vec::new(),
             pending_res: None,
+            net,
         };
+        a.net.init(ui);
         // `settings --page N` opens a section directly (tests, shortcuts).
         let mut args = vibe_rt::process::args().skip(1);
         while let Some(a0) = args.next() {
@@ -130,8 +142,10 @@ impl SettingsApp {
         self.update_ticking(ui);
     }
 
-    /// The clock ticks only while it can be seen.
+    /// The clock (and the network counters) tick only while they can be seen.
     fn update_ticking(&mut self, ui: &mut Ui<Msg>) {
+        self.net
+            .set_shown(ui, self.section == NETWORK && self.cx.visible());
         let want = self.section == DATE_TIME && self.cx.visible();
         if want && !self.ticking {
             self.ticking = true;
@@ -199,6 +213,7 @@ impl SettingsApp {
         let s = &self.settings;
         let (tz, h24) = (s.tz_minutes, s.clock_24h);
         self.redraw_tiles(ui);
+        self.net.draw_glyph(ui);
         if self.ticking {
             // New zone or format: show it now, keep the tick schedule.
             if let Ok(ns) = vibe_rt::time::wall_clock_ns() {
@@ -474,6 +489,7 @@ impl App for SettingsApp {
                     self.set(Setting::Scale(p));
                 }
             }
+            Msg::Net(m) => self.net.update(ui, m),
             Msg::OpenAbout => match Command::new("/bin/about").spawn() {
                 Ok(_) => {}
                 Err(e) => vibe_rt::println!("settings: cannot start /bin/about: {:?}", e),

@@ -127,7 +127,7 @@ fn open_settings(s: &mut Session) -> Result<(i32, i32), String> {
 }
 
 /// Sidebar entries of the Settings app.
-const KEYBOARD: i32 = 2;
+const KEYBOARD: i32 = 3;
 
 /// Sidebar entry `k` of the Settings window at content origin `c`.
 fn section(s: &mut Session, c: (i32, i32), k: i32) -> Result<(), String> {

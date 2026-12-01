@@ -26,6 +26,24 @@ pub fn bytes(out: &mut String, b: u64) {
     }
 }
 
+/// A rate in bytes per second: `0 B/s`, `640 B/s`, `1.5 MiB/s` (as [`bytes`]).
+pub fn rate(out: &mut String, bytes_per_s: f32) {
+    bytes(out, bytes_per_s.max(0.0) as u64);
+    out.push_str("/s");
+}
+
+/// A graph scale from [`crate::net::scale_for`] (`m × 1024ⁿ`): `500 KiB/s`, `2 MiB/s`.
+pub fn scale(out: &mut String, bytes_per_s: u64) {
+    out.clear();
+    const UNITS: [&str; 5] = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+    let (mut v, mut u) = (bytes_per_s, 0);
+    while v >= 1024 && v % 1024 == 0 && u < UNITS.len() - 1 {
+        v /= 1024;
+        u += 1;
+    }
+    let _ = write!(out, "{v} {}", UNITS[u]);
+}
+
 /// A 0..=1 fraction as `12.3 %` (`0.0 %` for nothing, `<0.1 %` for traces).
 pub fn percent(out: &mut String, f: f32) {
     out.clear();

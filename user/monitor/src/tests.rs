@@ -300,6 +300,7 @@ fn graph_paints_line_fill_and_gaps() {
             top_label: Some("100 %"),
             span_ms: 120_000,
             max_gap_ms: 2500,
+            max: 1.0,
         };
         let mut p = Painter::new();
         let r = Rect::new(0, 0, 240, 100);
@@ -341,4 +342,134 @@ fn graph_paints_line_fill_and_gaps() {
         );
         assert!((0..100).all(|y| px(&surf, 100, y) == bg));
     }
+}
+
+#[test]
+fn network_rates_and_scale() {
+    use crate::net::{Rates, peak, scale_for};
+    let mut r = Rates::new();
+    assert_eq!(r.sample(10 * S, 1000, 500), None);
+    // Half a second later: 512 KiB in, 1 KiB out -> per second.
+    let (rx, tx) = r
+        .sample(10 * S + S / 2, 1000 + 512 * 1024, 500 + 1024)
+        .unwrap();
+    assert_eq!((rx, tx), (1024.0 * 1024.0, 2048.0));
+    // Counters going back (a new interface): no rate, that reading starts afresh.
+    assert_eq!(r.sample(11 * S, 0, 0), None);
+    assert_eq!(r.sample(12 * S, 10, 0), Some((10.0, 0.0)));
+    // No time passed: no rate.
+    assert_eq!(r.sample(12 * S, 20, 0), None);
+    r.reset();
+    assert_eq!(r.sample(13 * S, 99, 99), None);
+    // Scale: 1-2-5 steps of KiB/s, MiB/s, GiB/s, never below 1 KiB/s.
+    for (p, want) in [
+        (0.0, 1024),
+        (10.0, 1024),
+        (1024.0, 1024),
+        (1025.0, 2048),
+        (3000.0, 5 * 1024),
+        (600.0 * 1024.0, 1 << 20),
+        (1.5 * 1048576.0, 2 << 20),
+        (300.0 * 1048576.0, 500 << 20),
+        (700.0 * 1048576.0, 1 << 30),
+    ] {
+        assert_eq!(scale_for(p), want, "peak {p}");
+    }
+    let mut s = String::new();
+    for (v, t) in [
+        (1024, "1 KiB/s"),
+        (500 * 1024, "500 KiB/s"),
+        (2 << 20, "2 MiB/s"),
+        (1 << 30, "1 GiB/s"),
+        (100, "100 B/s"),
+    ] {
+        fmt::scale(&mut s, v);
+        assert_eq!(s, t);
+    }
+    fmt::rate(&mut s, 1.5 * 1048576.0);
+    assert_eq!(s, "1.5 MiB/s");
+    fmt::rate(&mut s, -3.0);
+    assert_eq!(s, "0 B/s");
+    // Peak over the visible window only.
+    let mut h = History::new();
+    h.push(1_000, 9e9);
+    h.push(200_000, 5.0);
+    h.push(210_000, 7.0);
+    assert_eq!(peak(&h, 220_000, 120_000), 7.0);
+    assert_eq!(peak(&History::new(), 0, 1000), 0.0);
+}
+
+#[test]
+fn network_graph_two_series() {
+    use crate::graph::{Painter, Style, network_colors};
+    use vibe_gfx::{GlyphCache, Rect, Surface};
+    let f = |b: &'static [u8]| vibe_ui::leak_font(b).unwrap();
+    let fonts = vibe_ui::Fonts {
+        ui: f(include_bytes!("../../../assets/fonts/Lato-Regular.ttf")),
+        light: f(include_bytes!("../../../assets/fonts/Lato-Light.ttf")),
+        mono: f(include_bytes!(
+            "../../../assets/fonts/SourceCodePro-Regular.ttf"
+        )),
+    };
+    let theme = vibe_ui::Theme::light(fonts);
+    let (rx_c, tx_c) = network_colors(false);
+    let (mut rx, mut tx) = (History::new(), History::new());
+    for s in 0..=120u64 {
+        rx.push(s * 1000, 600.0 * 1024.0);
+        tx.push(s * 1000, 100.0 * 1024.0);
+    }
+    let mut surf = Surface::new(240, 100);
+    let mut glyphs = GlyphCache::new(64 * 1024);
+    let st = Style {
+        color: rx_c,
+        line: 2.0,
+        grid: false,
+        grid_ms: 0,
+        top_label: None,
+        span_ms: 120_000,
+        max_gap_ms: 2500,
+        max: (1 << 20) as f32,
+    };
+    let r = Rect::new(0, 0, 240, 100);
+    let mut p = Painter::new();
+    p.paint(
+        &mut surf.canvas(),
+        &mut glyphs,
+        &theme,
+        r,
+        &rx,
+        120_000,
+        &st,
+    );
+    p.line(
+        &mut surf.canvas(),
+        r,
+        &tx,
+        120_000,
+        &Style { color: tx_c, ..st },
+    );
+    p.legend(
+        &mut surf.canvas(),
+        &mut glyphs,
+        &theme,
+        r,
+        "1 MiB/s",
+        &[(rx_c, "in"), (tx_c, "out")],
+    );
+    let bg = theme.colors.surface.0;
+    let col = |y: i32| surf.pixel(120, y).unwrap();
+    // 600 KiB/s of 1 MiB/s is ~59 % up: the rx line crosses x=120 near y=41; tx near y=90.
+    let first = (20..100).find(|&y| col(y) != bg).unwrap();
+    assert!((38..=44).contains(&first), "rx line at {first}");
+    let near = |c: u32, want: vibe_gfx::Color| {
+        let d = |s: u32| ((c >> s) & 0xff) as i32 - ((want.0 >> s) & 0xff) as i32;
+        d(16).abs() + d(8).abs() + d(0).abs() < 60
+    };
+    assert!(
+        (86..=94).any(|y| near(col(y), tx_c)),
+        "no tx line near y=90"
+    );
+    // The key draws its swatches at the top left, after the scale.
+    assert!((40..160).any(|x| near(surf.pixel(x, 9).unwrap(), rx_c)));
+    assert!((40..160).any(|x| near(surf.pixel(x, 9).unwrap(), tx_c)));
 }

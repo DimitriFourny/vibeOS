@@ -290,9 +290,10 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         && !phases.iter().any(|p| p.0 == o)
         && o != "settings"
         && o != "display"
+        && o != "netui"
     {
         return Err(format!(
-            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display or net, not '{o}'"
+            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display, net or netui, not '{o}'"
         ));
     }
     let out: PathBuf = crate::root().join("target").join("e2e");
@@ -386,6 +387,22 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         checks += r.checks;
         failures += r.failures.len();
         bad += b;
+    }
+    // Settings → Network and the monitor's network graph: several boots (its own sessions).
+    if only.as_deref().is_none_or(|o| o == "netui") {
+        if crate::parse(&rest)?.no_net {
+            eprintln!("xtask: e2e netui: skipped (--no-net)");
+        } else {
+            let (r, b) = crate::e2e_netui::run(&rest, quiet, &out)?;
+            eprintln!(
+                "xtask: e2e netui: {} checks, {} failed, {b} warning/error log lines",
+                r.checks,
+                r.failures.len()
+            );
+            checks += r.checks;
+            failures += r.failures.len();
+            bad += b;
+        }
     }
     if failures == 0 && bad == 0 {
         eprintln!(

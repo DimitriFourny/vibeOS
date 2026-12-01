@@ -152,3 +152,11 @@ fn hostile_files_are_rejected_whole() {
         }
     }
 }
+
+#[test]
+fn errors_say_where() {
+    let e = parse(b"# ok\nmode = static\naddress = 10.0.2/24\n").unwrap_err();
+    assert_eq!(e.line, 3);
+    assert_eq!(e.to_string(), "line 3: bad address");
+    assert_eq!(parse(b"\xff").unwrap_err().to_string(), "not UTF-8");
+}

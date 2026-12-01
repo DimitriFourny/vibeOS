@@ -49,10 +49,14 @@ pub enum NetConf {
 /// Why a field is not acceptable: a short sentence for the user.
 pub type FieldError = &'static str;
 
-const NOT_IPV4: FieldError =
-    "Not an IPv4 address: four numbers from 0 to 255 separated by dots, like 192.168.1.20.";
+const NOT_IPV4: FieldError = "Not an IPv4 address: four numbers from 0 to 255 separated by dots.";
 const RESERVED: FieldError =
     "Reserved: 0.x, 127.x (this computer), multicast and broadcast addresses cannot be used.";
+
+/// ASCII blanks only (the file is ASCII; avoids Unicode tables in init).
+fn trim(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t' || c == '\r')
+}
 
 fn unicast(a: [u8; 4]) -> bool {
     a[0] != 0 && a[0] != 127 && a[0] < 224
@@ -75,7 +79,7 @@ pub fn network(addr: [u8; 4], prefix: u8) -> [u8; 4] {
 
 /// A host address: dotted quad, not reserved.
 pub fn parse_addr(s: &str) -> Result<[u8; 4], FieldError> {
-    let s = s.trim();
+    let s = trim(s);
     if s.is_empty() {
         return Err("Enter this computer's address, like 192.168.1.20.");
     }
@@ -88,7 +92,7 @@ pub fn parse_addr(s: &str) -> Result<[u8; 4], FieldError> {
 
 /// A prefix length, 1 to 32, digits only.
 pub fn parse_prefix(s: &str) -> Result<u8, FieldError> {
-    let s = s.trim();
+    let s = trim(s);
     let bad = "Enter a prefix length from 1 to 32 (24 means 255.255.255.0).";
     if s.is_empty() || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad);
@@ -119,7 +123,7 @@ pub fn check_host(addr: [u8; 4], prefix: u8) -> Result<(), FieldError> {
 /// The gateway field (empty: no gateway, only the local network is reachable): a host of
 /// the same network, other than the computer itself.
 pub fn check_gateway(s: &str, addr: [u8; 4], prefix: u8) -> Result<Option<[u8; 4]>, FieldError> {
-    let s = s.trim();
+    let s = trim(s);
     if s.is_empty() {
         return Ok(None);
     }
@@ -142,7 +146,7 @@ fn gateway_ok(g: [u8; 4], addr: [u8; 4], prefix: u8) -> Result<(), FieldError> {
 
 /// The DNS server field (empty: none).
 pub fn parse_dns(s: &str) -> Result<Option<[u8; 4]>, FieldError> {
-    let s = s.trim();
+    let s = trim(s);
     if s.is_empty() {
         return Ok(None);
     }
@@ -178,36 +182,61 @@ pub fn fmt_ip(a: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
 }
 
-/// Parses the file. `Err` describes the first problem (`"line 3: ..."`): the caller keeps
-/// DHCP and logs it.
-pub fn parse(bytes: &[u8]) -> Result<NetConf, String> {
-    if bytes.len() > MAX_FILE {
-        return Err(format!("{} bytes, larger than {}", bytes.len(), MAX_FILE));
+/// The first problem of a rejected file (`line` 0: the file as a whole). Displays as
+/// `line 3: bad address`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub line: usize,
+    pub why: &'static str,
+}
+
+impl core::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.line > 0 {
+            write!(f, "line {}: ", self.line)?;
+        }
+        f.write_str(self.why)
     }
-    let text = core::str::from_utf8(bytes).map_err(|_| String::from("not UTF-8"))?;
+}
+
+fn whole(why: &'static str) -> ParseError {
+    ParseError { line: 0, why }
+}
+
+/// Parses the file. `Err` describes the first problem: the caller keeps DHCP and logs it.
+/// (No allocation or formatting on the error path: init links this.)
+pub fn parse(bytes: &[u8]) -> Result<NetConf, ParseError> {
+    if bytes.len() > MAX_FILE {
+        return Err(whole("larger than 4 KiB"));
+    }
+    let text = core::str::from_utf8(bytes).map_err(|_| whole("not UTF-8"))?;
     let (mut mode, mut addr, mut gateway, mut dns) = (None, None, None, None);
     for (n, line) in text.lines().enumerate() {
-        let bad = |why: &str| format!("line {}: {}", n + 1, why);
+        let bad = |why: &'static str| ParseError { line: n + 1, why };
+        // Bytes, not chars: no Unicode tables in init for a file that is ASCII.
         if line
-            .chars()
-            .any(|c| c.is_control() && c != '\t' && c != '\r')
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t' && b != b'\r') || b == 0x7f)
         {
             return Err(bad("control characters"));
         }
-        let t = line.trim();
+        let t = trim(line);
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
         let (k, v) = t
             .split_once('=')
             .ok_or_else(|| bad("expected 'key = value'"))?;
-        let v = v.trim();
-        let v = if v.starts_with('#') {
-            ""
-        } else {
-            v.split(" #").next().unwrap_or("").trim_end()
-        };
-        match k.trim() {
+        let v = trim(v);
+        // "key = value # note": an inline comment needs a blank before '#'.
+        let end = v
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .position(|(i, &b)| b == b'#' && (i == 0 || v.as_bytes()[i - 1] == b' '))
+            .unwrap_or(v.len());
+        let v = trim(v.get(..end).unwrap_or(v));
+        match trim(k) {
             "mode" => {
                 mode = Some(match v {
                     "dhcp" => false,
@@ -226,7 +255,7 @@ pub fn parse(bytes: &[u8]) -> Result<NetConf, String> {
             "gateway" => gateway = Some((n, v)),
             "dns" => {
                 let mut list = Vec::new();
-                for d in v.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+                for d in v.split(',').map(trim).filter(|d| !d.is_empty()) {
                     match parse_dns(d) {
                         Ok(Some(d)) if list.len() < DNS_MAX => list.push(d),
                         Ok(_) => return Err(bad("more than three DNS servers")),
@@ -239,15 +268,17 @@ pub fn parse(bytes: &[u8]) -> Result<NetConf, String> {
         }
     }
     match mode {
-        None => Err(String::from("no 'mode'")),
+        None => Err(whole("no 'mode'")),
         Some(false) => Ok(NetConf::Dhcp),
         Some(true) => {
-            let (a, p) = addr.ok_or_else(|| String::from("static mode without 'address'"))?;
-            check_host(a, p).map_err(|_| String::from("address is not a host address"))?;
+            let (a, p) = addr.ok_or(whole("static mode without 'address'"))?;
+            check_host(a, p).map_err(|_| whole("the address is not a host address"))?;
             let gateway = match gateway {
                 None => None,
-                Some((n, g)) => check_gateway(g, a, p)
-                    .map_err(|_| format!("line {}: gateway not on the address's network", n + 1))?,
+                Some((n, g)) => check_gateway(g, a, p).map_err(|_| ParseError {
+                    line: n + 1,
+                    why: "gateway not a host of the address's network",
+                })?,
             };
             Ok(NetConf::Static(Static {
                 addr: a,

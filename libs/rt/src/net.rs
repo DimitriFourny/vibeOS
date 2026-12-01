@@ -707,13 +707,29 @@ pub fn set_link(resource: &Handle, up: bool) -> Result<()> {
 /// The `/data/etc/net.conf` format and its field checks (pure: `vibe_http::netconf`).
 pub use vibe_http::netconf as conf;
 
-/// The saved configuration: `Ok(None)` if there is none, `Err(why)` if it is unreadable or
+/// Why [`load_conf`] found no usable configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfError {
+    Read(Error),
+    Invalid(conf::ParseError),
+}
+
+impl fmt::Display for ConfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfError::Read(e) => write!(f, "cannot read it ({})", e.name()),
+            ConfError::Invalid(e) => fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+/// The saved configuration: `Ok(None)` if there is none, `Err` if it is unreadable or
 /// invalid (the caller keeps DHCP).
-pub fn load_conf() -> core::result::Result<Option<conf::NetConf>, String> {
+pub fn load_conf() -> core::result::Result<Option<conf::NetConf>, ConfError> {
     match crate::fs::read(conf::PATH) {
-        Ok(b) => conf::parse(&b).map(Some),
+        Ok(b) => conf::parse(&b).map(Some).map_err(ConfError::Invalid),
         Err(Error::NOT_FOUND) => Ok(None),
-        Err(e) => Err(alloc::format!("cannot read it: {:?}", e)),
+        Err(e) => Err(ConfError::Read(e)),
     }
 }
 

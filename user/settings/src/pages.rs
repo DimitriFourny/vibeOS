@@ -42,6 +42,7 @@ pub struct Ids {
     pub looks_like: WidgetId,
     pub scale_note: WidgetId,
     pub display_error: WidgetId,
+    pub net: crate::network::NetIds,
 }
 
 /// The UI scales offered, as on the segmented control.
@@ -53,7 +54,7 @@ pub fn res_text(r: Resolution) -> String {
 }
 
 /// A "title + hint ........ control" row inside a card.
-fn setting_row(
+pub(crate) fn setting_row(
     b: &mut Builder<'_, Msg>,
     title: &str,
     hint: &str,
@@ -75,7 +76,7 @@ fn setting_row(
 }
 
 /// A page: scrolls, with a large title and an intro line.
-fn page(
+pub(crate) fn page(
     b: &mut Builder<'_, Msg>,
     title: &str,
     intro: &str,
@@ -132,6 +133,8 @@ pub fn build(ui: &mut Ui<Msg>, s: &Settings) -> Ids {
                     let p = appearance(b, &mut ids, s);
                     ids.pages.push(p);
                     let p = display(b, &mut ids, s);
+                    ids.pages.push(p);
+                    let p = crate::network::build(b, &mut ids.net);
                     ids.pages.push(p);
                     let p = keyboard(b, &mut ids);
                     ids.pages.push(p);

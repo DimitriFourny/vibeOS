@@ -40,7 +40,7 @@ fn sleep(ms: u64) {
 }
 
 /// The terminal's visible text (Ctrl+Shift+F11 dumps it to the serial log).
-fn dump(s: &mut Session) -> Result<Vec<String>, String> {
+pub(crate) fn dump(s: &mut Session) -> Result<Vec<String>, String> {
     let before = s
         .serial_lines()
         .iter()
@@ -74,13 +74,13 @@ fn dump(s: &mut Session) -> Result<Vec<String>, String> {
     Ok(rows)
 }
 
-fn type_line(s: &mut Session, text: &str) -> Result<(), String> {
+pub(crate) fn type_line(s: &mut Session, text: &str) -> Result<(), String> {
     s.type_text(text)?;
     s.chord(&["ret"])
 }
 
 /// Runs a command on a cleared screen and waits until a row satisfies `done` (or `secs`).
-fn run_cmd(
+pub(crate) fn run_cmd(
     s: &mut Session,
     cmd: &str,
     secs: u64,
@@ -107,7 +107,7 @@ fn last_line(rows: &[String]) -> &str {
         .map_or("", |l| l.as_str())
 }
 
-fn has(rows: &[String], text: &str) -> bool {
+pub(crate) fn has(rows: &[String], text: &str) -> bool {
     rows.iter().any(|r| r.contains(text))
 }
 
