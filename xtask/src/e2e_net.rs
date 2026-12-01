@@ -47,10 +47,15 @@ pub fn prepare_disk(out: &Path) -> Result<String, String> {
             std::fs::read_to_string(certs.join("wronghost.pem")).map_err(|e| e.to_string())?;
         let end = "-----END CERTIFICATE-----\n";
         let leaf = &wrong[..wrong.find(end).ok_or("bad PEM")? + end.len()];
-        // The untrusted server's issuing CA (the second block of its chain file).
-        let untrusted =
-            std::fs::read_to_string(certs.join("untrusted.pem")).map_err(|e| e.to_string())?;
-        let other_ca = &untrusted[untrusted.find(end).ok_or("bad PEM")? + end.len()..];
+        // A CA unrelated to every test server (the X.509 corpus's throw-away root): trusting it
+        // changes no verdict of this phase.
+        let corpus_root =
+            std::fs::read(crate::root().join("libs/tls/tests/data/x509/certs/root.der"))
+                .map_err(|e| e.to_string())?;
+        let other_ca = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64(&corpus_root)
+        );
         let mut der = std::fs::read(certs.join("ca.der")).map_err(|e| e.to_string())?;
         der.truncate(der.len() - 10);
         let broken = format!(
@@ -60,7 +65,7 @@ pub fn prepare_disk(out: &Path) -> Result<String, String> {
         for (name, text) in [
             ("user-ca.pem", ca.as_str()),
             // A name that would hide its own log line on a terminal (ESC [8m: invisible).
-            ("evil\x1b[8m.pem", other_ca),
+            ("evil\x1b[8m.pem", other_ca.as_str()),
             ("pinned.pem", leaf),
             ("broken.pem", &broken),
         ] {
