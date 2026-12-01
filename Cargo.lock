@@ -130,6 +130,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-fdt"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-fs"
 version = "0.1.0"
 
@@ -142,6 +146,7 @@ name = "vibe-kernel"
 version = "0.1.0"
 dependencies = [
  "vibe-abi",
+ "vibe-fdt",
  "vibe-fs",
 ]
 
