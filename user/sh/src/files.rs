@@ -287,7 +287,12 @@ impl Shell {
                 Ok(0) => break,
                 Ok(n) => {
                     // Passed on as it comes (the input may be a person typing).
-                    if self.out.write(&buf[..n]).and_then(|_| self.out.flush()).is_err() {
+                    if self
+                        .out
+                        .write(&buf[..n])
+                        .and_then(|_| self.out.flush())
+                        .is_err()
+                    {
                         self.failed = true;
                         break;
                     }

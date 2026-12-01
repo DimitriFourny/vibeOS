@@ -92,7 +92,10 @@ fn errors() {
     check_eq!(File::open("/bin/init/x").err(), Some(Error::NOT_DIR));
     // The kernel takes absolute paths only; vibe_rt resolves relative ones against the
     // working directory (`/data` or `/` here, so `..` reaches `/`).
-    check_eq!(sys::fs_open("bin/init", vfs::READ).err(), Some(Error::INVALID));
+    check_eq!(
+        sys::fs_open("bin/init", vfs::READ).err(),
+        Some(Error::INVALID)
+    );
     check!(File::open("../bin/init").is_ok());
     check_eq!(File::open("").err(), Some(Error::INVALID));
     let long = alloc::string::String::from("/") + &"x".repeat(400);

@@ -327,7 +327,8 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     s.serial_line("echo serial-status $?")?;
     let st = s.wait_serial("serial-status 1", Duration::from_secs(10));
     r.check(
-        st.as_deref().is_ok_and(|l| l.ends_with("serial-status 130")),
+        st.as_deref()
+            .is_ok_and(|l| l.ends_with("serial-status 130")),
         || format!("serial Ctrl-C on a blocked program: {st:?}"),
     );
 
