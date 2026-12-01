@@ -14,3 +14,4 @@ vibe-gfx = { workspace = true }
 vibe-proto = { workspace = true }
 vibe-app = { workspace = true }
 vibe-term = { workspace = true }
+vibe-http = { workspace = true }

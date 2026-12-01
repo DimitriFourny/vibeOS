@@ -956,7 +956,8 @@ impl SockAddr {
     }
 
     pub fn ipv4(&self) -> Option<[u8; 4]> {
-        (self.family == net::FAMILY_IPV4).then(|| [self.addr[0], self.addr[1], self.addr[2], self.addr[3]])
+        (self.family == net::FAMILY_IPV4)
+            .then(|| [self.addr[0], self.addr[1], self.addr[2], self.addr[3]])
     }
 }
 

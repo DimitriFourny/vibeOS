@@ -1,0 +1,22 @@
+//! # vibe-http — network wire formats for userspace
+//!
+//! A pure library (`no_std` + `alloc`, no syscalls, no globals) holding the protocol logic
+//! the network tools share, so it is tested on the host against hostile input:
+//!
+//! * [`url`] — URL parsing and redirect resolution.
+//! * [`dns`] — DNS queries/answers (A records, CNAME chains, compression), `/etc/hosts`.
+//! * [`http`] — an HTTP/1.1 client generic over a byte stream ([`http::Conn`]) and a way to
+//!   open one ([`http::Connector`]): request encoding, response heads, `Content-Length`,
+//!   chunked and until-close bodies, redirects (with loop and count limits). No TLS:
+//!   `https://` fails with [`http::Error::TlsUnsupported`].
+//!
+//! `vibe-rt` uses [`dns`] for its resolver; `curl` and `wget` use [`http`] over
+//! `vibe_rt::net::TcpStream`.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod dns;
+pub mod http;
+pub mod url;

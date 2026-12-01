@@ -1,0 +1,13 @@
+[package]
+name = "curl"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "curl"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-http = { workspace = true }

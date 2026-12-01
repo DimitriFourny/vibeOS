@@ -24,6 +24,7 @@ mod t_display;
 mod t_fs;
 mod t_hostile;
 mod t_mem;
+mod t_net;
 mod t_persist;
 mod t_polish;
 mod t_proc;
@@ -137,6 +138,7 @@ static TESTS: &[&[Test]] = &[
     t_review::TESTS,
     t_polish::TESTS,
     t_soak::TESTS,
+    t_net::TESTS,
 ];
 
 fn main() -> i32 {

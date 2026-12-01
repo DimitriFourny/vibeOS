@@ -22,6 +22,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cksum"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "compositor"
 version = "0.1.0"
 dependencies = [
@@ -30,6 +37,14 @@ dependencies = [
  "vibe-rt",
  "vibe-ui",
  "vibe-wm",
+]
+
+[[package]]
+name = "curl"
+version = "0.1.0"
+dependencies = [
+ "vibe-http",
+ "vibe-rt",
 ]
 
 [[package]]
@@ -59,6 +74,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "host"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "ifconfig"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "init"
 version = "0.1.0"
 dependencies = [
@@ -73,6 +102,20 @@ dependencies = [
  "vibe-gfx",
  "vibe-rt",
  "vibe-ui",
+]
+
+[[package]]
+name = "nc"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "ping"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
 ]
 
 [[package]]
@@ -109,6 +152,7 @@ version = "0.1.0"
 dependencies = [
  "vibe-app",
  "vibe-gfx",
+ "vibe-http",
  "vibe-proto",
  "vibe-rt",
  "vibe-term",
@@ -137,6 +181,10 @@ name = "vibe-gfx"
 version = "0.1.0"
 
 [[package]]
+name = "vibe-http"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-kernel"
 version = "0.1.0"
 dependencies = [
@@ -158,6 +206,7 @@ name = "vibe-rt"
 version = "0.1.0"
 dependencies = [
  "vibe-abi",
+ "vibe-http",
 ]
 
 [[package]]
@@ -184,6 +233,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wget"
+version = "0.1.0"
+dependencies = [
+ "vibe-http",
+ "vibe-rt",
+]
+
+[[package]]
 name = "widgets"
 version = "0.1.0"
 dependencies = [
@@ -198,4 +255,5 @@ version = "0.1.0"
 dependencies = [
  "vibe-abi",
  "vibe-fs",
+ "vibe-http",
 ]

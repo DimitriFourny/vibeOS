@@ -11,6 +11,7 @@ mod e2e_terminal;
 mod e2e_user;
 mod fstest;
 mod image;
+mod netserve;
 mod qemu;
 mod qmp;
 mod screenshot;
@@ -331,7 +332,18 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
 
 fn test(o: &Opts) -> Result<ExitCode, String> {
     let kernel = build(o)?;
-    let mut cfg = qemu_config(o, kernel, Display::Headless, "test utest data=vdc");
+    // Hermetic peers for the network tests (host loopback only), unless there is no NIC.
+    let servers = if o.no_net {
+        None
+    } else {
+        Some(netserve::Servers::start()?)
+    };
+    let mut append = String::from("test utest data=vdc");
+    if let Some(s) = &servers {
+        append.push(' ');
+        append.push_str(&s.cmdline());
+    }
+    let mut cfg = qemu_config(o, kernel, Display::Headless, &append);
     cfg.drives.splice(0..0, disk::test_drives()?);
     let timeout = Duration::from_secs(o.timeout.unwrap_or(60));
     eprintln!(

@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 vibe-abi = { workspace = true }
 vibe-fs = { workspace = true, features = ["std"] }
+vibe-http = { workspace = true }

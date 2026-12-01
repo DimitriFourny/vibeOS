@@ -79,6 +79,79 @@ macro_rules! println {
     ($($arg:tt)*) => { $crate::io::_print(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+/// Reading bytes (std-like): files, streams, sockets.
+pub trait Read {
+    /// Reads at least one byte, blocking as needed; `Ok(0)` = end of stream.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+
+    /// Fills `buf` completely (`Error::EOF` if the stream ends first).
+    fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
+        while !buf.is_empty() {
+            match self.read(buf)? {
+                0 => return Err(Error::EOF),
+                n => buf = &mut buf[n..],
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads until the end of the stream, appending to `out`; returns the bytes read.
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize> {
+        let start = out.len();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.read(&mut chunk)? {
+                0 => return Ok(out.len() - start),
+                n => out.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+}
+
+/// Writing bytes (std-like).
+pub trait Write {
+    /// Writes some of `buf` (at least one byte unless it is empty); returns how many.
+    fn write(&mut self, buf: &[u8]) -> Result<usize>;
+
+    fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            match self.write(buf)? {
+                0 => return Err(Error::IO),
+                n => buf = &buf[n..],
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        Stream::read(self, buf)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        Stream::write(self, buf).map(|_| buf.len())
+    }
+}
+
+impl Read for crate::fs::File {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        crate::fs::File::read(self, buf)
+    }
+}
+
+impl Write for crate::fs::File {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        crate::fs::File::write(self, buf)
+    }
+}
+
 /// A bidirectional byte stream over a handle: console (file-like reads/writes), file, or
 /// channel (each message carries a chunk of bytes).
 pub struct Stream {

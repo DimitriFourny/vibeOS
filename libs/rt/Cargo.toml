@@ -9,3 +9,4 @@ bench = false
 
 [dependencies]
 vibe-abi = { workspace = true }
+vibe-http = { workspace = true }

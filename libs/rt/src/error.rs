@@ -38,6 +38,13 @@ impl Error {
     pub const NO_SPACE: Self = Self(err::NO_SPACE);
     pub const READ_ONLY: Self = Self(err::READ_ONLY);
     pub const CROSS_DEVICE: Self = Self(err::CROSS_DEVICE);
+    pub const CONN_REFUSED: Self = Self(err::CONN_REFUSED);
+    pub const CONN_RESET: Self = Self(err::CONN_RESET);
+    pub const UNREACHABLE: Self = Self(err::UNREACHABLE);
+    pub const ADDR_IN_USE: Self = Self(err::ADDR_IN_USE);
+    pub const NOT_CONNECTED: Self = Self(err::NOT_CONNECTED);
+    pub const NET_DOWN: Self = Self(err::NET_DOWN);
+    pub const TOO_BIG: Self = Self(err::TOO_BIG);
     /// Decoding a message failed (not a kernel code).
     pub const DECODE: Self = Self(1000);
     /// End of file before the requested bytes (`File::read_exact`; not a kernel code).

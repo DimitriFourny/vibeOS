@@ -503,6 +503,167 @@ pub fn input_info(h: u32, out: &mut vibe_abi::InputQueueInfo) -> Result<u64> {
     ))
 }
 
+// ---- network -------------------------------------------------------------------------------
+
+pub fn socket_create(family: u16, kind: u32) -> Result<u32> {
+    ret(raw(
+        sys::SOCKET_CREATE,
+        family as u64,
+        kind as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn socket_bind(h: u32, addr: &vibe_abi::SockAddr) -> Result<u64> {
+    ret(raw(
+        sys::SOCKET_BIND,
+        h as u64,
+        addr as *const _ as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn socket_connect(h: u32, addr: &vibe_abi::SockAddr, deadline: u64) -> Result<u64> {
+    ret(raw(
+        sys::SOCKET_CONNECT,
+        h as u64,
+        addr as *const _ as u64,
+        deadline,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn socket_listen(h: u32, backlog: u32) -> Result<u64> {
+    ret(raw(
+        sys::SOCKET_LISTEN,
+        h as u64,
+        backlog as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn socket_accept(h: u32, peer: &mut vibe_abi::SockAddr, deadline: u64) -> Result<u32> {
+    ret(raw(
+        sys::SOCKET_ACCEPT,
+        h as u64,
+        peer as *mut _ as u64,
+        deadline,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as u32)
+}
+
+pub fn socket_send(h: u32, buf: &[u8], deadline: u64) -> Result<usize> {
+    ret(raw(
+        sys::SOCKET_SEND,
+        h as u64,
+        buf.as_ptr() as u64,
+        buf.len() as u64,
+        0,
+        deadline,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn socket_recv(h: u32, buf: &mut [u8], deadline: u64) -> Result<usize> {
+    ret(raw(
+        sys::SOCKET_RECV,
+        h as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        deadline,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn socket_sendto(h: u32, buf: &[u8], to: &vibe_abi::SockAddr, deadline: u64) -> Result<usize> {
+    ret(raw(
+        sys::SOCKET_SENDTO,
+        h as u64,
+        buf.as_ptr() as u64,
+        buf.len() as u64,
+        to as *const _ as u64,
+        0,
+        deadline,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn socket_recvfrom(
+    h: u32,
+    buf: &mut [u8],
+    info: &mut vibe_abi::DatagramInfo,
+    deadline: u64,
+) -> Result<usize> {
+    ret(raw(
+        sys::SOCKET_RECVFROM,
+        h as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        info as *mut _ as u64,
+        0,
+        deadline,
+    ))
+    .map(|v| v as usize)
+}
+
+pub fn socket_shutdown(h: u32, how: u32) -> Result<u64> {
+    ret(raw(sys::SOCKET_SHUTDOWN, h as u64, how as u64, 0, 0, 0, 0))
+}
+
+pub fn socket_info(h: u32, out: &mut vibe_abi::SocketInfo) -> Result<u64> {
+    ret(raw(
+        sys::SOCKET_INFO,
+        h as u64,
+        out as *mut _ as u64,
+        core::mem::size_of::<vibe_abi::SocketInfo>() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn net_info(out: &mut vibe_abi::NetInfo) -> Result<u64> {
+    ret(raw(
+        sys::NET_INFO,
+        out as *mut _ as u64,
+        core::mem::size_of::<vibe_abi::NetInfo>() as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn net_configure(resource: u32, cfg: &vibe_abi::NetConfig) -> Result<u64> {
+    ret(raw(
+        sys::NET_CONFIGURE,
+        resource as u64,
+        cfg as *const _ as u64,
+        core::mem::size_of::<vibe_abi::NetConfig>() as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
 /// Nanoseconds since the Unix epoch (UTC); `UNSUPPORTED` without an RTC.
 pub fn clock_wall() -> Result<u64> {
     ret(raw(sys::CLOCK_WALL, 0, 0, 0, 0, 0, 0))

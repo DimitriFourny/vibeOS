@@ -20,8 +20,10 @@
 //! | [`input`] | `InputQueue` (`read`, `devices`), `InputEvent`, evdev codes, US keymap |
 //! | [`time`] | `Instant`, `Duration`, `sleep`, wall clock (`wall_clock_ns`, `DateTime`) |
 //! | [`sysinfo`] | `system()`, `processes()`, `threads()`, `Timer`, `poweroff` |
-//! | [`io`] | `print!`, `println!`, `Stream` (byte stream over console / channel) |
+//! | [`io`] | `print!`, `println!`, `Stream` (byte stream over console / channel), `Read` / `Write` traits |
+//! | [`net`] | std-like sockets: `TcpStream`, `TcpListener`, `UdpSocket`, `PingSocket`, addresses, `ToSocketAddrs`, DNS resolver, interface info |
 //! | [`tty`] | terminal control channel: window size, Ctrl-C (`Control`, `Notice`) |
+//! | [`cli`] | command-line programs: standard streams, buffered output, catching Ctrl-C |
 //! | [`sys`] | raw syscalls |
 //!
 //! # Writing a program
@@ -67,6 +69,7 @@
 extern crate alloc;
 
 pub mod channel;
+pub mod cli;
 pub mod display;
 pub mod error;
 pub mod fs;
@@ -75,6 +78,7 @@ pub mod heap;
 pub mod input;
 pub mod io;
 pub mod msg;
+pub mod net;
 pub mod process;
 pub mod service;
 pub mod start;
