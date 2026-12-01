@@ -47,6 +47,7 @@ pub fn run(mode: &str, args: &[&str]) -> i32 {
         "yes" => crate::t_term::yes(args),
         "netecho" => crate::t_net::echo_child(args),
         "netadmin" => crate::t_net::admin_child(),
+        "osrng" => crate::t_crypto::osrng_child(),
         "tty" => crate::t_term::tty_child(),
         "spin" => loop {
             core::hint::spin_loop();

@@ -16,7 +16,7 @@ use vibe_crypto::ed25519::{Signature, SigningKey, VerifyingKey};
 use vibe_crypto::hash::{Hash, Sha256, Sha384, Sha512};
 use vibe_crypto::kdf::HkdfSha256;
 use vibe_crypto::mac::{HmacSha256, HmacSha512, Poly1305};
-use vibe_crypto::rand::Csprng;
+use vibe_crypto::rand::{CryptoRng, Csprng};
 use vibe_crypto::x25519::{self, PublicKey, SecretKey};
 use vibe_rt::abi::{err, sys as nr, vm};
 use vibe_rt::time::{Duration, Instant};
@@ -53,6 +53,10 @@ pub static TESTS: &[Test] = &[
     Test {
         name: "crypto::random_syscall",
         f: random_syscall,
+    },
+    Test {
+        name: "crypto::osrng",
+        f: osrng,
     },
     Test {
         name: "crypto::random_bad_pointers",
@@ -338,6 +342,27 @@ fn random_syscall() {
     let mut blocks: Vec<&[u8]> = big.chunks(16).collect();
     blocks.sort_unstable();
     check!(blocks.windows(2).all(|w| w[0] != w[1]));
+}
+
+/// `tests child:osrng`: makes a key with `OsRng`; exit 0 if that worked.
+pub fn osrng_child() -> i32 {
+    let k = SigningKey::generate(&mut random::OsRng);
+    i32::from(k.verifying_key().as_bytes() == &[0; 32])
+}
+
+/// `OsRng` hands out kernel CSPRNG bytes, and stops the program (never weak bytes) when the
+/// machine has none.
+fn osrng() {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    if !no_rng() {
+        random::OsRng.fill_bytes(&mut a);
+        random::OsRng.fill_bytes(&mut b);
+        check!(a != b && a != [0; 32]);
+    }
+    let code = crate::child("osrng", &[], Vec::new(), None).wait().unwrap();
+    let want = if no_rng() { vibe_rt::abi::EXIT_PANIC } else { 0 };
+    check_eq!(code, want);
 }
 
 fn random_bad_pointers() {

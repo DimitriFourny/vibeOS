@@ -278,6 +278,7 @@ name = "vibe-rt"
 version = "0.1.0"
 dependencies = [
  "vibe-abi",
+ "vibe-crypto",
  "vibe-http",
 ]
 
