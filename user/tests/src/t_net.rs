@@ -1400,7 +1400,15 @@ fn watch_and_configure() {
     check_eq!(i.dhcp, Some("bound"));
     check_eq!(i.gateway, Some(HOST));
     check!(dhcp_at_start);
-    // Settled: idle again.
+    // Settled: idle again. A change that lands between the clear and the read inside
+    // `interface()` is seen by that read and still leaves the watch signalled (one early
+    // wake-up, never a lost one), so read once more before expecting silence; the generation
+    // tells that early wake-up from a change after the lease was bound.
+    let settled = w.interface().unwrap();
+    check!(
+        settled.raw.generation == i.raw.generation,
+        "the interface changed after the lease was bound"
+    );
     check!(!fired(&w, 200));
 }
 
