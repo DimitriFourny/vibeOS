@@ -3,7 +3,7 @@
 //! Same conventions as the other `.conf` files: one `key = value` per line, `#` starts a
 //! comment, blank lines ignored. Keys: `provider` (`anthropic` | `deepseek`), `endpoint`
 //! (default `http://10.0.2.2:8787`, the relay on the host), `model`, `max_tokens`, `effort`,
-//! `fallbacks` (`default` | `off`, Anthropic only). Unknown keys and bad values are reported
+//! `fallbacks` (`on` | `off`, default off: Anthropic's beta server-side refusal fallback). Unknown keys and bad values are reported
 //! with their line number and otherwise ignored.
 //!
 //! Provider choice ([`choose_provider`]): the command line, else the file, else the model's

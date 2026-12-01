@@ -127,6 +127,16 @@ impl Ui {
                 self.paint(YELLOW, &s);
             }
             Event::Usage(u) => self.turn.add(u),
+            Event::Fallback { from, to, sticky } => {
+                self.end_reasoning();
+                self.out.line_break();
+                let s = if sticky {
+                    format!("[answered by {to}, the fallback for {from}]\n")
+                } else {
+                    format!("[{from} declined; {to} continues]\n")
+                };
+                self.paint(YELLOW, &s);
+            }
             Event::Log(m) => {
                 let l = session::message_line(m);
                 self.log_line(&l);

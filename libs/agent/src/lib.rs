@@ -45,6 +45,13 @@ pub enum Event<'a> {
     Reasoning(&'a str),
     /// The model started a call to this tool (its input is still streaming).
     ToolStart(&'a str),
+    /// Anthropic server-side fallback: `from` declined and `to` answers (in this turn, or,
+    /// `sticky`, the whole turn because the conversation fell back earlier).
+    Fallback {
+        from: &'a str,
+        to: &'a str,
+        sticky: bool,
+    },
     /// A retryable error: the agent waits `delay_ms`, then tries again.
     Retrying {
         attempt: u32,

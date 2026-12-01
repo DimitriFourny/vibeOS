@@ -243,7 +243,7 @@ impl Agent {
             rx.should_retry = h.header("x-should-retry").map(|v| v.trim() == "true");
             let ctype = h.header("content-type").unwrap_or("");
             if h.status == 200 && ctype.contains("text/event-stream") {
-                rx.stream = Some(self.provider.decoder());
+                rx.stream = Some(self.provider.decoder(&self.settings));
             } else if h.status == 200 {
                 let msg = format!(
                     "the server at {} answered 200 without an event stream (content-type '{ctype}'): is it the vibeOS relay?",

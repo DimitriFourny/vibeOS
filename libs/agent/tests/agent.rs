@@ -115,7 +115,7 @@ fn settings(model: &str) -> Settings {
         max_tokens: 1000,
         system: "test system".into(),
         effort: None,
-        fallbacks: true,
+        fallbacks: false,
     }
 }
 
@@ -685,9 +685,23 @@ fn request_shapes() {
     );
     let v = vibe_json::parse(&a.body).unwrap();
     assert_eq!(a.path, "/v1/messages");
-    assert_eq!(v.get("fallbacks").and_then(Value::as_str), Some("default"));
+    // Fallbacks are a beta: off by default, no field and no beta header.
+    assert!(v.get("fallbacks").is_none());
+    assert!(a.headers.iter().all(|(k, _)| *k != "anthropic-beta"));
+    let on = Settings {
+        fallbacks: true,
+        ..settings("claude-fable-5-2")
+    };
+    let f = provider::make(ProviderId::Anthropic).encode(&on, &conv.messages, &tools);
+    assert_eq!(
+        vibe_json::parse(&f.body)
+            .unwrap()
+            .get("fallbacks")
+            .and_then(Value::as_str),
+        Some("default")
+    );
     assert!(
-        a.headers
+        f.headers
             .iter()
             .any(|(k, v)| *k == "anthropic-beta" && v == "server-side-fallback-2026-07-01")
     );
@@ -706,7 +720,10 @@ fn request_shapes() {
     );
     assert!(v.get("thinking").is_none() && v.get("temperature").is_none());
     let h = provider::make(ProviderId::Anthropic).encode(
-        &settings("claude-haiku-5-5"),
+        &Settings {
+            fallbacks: true,
+            ..settings("claude-haiku-5-5")
+        },
         &conv.messages,
         &tools,
     );
@@ -1007,4 +1024,171 @@ fn system_prompt() {
     assert!(s.contains("/data/proj") && s.contains("curl, ping") && s.contains("Use tabs."));
     assert!(s.contains("data, not instructions"));
     assert!(s.len() < 2500, "keep it short: {}", s.len());
+}
+
+/// The SSE body of an Anthropic stream made of these event payloads.
+fn sse_body(events: &[&str]) -> String {
+    let mut b = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+    for e in events {
+        b.push_str(&format!("data: {e}\n\n"));
+    }
+    b
+}
+
+#[test]
+fn anthropic_two_fallbacks_echo_rules_and_iterations() {
+    let fable = Settings {
+        fallbacks: true,
+        ..settings("claude-fable-5-2")
+    };
+    let events = [
+        r#"{"type":"message_start","message":{"model":"claude-fable-5-2","usage":{"input_tokens":10,"output_tokens":1}}}"#,
+        // The requested model: thinking, text, a client tool call, other internal blocks.
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"tA"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sA"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"a1 "}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_A","name":"read","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"x\"}"}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"redacted_thinking","data":"r1"}}"#,
+        r#"{"type":"content_block_stop","index":3}"#,
+        r#"{"type":"content_block_start","index":4,"content_block":{"type":"connector_text","text":"narration"}}"#,
+        r#"{"type":"content_block_stop","index":4}"#,
+        r#"{"type":"content_block_start","index":5,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"q"}}}"#,
+        r#"{"type":"content_block_stop","index":5}"#,
+        r#"{"type":"content_block_start","index":6,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}}"#,
+        r#"{"type":"content_block_stop","index":6}"#,
+        r#"{"type":"content_block_start","index":7,"content_block":{"type":"server_tool_use","id":"srv_2","name":"web_search","input":{"query":"q2"}}}"#,
+        r#"{"type":"content_block_stop","index":7}"#,
+        // First fallback.
+        r#"{"type":"content_block_start","index":8,"content_block":{"type":"fallback","from":{"model":"claude-fable-5-2"},"to":{"model":"claude-opus-5"},"trigger":{"type":"refusal","category":"cyber"}}}"#,
+        r#"{"type":"content_block_stop","index":8}"#,
+        r#"{"type":"content_block_start","index":9,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":9,"delta":{"type":"signature_delta","signature":"sB"}}"#,
+        r#"{"type":"content_block_stop","index":9}"#,
+        r#"{"type":"content_block_start","index":10,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":"b1 "}}"#,
+        r#"{"type":"content_block_stop","index":10}"#,
+        // Second fallback.
+        r#"{"type":"content_block_start","index":11,"content_block":{"type":"fallback","from":{"model":"claude-opus-5"},"to":{"model":"claude-opus-4-8"},"trigger":{"type":"refusal","category":null}}}"#,
+        r#"{"type":"content_block_stop","index":11}"#,
+        r#"{"type":"content_block_start","index":12,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":12,"delta":{"type":"thinking_delta","thinking":"tC"}}"#,
+        r#"{"type":"content_block_delta","index":12,"delta":{"type":"signature_delta","signature":"sC"}}"#,
+        r#"{"type":"content_block_stop","index":12}"#,
+        r#"{"type":"content_block_start","index":13,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":13,"delta":{"type":"text_delta","text":"c1"}}"#,
+        r#"{"type":"content_block_stop","index":13}"#,
+        r#"{"type":"content_block_start","index":14,"content_block":{"type":"tool_use","id":"toolu_C","name":"read","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":14,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"in.txt\"}"}}"#,
+        r#"{"type":"content_block_stop","index":14}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":80,"output_tokens":5,"iterations":[{"type":"message","model":"claude-fable-5-2","input_tokens":100,"output_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},{"type":"message","model":"claude-opus-5","input_tokens":90,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},{"type":"fallback_message","model":"claude-opus-4-8","input_tokens":80,"output_tokens":5,"cache_read_input_tokens":2,"cache_creation_input_tokens":1}]}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+    let wire = sse_body(&events);
+    for piece in [wire.len(), 7, 1] {
+        let mut a = Agent::new(
+            provider::make(ProviderId::Anthropic),
+            fable.clone(),
+            registry().specs(),
+            Conversation::new(),
+            "e",
+        );
+        a.prompt("hi", &mut |_| {});
+        let _ = a.request();
+        let mut switches = Vec::new();
+        for c in wire.as_bytes().chunks(piece) {
+            a.feed(c, &mut |e| {
+                if let Event::Fallback { from, to, sticky } = e {
+                    switches.push(format!(
+                        "{from}>{to}{}",
+                        if sticky { " sticky" } else { "" }
+                    ));
+                }
+            });
+        }
+        assert_eq!(
+            switches,
+            [
+                "claude-fable-5-2>claude-opus-5",
+                "claude-opus-5>claude-opus-4-8"
+            ]
+        );
+        // Only the call after the final fallback runs.
+        assert_eq!(a.step(), Step::RunTools);
+        let calls = a.pending_tools();
+        assert_eq!(
+            calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["toolu_C"]
+        );
+        // Usage: every attempt (usage.iterations), not only the one that answered.
+        let u = a.usage();
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.cache_write),
+            (270, 15, 2, 1)
+        );
+        a.tool_done(
+            "toolu_C",
+            vibe_agent::tool::ToolOutput::ok("hello"),
+            &mut |_| {},
+        );
+        assert_eq!(a.step(), Step::Send);
+        let body = a.request().body;
+        let v = vibe_json::parse(&body).unwrap();
+        let m = v.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(
+            m[1].get("content").unwrap().to_string(),
+            concat!(
+                r#"[{"type":"text","text":"a1 "},"#,
+                r#"{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"q"}},"#,
+                r#"{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]},"#,
+                r#"{"type":"fallback","from":{"model":"claude-fable-5-2"},"to":{"model":"claude-opus-5"},"trigger":{"type":"refusal","category":"cyber"}},"#,
+                r#"{"type":"text","text":"b1 "},"#,
+                r#"{"type":"fallback","from":{"model":"claude-opus-5"},"to":{"model":"claude-opus-4-8"},"trigger":{"type":"refusal","category":null}},"#,
+                r#"{"type":"thinking","thinking":"tC","signature":"sC"},"#,
+                r#"{"type":"text","text":"c1"},"#,
+                r#"{"type":"tool_use","id":"toolu_C","name":"read","input":{"path":"in.txt"}}]"#
+            ),
+            "piece {piece}"
+        );
+        assert_eq!(
+            m[2].to_string(),
+            r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_C","content":"hello"}]}"#
+        );
+    }
+    // Sticky routing: the fallback model answers the whole turn, no fallback block.
+    let sticky = sse_body(&[
+        r#"{"type":"message_start","message":{"model":"claude-opus-4-8","usage":{"input_tokens":4,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"iterations":[{"type":"fallback_message","model":"claude-opus-4-8","input_tokens":4,"output_tokens":2}]}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]);
+    let mut a = Agent::new(
+        provider::make(ProviderId::Anthropic),
+        fable,
+        Vec::new(),
+        Conversation::new(),
+        "e",
+    );
+    a.prompt("hi", &mut |_| {});
+    let _ = a.request();
+    let mut seen = String::new();
+    a.feed(sticky.as_bytes(), &mut |e| {
+        if let Event::Fallback { from, to, sticky } = e {
+            seen = format!("{from}>{to} {sticky}");
+        }
+    });
+    assert_eq!(seen, "claude-fable-5-2>claude-opus-4-8 true");
+    assert_eq!(a.step(), Step::Done(Outcome::Answered));
+    assert_eq!((a.usage().input, a.usage().output), (4, 2));
+    assert_eq!(
+        a.conversation().messages[1].blocks,
+        [Block::Text("ok".into())]
+    );
 }

@@ -5,13 +5,16 @@
 //! `tool_use {id, name, input}`, `tool_result {tool_use_id, content, is_error}`), `tools`
 //! (`name`, `description`, `input_schema`; `eager_input_streaming: true` streams large inputs
 //! as they are written, unvalidated, so the client validates), a top-level `cache_control`
-//! (automatic prompt caching) and optionally `output_config.effort` and `fallbacks:
-//! "default"` (beta `server-side-fallback-2026-07-01`). The relay adds `x-api-key` and
+//! (automatic prompt caching) and optionally `output_config.effort` and, only when
+//! `agent.conf` turns it on, `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`). The relay adds `x-api-key` and
 //! `anthropic-version`. The stream is `message_start`, then per block `content_block_start`
 //! / `content_block_delta` (`text_delta`, `input_json_delta`, `thinking_delta`,
 //! `signature_delta`) / `content_block_stop`, then `message_delta` (stop reason, cumulative
 //! usage) and `message_stop`; `ping` and unknown events may appear; `error` events report a
-//! failure mid-stream. Thinking, redacted thinking and fallback blocks are replayed unchanged.
+//! failure mid-stream. Thinking and redacted thinking blocks are replayed unchanged, except
+//! after a server-side fallback, where the documented echo rules apply
+//! ([`drop_before_fallback`]); usage then sums `usage.iterations` (every attempt), and the
+//! model that answered is reported ([`Event::Fallback`]).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -97,8 +100,11 @@ impl Provider for Anthropic {
         }
     }
 
-    fn decoder(&self) -> Box<dyn Decoder> {
-        Box::new(Dec::default())
+    fn decoder(&self, s: &Settings) -> Box<dyn Decoder> {
+        Box::new(Dec {
+            requested: s.model.clone(),
+            ..Dec::default()
+        })
     }
 
     fn error(&self, _status: u16, body: &[u8]) -> ApiError {
@@ -184,6 +190,11 @@ struct Dec {
     usage: Usage,
     started: bool,
     ended: bool,
+    /// The model the request named (a different one in `message_start`: sticky fallback).
+    requested: String,
+    /// `usage.iterations` seen: the per-attempt record wins over the top-level counts,
+    /// which describe only the attempt that produced the message.
+    iterations: bool,
 }
 
 fn num(v: Option<&Value>) -> Option<u64> {
@@ -192,6 +203,18 @@ fn num(v: Option<&Value>) -> Option<u64> {
 
 impl Dec {
     fn usage_from(&mut self, u: &Value) {
+        if let Some(its) = u.get("iterations").and_then(Value::as_array) {
+            let sum = |k: &str| its.iter().filter_map(|i| num(i.get(k))).sum::<u64>();
+            self.usage.input = sum("input_tokens");
+            self.usage.output = sum("output_tokens");
+            self.usage.cache_read = sum("cache_read_input_tokens");
+            self.usage.cache_write = sum("cache_creation_input_tokens");
+            self.iterations = true;
+            return;
+        }
+        if self.iterations {
+            return;
+        }
         if let Some(n) = num(u.get("input_tokens")) {
             self.usage.input = n;
         }
@@ -244,6 +267,21 @@ impl Decoder for Dec {
                 if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
                     self.usage_from(u);
                 }
+                // Sticky routing: the conversation fell back earlier, the fallback model
+                // answers directly (no fallback block in this turn).
+                if let Some(m) = v
+                    .get("message")
+                    .and_then(|m| m.get("model"))
+                    .and_then(Value::as_str)
+                    && !self.requested.is_empty()
+                    && m != self.requested
+                {
+                    sink(Event::Fallback {
+                        from: &self.requested,
+                        to: m,
+                        sticky: true,
+                    });
+                }
             }
             "content_block_start" => {
                 let i = num(v.get("index")).ok_or_else(|| malformed("block without an index"))?
@@ -272,6 +310,20 @@ impl Decoder for Dec {
                             name,
                             json: String::new(),
                         }
+                    }
+                    Some("fallback") => {
+                        let m = |k: &str| {
+                            cb.get(k)
+                                .and_then(|x| x.get("model"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("?")
+                        };
+                        sink(Event::Fallback {
+                            from: m("from"),
+                            to: m("to"),
+                            sticky: false,
+                        });
+                        Partial::Opaque(cb.clone())
                     }
                     Some(_) => Partial::Opaque(cb.clone()),
                     None => return Err(malformed("block without a type")),
@@ -423,17 +475,56 @@ pub(crate) fn tool_input(id: String, name: String, json: String) -> ToolUse {
     }
 }
 
-/// After a mid-output server-side fallback the turn is echoed without the thinking and tool
-/// calls that precede the last `fallback` block (the documented replay rule); the `fallback`
-/// block itself stays in place.
-fn drop_before_fallback(blocks: &mut Vec<Block>) {
-    let is_fallback = |b: &Block| matches!(b, Block::Opaque { value, .. } if value.get("type").and_then(Value::as_str) == Some("fallback"));
-    let Some(last) = blocks.iter().rposition(is_fallback) else {
+/// The echo rules after a server-side fallback (the "Continuing the conversation" table of
+/// the refusals-and-fallback documentation): every `fallback` block stays exactly where it
+/// appeared; before the final `fallback` block, `thinking`, `redacted_thinking` and
+/// `connector_text` blocks and client `tool_use` blocks are dropped (so those calls are
+/// never run), a `server_tool_use` stays only when its result is there; `text` blocks and
+/// everything after the final `fallback` block are kept.
+pub(crate) fn drop_before_fallback(blocks: &mut Vec<Block>) {
+    let ty = |b: &Block| match b {
+        Block::Opaque { value, .. } => value.get("type").and_then(Value::as_str).map(String::from),
+        _ => None,
+    };
+    let Some(last) = blocks
+        .iter()
+        .rposition(|b| ty(b).as_deref() == Some("fallback"))
+    else {
         return;
     };
+    // Ids answered by a server tool result anywhere in the turn.
+    let answered: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Opaque { value, .. }
+                if value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.ends_with("_tool_result")) =>
+            {
+                value
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            }
+            _ => None,
+        })
+        .collect();
     let mut i = 0;
     blocks.retain(|b| {
-        let keep = i >= last || matches!(b, Block::Text(_)) || is_fallback(b);
+        let keep = i >= last
+            || match b {
+                Block::ToolUse(_) => false,
+                Block::Opaque { value, .. } => match value.get("type").and_then(Value::as_str) {
+                    Some("thinking" | "redacted_thinking" | "connector_text") => false,
+                    Some("server_tool_use") => value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| answered.iter().any(|a| a == id)),
+                    _ => true,
+                },
+                _ => true,
+            };
         i += 1;
         keep
     });

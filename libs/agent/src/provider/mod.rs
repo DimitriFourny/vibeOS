@@ -27,7 +27,8 @@ pub struct Settings {
     pub system: String,
     /// Reasoning effort (`low`, `medium`, `high`, ...), provider default when `None`.
     pub effort: Option<String>,
-    /// Anthropic: server-side refusal fallbacks (`fallbacks: "default"`).
+    /// Anthropic: server-side refusal fallbacks (`fallbacks: "default"`, beta). Off unless
+    /// `agent.conf` says `fallbacks = on`.
     pub fallbacks: bool,
 }
 
@@ -118,7 +119,8 @@ pub struct ApiError {
 pub trait Provider {
     fn id(&self) -> ProviderId;
     fn encode(&self, s: &Settings, messages: &[Message], tools: &[ToolSpec]) -> Outgoing;
-    fn decoder(&self) -> Box<dyn Decoder>;
+    /// A decoder for one response to a request made with `s`.
+    fn decoder(&self, s: &Settings) -> Box<dyn Decoder>;
     fn error(&self, status: u16, body: &[u8]) -> ApiError;
     /// The model used when the configuration names none.
     fn default_model(&self) -> &'static str;

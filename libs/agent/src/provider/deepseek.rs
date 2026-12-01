@@ -96,7 +96,7 @@ impl Provider for DeepSeek {
         }
     }
 
-    fn decoder(&self) -> Box<dyn Decoder> {
+    fn decoder(&self, _s: &Settings) -> Box<dyn Decoder> {
         Box::new(Dec::default())
     }
 

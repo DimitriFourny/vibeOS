@@ -209,8 +209,9 @@ fake model server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=POR
 
 The agent (`/bin/agent`, launcher entry "Agent"): no TLS in the guest, so it speaks plain HTTP to the relay, which
 holds the keys (never in the guest, a command line or a log) and forwards over HTTPS with the host's curl. The
-provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`, `max_tokens`, `effort`) or, when
-unset, from the relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
+provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`, `max_tokens`, `effort`;
+`fallbacks = on` enables Anthropic's beta server-side refusal fallback, off by default) or, when unset, from the
+relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
 
 ## Conventions
 

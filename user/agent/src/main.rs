@@ -280,7 +280,7 @@ fn main() -> i32 {
         max_tokens: conf.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         system,
         effort: conf.effort.clone(),
-        fallbacks: conf.fallbacks.unwrap_or(true),
+        fallbacks: conf.fallbacks.unwrap_or(false),
     };
     let mut tools = tools::registry();
     let mut agent = Agent::new(prov, settings, tools.specs(), conv, &ep.base);
