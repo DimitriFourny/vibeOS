@@ -32,16 +32,21 @@ libs/proto/    vibe-proto    client <-> compositor wire protocol (no deps)
 libs/wm/       vibe-wm       compositor engine + desktop shell as a pure library (host-testable)
 libs/term/     vibe-term     terminal emulator core: VT parser, screen model, renderer (host-testable)
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
-libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads
+libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
+                             linked into the kernel; time, frames and randomness fed in)
+libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pure library)
+libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
+                             std-like sockets and the DNS resolver (`net`), command-line plumbing (`cli`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
-                             files, editor, calc, monitor, settings), tests, gfxdemo; every crate here is
+                             files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
+                             ifconfig, host, cksum), tests, gfxdemo; every crate here is
                              built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`) never make syscalls: OS glue feeds them events and time.
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -63,7 +68,7 @@ only on context switch between user threads.
   the earliest boot console.
 - Devices: PL011 UART (serial console / log), GIC (v2 and/or v3, whatever HVF + TCG require), ARM generic
   timer, PSCI (power off, reset, secondary CPUs), virtio-mmio transport with virtio-gpu, virtio-input
-  (keyboard + tablet), virtio-blk, virtio-rng, PL031 RTC. Later: virtio-net, virtio-sound.
+  (keyboard + tablet), virtio-blk, virtio-rng, virtio-net, PL031 RTC. Later: virtio-sound.
 
 ## Kernel architecture
 
@@ -79,7 +84,8 @@ userspace).
   masked or in a pinned thread). Kernel threads and user threads share one `Thread` type.
 - **Objects and handles** (userspace sees `u32` handles with rights):
   `Process`, `Thread`, `Vmo` (memory object, mappable and shareable — this is how window surfaces and the
-  framebuffer are shared), `Channel` (message pipe carrying bytes + handles), `File`, `Display`, `InputQueue`.
+  framebuffer are shared), `Channel` (message pipe carrying bytes + handles), `File`, `Display`, `InputQueue`,
+  `Socket`.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
   one (init) powers off (`MANAGE`) and opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`).
 - **Syscalls**: `svc #0`, number in `x8`, arguments in `x0..x5`, result in `x0` (negative = `-errno`).
@@ -88,6 +94,12 @@ userspace).
   persistent `vibe-fs` volume on virtio-blk at `/data` (`kernel/src/fs/disk.rs`; copy-on-write, committed in
   the background, on sync and at power off). A small VFS with a mount table in the kernel. Userspace uses
   the std-like API in `libs/rt/src/fs.rs`.
+- **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): one virtio-net interface plus loopback, IPv4 only, no
+  TLS. The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and time-driven work
+  (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups). Sockets are
+  `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents the
+  model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`.
+  Name resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`.
 
 ## Graphics and UI
 
@@ -101,19 +113,25 @@ userspace).
 
 ```sh
 cargo xtask build            # build kernel (+ userland + image when they exist)
-cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN)
+cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN,
+                             # --no-net, --hostfwd tcp::8080-:80)
 cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail
 cargo xtask fstest           # persistence across reboot + power-cut tests on scratch disk images
 cargo xtask disk ls /        # inspect the persistent disk image (target/vibeos/disk.img) from the host
 cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
-cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto)
+cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
+                             # vibe-fs, vibe-net, vibe-http)
 ```
 
 `cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile.
 `run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
+Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless
+`--no-net`. Network tests are hermetic: `test` and `e2e` start small servers on the host's 127.0.0.1
+(`xtask/src/netserve.rs`: HTTP routes, TCP/UDP echo, DNS) and pass their ports as `nettest=`; tests needing
+them say `skipped` without them. Nothing reaches the Internet or the host's DNS.
 
 ## Conventions
 
