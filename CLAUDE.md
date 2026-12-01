@@ -194,7 +194,7 @@ cargo xtask screenshot F.png # boot headless, optionally inject input (--script 
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-http, vibe-crypto; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor)
-cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen interop
+cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 ```
 
 `cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile; `--uefi` boots
