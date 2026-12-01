@@ -155,9 +155,12 @@ userspace).
   `TLS_CHACHA20_POLY1305_SHA256` (preferred), `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`; x25519 only (a
   HelloRetryRequest for another group is a clear error: no constant-time P-256 yet); server certificates ECDSA
   P-256/P-384, RSA 2048..8192 (PSS in CertificateVerify, PKCS#1 v1.5 in certificates), Ed25519; SHA-1/MD5 refused.
-  X.509 validation: strict DER, path building with backtracking and budgets, basicConstraints/pathLen, keyUsage,
-  EKU (serverAuth, chained), DNS/IP name constraints (other forms fail closed), host names from subjectAltName only
-  (RFC 6125 wildcards). An EOF without close_notify is an error, never a clean end. Absent: TLS 1.2 and older,
+  X.509 validation: strict DER (tolerated: an explicit `critical FALSE`/`cA FALSE`, RSA signature algorithms with
+  absent parameters), path building with backtracking and budgets, basicConstraints/pathLen, keyUsage, EKU
+  (serverAuth on the leaf; serverAuth or anyExtendedKeyUsage on intermediates; an anchor's EKU not enforced), name
+  constraints (DNS/IP checked; rfc822/URI/otherName... satisfied unless a SAN of that form is below, else fail
+  closed; directoryName fails closed), host names from subjectAltName only (RFC 6125 wildcards, no `_`, no CN
+  fallback, no Public Suffix List), names compared as DER bytes. An EOF without close_notify is an error, never a clean end. Absent: TLS 1.2 and older,
   resumption/PSK, 0-RTT, client certificates (a CertificateRequest gets an empty Certificate), revocation (no
   CRL/OCSP), an "insecure" switch. Trust store: `/etc/ssl/roots.bin`, built by xtask at image-build time from the
   build host's CA bundle (`--ca-bundle FILE`; no bundle = no roots, HTTPS fails closed; never committed or

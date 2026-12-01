@@ -13,10 +13,13 @@
 //!   4.1.1.2; webpki, Go);
 //! * validity times well-formed ([`super::time`]);
 //! * extensions: a non-empty list of at most [`MAX_EXTENSIONS`], no extension twice (RFC 5280
-//!   4.2), `critical` either absent or TRUE — an explicit FALSE is the DEFAULT, which DER
-//!   forbids encoding (X.690 11.5; the same rule refuses basicConstraints with an explicit
-//!   `cA FALSE`; OpenSSL and Go accept both, the host's 128 roots never use them) — and the
-//!   recognised ones decoded:
+//!   4.2), `critical` absent, TRUE or an explicit FALSE. An explicit FALSE is the DEFAULT,
+//!   which DER forbids encoding (X.690 11.5), but real CAs issued such certificates and the
+//!   value is unambiguous, so it is accepted as non-critical — the one tolerance of BER here,
+//!   with basicConstraints' explicit `cA FALSE` (read as "not a CA"), as OpenSSL, Go and
+//!   Chromium accept them (RFC 5280 4.2: the field means "not critical" either way). Every
+//!   other DEFAULT (an explicit v1 version, a PSS trailerField of 1) stays refused. The
+//!   recognised extensions are decoded:
 //!   basicConstraints, keyUsage, extKeyUsage, subjectAltName, nameConstraints. Other known
 //!   non-critical extensions (key identifiers, CRL distribution points, AIA, certificate
 //!   policies, SCTs...) are ignored; any **critical** extension not in the recognised list
@@ -33,7 +36,9 @@ use super::time;
 use crate::der::{self, Reader};
 
 pub const MAX_CERT_LEN: usize = 16 * 1024;
-pub const MAX_EXTENSIONS: usize = 32;
+/// A bound on work and memory, not a protocol rule (webpki, Go and Chromium have none; real
+/// certificates carry about ten); certificates are also bounded by [`MAX_CERT_LEN`].
+pub const MAX_EXTENSIONS: usize = 128;
 
 const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
@@ -41,6 +46,8 @@ const EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
 const SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+/// anyExtendedKeyUsage, 2.5.29.37.0 (RFC 5280 4.2.1.12).
+const ANY_EKU: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 
 /// keyUsage bits (RFC 5280 4.2.1.3).
 pub const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
@@ -74,6 +81,8 @@ pub struct Cert<'a> {
     pub key_usage: Option<u16>,
     /// extKeyUsage present: whether it lists id-kp-serverAuth.
     pub eku_server_auth: Option<bool>,
+    /// The extKeyUsage list contains anyExtendedKeyUsage.
+    pub eku_any: bool,
     /// Contents of the subjectAltName GeneralNames SEQUENCE.
     pub san: Option<&'a [u8]>,
     /// Contents of the NameConstraints SEQUENCE.
@@ -143,6 +152,7 @@ impl<'a> Cert<'a> {
             basic_constraints: None,
             key_usage: None,
             eku_server_auth: None,
+            eku_any: false,
             san: None,
             name_constraints: None,
             unknown_critical: false,
@@ -179,11 +189,9 @@ impl<'a> Cert<'a> {
         while !r.is_empty() {
             let mut e = r.sequence().map_err(bad)?;
             let oid = e.read(der::OID).map_err(bad)?;
+            // `critical BOOLEAN DEFAULT FALSE`: an explicit FALSE is tolerated (module docs).
             let critical = if e.peek_tag() == Some(der::BOOLEAN) {
-                if !e.boolean().map_err(bad)? {
-                    return Err(CertError::BadEncoding); // DEFAULT FALSE encoded
-                }
-                true
+                e.boolean().map_err(bad)?
             } else {
                 false
             };
@@ -213,7 +221,9 @@ impl<'a> Cert<'a> {
                     }
                     let mut server = false;
                     while !l.is_empty() {
-                        server |= l.read(der::OID).map_err(bad)? == SERVER_AUTH;
+                        let purpose = l.read(der::OID).map_err(bad)?;
+                        server |= purpose == SERVER_AUTH;
+                        self.eku_any |= purpose == ANY_EKU;
                     }
                     self.eku_server_auth = Some(server);
                 }
@@ -262,11 +272,9 @@ fn single(value: &[u8], tag: u8) -> Result<&[u8], CertError> {
 
 fn basic_constraints(value: &[u8]) -> Result<BasicConstraints, CertError> {
     let mut r = Reader::new(single(value, der::SEQUENCE)?);
+    // `cA BOOLEAN DEFAULT FALSE`: an explicit FALSE is tolerated as "not a CA" (module docs).
     let ca = if r.peek_tag() == Some(der::BOOLEAN) {
-        if !r.boolean().map_err(bad)? {
-            return Err(CertError::BadEncoding); // DEFAULT FALSE encoded
-        }
-        true
+        r.boolean().map_err(bad)?
     } else {
         false
     };

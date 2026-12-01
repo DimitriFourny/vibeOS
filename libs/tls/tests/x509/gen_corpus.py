@@ -265,6 +265,10 @@ def general_name(kind, v):
         return tlv(0x87, net.network_address.packed + net.netmask.packed)
     if kind == "dir":
         return ctx(4, name(v))
+    if kind == "email":
+        return tlv(0x81, v.encode())
+    if kind == "uri":
+        return tlv(0x86, v.encode())
     raise ValueError(kind)
 
 
@@ -357,8 +361,6 @@ def leaf_exts(names=("tls.test",), ips=(), extra=(), with_ku=True):
 # OpenSSL accepts these and we refuse them (or the reverse), by documented policy.
 OPENSSL_DIFFERS = {
     "leaf_is_ca": "a CA certificate as the server's own (webpki CaUsedAsEndEntity)",
-    "explicit_false_critical": "DEFAULT FALSE encoded (X.690 11.5)",
-    "explicit_false_ca": "DEFAULT FALSE encoded (X.690 11.5)",
     "oversize_san": "certificates above 16 KiB refused",
     "deep_chain": "paths above 8 certificates refused",
     "too_many_certs": "more than 10 certificates in a chain refused",
@@ -370,10 +372,13 @@ OPENSSL_DIFFERS = {
     "cross_expired_anchor": "path building backtracks past an expired anchor (Go, webpki)",
     "version_v4": "only v1 and v3 exist",
     "serial_21_bytes": "serial numbers of at most 20 octets (RFC 5280 4.1.2.2)",
-    "too_many_extensions": "at most 32 extensions",
+    "too_many_extensions": "at most 128 extensions",
+    "int_eku_any": "anyExtendedKeyUsage on an intermediate permits serverAuth (RFC 5280 "
+                   "4.2.1.12; Go, Chromium); OpenSSL's purpose check refuses it",
+    "root_eku_client": "an anchor's own EKU is not enforced: the store decides trust (webpki, "
+                       "Mozilla); OpenSSL checks the anchor's purpose",
     "key_usage_unused_bits_set": "unused bits of a BIT STRING must be zero (X.690 11.2.1)",
     "san_ip_5_bytes": "iPAddress is 4 or 16 octets (RFC 5280 4.2.1.6)",
-    "rsa_alg_without_null": "NULL parameters only (webpki; RFC 4055 5 tolerates absent)",
     "rsa_alg_with_garbage_params": "NULL parameters only",
     "ecdsa_alg_with_null": "parameters absent (RFC 5758 3.2)",
     "ed25519_alg_with_params": "parameters absent (RFC 8410 3)",
@@ -554,14 +559,16 @@ def corpus(out):
          [root])
     int_ekua = put("int_eku_any", m.cert("Intermediate RSA", int_rsa, "Root CA", rsa_root,
                                          exts=CA_EXTS + (eku("any"),)))
-    case("int_eku_any", "tls.test", "BadExtendedKeyUsage", [leaf("l_rsa", k_leaf), int_ekua],
-         [root])
+    # anyExtendedKeyUsage on an intermediate permits serverAuth (RFC 5280 4.2.1.12; Go,
+    # OpenSSL); on the leaf it does not (leaf_eku_any above).
+    case("int_eku_any", "tls.test", "ok", [leaf("l_rsa", k_leaf), int_ekua], [root])
     int_ekus = put("int_eku_server", m.cert("Intermediate RSA", int_rsa, "Root CA", rsa_root,
                                             exts=CA_EXTS + (eku("server", "client"),)))
     case("int_eku_server", "tls.test", "ok", [leaf("l_rsa", k_leaf), int_ekus], [root])
     root_ekuc = put("root_eku_client", m.cert("Root CA", rsa_root, exts=CA_EXTS + (eku("client"),)))
-    case("root_eku_client", "tls.test", "BadExtendedKeyUsage", [leaf("l_rsa", k_leaf), int_],
-         [root_ekuc])
+    # An anchor's own EKU is not enforced (webpki, Mozilla); an intermediate's is
+    # (int_eku_client above).
+    case("root_eku_client", "tls.test", "ok", [leaf("l_rsa", k_leaf), int_], [root_ekuc])
 
     # Critical extensions and encodings.
     unk = ext(UNKNOWN, b"\x05\x00", True)
@@ -574,12 +581,20 @@ def corpus(out):
                                                  rsa_root, exts=CA_EXTS + (unk,)))
     case("int_unknown_critical", "tls.test", "UnknownCriticalExtension",
          [leaf("l_rsa", k_leaf), int_unk], [root])
-    case("explicit_false_critical", "tls.test", "BadEncoding",
+    # An explicitly encoded DEFAULT FALSE is tolerated for `critical` and `cA` only (X.690
+    # 11.5 forbids it, real CAs issued it); explicit_v1 and pss_explicit_trailer below stay
+    # refused, and an explicit TRUE on an unknown extension is leaf_unknown_critical.
+    case("explicit_false_critical", "tls.test", "ok",
          [leaf("l_false_crit", k_leaf, exts=leaf_exts(extra=(ext(UNKNOWN, b"\x05\x00", False),))),
           int_], [root])
-    case("explicit_false_ca", "tls.test", "BadEncoding",
+    case("explicit_false_ca", "tls.test", "ok",
          [leaf("l_false_ca", k_leaf, exts=leaf_exts(extra=(bc(False, explicit_false=True),))),
           int_], [root])
+    int_xfalse = put("int_explicit_ca_false", m.cert("Intermediate RSA", int_rsa, "Root CA",
+                                                     rsa_root, exts=(bc(False, explicit_false=True),
+                                                                     ku("keyCertSign"))))
+    case("int_explicit_ca_false", "tls.test", "NotCa", [leaf("l_rsa", k_leaf), int_xfalse],
+         [root])
     case("duplicate_extension", "tls.test", "BadEncoding",
          [leaf("l_dup", k_leaf, exts=leaf_exts(extra=(san(dns=["tls.test"]),))), int_], [root])
     case("outer_alg_mismatch", "tls.test", "BadEncoding",
@@ -618,6 +633,18 @@ def corpus(out):
          [under_nc("l_nc_ip_bad", ("tls.test",), ("192.168.1.1",)), nc_ip], [root])
     nc_dir = nc_int("int_nc_dir", nc(permitted=[("dir", "Somebody")]))
     case("nc_dirname", "tls.test", "UnsupportedNameConstraint", [under_nc("l_nc"), nc_dir], [root])
+    # Forms not implemented (rfc822Name, URI): satisfied when nothing below has a SAN of that
+    # form (RFC 5280 4.2.1.10), fail closed when something does.
+    nc_mail = nc_int("int_nc_email", nc(permitted=[("email", "example.org")]))
+    case("nc_email_no_email_san", "tls.test", "ok", [under_nc("l_nc"), nc_mail], [root])
+    l_mail = leaf("l_nc_email", k_p256, "Intermediate NC", int256_k,
+                  exts=(san(general_name("email", "x@tls.test"), dns=["tls.test"]), LEAF_KU,
+                        eku("server")))
+    case("nc_email_with_email_san", "tls.test", "UnsupportedNameConstraint", [l_mail, nc_mail],
+         [root])
+    nc_uri = nc_int("int_nc_uri", nc(excluded=[("uri", "evil.example")]))
+    case("nc_uri_no_uri_san", "tls.test", "ok", [under_nc("l_nc"), nc_uri], [root])
+    case("nc_uri_with_email_san", "tls.test", "ok", [l_mail, nc_uri], [root])
     # Constraint bases that are not host names exclude or permit nothing we could check.
     nc_wbase = nc_int("int_nc_wild_base", nc(excluded=[("dns", "*.tls.test")]))
     case("nc_excluded_wildcard_base", "tls.test", "UnsupportedNameConstraint",
@@ -718,10 +745,10 @@ def corpus(out):
     bad("empty_extensions", ext_list=seq())
     bad("too_many_extensions",
         exts=leaf_exts(extra=tuple(ext(f"1.3.6.1.4.1.55555.2.{i}", b"\x05\x00")
-                                   for i in range(29))))
+                                   for i in range(124))))
     case("max_extensions", "tls.test", "ok",
          [leaf("l_max_ext", k_leaf, exts=leaf_exts(extra=tuple(
-             ext(f"1.3.6.1.4.1.55555.2.{i}", b"\x05\x00") for i in range(27)))), int_], [root])
+             ext(f"1.3.6.1.4.1.55555.2.{i}", b"\x05\x00") for i in range(123)))), int_], [root])
     bad("empty_key_usage", exts=(san(dns=["tls.test"]), ext("2.5.29.15", bits(b""), True)))
     bad("key_usage_unused_bits_set", exts=(san(dns=["tls.test"]),
                                            ext("2.5.29.15", bits(b"\x81", 7), True)))
@@ -730,7 +757,13 @@ def corpus(out):
     bad("san_dns_with_space", exts=(san(tlv(0x82, b"tls test")), LEAF_KU))
     bad("san_ip_5_bytes", exts=(san(tlv(0x87, b"\x0a\x00\x02\x02\x00"), dns=["tls.test"]),
                                 LEAF_KU))
-    bad("rsa_alg_without_null", alg_bytes=seq(oid("1.2.840.113549.1.1.11")))
+    # Absent RSA parameters are accepted (RFC 4055 5); NULL in one place and absent in the
+    # other is a mismatch of the two AlgorithmIdentifiers (RFC 5280 4.1.1.2).
+    case("rsa_alg_without_null", "tls.test", "ok",
+         [leaf("l_rsa_alg_without_null", k_leaf, alg_bytes=seq(oid("1.2.840.113549.1.1.11"))),
+          int_], [root])
+    bad("rsa_alg_absent_inner_null_outer", alg_bytes=seq(oid("1.2.840.113549.1.1.11")),
+        outer_alg=seq(oid("1.2.840.113549.1.1.11"), NULL))
     bad("rsa_alg_with_garbage_params",
         alg_bytes=seq(oid("1.2.840.113549.1.1.11"), integer(0)))
     bad("bc_trailing_data", exts=leaf_exts(extra=(ext("2.5.29.19", seq(integer(1), integer(1)),

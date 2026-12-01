@@ -353,11 +353,6 @@ const DISAGREEMENTS: &[(&str, Kind, &str)] = &[
     ),
     ("rfc5280::ca-as-leaf", Kind::Stricter, LEAF_KU),
     (
-        "rfc5280::nc::nc-forbids-othername-noop",
-        Kind::Stricter,
-        "a CA constraint of a form not implemented (otherName) fails closed even when no name of that form is below it (name.rs; relaxing it is an open owner decision)",
-    ),
-    (
         "webpki::san::public-suffix-multi-label-wildcard-san",
         Kind::Feature,
         PSL,
@@ -444,7 +439,7 @@ const DISAGREEMENTS: &[(&str, Kind, &str)] = &[
     (
         "rfc5280::ca-empty-subject",
         Kind::Profile,
-        "names are compared as DER bytes; an empty CA subject is not refused (its children must carry the same empty issuer and its signature)",
+        "DELIBERATE (owner's decision, round 2): an empty CA subject is not refused, as Go and OpenSSL; names are compared as DER bytes, so its children must carry the same empty issuer and its signature -- nothing is authenticated by the subject itself",
     ),
     (
         "rfc5280::root-missing-basic-constraints",
@@ -661,7 +656,9 @@ fn limbo() {
             s.feature_disagree,
             s.skipped
         ),
-        (910, 857, 809, 11, 35, 2, 53)
+        // Round 3: rfc5280::nc::nc-forbids-othername-noop moved from "stricter" to "agree"
+        // (an otherName constraint with no otherName below it is satisfied).
+        (910, 857, 810, 10, 35, 2, 53)
     );
 }
 

@@ -4,9 +4,11 @@
 //! Accepted certificate signatures (anything else: [`CertError::UnsupportedAlgorithm`]; SHA-1
 //! and MD5 based: [`CertError::WeakAlgorithm`], CA/Browser Forum Baseline Requirements 7.1.3,
 //! Mozilla Root Store Policy 5.1):
-//! * `sha{256,384,512}WithRSAEncryption` with NULL parameters (RFC 4055 section 5 says the
-//!   parameters MUST be NULL, and asks verifiers to tolerate them absent; like webpki we
-//!   accept only the NULL encoding every CA emits — OpenSSL accepts both);
+//! * `sha{256,384,512}WithRSAEncryption` with NULL or absent parameters (RFC 4055 section 5:
+//!   implementations MUST accept both; RFC 8017 appendix A.2.4 likewise; OpenSSL and Go do).
+//!   The outer and TBS AlgorithmIdentifiers must still be byte-identical ([`super::cert`]),
+//!   and the PKCS#1 DigestInfo inside the signature stays NULL-only (vibe-crypto's policy);
+//!   any other parameters are refused;
 //! * `RSASSA-PSS` with explicit parameters: hash SHA-256/384/512 (its parameters NULL or
 //!   absent, both of which RFC 4055 section 2.1 requires verifiers to accept), MGF1 with the
 //!   same hash, salt length = hash length, trailer field absent (the DEFAULT 1) — the
@@ -213,7 +215,8 @@ fn pss_params(p: Option<der::Tlv<'_>>) -> Result<HashAlg, CertError> {
 pub fn signature_algorithm(contents: &[u8]) -> Result<SigAlg, CertError> {
     let (oid, params) = algorithm_identifier(contents)?;
     let rsa = |h| {
-        if is_null(params) {
+        // NULL or absent (RFC 4055 section 5, module docs).
+        if params.is_none() || is_null(params) {
             Ok(SigAlg::RsaPkcs1(h))
         } else {
             Err(CertError::BadEncoding)
@@ -648,10 +651,23 @@ mod tests {
             signature_algorithm(&ai(SHA256_RSA, NULL)),
             Ok(SigAlg::RsaPkcs1(HashAlg::Sha256))
         );
-        assert_eq!(
-            signature_algorithm(&ai(SHA256_RSA, &[])),
-            Err(CertError::BadEncoding)
-        );
+        // Absent parameters are accepted (RFC 4055 section 5); anything but NULL is not.
+        for oid in [SHA256_RSA, SHA384_RSA, SHA512_RSA] {
+            assert!(matches!(
+                signature_algorithm(&ai(oid, &[])),
+                Ok(SigAlg::RsaPkcs1(_))
+            ));
+            for bad in [&[0x02, 0x01, 0x00][..], &[0x05, 0x01, 0x00], &[0x30, 0x00]] {
+                assert_eq!(
+                    signature_algorithm(&ai(oid, bad)),
+                    Err(CertError::BadEncoding)
+                );
+            }
+            assert_eq!(
+                signature_algorithm(&[ai(oid, NULL), NULL.to_vec()].concat()),
+                Err(CertError::BadEncoding)
+            );
+        }
         assert_eq!(
             signature_algorithm(&ai(SHA1_RSA, NULL)),
             Err(CertError::WeakAlgorithm)

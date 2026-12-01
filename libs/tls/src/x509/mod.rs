@@ -4,7 +4,11 @@
 //! The entry point is [`verify_server_chain`]: the certificates a server sent, the name the
 //! client asked for, the time and the trust anchors in; the server's validated public key
 //! (for the CertificateVerify signature, [`ServerKey::verify_tls13`]) or a [`CertError`] out.
-//! Policies, with the references they follow, are in each module's docs. Everything handled
+//! Policies, with the references they follow, are in each module's docs. Relaxed on purpose
+//! (each sound, the rule that allows it cited where it is applied): an explicit `critical
+//! FALSE` / `cA FALSE` ([`cert`]), RSA signature AlgorithmIdentifiers with absent parameters
+//! ([`alg`]), anyExtendedKeyUsage on intermediates and no EKU check on anchors ([`verify`]),
+//! name-constraint forms we do not implement when no name of that form is below ([`name`]). Everything handled
 //! here is public data: no secrets, variable time throughout. There is no revocation
 //! checking in this round.
 

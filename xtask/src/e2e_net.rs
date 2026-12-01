@@ -36,8 +36,52 @@ const DISK_MIB: u64 = 48;
 pub fn prepare_disk(out: &Path) -> Result<String, String> {
     let p: PathBuf = out.join("net-disk.img");
     let mut fs = vibe_fs::host::create_image(&p, DISK_MIB << 20)?;
+    // User certificates (`/data/etc/ssl/certs`), for the trust-store log lines: the test CA
+    // (a CA), the wrong-host server's leaf (no CA flag: pinned) and a truncated certificate
+    // (refused).
+    if let Some(certs) = crate::tlsserve::test_certs(&crate::root()) {
+        let e = |x: vibe_fs::Error| x.to_string();
+        let dir = fs.mkdir_all("/etc/ssl/certs").map_err(e)?;
+        let ca = std::fs::read_to_string(certs.join("ca.pem")).map_err(|e| e.to_string())?;
+        let wrong =
+            std::fs::read_to_string(certs.join("wronghost.pem")).map_err(|e| e.to_string())?;
+        let end = "-----END CERTIFICATE-----\n";
+        let leaf = &wrong[..wrong.find(end).ok_or("bad PEM")? + end.len()];
+        let mut der = std::fs::read(certs.join("ca.der")).map_err(|e| e.to_string())?;
+        der.truncate(der.len() - 10);
+        let broken = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64(&der)
+        );
+        for (name, text) in [
+            ("user-ca.pem", ca.as_str()),
+            ("pinned.pem", leaf),
+            ("broken.pem", &broken),
+        ] {
+            let f = fs.create(dir, name, vibe_fs::Kind::File).map_err(e)?;
+            fs.write_at(f, 0, text.as_bytes()).map_err(e)?;
+        }
+    }
     fs.sync().map_err(|e| e.to_string())?;
     Ok(p.display().to_string())
+}
+
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
 }
 
 fn sleep(ms: u64) {
@@ -278,6 +322,17 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
             r.check(has(&rows, "hello over TLS 1.3"), || {
                 format!("curl https: {rows:?}")
             });
+            // The trust store logged each user certificate (console, not curl's output).
+            let log = s.serial_lines();
+            for want in [
+                "tls: /data/etc/ssl/certs/user-ca.pem: trusting CA ",
+                "tls: /data/etc/ssl/certs/pinned.pem: trusting pinned server certificate ",
+                "tls: /data/etc/ssl/certs/broken.pem: refused ",
+            ] {
+                r.check(log.iter().any(|l| l.contains(want)), || {
+                    format!("no log line {want:?}")
+                });
+            }
             let rows = run_cmd(
                 s,
                 &format!("curl https://tls.test:{expired}/hello"),

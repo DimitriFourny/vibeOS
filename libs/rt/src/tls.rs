@@ -199,7 +199,7 @@ fn load_roots() -> RootStore {
             for a in added {
                 let subject = vibe_tls::x509::cert::subject_of(&a.der)
                     .map(vibe_tls::x509::name::describe)
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| alloc::string::String::from("<unreadable subject>"));
                 let fp = fingerprint(&a.der);
                 match a.outcome {
                     Ok(kind) => log(&alloc::format!(

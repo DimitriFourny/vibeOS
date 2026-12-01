@@ -34,16 +34,17 @@
 //!    intermediate has none and is refused; a *system* anchor without basicConstraints — a
 //!    v1 root — is accepted as a bare name and key, RFC 5280 6.1.1(d); a *user* certificate
 //!    without cA TRUE is never offered as an anchor at all, see [`crate::roots`]), keyUsage (if present) with
-//!    keyCertSign, extKeyUsage (if present) with serverAuth (EKU chaining, as Go, Mozilla and
-//!    Microsoft do), its pathLenConstraint (if any) at least the number of non-self-issued
+//!    keyCertSign, for an intermediate extKeyUsage (if present) with serverAuth or
+//!    anyExtendedKeyUsage (EKU chaining, as Go, Mozilla and Microsoft do; an anchor's own EKU
+//!    is not enforced, as webpki and Mozilla do: the store is the trust decision), its pathLenConstraint (if any) at least the number of non-self-issued
 //!    intermediates below it (RFC 5280 4.2.1.9), its nameConstraints (if any) satisfied by
 //!    every certificate below it ([`super::name`]), and its signature on the certificate
 //!    below (with a supported, non-weak algorithm and a large enough key).
 //!
 //! Not checked: revocation (no CRL or OCSP in this round), certificate policies (only a
 //! critical policy extension matters: it is unknown, so refused), Certificate Transparency.
-//! `anyExtendedKeyUsage` does not satisfy serverAuth (webpki and mozilla::pkix; Go accepts
-//! it). All inputs are public: the search is variable time.
+//! On the leaf, `anyExtendedKeyUsage` does not satisfy serverAuth (webpki and mozilla::pkix;
+//! Go accepts it); on an intermediate it does. All inputs are public: the search is variable time.
 //!
 //! When no path exists the error reported is the most meaningful one met: a concrete failure
 //! (expired, bad signature, not a CA, ...) of the deepest certificate reached beats
@@ -89,7 +90,10 @@ fn check_issuer(c: &Cert<'_>, now: i64, anchor: bool) -> Result<(), CertError> {
     if c.key_usage.is_some_and(|k| k & KU_KEY_CERT_SIGN == 0) {
         return Err(CertError::BadKeyUsage);
     }
-    if c.eku_server_auth == Some(false) {
+    // EKU chaining: an intermediate's extKeyUsage must allow serverAuth, which
+    // anyExtendedKeyUsage does (RFC 5280 4.2.1.12; Go, OpenSSL, Chromium). A trust anchor's
+    // own EKU is not enforced: trust comes from the store (webpki, Mozilla trust bits).
+    if !anchor && c.eku_server_auth == Some(false) && !c.eku_any {
         return Err(CertError::BadExtendedKeyUsage);
     }
     Ok(())

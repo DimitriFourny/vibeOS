@@ -26,11 +26,18 @@
 //! in one of them. A dNSName base must itself be a host name (LDH labels), optionally with a
 //! leading dot, or empty; any other base (`*.example.com`, a trailing dot, `_`, a backslash)
 //! would silently match nothing, so it fails closed with
-//! [`CertError::UnsupportedNameConstraint`], in permitted and excluded subtrees alike. A constraint of any other form (directoryName, rfc822Name, URI, otherName,
-//! ...) or with `minimum`/`maximum` fields makes the chain fail closed with
-//! [`CertError::UnsupportedNameConstraint`]: we cannot check those names, and ignoring a
-//! constraint would accept what the constraining CA was not allowed to issue (Go and webpki
-//! instead implement more forms; refusing is the smaller sound choice).
+//! [`CertError::UnsupportedNameConstraint`], in permitted and excluded subtrees alike.
+//!
+//! Forms not implemented (rfc822Name, URI, otherName, x400Address, ediPartyName,
+//! registeredID): a constraint applies only to names of its own form (RFC 5280 4.2.1.10), so
+//! such a constraint is satisfied when the certificate below carries no subjectAltName entry
+//! of that form; if it carries one, the chain fails closed with
+//! [`CertError::UnsupportedNameConstraint`] (we cannot place that name). (RFC 5280 also
+//! applies rfc822Name constraints to an emailAddress attribute of the subject; for a TLS
+//! server, whose identity is only its DNS/IP subjectAltNames, that attribute authenticates
+//! nothing, so it does not matter here.) A directoryName constraint applies to every
+//! subject, so it still fails closed whatever the certificates below say, as do
+//! `minimum`/`maximum` fields.
 
 use alloc::string::String;
 
@@ -39,6 +46,8 @@ use crate::der::{self, Reader};
 
 const DNS: u8 = der::context_primitive(2);
 const IP: u8 = der::context_primitive(7);
+/// `[4] Name` (constructed).
+const DIRECTORY_NAME: u8 = 0xa4;
 
 /// The name a client expects the server to prove.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -377,7 +386,13 @@ fn subtrees(list: &[u8], mut f: impl FnMut(u8, &[u8])) -> Result<(), CertError> 
                 f(IP, base.value)
             }
             IP => return Err(CertError::BadEncoding),
-            _ => return Err(CertError::UnsupportedNameConstraint),
+            // directoryName ([4]): applies to subjects, not implemented: fail closed.
+            DIRECTORY_NAME => return Err(CertError::UnsupportedNameConstraint),
+            // The other forms, with their exact tags (otherName, rfc822Name, x400Address,
+            // ediPartyName, URI, registeredID): reported by tag number, checked against the
+            // SAN entries. Anything else is not a GeneralName.
+            t @ (0xa0 | 0x81 | 0xa3 | 0xa5 | 0x86 | 0x88) => f(t & 0x1f, base.value),
+            _ => return Err(CertError::BadEncoding),
         }
     }
     Ok(())
@@ -397,20 +412,39 @@ pub fn check_name_constraints(nc: &[u8], san: Option<&[u8]>) -> Result<(), CertE
     if permitted.is_none() && excluded.is_none() {
         return Err(CertError::BadEncoding); // RFC 5280: at least one MUST be present
     }
-    // Validate both lists first, so an unsupported form fails even for a leaf without SANs.
+    // Validate both lists first, so a malformed or directoryName constraint fails even for
+    // a leaf without SANs. `other`: the tag numbers of the unimplemented forms constrained.
     let (mut perm_dns, mut perm_ip) = (false, false);
+    let mut other = 0u32;
     if let Some(p) = permitted {
         subtrees(p, |t, _| {
             perm_dns |= t == DNS;
             perm_ip |= t == IP;
+            if t != DNS && t != IP {
+                other |= 1 << t;
+            }
         })?;
     }
     if let Some(e) = excluded {
-        subtrees(e, |_, _| {})?;
+        subtrees(e, |t, _| {
+            if t != DNS && t != IP {
+                other |= 1 << t;
+            }
+        })?;
     }
     let Some(san) = san else {
         return Ok(());
     };
+    // An entry of a constrained form we cannot check: fail closed (module docs).
+    if other != 0 {
+        let mut r = Reader::new(san);
+        while !r.is_empty() {
+            let t = r.any().map_err(|_| CertError::BadEncoding)?;
+            if t.tag != DNS && t.tag != IP && other & (1 << (t.tag & 0x1f)) != 0 {
+                return Err(CertError::UnsupportedNameConstraint);
+            }
+        }
+    }
     let mut excl_dns = false;
     if let Some(e) = excluded {
         subtrees(e, |t, _| excl_dns |= t == DNS)?;
@@ -620,16 +654,60 @@ mod tests {
             check_name_constraints(&nc(&[&with_min], &[]), None),
             Err(CertError::UnsupportedNameConstraint)
         );
+        // Unimplemented forms: satisfied without an entry of that form below, fail closed
+        // with one (RFC 5280 4.2.1.10: a constraint applies to names of its own form).
         let email = subtree(&tlv(der::context_primitive(1), b"a@test"));
-        assert_eq!(
-            check_name_constraints(&nc(&[], &[&email]), None),
-            Err(CertError::UnsupportedNameConstraint)
-        );
         let uri = subtree(&tlv(der::context_primitive(6), b"test"));
+        let other_name = subtree(&tlv(0xa0, &[0x06, 0x01, 0x2a, 0xa0, 0x02, 0x0c, 0x00]));
+        let dns_san = dns("a.test");
+        let email_san = tlv(der::context_primitive(1), b"x@a.test");
+        let uri_san = tlv(der::context_primitive(6), b"https://a.test/");
+        for (c, bad_san) in [(&email, &email_san), (&uri, &uri_san)] {
+            for list in [nc(&[c], &[]), nc(&[], &[c])] {
+                assert_eq!(check_name_constraints(&list, None), Ok(()));
+                assert_eq!(check_name_constraints(&list, Some(&dns_san)), Ok(()));
+                assert_eq!(
+                    check_name_constraints(
+                        &list,
+                        Some(&[dns_san.clone(), bad_san.clone()].concat())
+                    ),
+                    Err(CertError::UnsupportedNameConstraint)
+                );
+            }
+        }
         assert_eq!(
-            check_name_constraints(&nc(&[&uri], &[]), None),
-            Err(CertError::UnsupportedNameConstraint)
+            check_name_constraints(&nc(&[&other_name], &[]), Some(&dns_san)),
+            Ok(())
         );
+        // An email constraint says nothing about a URI entry, and the reverse.
+        assert_eq!(
+            check_name_constraints(&nc(&[], &[&email]), Some(&uri_san)),
+            Ok(())
+        );
+        assert_eq!(
+            check_name_constraints(&nc(&[&uri], &[]), Some(&email_san)),
+            Ok(())
+        );
+        // DNS constraints next to an email one still apply.
+        let p_dns = subtree(&dns("b.test"));
+        assert_eq!(
+            check_name_constraints(&nc(&[&p_dns, &email], &[]), Some(&dns_san)),
+            Err(CertError::NameConstraintViolation)
+        );
+        // A base that is no GeneralName (a constructed dNSName tag) is malformed.
+        let constructed_dns = subtree(&tlv(0xa2, b""));
+        assert_eq!(
+            check_name_constraints(&nc(&[&constructed_dns], &[]), Some(&dns_san)),
+            Err(CertError::BadEncoding)
+        );
+        // directoryName constraints still fail closed, names or not.
+        let dir = subtree(&tlv(0xa4, &[0x30, 0x00]));
+        for list in [nc(&[&dir], &[]), nc(&[], &[&dir])] {
+            assert_eq!(
+                check_name_constraints(&list, None),
+                Err(CertError::UnsupportedNameConstraint)
+            );
+        }
         let bad_mask = subtree(&ip(&[10, 0, 0, 0, 255, 0, 255, 0]));
         assert_eq!(
             check_name_constraints(&nc(&[&bad_mask], &[]), None),
