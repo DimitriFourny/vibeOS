@@ -85,6 +85,10 @@ pub static TESTS: &[Test] = &[
         name: "net::fetch_churn_and_idle",
         f: fetch_churn,
     },
+    Test {
+        name: "soak::net",
+        f: soak,
+    },
 ];
 
 const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -871,8 +875,21 @@ fn fetch_churn() {
     if let Some((port, ..)) = ext {
         let url = alloc::format!("http://10.0.2.2:{port}/hello");
         let t0 = Instant::now();
-        for _ in 0..n {
-            let (st, body) = fetch(&url, Some(Instant::after(Duration::from_secs(10)))).unwrap();
+        for i in 0..n {
+            let (st, body) = match fetch(&url, Some(Instant::after(Duration::from_secs(10)))) {
+                Ok(v) => v,
+                Err(e) => {
+                    let ni = net::interface().unwrap().raw;
+                    crate::fail(
+                        file!(),
+                        line!(),
+                        format_args!(
+                            "fetch {} of {}: {:?} (sockets {}, tcp {})",
+                            i, n, e, ni.sockets, ni.tcp_connections
+                        ),
+                    );
+                }
+            };
             check!(st == 200 && body.len() == 20);
         }
         println!(
@@ -936,4 +953,107 @@ fn fetch_churn() {
     );
     check!(irqs < 20, "{} interrupts in an idle second", irqs);
     let _ = process::pid();
+}
+
+/// `soak=SECONDS`: four threads fetch from the host (small, chunked and 8 MiB bodies) and
+/// churn loopback connections for that long; then sockets, kernel heap and free RAM must be
+/// back and the idle system must take no wakeups.
+fn soak() {
+    let secs = crate::t_soak::soak_secs();
+    if secs == 0 {
+        println!("  soak::net skipped (no soak=SECONDS)");
+        return;
+    }
+    let base_sockets = net_sockets();
+    let base = crate::t_soak::baseline();
+    let ext = servers().filter(|_| net::interface().is_ok_and(|i| i.addr.is_some()));
+    let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
+    let addr = l.local_addr().unwrap();
+    let end = Instant::after(Duration::from_secs(secs));
+    let acceptor = thread::spawn(move || {
+        let mut n = 0u64;
+        while let Ok((mut s, _)) = l.accept_deadline(Some(end + Duration::from_secs(5))) {
+            let mut b = [0u8; 64];
+            if let Ok(k) = s.read(&mut b) {
+                let _ = s.write_all(&b[..k]);
+            }
+            n += 1;
+        }
+        n
+    });
+    let mut workers = Vec::new();
+    for w in 0..4u32 {
+        workers.push(thread::spawn(move || {
+            let (mut fetches, mut conns, mut bytes) = (0u64, 0u64, 0u64);
+            while Instant::now() < end {
+                if let Some((port, ..)) = ext {
+                    let path = match (fetches + w as u64) % 10 {
+                        0 => "/big",
+                        1..=3 => "/chunked",
+                        _ => "/hello",
+                    };
+                    let url = alloc::format!("http://10.0.2.2:{port}{path}");
+                    let mut k = HttpConnector::new(Some(Instant::after(Duration::from_secs(30))));
+                    let mut r = http::fetch(
+                        &mut k,
+                        Request::get(Url::parse(&url).unwrap()),
+                        &Options::default(),
+                        "soak",
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = r.read(&mut buf).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        bytes += n as u64;
+                    }
+                    fetches += 1;
+                }
+                let mut c = TcpStream::connect(addr).unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(10)));
+                c.write_all(b"soak").unwrap();
+                let mut b = [0u8; 8];
+                check_eq!(c.read(&mut b).unwrap(), 4);
+                conns += 1;
+            }
+            (fetches, conns, bytes)
+        }));
+    }
+    let (mut f, mut c, mut b) = (0, 0, 0);
+    for w in workers {
+        let (x, y, z) = w.unwrap().join().unwrap();
+        f += x;
+        c += y;
+        b += z;
+    }
+    let accepted = acceptor.unwrap().join().unwrap();
+    check_eq!(accepted, c);
+    let left = settle_sockets(base_sockets, 8000);
+    check!(
+        left <= base_sockets,
+        "sockets {} (before: {})",
+        left,
+        base_sockets
+    );
+    check_eq!(net::interface().unwrap().raw.buffer_bytes, 0);
+    println!(
+        "  soak::net {} s on {} CPUs: {} fetches ({} MiB), {} loopback connections",
+        secs,
+        crate::cpus(),
+        f,
+        b >> 20,
+        c
+    );
+    crate::t_soak::settle(&base, "net soak");
+    let s0 = sysinfo::system().unwrap();
+    vibe_rt::time::sleep(Duration::from_secs(2));
+    let s1 = sysinfo::system().unwrap();
+    println!(
+        "  idle after the soak: {} interrupts in 2 s",
+        s1.irqs - s0.irqs
+    );
+    check!(s1.irqs - s0.irqs < 40);
 }

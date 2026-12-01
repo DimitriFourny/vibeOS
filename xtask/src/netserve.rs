@@ -25,7 +25,7 @@
 //! anything else NXDOMAIN.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -310,8 +310,9 @@ fn serve_http(mut c: TcpStream, big: &[u8]) -> std::io::Result<()> {
         ("POST", "/echo") => respond(&mut c, "200 OK", "", &body)?,
         _ => respond(&mut c, "404 Not Found", "", b"not found\n")?,
     }
-    let _ = c.shutdown(Shutdown::Write);
-    // Let the client read everything and close first (no RST from unread input).
+    // Every response is length-delimited: let the client close first, like a busy server
+    // that leaves TIME-WAIT to its clients (it would otherwise pile up on the host's
+    // loopback, where SLIRP's own outgoing connections pick their ports).
     let mut sink = [0u8; 1024];
     let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
     while matches!(c.read(&mut sink), Ok(n) if n > 0) {}
