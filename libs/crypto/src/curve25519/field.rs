@@ -183,6 +183,9 @@ impl FieldElement {
         FieldElement::ZERO.sub(self)
     }
 
+    // Out of line on purpose: inlined at every call site it more than doubles the curve
+    // code (fat LTO, opt-level 3) for about 20% of X25519 speed.
+    #[inline(never)]
     pub fn mul(&self, b: &FieldElement) -> FieldElement {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = b.0;
