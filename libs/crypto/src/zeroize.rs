@@ -19,7 +19,7 @@
 //! * `SecretKey::agree` never returns the shared secret: it is lent to a KDF closure and
 //!   erased, and the closure's frames are inside the scrubbed region.
 //! * AEAD keys keyed **in place** — `Aes128Gcm`/`Aes256Gcm`/`ChaCha20Poly1305::unkeyed()` put
-//!   where the key will live (e.g. a boxed `SealingKey`/`OpeningKey`, through `aead_mut`), then
+//!   where the key will live (e.g. a boxed `SealingKey`/`OpeningKey`), then keyed there with
 //!   `set_key` — exist in that one place: AES round keys and GCM's `H` are written straight
 //!   into it, the expansion's temporaries are erased and its dead stack scrubbed, GHASH keeps
 //!   `H` only in the key (each message has its own erased accumulator). `tests/stack_residue.rs`
@@ -115,7 +115,19 @@ pub fn scrub_stack() {
     let mut buf = [0u64; STACK_SCRUB_BYTES / 8];
     buf.zeroize();
     clear_scratch_registers();
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::note_scrub();
 }
+
+/// In testing builds, reports whether a temporary (an array of integers) is all zero right
+/// after its erasure ([`crate::testing`]); nothing otherwise.
+macro_rules! erasure_probe {
+    ($x:expr) => {
+        #[cfg(any(test, feature = "testing"))]
+        crate::testing::note_erased($x.iter().all(|v| *v == 0));
+    };
+}
+pub(crate) use erasure_probe;
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]

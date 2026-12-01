@@ -2,6 +2,10 @@
 
 Data only; read by the tests. Nothing here is compiled into a binary.
 
+`SHA256SUMS` lists the SHA-256 of the files fetched from outside (`rfc8448.txt`,
+`limbo/limbo-subset.json` as filtered from the pinned upstream file, `limbo/LICENSE`);
+`tests/data_manifest.rs` checks them, so they cannot change silently.
+
 ## `rfc8448.txt` — RFC 8448, "Example Handshake Traces for TLS 1.3"
 
 * Source: <https://www.rfc-editor.org/rfc/rfc8448.txt>, fetched 2026-12-01, unmodified

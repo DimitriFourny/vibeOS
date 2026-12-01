@@ -2,6 +2,28 @@
 //! stack, to check that secrets do not survive there (`tests/stack_residue.rs`, the target
 //! suite, the `stack_depth` unit test).
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Erasure probes (`tests/erasure_layers.rs`): code that erases a key-derived temporary
+/// reports here, in testing builds only, whether it is all zero right after its erasure, and
+/// [`crate::zeroize::scrub_stack`] counts its calls. Deterministic, unlike reading the dead
+/// stack: a removed `zeroize()` or `scrub_stack()` call shows up as a count.
+pub static ERASURES_CHECKED: AtomicUsize = AtomicUsize::new(0);
+/// Temporaries found not erased (must stay 0).
+pub static ERASURES_MISSED: AtomicUsize = AtomicUsize::new(0);
+pub static STACK_SCRUBS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_erased(all_zero: bool) {
+    ERASURES_CHECKED.fetch_add(1, Ordering::Relaxed);
+    if !all_zero {
+        ERASURES_MISSED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_scrub() {
+    STACK_SCRUBS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The most [`copy_dead_stack`] will read.
 pub const DEAD_STACK_MAX: usize = 64 * 1024;
 

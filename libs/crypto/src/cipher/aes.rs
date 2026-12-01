@@ -404,6 +404,9 @@ impl AesKey {
         comp.zeroize();
         q.zeroize();
         w.zeroize();
+        crate::zeroize::erasure_probe!(w);
+        crate::zeroize::erasure_probe!(q);
+        crate::zeroize::erasure_probe!(comp);
     }
 
     /// The 8 stored words of round key `r` (tests only).

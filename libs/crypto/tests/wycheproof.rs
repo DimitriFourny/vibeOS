@@ -82,6 +82,10 @@ fn x25519() {
         cases.len()
     );
     assert_eq!(cases.len(), 518);
+    common::pin_wycheproof(
+        "x25519_test.json",
+        [tally.valid, tally.invalid, tally.acceptable, 0],
+    );
 }
 
 #[test]
@@ -129,6 +133,10 @@ fn ed25519() {
         cases.len()
     );
     assert_eq!(cases.len(), 210);
+    common::pin_wycheproof(
+        "ed25519_test.json",
+        [tally.valid, tally.invalid, tally.acceptable, 0],
+    );
 }
 
 /// `[S]B == R + [k]A`, with the constant-time multiplication (a code path independent of
@@ -203,6 +211,10 @@ fn chacha20_poly1305() {
         cases.len()
     );
     assert_eq!(cases.len(), 325);
+    common::pin_wycheproof(
+        "chacha20_poly1305_test.json",
+        [tally.valid, tally.invalid, tally.acceptable, 0],
+    );
 }
 
 /// HChaCha20 (draft-irtf-cfrg-xchacha), test-only: lets the XChaCha20 counter vectors
@@ -293,6 +305,10 @@ fn chacha20_counter() {
     }
     eprintln!("chacha20 counter: {} cases {tally:?}", cases.len());
     assert_eq!(cases.len(), 42);
+    common::pin_wycheproof(
+        "chacha20_counter_test.json",
+        [tally.valid, tally.invalid, tally.acceptable, 0],
+    );
 }
 
 fn hmac_file<H: Hash>(file: &str, n: usize) {
@@ -319,6 +335,7 @@ fn hmac_file<H: Hash>(file: &str, n: usize) {
     }
     eprintln!("{file}: {} cases {tally:?}", cases.len());
     assert_eq!(cases.len(), n);
+    common::pin_wycheproof(file, [tally.valid, tally.invalid, tally.acceptable, 0]);
 }
 
 #[test]
@@ -361,6 +378,7 @@ fn hkdf_file<H: Hash>(file: &str, n: usize) {
     }
     eprintln!("{file}: {} cases {tally:?}", cases.len());
     assert_eq!(cases.len(), n);
+    common::pin_wycheproof(file, [tally.valid, tally.invalid, tally.acceptable, 0]);
 }
 
 #[test]
@@ -376,4 +394,22 @@ fn hkdf_sha384() {
 #[test]
 fn hkdf_sha512() {
     hkdf_file::<Sha512>("hkdf_sha512_test.json", 83);
+}
+
+/// Every Wycheproof file in the tree has pinned counts (and every pinned file exists).
+#[test]
+fn every_file_has_pinned_counts() {
+    let dir = common::vectors("wycheproof");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    files.sort();
+    let mut pinned: Vec<String> = common::WYCHEPROOF_COUNTS
+        .iter()
+        .map(|(f, _)| f.to_string())
+        .collect();
+    pinned.sort();
+    assert_eq!(files, pinned);
 }

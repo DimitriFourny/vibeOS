@@ -338,19 +338,21 @@ impl Sealer {
         let s = match suite {
             CipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut k = Box::new(SealingKey::new(ChaCha20Poly1305::unkeyed(), &iv));
-                k.aead_mut().set_key(&key);
+                // Fresh and unkeyed: cannot fail (an unkeyed AEAD would refuse to work anyway).
+                let _ = k.set_key(&key);
                 Sealer::ChaCha(k)
             }
             CipherSuite::Aes128GcmSha256 => {
                 let mut k = Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &iv));
                 if let Some(k16) = key.first_chunk::<16>() {
-                    k.aead_mut().set_key(k16);
+                    let _ = k.set_key(k16);
                 }
                 Sealer::Aes128(k)
             }
             CipherSuite::Aes256GcmSha384 => {
                 let mut k = Box::new(SealingKey::new(Aes256Gcm::unkeyed(), &iv));
-                k.aead_mut().set_key(&key);
+                // Fresh and unkeyed: cannot fail (an unkeyed AEAD would refuse to work anyway).
+                let _ = k.set_key(&key);
                 Sealer::Aes256(k)
             }
         };
@@ -383,19 +385,21 @@ impl Opener {
         let o = match suite {
             CipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut k = Box::new(OpeningKey::new(ChaCha20Poly1305::unkeyed(), &iv));
-                k.aead_mut().set_key(&key);
+                // Fresh and unkeyed: cannot fail (an unkeyed AEAD would refuse to work anyway).
+                let _ = k.set_key(&key);
                 Opener::ChaCha(k)
             }
             CipherSuite::Aes128GcmSha256 => {
                 let mut k = Box::new(OpeningKey::new(Aes128Gcm::unkeyed(), &iv));
                 if let Some(k16) = key.first_chunk::<16>() {
-                    k.aead_mut().set_key(k16);
+                    let _ = k.set_key(k16);
                 }
                 Opener::Aes128(k)
             }
             CipherSuite::Aes256GcmSha384 => {
                 let mut k = Box::new(OpeningKey::new(Aes256Gcm::unkeyed(), &iv));
-                k.aead_mut().set_key(&key);
+                // Fresh and unkeyed: cannot fail (an unkeyed AEAD would refuse to work anyway).
+                let _ = k.set_key(&key);
                 Opener::Aes256(k)
             }
         };

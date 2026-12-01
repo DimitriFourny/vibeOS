@@ -950,6 +950,7 @@ fn wycheproof_ecdsa(file: &str, curve: &str, hash: &str) {
         }
     }
     eprintln!("{file}: {valid} valid, {invalid} invalid");
+    common::pin_wycheproof(file, [valid, invalid, 0, 0]);
 }
 
 #[test]
@@ -1041,6 +1042,7 @@ fn wycheproof_ecdsa_p1363(file: &str, curve: &str, hash: &str) {
     }
     eprintln!("{file}: {valid} valid, {invalid} invalid");
     assert!(valid > 0 && invalid > 0);
+    common::pin_wycheproof(file, [valid, invalid, 0, 0]);
 }
 
 #[test]
@@ -1150,6 +1152,15 @@ fn wycheproof_rsa(file: &str, pss: bool) -> RsaCounts {
         }
     }
     eprintln!("{file}: {c:?}");
+    common::pin_wycheproof(
+        file,
+        [
+            c.valid + c.policy_refused,
+            c.invalid + c.valid_under_our_params,
+            c.acceptable_refused,
+            c.unsupported_hash,
+        ],
+    );
     c
 }
 

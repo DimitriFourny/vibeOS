@@ -299,6 +299,64 @@ pub fn wycheproof(file: &str) -> Vec<(Json, Json)> {
     out
 }
 
+/// `[valid, invalid, acceptable, skipped]` of every Wycheproof file a runner uses, pinned in
+/// code: a file's own `numberOfTests` cannot vouch for it (dropping a whole group and lowering
+/// the count, or changing a group's parameters so that all its cases are skipped, would pass).
+/// "valid"/"invalid"/"acceptable" count the cases run, by the file's verdict (whatever our
+/// policy then does with them); "skipped" the cases not run (parameters outside what the
+/// library implements, as each runner documents).
+pub const WYCHEPROOF_COUNTS: &[(&str, [usize; 4])] = &[
+    ("aes_gcm_test.json", [79, 54, 0, 183]),
+    ("chacha20_counter_test.json", [36, 6, 0, 0]),
+    ("chacha20_poly1305_test.json", [256, 69, 0, 0]),
+    ("ecdsa_secp256r1_sha256_p1363_test.json", [173, 89, 0, 0]),
+    ("ecdsa_secp256r1_sha256_test.json", [174, 310, 0, 0]),
+    ("ecdsa_secp256r1_sha512_p1363_test.json", [242, 90, 0, 0]),
+    ("ecdsa_secp256r1_sha512_test.json", [243, 311, 0, 0]),
+    ("ecdsa_secp384r1_sha256_test.json", [162, 310, 0, 0]),
+    ("ecdsa_secp384r1_sha384_p1363_test.json", [193, 87, 0, 0]),
+    ("ecdsa_secp384r1_sha384_test.json", [194, 310, 0, 0]),
+    ("ecdsa_secp384r1_sha512_p1363_test.json", [230, 88, 0, 0]),
+    ("ecdsa_secp384r1_sha512_test.json", [231, 311, 0, 0]),
+    ("ed25519_test.json", [117, 64, 29, 0]),
+    ("hkdf_sha256_test.json", [83, 3, 0, 0]),
+    ("hkdf_sha384_test.json", [80, 3, 0, 0]),
+    ("hkdf_sha512_test.json", [80, 3, 0, 0]),
+    ("hmac_sha256_test.json", [66, 108, 0, 0]),
+    ("hmac_sha384_test.json", [66, 108, 0, 0]),
+    ("hmac_sha512_test.json", [66, 108, 0, 0]),
+    ("rsa_pss_2048_sha256_mgf1_0_test.json", [61, 42, 0, 0]),
+    ("rsa_pss_2048_sha256_mgf1_32_test.json", [63, 45, 0, 0]),
+    ("rsa_pss_2048_sha384_mgf1_48_test.json", [95, 46, 0, 0]),
+    ("rsa_pss_3072_sha256_mgf1_32_test.json", [63, 45, 0, 0]),
+    ("rsa_pss_4096_sha384_mgf1_48_test.json", [95, 46, 0, 0]),
+    ("rsa_pss_4096_sha512_mgf1_64_test.json", [132, 47, 0, 0]),
+    ("rsa_pss_misc_test.json", [90, 0, 0, 60]),
+    ("rsa_signature_2048_sha256_test.json", [9, 249, 1, 0]),
+    ("rsa_signature_2048_sha384_test.json", [7, 250, 1, 0]),
+    ("rsa_signature_2048_sha512_test.json", [8, 250, 1, 0]),
+    ("rsa_signature_3072_sha256_test.json", [8, 250, 1, 0]),
+    ("rsa_signature_3072_sha384_test.json", [7, 251, 1, 0]),
+    ("rsa_signature_3072_sha512_test.json", [8, 251, 1, 0]),
+    ("rsa_signature_4096_sha256_test.json", [7, 250, 1, 0]),
+    ("rsa_signature_4096_sha384_test.json", [7, 251, 1, 0]),
+    ("rsa_signature_4096_sha512_test.json", [7, 251, 1, 0]),
+    ("rsa_signature_8192_sha256_test.json", [7, 250, 1, 0]),
+    ("rsa_signature_8192_sha384_test.json", [7, 251, 1, 0]),
+    ("rsa_signature_8192_sha512_test.json", [7, 251, 1, 0]),
+    ("x25519_test.json", [264, 0, 254, 0]),
+];
+
+/// Asserts a runner's counts for `file` against [`WYCHEPROOF_COUNTS`].
+pub fn pin_wycheproof(file: &str, got: [usize; 4]) {
+    let want = WYCHEPROOF_COUNTS
+        .iter()
+        .find(|(f, _)| *f == file)
+        .unwrap_or_else(|| panic!("{file}: no pinned counts (got {got:?})"))
+        .1;
+    assert_eq!(got, want, "{file}: [valid, invalid, acceptable, skipped]");
+}
+
 // ---- deterministic generator (SplitMix64; never the clock) ----------------------------------
 
 pub struct Rng(pub u64);

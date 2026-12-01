@@ -18,6 +18,7 @@ use common::{Json, Rng, hex, hex_n, vectors, wycheproof};
 use vibe_crypto::Error;
 use vibe_crypto::aead::{Aead, Aes128Gcm, Aes256Gcm, OpeningKey, SealingKey, aes_gcm};
 use vibe_crypto::cipher::{Aes128, Aes256};
+use vibe_crypto::mac::Tag16;
 
 // ---- one interface over both key sizes ---------------------------------------------------------
 
@@ -35,21 +36,31 @@ impl Gcm {
         }
     }
 
-    fn aead(&self) -> &dyn Aead {
+    /// Through the `Aead` trait (the sequence keys' interface).
+    fn seal_in_place(&self, iv: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16, Error> {
         match self {
-            Gcm::A128(a) => a,
-            Gcm::A256(a) => a,
+            Gcm::A128(a) => Aead::seal_in_place(a, iv, aad, buf),
+            Gcm::A256(a) => Aead::seal_in_place(a, iv, aad, buf),
+        }
+    }
+
+    fn open_in_place(
+        &self,
+        iv: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<(), Error> {
+        match self {
+            Gcm::A128(a) => Aead::open_in_place(a, iv, aad, buf, tag),
+            Gcm::A256(a) => Aead::open_in_place(a, iv, aad, buf, tag),
         }
     }
 
     /// `(ciphertext, tag)`, through both APIs (which must agree).
     fn seal(&self, iv: &[u8; 12], aad: &[u8], pt: &[u8]) -> (Vec<u8>, [u8; 16]) {
         let mut buf = pt.to_vec();
-        let tag = self
-            .aead()
-            .seal_in_place(iv, aad, &mut buf)
-            .unwrap()
-            .into_bytes();
+        let tag = self.seal_in_place(iv, aad, &mut buf).unwrap().into_bytes();
         let mut out = vec![0u8; pt.len() + 16];
         match self {
             Gcm::A128(a) => a.encrypt(iv, aad, pt, &mut out).unwrap(),
@@ -62,7 +73,7 @@ impl Gcm {
 
     fn open(&self, iv: &[u8; 12], aad: &[u8], ct: &[u8], tag: &[u8; 16]) -> Result<Vec<u8>, Error> {
         let mut buf = ct.to_vec();
-        let r = self.aead().open_in_place(iv, aad, &mut buf, tag);
+        let r = self.open_in_place(iv, aad, &mut buf, tag);
         let mut input = ct.to_vec();
         input.extend_from_slice(tag);
         let mut out = vec![0xeeu8; ct.len()];
@@ -366,6 +377,7 @@ fn run_wycheproof(cases: &[(Json, Json)]) -> (usize, usize, usize) {
 fn wycheproof_aes_gcm() {
     let cases = wycheproof("aes_gcm_test.json");
     let (valid, invalid, skipped) = run_wycheproof(&cases);
+    common::pin_wycheproof("aes_gcm_test.json", [valid, invalid, 0, skipped]);
     eprintln!(
         "wycheproof aes_gcm: {} cases: {valid} valid, {invalid} invalid, {skipped} skipped \
          (IV != 96 bits, AES-192 or short tags)",
@@ -648,6 +660,10 @@ macro_rules! in_place_case {
         );
         let mut out = [1u8; 56];
         assert_eq!(u.encrypt(&n, b"", &buf, &mut out), Err(Error::NoKey));
+        assert_eq!(
+            out, [0u8; 56],
+            "encrypt output zero-filled on failure, no plaintext"
+        );
         let mut back = [1u8; 40];
         assert_eq!(u.decrypt(&n, b"", &out, &mut back), Err(Error::NoKey));
         assert_eq!(back, [0u8; 40], "decrypt output zero-filled on failure");
@@ -678,10 +694,18 @@ macro_rules! in_place_case {
         let mut buf = [7u8; 30];
         assert_eq!(s.seal_in_place(b"h", &mut buf).unwrap_err(), Error::NoKey);
         assert_eq!(s.sequence(), 0);
-        s.aead_mut().set_key(&k2);
+        assert!(!s.is_keyed());
+        s.set_key(&k2).unwrap();
+        assert!(s.is_keyed());
+        // Keyed once: a second key is refused and changes nothing.
+        assert_eq!(s.set_key(&k1), Err(Error::AlreadyKeyed));
         let mut o = Box::new(OpeningKey::new(<$t>::unkeyed(), &iv));
         assert_eq!(o.open_in_place(b"h", &mut buf, &[0; 16]), Err(Error::NoKey));
-        o.aead_mut().set_key(&k2);
+        o.set_key(&k2).unwrap();
+        assert_eq!(o.set_key(&k1), Err(Error::AlreadyKeyed));
+        // A sequence key made with a keyed AEAD cannot be re-keyed either.
+        let mut keyed = SealingKey::new(<$t>::new(&k1), &iv);
+        assert_eq!(keyed.set_key(&k2), Err(Error::AlreadyKeyed));
         let mut r = SealingKey::new(<$t>::new(&k2), &iv);
         for i in 0..3u8 {
             let mut p1 = [i; 30];
@@ -703,4 +727,37 @@ fn keyed_in_place_and_unkeyed_refusals() {
     in_place_case!(Aes128Gcm, 16);
     in_place_case!(Aes256Gcm, 32);
     in_place_case!(ChaCha20Poly1305, 32);
+}
+
+/// The security review's proof of concept: `encrypt` on an unkeyed AEAD used to return
+/// `NoKey` with the plaintext already copied into `out`. Every error of `encrypt` (no key, a
+/// wrong output length, a too-long input) leaves `out` all zero.
+#[test]
+fn encrypt_errors_leave_no_plaintext_in_out() {
+    use vibe_crypto::aead::ChaCha20Poly1305;
+    let pt = *b"attack at dawn, 0123456789abcdef";
+    let n = [0u8; 12];
+    macro_rules! case {
+        ($e:expr) => {{
+            let mut out = [0xa5u8; 48];
+            assert_eq!($e.encrypt(&n, b"", &pt, &mut out), Err(Error::NoKey));
+            assert_eq!(out, [0u8; 48]);
+            let mut short = [0xa5u8; 47];
+            assert_eq!(
+                $e.encrypt(&n, b"", &pt, &mut short),
+                Err(Error::InvalidLength)
+            );
+            assert_eq!(short, [0u8; 47]);
+        }};
+    }
+    case!(Aes128Gcm::unkeyed());
+    case!(Aes256Gcm::unkeyed());
+    case!(ChaCha20Poly1305::unkeyed());
+    // Keyed, with a wrong output length: also zero-filled.
+    let mut long = [0xa5u8; 49];
+    assert_eq!(
+        Aes128Gcm::new(&[1; 16]).encrypt(&n, b"", &pt, &mut long),
+        Err(Error::InvalidLength)
+    );
+    assert_eq!(long, [0u8; 49]);
 }

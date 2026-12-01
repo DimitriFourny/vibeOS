@@ -138,7 +138,7 @@ class Lib:
                 assert c.EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -2) == 1
             r = c.EVP_DigestVerify(ctx, sig, len(sig), msg, len(msg))
             c.ERR_clear_error()
-            return 1 if r == 1 else 0
+            return r  # 1 valid, 0 invalid, negative: libcrypto could not judge (see verdict)
         finally:
             c.EVP_MD_CTX_free(ctx)
             c.EVP_PKEY_free(k)
@@ -151,7 +151,7 @@ class Lib:
             assert c.EVP_PKEY_verify_init(ctx) == 1
             r = c.EVP_PKEY_verify(ctx, sig, len(sig), digest, len(digest))
             c.ERR_clear_error()
-            return 1 if r == 1 else 0
+            return r  # as `verify`
         finally:
             c.EVP_PKEY_CTX_free(ctx)
             c.EVP_PKEY_free(k)
@@ -171,9 +171,33 @@ def spki_of(path, private):
     return SPKI[path]
 
 
-def judged(spki, hname, msg, sig, pss, cli):
+# The variants for which libcrypto answers with an error (a negative return) instead of
+# "invalid": DER signatures that do not parse (a byte cut off or appended; it fails decoding)
+# and the crafted signature whose u1·G + u2·Q is the point at infinity (OpenSSL errors out
+# computing its x coordinate). Observed over many seeds (`PK_LOG_ERRORS=1` logs instead of
+# stopping); each must be refused. Anywhere else an error means the oracle could not judge,
+# and the run stops: an error is never silently counted as a refusal.
+MALFORMED = {"truncated", "trailing", "trailing-max-length", "R-is-infinity"}
+LOG_ERRORS = os.environ.get("PK_LOG_ERRORS") is not None
+
+
+def verdict(r, what):
+    """libcrypto's return code as a verdict (see MALFORMED)."""
+    if r == 1:
+        return 1
+    if r == 0:
+        return 0
+    if LOG_ERRORS:
+        print(f"libcrypto error {r} on {what}", file=sys.stderr)
+        return 0
+    if what in MALFORMED:
+        return 0
+    sys.exit(f"libcrypto returned {r} (an error) judging {what!r}, not a malformed input")
+
+
+def judged(spki, hname, msg, sig, pss, cli, what):
     """libcrypto's verdict on the whole signature; the CLI must agree when it can read it all."""
-    v = LIB.verify(spki, hname, msg, sig, pss)
+    v = verdict(LIB.verify(spki, hname, msg, sig, pss), what)
     if len(sig) <= LIB.size(spki):
         w = cli()
         assert v == w, f"libcrypto says {v}, the CLI {w} (signature of {len(sig)} bytes)"
@@ -242,7 +266,7 @@ def parse_der_sig(d):
     return r, s
 
 
-def ec_verify_openssl(tmp, pub_pem, hname, msg, sig):
+def ec_verify_openssl(tmp, pub_pem, hname, msg, sig, what="genuine"):
     def cli():
         m = os.path.join(tmp, "m.bin")
         sg = os.path.join(tmp, "s.bin")
@@ -251,7 +275,7 @@ def ec_verify_openssl(tmp, pub_pem, hname, msg, sig):
         r = run(["dgst", "-" + hname, "-verify", pub_pem, "-signature", sg, m])
         return 1 if r.returncode == 0 else 0
 
-    return judged(spki_of(pub_pem, False), hname, msg, sig, False, cli)
+    return judged(spki_of(pub_pem, False), hname, msg, sig, False, cli, what)
 
 
 def ecdsa_vectors(out, tmp, rng, keys_per_curve):
@@ -305,11 +329,11 @@ def ecdsa_vectors(out, tmp, rng, keys_per_curve):
                 for what, v in variants:
                     if v is None:
                         m2 = msg + b"x"
-                        verdict = ec_verify_openssl(tmp, pub, hname, m2, sig)
+                        verdict = ec_verify_openssl(tmp, pub, hname, m2, sig, what)
                         out.line("ecdsa", cname, hname, hx(point), hx(m2), hx(sig), str(verdict),
                                  what)
                         continue
-                    verdict = ec_verify_openssl(tmp, pub, hname, msg, v)
+                    verdict = ec_verify_openssl(tmp, pub, hname, msg, v, what)
                     if what.startswith("trailing"):
                         # libcrypto refuses it given the whole buffer (it re-encodes and
                         # compares); the CLI only appeared to accept it when the signature had
@@ -375,7 +399,7 @@ def ec_point(c, x):
     return (x, y if y % 2 == 0 else p - y)
 
 
-def ec_verify_digest_openssl(tmp, cname, point, digest, sig):
+def ec_verify_digest_openssl(tmp, cname, point, digest, sig, what):
     c = EC[cname]
     l = CURVES[cname][2]
     der = bytes.fromhex(c["spki"]) + b"\x04" + i2b(point[0], l) + i2b(point[1], l)
@@ -383,7 +407,7 @@ def ec_verify_digest_openssl(tmp, cname, point, digest, sig):
     open(f, "wb").write(der)
     pem = os.path.join(tmp, "pub-edge.pem")
     must(["pkey", "-pubin", "-inform", "DER", "-in", f, "-out", pem])
-    v = LIB.verify_digest(der, digest, sig)
+    v = verdict(LIB.verify_digest(der, digest, sig), what)
     # Cross-check with the CLI (`pkeyutl` reads the whole digest and signature files; the
     # signatures here are canonical DER, within EVP_PKEY_size).
     dg = os.path.join(tmp, "dg.bin")
@@ -403,7 +427,7 @@ def ecdsa_edge_vectors(out, tmp, rng):
 
         def emit(point, digest, r, s, expect, what):
             sig = der_sig(r, s)
-            v = ec_verify_digest_openssl(tmp, cname, point, digest, sig)
+            v = ec_verify_digest_openssl(tmp, cname, point, digest, sig, what)
             assert v == expect, (cname, what, v)
             pub = b"\x04" + i2b(point[0], l) + i2b(point[1], l)
             out.line("ecdsa_digest", cname, hx(pub), hx(digest), hx(sig), str(expect), what)
@@ -495,7 +519,7 @@ def raw_sign(n, d, em):
     return s.to_bytes(k, "big")
 
 
-def rsa_verify_openssl(tmp, key, hname, msg, sig, pss):
+def rsa_verify_openssl(tmp, key, hname, msg, sig, pss, what="genuine"):
     def cli():
         m = os.path.join(tmp, "m.bin")
         sg = os.path.join(tmp, "s.bin")
@@ -507,7 +531,7 @@ def rsa_verify_openssl(tmp, key, hname, msg, sig, pss):
         r = run(args + [m])
         return 1 if r.returncode == 0 else 0
 
-    return judged(spki_of(key, True), hname, msg, sig, pss, cli)
+    return judged(spki_of(key, True), hname, msg, sig, pss, cli, what)
 
 
 def mgf1(hname, seed, length):
@@ -649,14 +673,15 @@ def rsa_vectors(out, tmp, rng, specs):
             for hn2 in ("sha256", "sha384", "sha512"):
                 if hn2 != hname:
                     out.line("rsa_pss", hn2, N, E, hx(msg), hx(sig),
-                             str(rsa_verify_openssl(tmp, key, hn2, msg, sig, True)), "other-hash")
+                             str(rsa_verify_openssl(tmp, key, hn2, msg, sig, True, "other-hash")),
+                             "other-hash")
                     break
             # Signature one byte too long or too short (the CLI would read only k bytes of a
             # longer file): judged by libcrypto on the whole buffer.
             short = "leading-zero-stripped" if sig[0] == 0 else "one-byte-short"
             for what, v in (("appended-byte", sig + b"\x00"), ("prepended-zero", b"\x00" + sig),
                             (short, sig[1:])):
-                verdict = rsa_verify_openssl(tmp, key, hname, msg, v, True)
+                verdict = rsa_verify_openssl(tmp, key, hname, msg, v, True, what)
                 # OpenSSL left-pads a short signature, so it accepts one whose leading zero
                 # byte was dropped; RFC 8017 8.1.2 step 1 (and this library) require exactly
                 # k bytes: a policy line.
@@ -682,7 +707,8 @@ def rsa_vectors(out, tmp, rng, specs):
                 sig = raw_sign(n, dexp, em)
                 sn = int.from_bytes(sig, "big") + n
                 if sn < 1 << (8 * k):
-                    v = rsa_verify_openssl(tmp, key, "sha256", msg, i2b(sn, k), kind == "rsa_pss")
+                    v = rsa_verify_openssl(tmp, key, "sha256", msg, i2b(sn, k), kind == "rsa_pss",
+                                           "s-plus-n")
                     assert v == 0
                     out.line(kind, "sha256", N, E, hx(msg), hx(sig), "1", "s-plus-n-control")
                     out.line(kind, "sha256", N, E, hx(msg), hx(i2b(sn, k)), "0", "s-plus-n")
@@ -713,7 +739,7 @@ def rsa_vectors(out, tmp, rng, specs):
             if int.from_bytes(em, "big") >= n:
                 continue
             sig = raw_sign(n, dexp, em)
-            verdict = rsa_verify_openssl(tmp, key, "sha256", msg, sig, False)
+            verdict = rsa_verify_openssl(tmp, key, "sha256", msg, sig, False, what)
             if what in ("digestinfo-without-null",):
                 # OpenSSL also accepts nothing but the NULL form for SHA-2 (it re-encodes).
                 pass
@@ -752,7 +778,7 @@ def rsa_vectors(out, tmp, rng, specs):
             if int.from_bytes(full, "big") >= n:
                 continue
             sig = raw_sign(n, dexp, full)
-            verdict = rsa_verify_openssl(tmp, key, "sha256", msg, sig, True)
+            verdict = rsa_verify_openssl(tmp, key, "sha256", msg, sig, True, what)
             if verdict != policy:
                 # salt lengths other than hLen: OpenSSL with saltlen:auto accepts; our policy
                 # refuses. Everything else must agree.
@@ -766,7 +792,7 @@ def rsa_vectors(out, tmp, rng, specs):
                 full = b"\x01" + em
                 if int.from_bytes(full, "big") < n:
                     sig = raw_sign(n, dexp, full)
-                    v = rsa_verify_openssl(tmp, key, "sha256", msg, sig, True)
+                    v = rsa_verify_openssl(tmp, key, "sha256", msg, sig, True, "i2osp-extra-byte")
                     assert v == 0
                     out.line("rsa_pss", "sha256", N, E, hx(msg), hx(sig), "0", "i2osp-extra-byte")
                     break
@@ -830,15 +856,15 @@ def recheck(path):
         if kind == "ecdsa":
             _, cname, hname, pub, msg, sig, exp, what = f
             spki = bytes.fromhex(EC_SPKI[cname]) + un(pub)
-            v = LIB.verify(spki, hname, un(msg), un(sig))
+            v = verdict(LIB.verify(spki, hname, un(msg), un(sig)), what)
         elif kind == "ecdsa_digest":
             _, cname, pub, dg, sig, exp, what = f
             spki = bytes.fromhex(EC_SPKI[cname]) + un(pub)
-            v = LIB.verify_digest(spki, un(dg), un(sig))
+            v = verdict(LIB.verify_digest(spki, un(dg), un(sig)), what)
         else:
             _, hname, n, e, msg, sig, exp, what = f
             spki = rsa_spki(un(n), un(e))
-            v = LIB.verify(spki, hname, un(msg), un(sig), kind == "rsa_pss")
+            v = verdict(LIB.verify(spki, hname, un(msg), un(sig), kind == "rsa_pss"), what)
         if len(un(sig)) > LIB.size(spki):
             long_sigs += 1
             print(f"line {no}: {kind} {what}: signature longer than EVP_PKEY_size; "

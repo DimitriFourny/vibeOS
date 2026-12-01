@@ -621,9 +621,9 @@ fn stack_residue() {
     fn aes_in_place() -> u8 {
         use vibe_crypto::aead::{Aes128Gcm, OpeningKey, SealingKey};
         let mut s = alloc::boxed::Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &[7; 12]));
-        s.aead_mut().set_key(&K);
+        s.set_key(&K).unwrap();
         let mut o = alloc::boxed::Box::new(OpeningKey::new(Aes128Gcm::unkeyed(), &[7; 12]));
-        o.aead_mut().set_key(&K);
+        o.set_key(&K).unwrap();
         let mut buf = [0x55u8; 300];
         let t = s.seal_in_place(b"aad", &mut buf).unwrap();
         let tb: [u8; 16] = t.as_bytes().try_into().unwrap();
@@ -634,8 +634,8 @@ fn stack_residue() {
     fn aes_key_only() -> u8 {
         use vibe_crypto::aead::{Aes128Gcm, SealingKey};
         let mut s = alloc::boxed::Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &[7; 12]));
-        s.aead_mut().set_key(&K);
-        s.aead_mut().is_keyed() as u8
+        s.set_key(&K).unwrap();
+        s.is_keyed() as u8
     }
     let aes = aes_needles();
     let aes_found = |dead: &[u8]| {

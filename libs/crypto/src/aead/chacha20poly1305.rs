@@ -112,7 +112,9 @@ impl ChaCha20Poly1305 {
         ChaCha20::new(&self.key, nonce, 1).apply_keystream(buf)
     }
 
-    /// `out = ciphertext || tag`; `out.len()` must be `plaintext.len() + 16`.
+    /// `out = ciphertext || tag`; `out.len()` must be `plaintext.len() + 16`. On failure `out`
+    /// is zero-filled, and the key and lengths are checked before the plaintext is copied:
+    /// no plaintext is ever left in `out`.
     pub fn encrypt(
         &self,
         nonce: &[u8; 12],
@@ -120,9 +122,24 @@ impl ChaCha20Poly1305 {
         plaintext: &[u8],
         out: &mut [u8],
     ) -> Result<()> {
-        if out.len() != plaintext.len() + TAG_LEN {
+        let r = self.encrypt_inner(nonce, aad, plaintext, out);
+        if r.is_err() {
+            out.fill(0);
+        }
+        r
+    }
+
+    fn encrypt_inner(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<()> {
+        if Some(out.len()) != plaintext.len().checked_add(TAG_LEN) {
             return Err(Error::InvalidLength);
         }
+        self.check_len(plaintext.len())?;
         let (c, t) = out.split_at_mut(plaintext.len());
         c.copy_from_slice(plaintext);
         let tag = self.encrypt_in_place_detached(nonce, aad, c)?;

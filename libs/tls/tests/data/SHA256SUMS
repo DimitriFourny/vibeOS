@@ -1,0 +1,5 @@
+# SHA-256 of every data file fetched from outside (see README.md and limbo/README.md):
+# sha256sum format, checked by tests/data_manifest.rs.
+6564d1376d1ec744fc7a9993da15ebc1b9be361908b166091f47ef605c537fba  rfc8448.txt
+f66f0616386f1b0db73f7d27b0fcf291e3a63b55d6017d1da8ae7384d85571b2  limbo/limbo-subset.json
+aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe  limbo/LICENSE

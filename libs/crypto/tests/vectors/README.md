@@ -2,6 +2,13 @@
 
 Data only; read by the tests in `libs/crypto/tests/`. Nothing here is compiled into a binary.
 
+`SHA256SUMS` lists the SHA-256 of every file fetched from outside (`wycheproof/`, `speccheck/`,
+`nist/`, `rfc/`); `tests/vectors_manifest.rs` checks each with this crate's SHA-256 and that no
+file is missing from it, so the committed vectors cannot change silently. The per-file case
+counts of the Wycheproof files are pinned in code too (`tests/common/mod.rs`,
+`WYCHEPROOF_COUNTS`), as are the NIST CAVP counts (`tests/nist_cavp.rs`). Adding or updating a
+vector file means updating the manifest, the pinned counts and this README together.
+
 ## `wycheproof/` — Project Wycheproof
 
 * Source: <https://github.com/C2SP/wycheproof>, directory `testvectors_v1/`, commit

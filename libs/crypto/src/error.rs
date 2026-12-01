@@ -25,6 +25,9 @@ pub enum Error {
     /// An AEAD made with `unkeyed()` was used before `set_key`: it never runs with a
     /// placeholder (all-zero) key.
     NoKey,
+    /// `SealingKey::set_key`/`OpeningKey::set_key` on a sequence key whose AEAD already has a
+    /// key: refused, nothing changed (a sequence key is keyed once).
+    AlreadyKeyed,
 }
 
 impl fmt::Display for Error {
@@ -38,6 +41,7 @@ impl fmt::Display for Error {
             Error::KeystreamExhausted => "keystream exhausted",
             Error::NonceExhausted => "nonce space exhausted or key unusable",
             Error::NoKey => "no key set",
+            Error::AlreadyKeyed => "key already set",
         })
     }
 }

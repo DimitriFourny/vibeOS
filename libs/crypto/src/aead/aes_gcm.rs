@@ -14,8 +14,8 @@
 //! Keys and erasure: the expanded AES key (about 1 KB of round keys) and `H` live in one place
 //! only if the caller keys the AEAD where it will stay: make it with [`Aes128Gcm::unkeyed`]
 //! (an all-zero placeholder that refuses to work, [`Error::NoKey`]) in its final location
-//! (e.g. inside a boxed [`SealingKey`](crate::aead::SealingKey), through
-//! `SealingKey::aead_mut`) and call `set_key` there: the round keys and `H` are written
+//! (e.g. inside a boxed [`SealingKey`](crate::aead::SealingKey)) and key it there (directly,
+//! or through `SealingKey::set_key`, which keys it once): the round keys and `H` are written
 //! straight into it, the expansion's temporaries are erased, and its dead stack is scrubbed
 //! ([`zeroize::scrub_stack`](crate::zeroize::scrub_stack)). [`Aes128Gcm::new`] is the same
 //! followed by a return by value: every move of the result can leave a copy of the round keys
@@ -111,6 +111,7 @@ impl Gcm {
         self.aes.ctr32_xor(nonce, 1, &mut s);
         let t = Tag16::new(s);
         s.zeroize();
+        crate::zeroize::erasure_probe!(s);
         t
     }
 
@@ -129,10 +130,21 @@ impl Gcm {
         Ok(())
     }
 
+    /// On any error `out` is zero-filled, and the key and lengths are checked before the
+    /// plaintext is copied: no plaintext is ever left in `out`.
     fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], pt: &[u8], out: &mut [u8]) -> Result<()> {
+        let r = self.encrypt_inner(nonce, aad, pt, out);
+        if r.is_err() {
+            out.fill(0);
+        }
+        r
+    }
+
+    fn encrypt_inner(&self, nonce: &[u8; 12], aad: &[u8], pt: &[u8], out: &mut [u8]) -> Result<()> {
         if out.len() != pt.len().checked_add(TAG_LEN).ok_or(Error::InvalidLength)? {
             return Err(Error::InvalidLength);
         }
+        self.check(aad.len() as u64, pt.len() as u64)?;
         let (c, t) = out.split_at_mut(pt.len());
         c.copy_from_slice(pt);
         let tag = self.seal(nonce, aad, c)?;
@@ -214,7 +226,8 @@ macro_rules! gcm_type {
                 self.0.open(nonce, aad, buf, tag)
             }
 
-            /// `out = ciphertext || tag`; `out.len()` must be `plaintext.len() + 16`.
+            /// `out = ciphertext || tag`; `out.len()` must be `plaintext.len() + 16`. On
+            /// failure `out` is zero-filled (nothing of the plaintext is left in it).
             pub fn encrypt(
                 &self,
                 nonce: &[u8; 12],

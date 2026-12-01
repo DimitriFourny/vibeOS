@@ -12,15 +12,19 @@
 //! Keying in place: `new(aead, iv)` takes the AEAD by value, and a keyed AEAD moved around can
 //! leave copies of its key in dead stack (AES-GCM's expanded key is about 1 KB). To keep the
 //! key in one place, build the sequence key with an unkeyed AEAD where it will stay and key it
-//! there through [`SealingKey::aead_mut`] / [`OpeningKey::aead_mut`]:
+//! there with [`SealingKey::set_key`] / [`OpeningKey::set_key`]:
 //!
 //! ```ignore
 //! let mut k = Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &iv));
-//! k.aead_mut().set_key(&key);
+//! k.set_key(&key)?;
 //! ```
 //!
-//! `aead_mut` never touches the record counter, so it cannot make a nonce repeat under one
-//! key: re-keying through it only changes the key under a counter that keeps increasing.
+//! `set_key` succeeds only while the AEAD is unkeyed (else [`Error::AlreadyKeyed`], nothing
+//! changed), so a sequence key holds one key for its whole life and its counter never restarts
+//! under it: within one sequence key, a nonce never repeats under a key. What this type cannot
+//! know: that the same key and IV are not given to a second sequence key (whose counter starts
+//! at 0 again). That is the protocol's job — TLS derives a fresh key and IV for every traffic
+//! secret and builds one sealing key from them.
 
 use crate::aead::aes_gcm::{Aes128Gcm, Aes256Gcm};
 use crate::aead::chacha20poly1305::ChaCha20Poly1305;
@@ -30,6 +34,11 @@ use crate::zeroize::Zeroize;
 
 /// An AEAD with a 96-bit nonce and a 128-bit tag: ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM.
 pub trait Aead {
+    /// The key, `[u8; 16]` or `[u8; 32]`.
+    type Key;
+    /// Keys an unkeyed AEAD in place (the sequence keys only call it while unkeyed).
+    fn set_key(&mut self, key: &Self::Key);
+    fn is_keyed(&self) -> bool;
     fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16>;
     fn open_in_place(
         &self,
@@ -41,6 +50,16 @@ pub trait Aead {
 }
 
 impl Aead for ChaCha20Poly1305 {
+    type Key = [u8; 32];
+
+    fn set_key(&mut self, key: &[u8; 32]) {
+        ChaCha20Poly1305::set_key(self, key)
+    }
+
+    fn is_keyed(&self) -> bool {
+        ChaCha20Poly1305::is_keyed(self)
+    }
+
     fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16> {
         self.encrypt_in_place_detached(nonce, aad, buf)
     }
@@ -57,8 +76,18 @@ impl Aead for ChaCha20Poly1305 {
 }
 
 macro_rules! aead_impl {
-    ($($t:ty),*) => {$(
+    ($($t:ty, $k:literal);*) => {$(
         impl Aead for $t {
+            type Key = [u8; $k];
+
+            fn set_key(&mut self, key: &[u8; $k]) {
+                <$t>::set_key(self, key)
+            }
+
+            fn is_keyed(&self) -> bool {
+                <$t>::is_keyed(self)
+            }
+
             fn seal_in_place(
                 &self,
                 nonce: &[u8; 12],
@@ -81,7 +110,7 @@ macro_rules! aead_impl {
     )*};
 }
 
-aead_impl!(Aes128Gcm, Aes256Gcm);
+aead_impl!(Aes128Gcm, 16; Aes256Gcm, 32);
 
 fn nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
     let mut n = *iv;
@@ -122,9 +151,18 @@ impl<A: Aead> SealingKey<A> {
         self.seq
     }
 
-    /// The AEAD, to key it in place (see the module docs). The record counter is not reset.
-    pub fn aead_mut(&mut self) -> &mut A {
-        &mut self.aead
+    /// Keys the AEAD in place (see the module docs): only while it is unkeyed, else
+    /// [`Error::AlreadyKeyed`] and nothing changes. The record counter is never reset.
+    pub fn set_key(&mut self, key: &A::Key) -> Result<()> {
+        if self.aead.is_keyed() {
+            return Err(Error::AlreadyKeyed);
+        }
+        self.aead.set_key(key);
+        Ok(())
+    }
+
+    pub fn is_keyed(&self) -> bool {
+        self.aead.is_keyed()
     }
 
     /// Encrypts `buf` in place as the next record and returns its tag. A length error uses no
@@ -181,10 +219,19 @@ impl<A: Aead> OpeningKey<A> {
         self.seq
     }
 
-    /// The AEAD, to key it in place (see the module docs). The record counter is not reset,
-    /// and a key that saw a forgery stays dead.
-    pub fn aead_mut(&mut self) -> &mut A {
-        &mut self.aead
+    /// Keys the AEAD in place (see the module docs): only while it is unkeyed, else
+    /// [`Error::AlreadyKeyed`] and nothing changes. The record counter is never reset, and a
+    /// key that saw a forgery stays dead.
+    pub fn set_key(&mut self, key: &A::Key) -> Result<()> {
+        if self.aead.is_keyed() {
+            return Err(Error::AlreadyKeyed);
+        }
+        self.aead.set_key(key);
+        Ok(())
+    }
+
+    pub fn is_keyed(&self) -> bool {
+        self.aead.is_keyed()
     }
 
     /// Authenticates and decrypts the next record in place. After a failure (bad tag: the

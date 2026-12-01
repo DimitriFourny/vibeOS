@@ -237,12 +237,12 @@ fn aes_gcm_new_by_value_residue_is_the_documented_one() {
 /// Keys a boxed sequence key in place (the way vibe-tls does), seals and opens a few records,
 /// drops everything.
 #[inline(never)]
-fn in_place<A: vibe_crypto::aead::Aead>(unkeyed: fn() -> A, key: fn(&mut A)) -> u8 {
+fn in_place<A: vibe_crypto::aead::Aead>(unkeyed: fn() -> A, key: &A::Key) -> u8 {
     use vibe_crypto::aead::{OpeningKey, SealingKey};
     let mut s = Box::new(SealingKey::new(unkeyed(), &[7u8; 12]));
-    key(s.aead_mut());
+    s.set_key(key).unwrap();
     let mut o = Box::new(OpeningKey::new(unkeyed(), &[7u8; 12]));
-    key(o.aead_mut());
+    o.set_key(key).unwrap();
     let mut acc = 0u8;
     for n in [0usize, 1, 64, 200, 1500] {
         let mut buf = vec![0x55u8; n];
@@ -267,9 +267,7 @@ fn residue_of(needles: &[(&str, Vec<u8>)], f: impl Fn() -> u8) -> Vec<String> {
 fn aes128_gcm_keyed_in_place_leaves_no_key_material() {
     use vibe_crypto::aead::Aes128Gcm;
     let needles = aes_needles(&K128);
-    let left = residue_of(&needles, || {
-        in_place(Aes128Gcm::unkeyed, |a: &mut Aes128Gcm| a.set_key(&K128))
-    });
+    let left = residue_of(&needles, || in_place(Aes128Gcm::unkeyed, &K128));
     assert!(left.is_empty(), "AES-128-GCM left: {left:?}");
 }
 
@@ -279,9 +277,7 @@ fn aes256_gcm_keyed_in_place_leaves_no_key_material() {
     let needles = aes_needles(&K256);
     let mut n2 = needles.clone();
     n2.push(("raw key, second half", K256[16..].to_vec()));
-    let left = residue_of(&n2, || {
-        in_place(Aes256Gcm::unkeyed, |a: &mut Aes256Gcm| a.set_key(&K256))
-    });
+    let left = residue_of(&n2, || in_place(Aes256Gcm::unkeyed, &K256));
     assert!(left.is_empty(), "AES-256-GCM left: {left:?}");
 }
 
@@ -292,11 +288,7 @@ fn chacha20_poly1305_keyed_in_place_leaves_no_key() {
         ("key, first half", K256[..16].to_vec()),
         ("key, second half", K256[16..].to_vec()),
     ];
-    let left = residue_of(&needles, || {
-        in_place(ChaCha20Poly1305::unkeyed, |a: &mut ChaCha20Poly1305| {
-            a.set_key(&K256)
-        })
-    });
+    let left = residue_of(&needles, || in_place(ChaCha20Poly1305::unkeyed, &K256));
     assert!(left.is_empty(), "ChaCha20-Poly1305 left: {left:?}");
 }
 
@@ -306,8 +298,8 @@ fn chacha20_poly1305_keyed_in_place_leaves_no_key() {
 fn key_only_128() -> u8 {
     use vibe_crypto::aead::{Aes128Gcm, SealingKey};
     let mut s = Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &[7u8; 12]));
-    s.aead_mut().set_key(&K128);
-    s.aead_mut().is_keyed() as u8
+    s.set_key(&K128).unwrap();
+    s.is_keyed() as u8
 }
 
 #[test]
