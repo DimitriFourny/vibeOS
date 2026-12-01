@@ -645,3 +645,27 @@ fn csprng_properties() {
     fresh.fill(&mut b);
     assert_eq!(a, b);
 }
+
+/// An unkeyed generator produces nothing (a forgotten `rekey` must not yield the public
+/// keystream of the zero key), not even after a reseed; `rekey` makes it a normal generator.
+#[test]
+#[should_panic(expected = "before it was keyed")]
+fn csprng_unkeyed_refuses_output() {
+    let mut r = Csprng::unkeyed();
+    assert!(!r.is_keyed());
+    r.reseed(b"entropy");
+    assert!(!r.is_keyed(), "reseed must not count as keying");
+    r.fill(&mut [0u8; 16]);
+}
+
+#[test]
+fn csprng_unkeyed_then_rekeyed() {
+    let mut r = Csprng::unkeyed();
+    r.rekey(&[3; 32]);
+    assert!(r.is_keyed());
+    let (mut a, mut b) = ([0u8; 100], [0u8; 100]);
+    r.fill(&mut a);
+    Csprng::new(&[3; 32]).fill(&mut b);
+    assert_eq!(a, b);
+    assert!(Csprng::new(&[0; 32]).is_keyed());
+}

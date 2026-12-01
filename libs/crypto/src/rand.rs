@@ -35,6 +35,9 @@ pub struct Csprng {
     buf: [u8; BUF],
     /// Unused bytes at the end of `buf`.
     avail: usize,
+    /// False for [`Csprng::unkeyed`] until [`Csprng::rekey`]: such a generator refuses to
+    /// produce output, so a forgotten `rekey` cannot hand out a public keystream.
+    keyed: bool,
 }
 
 impl Csprng {
@@ -45,7 +48,25 @@ impl Csprng {
             key: *seed,
             buf: [0; BUF],
             avail: 0,
+            keyed: true,
         }
+    }
+
+    /// A generator with no key yet, to be keyed in place with [`rekey`](Self::rekey) (so no
+    /// copy of the key travels through a moved value). Until then [`fill`](Self::fill)
+    /// panics: an unkeyed generator never produces output.
+    pub const fn unkeyed() -> Csprng {
+        Csprng {
+            key: [0; 32],
+            buf: [0; BUF],
+            avail: 0,
+            keyed: false,
+        }
+    }
+
+    /// Whether the generator has a key (it was made by `new` or has been rekeyed).
+    pub fn is_keyed(&self) -> bool {
+        self.keyed
     }
 
     /// Replaces the whole state with a fresh `seed`, in place (no copy of the key is left in a
@@ -54,9 +75,11 @@ impl Csprng {
         self.key = *seed;
         self.buf.zeroize();
         self.avail = 0;
+        self.keyed = true;
     }
 
-    /// Mixes `entropy` into the state: `key = SHA-256(label || key || entropy)`. Buffered
+    /// Mixes `entropy` into the state (an [unkeyed](Self::unkeyed) generator stays unkeyed:
+    /// only `rekey` gives it a key): `key = SHA-256(label || key || entropy)`. Buffered
     /// output from the old key is discarded.
     pub fn reseed(&mut self, entropy: &[u8]) {
         let mut h = Sha256::new();
@@ -80,7 +103,12 @@ impl Csprng {
     }
 
     /// Fills `out` with fresh output.
+    ///
+    /// # Panics
+    /// If the generator is [unkeyed](Self::unkeyed): that is a broken invariant of the caller,
+    /// and failing is the only safe answer.
     pub fn fill(&mut self, mut out: &mut [u8]) {
+        assert!(self.keyed, "Csprng used before it was keyed");
         // Serve what is buffered.
         let n = self.avail.min(out.len());
         let start = BUF - self.avail;
