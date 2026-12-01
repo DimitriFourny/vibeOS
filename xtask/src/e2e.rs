@@ -39,7 +39,11 @@
 //!     network tools in the Terminal: ifconfig, ping, curl, host, wget + cksum, Ctrl-C on
 //!     ping, https refused (see `e2e_net.rs`). Skipped with `--no-net`.
 //!
-//! `--only kernel|user|desktop|terminal|apps|files|editor|settings|display|net` runs one phase. PNG
+//! 13. Two headless boots with sshd and the host's OpenSSH client: exec, transfers, a pty
+//!     session with Ctrl-C, refused keys, the host key across a reboot (see `e2e_ssh.rs`).
+//!     Skipped with `--no-net` or without an `ssh` client.
+//!
+//! `--only kernel|user|desktop|terminal|apps|files|editor|settings|display|net|ssh` runs one phase. PNG
 //! copies of the screenshots go to `target/e2e/`, serial logs to
 //! `target/e2e/serial-<phase>.log`.
 
@@ -331,9 +335,10 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         && o != "settings"
         && o != "display"
         && o != "netui"
+        && o != "ssh"
     {
         return Err(format!(
-            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display, net, netui or agent, not '{o}'"
+            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display, net, netui, agent or ssh, not '{o}'"
         ));
     }
     let out: PathBuf = crate::root().join("target").join("e2e");
@@ -467,6 +472,22 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             let (r, b) = crate::e2e_netui::run(&rest, quiet, &out)?;
             eprintln!(
                 "xtask: e2e netui: {} checks, {} failed, {b} warning/error log lines",
+                r.checks,
+                r.failures.len()
+            );
+            checks += r.checks;
+            failures += r.failures.len();
+            bad += b;
+        }
+    }
+    // The SSH server against the host's OpenSSH client: two boots (its own sessions).
+    if only.as_deref().is_none_or(|o| o == "ssh") {
+        if crate::parse(&rest)?.no_net {
+            eprintln!("xtask: e2e ssh: skipped (--no-net)");
+        } else {
+            let (r, b) = crate::e2e_ssh::run(&rest, quiet, &out)?;
+            eprintln!(
+                "xtask: e2e ssh: {} checks, {} failed, {b} warning/error log lines",
                 r.checks,
                 r.failures.len()
             );

@@ -12,6 +12,7 @@ mod e2e_files;
 mod e2e_net;
 mod e2e_netui;
 mod e2e_settings;
+mod e2e_ssh;
 mod e2e_terminal;
 mod e2e_user;
 mod fakemodel;
@@ -24,6 +25,7 @@ mod qemu;
 mod qmp;
 mod relay;
 mod screenshot;
+mod ssh;
 mod uefi;
 mod userland;
 
@@ -66,8 +68,9 @@ commands:
   e2e                   end-to-end display/input checks: the kernel `gfxdemo` boot mode, the
                         userspace path (`ugfx`: init -> /bin/gfxdemo), then the desktop
                         (compositor + apps), terminal, apps, files, editor, settings;
-                        display (resolution / UI scale);
-                        `--only kernel|user|desktop|terminal|apps|files|editor|settings|display`
+                        display (resolution / UI scale); the SSH server against the host's
+                        ssh client;
+                        `--only kernel|user|desktop|terminal|apps|files|editor|settings|display|ssh`
   fstest                persistent filesystem: persistence across reboot, foreign/no disk,
                         power cuts at random moments + host fsck (`--iterations N`,
                         `--bench` for throughput numbers); scratch images only
@@ -120,6 +123,10 @@ options:
   --hostfwd RULE        run: forward a host port to the guest (QEMU syntax, repeatable),
                         e.g. --hostfwd tcp::8080-:80
   --relay               run: also start the agent's relay (`cargo xtask relay`) on 127.0.0.1:8787
+  --ssh [PORT]          run: start the SSH server (`sshd=22`) and forward 127.0.0.1:PORT
+                        (default 2222) to it: `ssh -p 2222 vibe@127.0.0.1`
+  --ssh-key FILE.pub    run: authorize the ssh-ed25519 key(s) of FILE.pub in the data disk
+                        (/data/etc/ssh/authorized_keys; a blank disk is formatted first)
   --timeout SECS        kill QEMU after SECS (test default 60)
   --qemu-log FILE       TCG: log interrupts and guest errors to FILE
   -- ARGS...            extra raw QEMU arguments
@@ -156,6 +163,10 @@ struct Opts {
     hostfwd: Vec<String>,
     /// `run`: start the agent's relay alongside QEMU.
     relay: bool,
+    /// `run --ssh`: host port forwarded to the guest's sshd.
+    ssh: Option<u16>,
+    /// `run --ssh-key`: a public key file to authorize.
+    ssh_key: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -182,6 +193,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         bus: Bus::Mmio,
         hostfwd: Vec::new(),
         relay: false,
+        ssh: None,
+        ssh_key: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -220,6 +233,15 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--hostfwd" => o.hostfwd.push(val("--hostfwd")?),
             "--relay" => o.relay = true,
+            "--ssh" => {
+                // An optional port.
+                let port = it.clone().next().and_then(|v| v.parse::<u16>().ok());
+                if port.is_some() {
+                    it.next();
+                }
+                o.ssh = Some(port.filter(|&p| p != 0).unwrap_or(ssh::DEFAULT_PORT));
+            }
+            "--ssh-key" => o.ssh_key = Some(val("--ssh-key")?),
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
@@ -510,6 +532,19 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     }
     if o.disk.is_none() && !o.no_disk {
         o.disk = Some(disk::default_drive()?.path.display().to_string());
+    }
+    if let Some(port) = o.ssh {
+        let (arg, fwd) = ssh::boot_options(port);
+        o.desktop.push(arg);
+        o.hostfwd.push(fwd);
+        eprintln!("xtask: SSH server on 127.0.0.1:{port}: ssh -p {port} vibe@127.0.0.1");
+    }
+    if let Some(key) = &o.ssh_key {
+        let disk = o.disk.as_ref().ok_or("--ssh-key needs a data disk")?;
+        disk::user_drive(disk)?;
+        ssh::authorize_key(Path::new(disk), Path::new(key))?;
+    } else if o.ssh.is_some() {
+        eprintln!("xtask: (authorize a key once with --ssh-key FILE.pub)");
     }
     let o = &o;
     let kernel = build(o)?;

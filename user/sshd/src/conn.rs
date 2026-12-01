@@ -1,0 +1,478 @@
+//! One client connection: the socket, the [`vibe_ssh::Server`] state machine, and a
+//! `vibe_rt::session::Session` per started channel.
+//!
+//! Everything is non-blocking; [`Conn::step`] does whatever is ready and [`Conn::wait_items`]
+//! says what to wait for next, so an idle connection takes no wakeups. Back-pressure:
+//!
+//! * client → program: the SSH channel window ([`vibe_ssh::server::LOCAL_WINDOW`]) is
+//!   re-opened only for bytes the program's input queue took (`Session::send` keeps at most
+//!   `INPUT_MAX` >= the window, so nothing is ever dropped);
+//! * program → client: output is read from the program only when the client's window and our
+//!   output buffer have room (`read_output` with that budget); the program blocks in its
+//!   `write` otherwise.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use vibe_rt::abi::{WaitItem, signals};
+use vibe_rt::handle::wait_item;
+use vibe_rt::net::{SocketAddr, TcpStream};
+use vibe_rt::process::Command;
+use vibe_rt::random::OsRng;
+use vibe_rt::session::{READ_BUDGET, Session};
+use vibe_rt::time::{Duration, Instant};
+use vibe_rt::tty::{Control, WinSize};
+use vibe_rt::{AsHandle, Error, println, sys};
+use vibe_ssh::keys::fingerprint;
+use vibe_ssh::{Event, Server, Signal};
+
+/// How long a failing connection may take to flush its DISCONNECT.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// A started channel.
+struct Chan {
+    sess: Session,
+    pty: bool,
+    /// Program output (translated for a terminal) not yet taken by the server.
+    stage: Vec<u8>,
+    /// Client bytes handed to the program, not yet acknowledged to the client.
+    unacked: usize,
+    exit: Option<i64>,
+    /// exit-status, EOF and close were sent: waiting for the client's close.
+    done: bool,
+}
+
+pub struct Conn {
+    pub id: u32,
+    sock: TcpStream,
+    srv: Server<OsRng>,
+    chans: Vec<Option<Chan>>,
+    /// The connection failed: flush what is queued until then, and drop it.
+    linger_until: Option<Instant>,
+    dead: bool,
+}
+
+pub fn now_ms() -> u64 {
+    Instant::now().as_nanos() / 1_000_000
+}
+
+/// The program's exit code as an SSH `exit-status` (the shell's convention: 128 + n for a
+/// program killed (-9) or crashed (-11)).
+fn exit_status(code: i64) -> u32 {
+    match code {
+        0..=255 => code as u32,
+        -127..=-1 => (128 - code) as u32,
+        _ => 255,
+    }
+}
+
+/// `user` for the log: printable ASCII only, bounded.
+fn printable(user: &str) -> String {
+    user.chars()
+        .take(32)
+        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .collect()
+}
+
+impl Conn {
+    pub fn new(
+        id: u32,
+        sock: TcpStream,
+        peer: SocketAddr,
+        srv: Server<OsRng>,
+        max_channels: usize,
+    ) -> Conn {
+        println!("sshd: #{} connection from {}", id, peer);
+        Conn {
+            id,
+            sock,
+            srv,
+            chans: (0..max_channels).map(|_| None).collect(),
+            linger_until: None,
+            dead: false,
+        }
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.srv.is_authenticated()
+    }
+
+    /// The next time [`Conn::step`] must run without any handle being ready.
+    pub fn deadline(&self) -> Option<Instant> {
+        let d = self
+            .srv
+            .deadline()
+            .map(|ms| Instant::from_nanos(ms.saturating_mul(1_000_000)));
+        match (d, self.linger_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Does all the work that is ready.
+    pub fn step(&mut self) {
+        for _ in 0..64 {
+            if self.dead || !self.round() {
+                break;
+            }
+        }
+        if self.dead {
+            self.teardown();
+        }
+    }
+
+    /// One pass; returns whether anything moved.
+    fn round(&mut self) -> bool {
+        let mut progress = false;
+        // Socket out.
+        if !self.srv.output().is_empty() {
+            match sys::socket_send(self.sock.raw(), self.srv.output(), 0) {
+                Ok(n) => {
+                    self.srv.output_sent(n);
+                    progress |= n > 0;
+                }
+                Err(Error::SHOULD_WAIT) => {}
+                Err(_) => {
+                    self.end("connection lost");
+                    return false;
+                }
+            }
+        }
+        if self.srv.error().is_some() {
+            let late = self.linger_until.is_some_and(|t| Instant::now() >= t);
+            if self.srv.output().is_empty() || late {
+                self.dead = true;
+            }
+            return false;
+        }
+        // Socket in.
+        let space = self.srv.input_space();
+        if !space.is_empty() {
+            match self.sock.try_read(space) {
+                Ok(0) => {
+                    self.end("closed by the client");
+                    return false;
+                }
+                Ok(n) => {
+                    self.srv.input_filled(n);
+                    progress = true;
+                }
+                Err(Error::SHOULD_WAIT) => {}
+                Err(_) => {
+                    self.end("connection lost");
+                    return false;
+                }
+            }
+        }
+        // Protocol events.
+        loop {
+            let Conn { srv, chans, id, .. } = self;
+            let act = match srv.poll(now_ms()) {
+                Ok(Some(ev)) => deliver(*id, chans, ev),
+                Ok(None) => break,
+                Err(e) => {
+                    println!("sshd: #{} disconnected: {}", self.id, e);
+                    self.kill_all();
+                    self.linger_until = Some(Instant::after(LINGER));
+                    return true;
+                }
+            };
+            progress = true;
+            match act {
+                Act::Start(ch) => start(*id, srv, chans, ch),
+                Act::Consumed(ch, n) => {
+                    let _ = srv.channel_consumed(ch, n);
+                }
+                Act::None => {}
+            }
+        }
+        // Programs.
+        for ch in 0..self.chans.len() {
+            progress |= self.pump(ch as u32);
+        }
+        progress
+    }
+
+    fn end(&mut self, why: &str) {
+        if self.srv.error().is_none() {
+            println!("sshd: #{} {}", self.id, why);
+        }
+        self.dead = true;
+    }
+
+    fn kill_all(&mut self) {
+        for c in self.chans.iter_mut().flatten() {
+            c.sess.kill();
+        }
+        self.chans.iter_mut().for_each(|c| *c = None);
+    }
+
+    fn teardown(&mut self) {
+        self.kill_all();
+    }
+
+    /// Moves data between channel `ch`'s program and the server; returns whether anything
+    /// moved.
+    fn pump(&mut self, ch: u32) -> bool {
+        let Some(c) = self.chans[ch as usize].as_mut() else {
+            return false;
+        };
+        if c.done {
+            return false;
+        }
+        let mut progress = false;
+        // Input: what the program's queue took is acknowledged (re-opens the window).
+        c.sess.flush();
+        if c.unacked > 0 && !c.sess.input_blocked() {
+            let n = core::mem::take(&mut c.unacked);
+            let _ = self.srv.channel_consumed(ch, n);
+            progress = true;
+        }
+        c.sess.read_control();
+        if c.exit.is_none() {
+            c.exit = c.sess.try_status();
+        }
+        // Output, within the client's window.
+        if !c.stage.is_empty() {
+            let n = self.srv.channel_send(ch, &c.stage).unwrap_or(0);
+            c.stage.drain(..n);
+            progress |= n > 0;
+        }
+        let mut drained = c.sess.output_closed();
+        let room = self.srv.channel_room(ch);
+        if c.stage.is_empty() && room > 0 && !drained {
+            let pty = c.pty;
+            let stage = &mut c.stage;
+            let read = c.sess.read_output(room.min(READ_BUDGET), |b| {
+                if pty {
+                    onlcr(b, stage)
+                } else {
+                    stage.extend_from_slice(b)
+                }
+            });
+            progress |= read > 0;
+            // Exited and nothing left queued (a background program may keep the stream
+            // open: what it writes later is not waited for).
+            drained = c.sess.output_closed() || (read == 0 && c.exit.is_some());
+            if !c.stage.is_empty() {
+                let n = self.srv.channel_send(ch, &c.stage).unwrap_or(0);
+                c.stage.drain(..n);
+            }
+        }
+        if let Some(code) = c.exit
+            && c.stage.is_empty()
+            && drained
+        {
+            let _ = self.srv.channel_exit_status(ch, exit_status(code));
+            let _ = self.srv.channel_eof(ch);
+            let _ = self.srv.channel_close(ch);
+            c.done = true;
+            c.stage = Vec::new();
+            progress = true;
+        }
+        progress
+    }
+
+    /// What to wait for. Appends to `items`.
+    pub fn wait_items(&mut self, items: &mut Vec<WaitItem>) {
+        if self.dead {
+            return;
+        }
+        let mut sig = 0;
+        if self.srv.error().is_none() && !self.srv.input_space().is_empty() {
+            sig |= signals::READABLE | signals::PEER_CLOSED;
+        }
+        if !self.srv.output().is_empty() {
+            sig |= signals::WRITABLE | signals::PEER_CLOSED;
+        }
+        if sig != 0 {
+            items.push(wait_item(&self.sock, sig));
+        }
+        for (ch, c) in self.chans.iter().enumerate() {
+            let Some(c) = c else { continue };
+            if c.done {
+                continue;
+            }
+            if c.exit.is_none() {
+                items.push(wait_item(c.sess.process(), signals::TERMINATED));
+            }
+            if c.stage.is_empty() && !c.sess.output_closed() && self.srv.channel_room(ch as u32) > 0
+            {
+                items.push(wait_item(
+                    c.sess.output(),
+                    signals::READABLE | signals::PEER_CLOSED,
+                ));
+            }
+            if let Some(ctl) = c.sess.control()
+                && !c.sess.control_closed()
+            {
+                items.push(wait_item(ctl, Control::SIGNALS));
+            }
+            if c.sess.input_blocked()
+                && let Some(i) = c.sess.input()
+            {
+                items.push(wait_item(i, signals::WRITABLE | signals::PEER_CLOSED));
+            }
+        }
+    }
+}
+
+/// What an event leaves to do with the server (once the event's borrow of it is over).
+enum Act {
+    None,
+    Start(u32),
+    Consumed(u32, usize),
+}
+
+/// Applies an event to the programs.
+fn deliver(id: u32, chans: &mut [Option<Chan>], ev: Event<'_>) -> Act {
+    match ev {
+        Event::Authenticated { user, key } => {
+            println!(
+                "sshd: #{} authenticated '{}' with key {}",
+                id,
+                printable(user),
+                fingerprint(&key)
+            );
+        }
+        Event::AuthRejected { user, key } => match key {
+            Some(k) => println!(
+                "sshd: #{} refused key {} for '{}'",
+                id,
+                fingerprint(&k),
+                printable(user)
+            ),
+            None => println!(
+                "sshd: #{} refused an unsupported key for '{}'",
+                id,
+                printable(user)
+            ),
+        },
+        Event::Data { channel, data } => {
+            let n = data.len();
+            match chans.get_mut(channel as usize).and_then(|c| c.as_mut()) {
+                Some(c) => {
+                    if c.pty {
+                        forward_typed(&mut c.sess, data);
+                    } else {
+                        c.sess.send(data);
+                    }
+                    c.unacked += n;
+                }
+                // No program (it could not start): dropped, window given back.
+                None => return Act::Consumed(channel, n),
+            }
+        }
+        Event::Start { channel } => return Act::Start(channel),
+        Event::WindowChange { channel, size } => {
+            if let Some(c) = chans.get_mut(channel as usize).and_then(|c| c.as_mut()) {
+                c.sess.set_size(winsize(size));
+            }
+        }
+        Event::Signal { channel, signal } => {
+            if let Some(c) = chans.get_mut(channel as usize).and_then(|c| c.as_mut()) {
+                match signal {
+                    Signal::Int => {
+                        c.sess.interrupt();
+                    }
+                    _ => c.sess.kill(),
+                }
+            }
+        }
+        Event::Eof { channel } => {
+            if let Some(c) = chans.get_mut(channel as usize).and_then(|c| c.as_mut()) {
+                c.sess.close_input();
+            }
+        }
+        Event::Closed { channel } => {
+            // The client is gone from this channel: so is the program (a hang-up).
+            if let Some(slot) = chans.get_mut(channel as usize)
+                && let Some(c) = slot.take()
+                && !c.done
+            {
+                c.sess.kill();
+            }
+        }
+    }
+    Act::None
+}
+
+fn winsize(s: vibe_ssh::WinSize) -> WinSize {
+    WinSize {
+        cols: if s.cols == 0 { 80 } else { s.cols },
+        rows: if s.rows == 0 { 24 } else { s.rows },
+        width_px: s.width_px,
+        height_px: s.height_px,
+    }
+}
+
+/// Starts the program of `ch`: `/bin/sh` (interactive), or `/bin/sh -c COMMAND`. With a pty
+/// it runs "in a terminal" (control channel: window size, Ctrl-C), otherwise on plain
+/// streams with `TERM=dumb`, like the serial console's output.
+fn start(id: u32, srv: &mut Server<OsRng>, chans: &mut [Option<Chan>], ch: u32) {
+    let pty = srv.channel_pty(ch).cloned();
+    let mut cmd = Command::new("/bin/sh").name("sh");
+    if let Some(c) = srv.channel_command(ch) {
+        cmd = cmd.arg("-c").arg(c);
+    }
+    for (k, v) in srv.channel_env(ch) {
+        if k != "TERM" || pty.is_none() {
+            cmd = cmd.env(k, v);
+        }
+    }
+    let term = pty.as_ref().map_or("dumb", |p| p.term.as_str());
+    if pty.is_some() || !srv.channel_env(ch).iter().any(|(k, _)| k == "TERM") {
+        cmd = cmd.env("TERM", term);
+    }
+    let size = pty.as_ref().map(|p| winsize(p.size));
+    match Session::spawn(cmd, size) {
+        Ok(mut sess) => {
+            if srv.channel_peer_eof(ch) {
+                sess.close_input();
+            }
+            if let Some(slot) = chans.get_mut(ch as usize) {
+                *slot = Some(Chan {
+                    sess,
+                    pty: pty.is_some(),
+                    stage: Vec::new(),
+                    unacked: 0,
+                    exit: None,
+                    done: false,
+                });
+            }
+        }
+        Err(e) => {
+            println!("sshd: #{} cannot start /bin/sh: {:?}", id, e);
+            let _ = srv.channel_send(ch, b"sshd: cannot start /bin/sh\r\n");
+            let _ = srv.channel_exit_status(ch, 127);
+            let _ = srv.channel_eof(ch);
+            let _ = srv.channel_close(ch);
+        }
+    }
+}
+
+/// Keys typed in a terminal: each Ctrl-C (byte 0x03) becomes an interrupt, in order (the
+/// rule of the GUI terminal and the serial console).
+fn forward_typed(s: &mut Session, mut bytes: &[u8]) {
+    while let Some(i) = bytes.iter().position(|&b| b == 0x03) {
+        s.send(&bytes[..i]);
+        let _ = s.interrupt();
+        bytes = &bytes[i + 1..];
+    }
+    s.send(bytes);
+}
+
+/// `\n` → `\r\n`, appended (what a terminal's line discipline does to output).
+fn onlcr(src: &[u8], out: &mut Vec<u8>) {
+    out.reserve(src.len() + src.len() / 16);
+    for &b in src {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+}

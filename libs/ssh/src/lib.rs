@@ -13,6 +13,7 @@
 //! | [`keys`] | the host key and its file, key and signature blobs, `authorized_keys`, fingerprints |
 //! | [`wire`] | RFC 4251 data types (bounds-checked reader), mpint, base64 |
 //! | [`msg`] | message numbers and algorithm names |
+//! | [`conf`] | `sshd`'s settings (`/data/etc/sshd.conf`, the `sshd=` boot argument) |
 //! | `client` | (feature `client`, tests only) the client half: drives a server in tests |
 //!
 //! ## One suite, nothing negotiable downwards
@@ -66,6 +67,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod conf;
 pub mod error;
 pub mod kex;
 pub mod keys;

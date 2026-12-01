@@ -9,3 +9,4 @@ vibe-fs = { workspace = true, features = ["std"] }
 vibe-http = { workspace = true }
 vibe-json = { workspace = true }
 vibe-agent = { workspace = true }
+vibe-ssh = { workspace = true }

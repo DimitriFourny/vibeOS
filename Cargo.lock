@@ -183,6 +183,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sshd"
+version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+ "vibe-rt",
+ "vibe-ssh",
+]
+
+[[package]]
 name = "tail"
 version = "0.1.0"
 dependencies = [
@@ -367,4 +376,5 @@ dependencies = [
  "vibe-fs",
  "vibe-http",
  "vibe-json",
+ "vibe-ssh",
 ]

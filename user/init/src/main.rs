@@ -23,6 +23,10 @@
 //! reported in one line and DHCP stays. It is one small read and, for a static
 //! configuration, one syscall: the desktop's start does not wait for the network.
 //!
+//! The SSH server (`/bin/sshd`) is started when the kernel command line says `sshd=...` or
+//! `/data/etc/sshd.conf` exists; it decides from those whether to run (off by default,
+//! defaults < the file < the command line) and exits at once when disabled.
+//!
 //! A session receives the display, the input queue and a duplicate of the root resource (so
 //! the desktop's power menu can power off / reboot), and as arguments the values of its flag
 //! (`flag=a,b` passes `a` and `b`) followed by the whole kernel command line, which is how
@@ -148,6 +152,25 @@ fn apply_net_conf(args: &[&str], root: &Option<Handle>) {
             net::conf::PATH,
             e
         ),
+    }
+}
+
+/// Starts `/bin/sshd` if it may have something to do (see the module docs).
+fn start_sshd(args: &[&str]) -> Option<Process> {
+    let boot = value(args, "sshd");
+    if boot.is_none() && !vibe_rt::fs::exists("/data/etc/sshd.conf") {
+        return None;
+    }
+    let mut cmd = Command::new("/bin/sshd");
+    if let Some(v) = boot {
+        cmd = cmd.arg("--boot").arg(v);
+    }
+    match cmd.spawn() {
+        Ok(p) => Some(p),
+        Err(e) => {
+            println!("init: cannot start /bin/sshd: {:?}", e);
+            None
+        }
     }
 }
 
@@ -301,6 +324,8 @@ fn main() {
         s.start(&dev);
     }
 
+    let mut sshd = start_sshd(&args);
+
     let shell = match console {
         Some(c) if vibe_rt::fs::stat("/bin/sh").is_ok() => {
             let out = c.duplicate(rights::SAME);
@@ -327,6 +352,9 @@ fn main() {
         if let Some(p) = session.as_ref().and_then(|s| s.proc.as_ref()) {
             items.push(wait_item(p, signals::TERMINATED));
         }
+        if let Some(p) = &sshd {
+            items.push(wait_item(p, signals::TERMINATED));
+        }
         if items.is_empty() {
             vibe_rt::time::sleep(Duration::from_secs(3600));
             continue;
@@ -340,6 +368,17 @@ fn main() {
             let code = sh.try_wait().ok().flatten().unwrap_or(0);
             println!("init: shell exited with {}, powering off", code);
             poweroff(root);
+        }
+        if let Some(p) = &sshd
+            && items
+                .iter()
+                .any(|it| it.handle == p.raw() && it.observed & signals::TERMINATED != 0)
+        {
+            let code = p.try_wait().ok().flatten().unwrap_or(0);
+            if code != 0 {
+                println!("init: /bin/sshd exited with {}", code);
+            }
+            sshd = None;
         }
         if let Some(s) = session.as_mut()
             && let Some(p) = &s.proc
