@@ -187,7 +187,8 @@ mod tests {
         paint_stack::<REGION>(0xa5);
         f();
         let mut seen = std::vec![0u8; REGION];
-        copy_dead_stack(&mut seen);
+        // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+        unsafe { copy_dead_stack(&mut seen) };
         let first = seen.iter().position(|&b| b != 0xa5).unwrap_or(REGION);
         REGION - first
     }
