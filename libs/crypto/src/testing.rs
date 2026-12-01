@@ -59,3 +59,22 @@ pub fn paint_stack<const N: usize>(byte: u8) {
     }
     core::hint::black_box(&buf);
 }
+
+/// The bitsliced round-key words of `round` of the AES key `key` (16 or 32 bytes), as an
+/// expanded key stores them: needles for the dead-stack searches.
+pub fn aes_round_key_words(key: &[u8], round: usize) -> [u64; 8] {
+    let k = crate::cipher::aes::AesKey::new(key);
+    k.round_words(round)
+}
+
+/// `H = AES_K(0)` of GCM as GHASH keeps it: `(h1, h0)` = the first and last 8 bytes,
+/// big-endian, as native words.
+pub fn gcm_h_words(key: &[u8]) -> [u64; 2] {
+    let k = crate::cipher::aes::AesKey::new(key);
+    let mut h = [0u8; 16];
+    k.encrypt_block(&mut h);
+    [
+        u64::from_be_bytes(h[..8].try_into().unwrap_or([0; 8])),
+        u64::from_be_bytes(h[8..].try_into().unwrap_or([0; 8])),
+    ]
+}

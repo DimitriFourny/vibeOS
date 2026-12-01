@@ -24,11 +24,38 @@ pub const MAX_PLAINTEXT_LEN: u64 = ((1u64 << 32) - 1) * 64;
 
 pub struct ChaCha20Poly1305 {
     key: [u8; 32],
+    /// 0 until `set_key` (an `unkeyed` placeholder refuses every operation), then 1; erased
+    /// with the key.
+    keyed: u8,
 }
 
 impl ChaCha20Poly1305 {
+    /// A keyed AEAD returned by value (moves may leave copies of the 32-byte key in the
+    /// frames it passes through; [`unkeyed`](Self::unkeyed) + [`set_key`](Self::set_key)
+    /// in the final location avoid them).
     pub fn new(key: &[u8; 32]) -> Self {
-        ChaCha20Poly1305 { key: *key }
+        let mut a = Self::unkeyed();
+        a.set_key(key);
+        a
+    }
+
+    /// A placeholder that refuses every operation ([`Error::NoKey`]) until
+    /// [`set_key`](Self::set_key).
+    pub const fn unkeyed() -> Self {
+        ChaCha20Poly1305 {
+            key: [0; 32],
+            keyed: 0,
+        }
+    }
+
+    /// Keys (or re-keys) `self` in place.
+    pub fn set_key(&mut self, key: &[u8; 32]) {
+        self.key = *key;
+        self.keyed = 1;
+    }
+
+    pub fn is_keyed(&self) -> bool {
+        self.keyed != 0
     }
 
     fn mac(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> Tag16 {
@@ -46,7 +73,10 @@ impl ChaCha20Poly1305 {
         p.finalize()
     }
 
-    fn check_len(len: usize) -> Result<()> {
+    fn check_len(&self, len: usize) -> Result<()> {
+        if self.keyed == 0 {
+            return Err(Error::NoKey);
+        }
         if len as u64 > MAX_PLAINTEXT_LEN {
             Err(Error::InvalidLength)
         } else {
@@ -61,7 +91,7 @@ impl ChaCha20Poly1305 {
         aad: &[u8],
         buf: &mut [u8],
     ) -> Result<Tag16> {
-        Self::check_len(buf.len())?;
+        self.check_len(buf.len())?;
         ChaCha20::new(&self.key, nonce, 1).apply_keystream(buf)?;
         Ok(self.mac(nonce, aad, buf))
     }
@@ -75,7 +105,7 @@ impl ChaCha20Poly1305 {
         buf: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<()> {
-        Self::check_len(buf.len())?;
+        self.check_len(buf.len())?;
         if self.mac(nonce, aad, buf) != *tag {
             return Err(Error::AuthenticationFailed);
         }
@@ -125,5 +155,6 @@ impl ChaCha20Poly1305 {
 impl Drop for ChaCha20Poly1305 {
     fn drop(&mut self) {
         self.key.zeroize();
+        self.keyed.zeroize();
     }
 }

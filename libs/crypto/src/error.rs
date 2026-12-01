@@ -22,6 +22,9 @@ pub enum Error {
     /// A sealing/opening key's sequence number would wrap (the key is used up), or an opening
     /// key refuses to continue after a failed open.
     NonceExhausted,
+    /// An AEAD made with `unkeyed()` was used before `set_key`: it never runs with a
+    /// placeholder (all-zero) key.
+    NoKey,
 }
 
 impl fmt::Display for Error {
@@ -34,6 +37,7 @@ impl fmt::Display for Error {
             Error::ZeroSharedSecret => "all-zero shared secret",
             Error::KeystreamExhausted => "keystream exhausted",
             Error::NonceExhausted => "nonce space exhausted or key unusable",
+            Error::NoKey => "no key set",
         })
     }
 }

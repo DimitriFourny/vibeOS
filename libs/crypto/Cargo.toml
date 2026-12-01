@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# Test support (`vibe_crypto::testing`: reading dead stack). Only test builds enable it: this
-# crate's own tests (the dev-dependency below) and the target suite `user/tests`.
+# Test support. Only test builds enable it: this crate's own tests (the dev-dependency below)
+# and the target suite `user/tests`. It exposes `vibe_crypto::testing` (reading and painting
+# dead stack, the round-key words and GCM `H` of a given key as needles) and
+# `SealingKey::new_at`/`OpeningKey::new_at` (start a sequence at any number, for the exhaustion
+# tests), plus `bigint` as a public module. Cargo unifies features per build: because
+# `user/tests` enables it, EVERY binary of the TEST image (`cargo xtask test`/`e2e`, built
+# with `/bin/tests`) is compiled with it — curl, wget, sshd... included. None of it is called
+# by them, and none of it weakens a key on its own, but it is reachable API. Production images
+# (`cargo xtask build`/`run`) do not contain `/bin/tests` and do not have the feature.
 testing = []
 
 [dependencies]

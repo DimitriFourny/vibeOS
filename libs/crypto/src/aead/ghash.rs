@@ -42,7 +42,8 @@ fn rev64(x: u64) -> u64 {
     x.reverse_bits()
 }
 
-/// A GHASH key `H` (with the values the multiplication reuses) and the running state `Y`.
+/// A GHASH key `H` with the values the multiplication reuses. It is never copied: each
+/// message gets its own [`GhashState`] (the running `Y`), and the key is only read.
 pub(crate) struct Ghash {
     h0: u64,
     h1: u64,
@@ -50,56 +51,69 @@ pub(crate) struct Ghash {
     h0r: u64,
     h1r: u64,
     h2r: u64,
-    /// `Y` as BearSSL keeps it: `y1` = first 8 bytes (big-endian), `y0` = last 8.
+}
+
+/// The running `Y` of one message, as BearSSL keeps it: `y1` = first 8 bytes (big-endian),
+/// `y0` = last 8. Erased when dropped.
+#[derive(Default)]
+pub(crate) struct GhashState {
     y0: u64,
     y1: u64,
 }
 
 impl Ghash {
-    pub(crate) fn new(h: &[u8; 16]) -> Ghash {
-        let h1 = u64::from_be_bytes(h[..8].try_into().unwrap());
-        let h0 = u64::from_be_bytes(h[8..].try_into().unwrap());
-        let (h0r, h1r) = (rev64(h0), rev64(h1));
+    /// All zero: a placeholder until [`set_h`](Self::set_h).
+    pub(crate) const fn zeroed() -> Ghash {
         Ghash {
-            h0,
-            h1,
-            h2: h0 ^ h1,
-            h0r,
-            h1r,
-            h2r: h0r ^ h1r,
-            y0: 0,
-            y1: 0,
+            h0: 0,
+            h1: 0,
+            h2: 0,
+            h0r: 0,
+            h1r: 0,
+            h2r: 0,
         }
     }
 
-    /// A copy with `Y = 0` (one key, many messages).
-    pub(crate) fn start(&self) -> Ghash {
-        Ghash {
-            y0: 0,
-            y1: 0,
-            ..*self
-        }
+    #[cfg(test)]
+    pub(crate) fn new(h: &[u8; 16]) -> Ghash {
+        let mut g = Ghash::zeroed();
+        g.set_h(h);
+        g
+    }
+
+    /// Keys `self` with `H`, in place.
+    pub(crate) fn set_h(&mut self, h: &[u8; 16]) {
+        let mut hb = [0u8; 8];
+        hb.copy_from_slice(&h[..8]);
+        self.h1 = u64::from_be_bytes(hb);
+        hb.copy_from_slice(&h[8..]);
+        self.h0 = u64::from_be_bytes(hb);
+        hb.zeroize();
+        self.h2 = self.h0 ^ self.h1;
+        self.h0r = rev64(self.h0);
+        self.h1r = rev64(self.h1);
+        self.h2r = self.h0r ^ self.h1r;
     }
 
     /// `Y = (Y ^ X) * H` for each 16-byte block `X` of `data`; a final partial block is padded
     /// with zeros (GCM's padding of the AAD and the ciphertext).
-    pub(crate) fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&self, y: &mut GhashState, data: &[u8]) {
         let (blocks, rest) = data.as_chunks::<16>();
         for b in blocks {
-            self.block(b);
+            self.block(y, b);
         }
         if !rest.is_empty() {
             let mut tmp = [0u8; 16];
             tmp[..rest.len()].copy_from_slice(rest);
-            self.block(&tmp);
+            self.block(y, &tmp);
             tmp.zeroize();
         }
     }
 
     #[inline(always)]
-    fn block(&mut self, src: &[u8; 16]) {
-        let y1 = self.y1 ^ u64::from_be_bytes(src[..8].try_into().unwrap());
-        let y0 = self.y0 ^ u64::from_be_bytes(src[8..].try_into().unwrap());
+    fn block(&self, y: &mut GhashState, src: &[u8; 16]) {
+        let y1 = y.y1 ^ u64::from_be_bytes(src[..8].try_into().unwrap());
+        let y0 = y.y0 ^ u64::from_be_bytes(src[8..].try_into().unwrap());
         let y0r = rev64(y0);
         let y1r = rev64(y1);
         let y2 = y0 ^ y1;
@@ -132,10 +146,12 @@ impl Ghash {
         v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7);
         v2 ^= (v1 << 63) ^ (v1 << 62) ^ (v1 << 57);
 
-        self.y0 = v2;
-        self.y1 = v3;
+        y.y0 = v2;
+        y.y1 = v3;
     }
+}
 
+impl GhashState {
     /// `Y` as 16 bytes; the state is erased when `self` drops.
     pub(crate) fn finalize(self) -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -153,6 +169,11 @@ impl Drop for Ghash {
         self.h0r.zeroize();
         self.h1r.zeroize();
         self.h2r.zeroize();
+    }
+}
+
+impl Drop for GhashState {
+    fn drop(&mut self) {
         self.y0.zeroize();
         self.y1.zeroize();
     }
@@ -221,9 +242,10 @@ mod tests {
                 let x = edge[case / edge.len()].to_be_bytes();
                 data = x.to_vec();
             }
-            let mut g = Ghash::new(&h.to_be_bytes()).start();
-            g.update(&data);
-            let got = u128::from_be_bytes(g.finalize());
+            let g = Ghash::new(&h.to_be_bytes());
+            let mut st = GhashState::default();
+            g.update(&mut st, &data);
+            let got = u128::from_be_bytes(st.finalize());
             let mut y = 0u128;
             for c in data.chunks(16) {
                 let mut b = [0u8; 16];
@@ -232,5 +254,36 @@ mod tests {
             }
             assert_eq!(got, y, "case {case} len {n}");
         }
+    }
+
+    /// The per-message accumulator (it depends on `H` and the data) and the key are erased
+    /// when dropped.
+    #[test]
+    fn states_are_erased_on_drop() {
+        fn bytes_after_drop<T>(v: T) -> std::vec::Vec<u8> {
+            let mut slot = core::mem::MaybeUninit::new(v);
+            let p = slot.as_mut_ptr();
+            // SAFETY: `slot` holds an initialized `T`, dropped exactly once here and never
+            // used as a `T` again (MaybeUninit does not drop its contents).
+            unsafe { core::ptr::drop_in_place(p) };
+            let base = p as *const u8;
+            // SAFETY: the storage is still owned by `slot`; both types are plain `u64`
+            // fields (no padding), so every byte is initialized. Volatile: the memory belongs
+            // to a dropped value.
+            (0..core::mem::size_of::<T>())
+                .map(|i| unsafe { core::ptr::read_volatile(base.add(i)) })
+                .collect()
+        }
+        let mut h = [0u8; 16];
+        for (i, b) in h.iter_mut().enumerate() {
+            *b = 0x11u8.wrapping_mul(i as u8 + 1);
+        }
+        let g = Ghash::new(&h);
+        assert!(g.h2 != 0 && g.h2r != 0);
+        let mut y = GhashState::default();
+        g.update(&mut y, b"some data to hash, more than one block long");
+        assert!(y.y0 != 0 || y.y1 != 0);
+        assert!(bytes_after_drop(y).iter().all(|&b| b == 0));
+        assert!(bytes_after_drop(g).iter().all(|&b| b == 0));
     }
 }

@@ -11,6 +11,20 @@
 //! * Tag: `GHASH_H(A || pad || C || pad || [len(A)]_64 || [len(C)]_64) XOR AES_K(J0)`, all 128
 //!   bits (no truncated tags).
 //!
+//! Keys and erasure: the expanded AES key (about 1 KB of round keys) and `H` live in one place
+//! only if the caller keys the AEAD where it will stay: make it with [`Aes128Gcm::unkeyed`]
+//! (an all-zero placeholder that refuses to work, [`Error::NoKey`]) in its final location
+//! (e.g. inside a boxed [`SealingKey`](crate::aead::SealingKey), through
+//! `SealingKey::aead_mut`) and call `set_key` there: the round keys and `H` are written
+//! straight into it, the expansion's temporaries are erased, and its dead stack is scrubbed
+//! ([`zeroize::scrub_stack`](crate::zeroize::scrub_stack)). [`Aes128Gcm::new`] is the same
+//! followed by a return by value: every move of the result can leave a copy of the round keys
+//! in the frames it passes through (the security review counted two or three in dead stack),
+//! which this crate cannot erase. GHASH keeps `H` in the key only; each message has its own
+//! small accumulator (`Y`), erased when done. Per-record work (counter blocks, keystream,
+//! the bitsliced state, `Y`) is erased explicitly; spills of the per-record frames are not
+//! scrubbed (`tests/stack_residue.rs` finds no key material after sealing and opening).
+//!
 //! Decryption computes the tag over the ciphertext and compares it in constant time
 //! ([`Tag16`]) **before** decrypting: a bad tag releases no plaintext (the buffer keeps the
 //! ciphertext; [`decrypt`](Aes128Gcm::decrypt)'s output is zero-filled).
@@ -21,7 +35,7 @@
 //! [`SealingKey`](crate::aead::SealingKey), and stay within TLS 1.3's per-key record limit
 //! for AES-GCM (2^24.5 records, RFC 8446 section 5.5), which is the record layer's job.
 
-use crate::aead::ghash::Ghash;
+use crate::aead::ghash::{Ghash, GhashState};
 use crate::cipher::aes::AesKey;
 use crate::error::{Error, Result};
 use crate::mac::tag::Tag16;
@@ -36,6 +50,8 @@ pub const MAX_AAD_LEN: u64 = (1u64 << 61) - 1;
 
 /// The key-dependent part shared by both key sizes.
 struct Gcm {
+    /// Unkeyed (its round count is 0) until `set_key`: an unkeyed AEAD refuses every
+    /// operation. (No separate flag: the struct stays free of padding bytes.)
     aes: AesKey,
     ghash: Ghash,
 }
@@ -49,23 +65,48 @@ fn check_lengths(aad: u64, text: u64) -> Result<()> {
 }
 
 impl Gcm {
-    fn new(aes: AesKey) -> Gcm {
+    const fn unkeyed() -> Gcm {
+        Gcm {
+            aes: AesKey::zeroed(),
+            ghash: Ghash::zeroed(),
+        }
+    }
+
+    /// Expands `key` into `self` and derives `H`, then scrubs the dead stack of the work.
+    fn set_key(&mut self, key: &[u8]) {
+        self.set_key_inner(key);
+        crate::zeroize::scrub_stack();
+    }
+
+    #[inline(never)]
+    fn set_key_inner(&mut self, key: &[u8]) {
+        self.aes.set_key(key);
         let mut h = [0u8; 16];
-        aes.encrypt_block(&mut h);
-        let ghash = Ghash::new(&h);
+        self.aes.encrypt_block(&mut h);
+        self.ghash.set_h(&h);
         h.zeroize();
-        Gcm { aes, ghash }
+    }
+
+    fn keyed(&self) -> bool {
+        self.aes.is_keyed()
+    }
+
+    fn check(&self, aad: u64, text: u64) -> Result<()> {
+        if !self.keyed() {
+            return Err(Error::NoKey);
+        }
+        check_lengths(aad, text)
     }
 
     fn tag(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> Tag16 {
-        let mut g = self.ghash.start();
-        g.update(aad);
-        g.update(ct);
+        let mut y = GhashState::default();
+        self.ghash.update(&mut y, aad);
+        self.ghash.update(&mut y, ct);
         let mut lens = [0u8; 16];
         lens[..8].copy_from_slice(&((aad.len() as u64) << 3).to_be_bytes());
         lens[8..].copy_from_slice(&((ct.len() as u64) << 3).to_be_bytes());
-        g.update(&lens);
-        let mut s = g.finalize();
+        self.ghash.update(&mut y, &lens);
+        let mut s = y.finalize();
         // AES_K(J0): counter 1.
         self.aes.ctr32_xor(nonce, 1, &mut s);
         let t = Tag16::new(s);
@@ -74,13 +115,13 @@ impl Gcm {
     }
 
     fn seal(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16> {
-        check_lengths(aad.len() as u64, buf.len() as u64)?;
+        self.check(aad.len() as u64, buf.len() as u64)?;
         self.aes.ctr32_xor(nonce, 2, buf);
         Ok(self.tag(nonce, aad, buf))
     }
 
     fn open(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> Result<()> {
-        check_lengths(aad.len() as u64, buf.len() as u64)?;
+        self.check(aad.len() as u64, buf.len() as u64)?;
         if self.tag(nonce, aad, buf) != *tag {
             return Err(Error::AuthenticationFailed);
         }
@@ -124,8 +165,31 @@ macro_rules! gcm_type {
             pub const NONCE_LEN: usize = NONCE_LEN;
             pub const TAG_LEN: usize = TAG_LEN;
 
+            /// A keyed AEAD returned by value. Moving it can leave copies of the expanded key
+            /// in the frames it passes through (see the module docs): to keep the key in one
+            /// place, use [`unkeyed`](Self::unkeyed) + [`set_key`](Self::set_key) where it
+            /// will stay.
             pub fn new(key: &[u8; $klen]) -> Self {
-                $name(Gcm::new(AesKey::new(key)))
+                let mut g = Self::unkeyed();
+                g.set_key(key);
+                g
+            }
+
+            /// An all-zero placeholder that refuses every operation ([`Error::NoKey`]) until
+            /// [`set_key`](Self::set_key). Moving it carries no secret.
+            pub const fn unkeyed() -> Self {
+                $name(Gcm::unkeyed())
+            }
+
+            /// Keys (or re-keys) `self` in place: the round keys and `H` are written into it
+            /// directly, the temporaries erased and the dead stack scrubbed.
+            pub fn set_key(&mut self, key: &[u8; $klen]) {
+                self.0.set_key(key);
+            }
+
+            /// Whether [`set_key`](Self::set_key) (or `new`) gave it a key.
+            pub fn is_keyed(&self) -> bool {
+                self.0.keyed()
             }
 
             /// Encrypts `buf` in place and returns the tag.

@@ -8,6 +8,19 @@
 //! ([`Error::NonceExhausted`]). An [`OpeningKey`] that saw one bad tag refuses all further
 //! records — every protocol here treats a forged record as fatal, and continuing would let an
 //! attacker probe.
+//!
+//! Keying in place: `new(aead, iv)` takes the AEAD by value, and a keyed AEAD moved around can
+//! leave copies of its key in dead stack (AES-GCM's expanded key is about 1 KB). To keep the
+//! key in one place, build the sequence key with an unkeyed AEAD where it will stay and key it
+//! there through [`SealingKey::aead_mut`] / [`OpeningKey::aead_mut`]:
+//!
+//! ```ignore
+//! let mut k = Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &iv));
+//! k.aead_mut().set_key(&key);
+//! ```
+//!
+//! `aead_mut` never touches the record counter, so it cannot make a nonce repeat under one
+//! key: re-keying through it only changes the key under a counter that keeps increasing.
 
 use crate::aead::aes_gcm::{Aes128Gcm, Aes256Gcm};
 use crate::aead::chacha20poly1305::ChaCha20Poly1305;
@@ -109,6 +122,11 @@ impl<A: Aead> SealingKey<A> {
         self.seq
     }
 
+    /// The AEAD, to key it in place (see the module docs). The record counter is not reset.
+    pub fn aead_mut(&mut self) -> &mut A {
+        &mut self.aead
+    }
+
     /// Encrypts `buf` in place as the next record and returns its tag. A length error uses no
     /// nonce.
     pub fn seal_in_place(&mut self, aad: &[u8], buf: &mut [u8]) -> Result<Tag16> {
@@ -161,6 +179,12 @@ impl<A: Aead> OpeningKey<A> {
 
     pub fn sequence(&self) -> u64 {
         self.seq
+    }
+
+    /// The AEAD, to key it in place (see the module docs). The record counter is not reset,
+    /// and a key that saw a forgery stays dead.
+    pub fn aead_mut(&mut self) -> &mut A {
+        &mut self.aead
     }
 
     /// Authenticates and decrypts the next record in place. After a failure (bad tag: the

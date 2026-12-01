@@ -3,9 +3,11 @@
 
 Keys and signatures come from the host's OpenSSL command-line tool (Homebrew OpenSSL 3/4 by
 default; set OPENSSL=/path/to/openssl to use another), never from vibe-crypto. For every
-signature the expected verdict is OpenSSL's own (`openssl dgst -verify`), except where this
+signature the expected verdict is OpenSSL's own, judged by libcrypto through `ctypes`
+(`EVP_DigestVerify`, `EVP_PKEY_verify`: the whole signature buffer is passed), except where this
 library's documented policy is stricter (PSS salt length = hash length, MGF1 hash = message
-hash, PKCS#1 DigestInfo with NULL parameters only): those lines carry the policy verdict and
+hash, PKCS#1 DigestInfo with NULL parameters only, a signature of exactly k bytes as RFC 8017
+requires where OpenSSL left-pads a shorter one): those lines carry the policy verdict and
 the comment field says so.
 
 Malformed RSA encodings are made by building the encoded message (EM) here and raw-signing it
@@ -14,10 +16,19 @@ with the private exponent of the OpenSSL-generated key (RSASP1, `pow(EM, d, n)` 
 verdict): correctly "signed" but wrongly formatted. The e = 3 Bleichenbacher (2006) forgery needs no private key at all:
 an integer cube root.
 
+Why not the command line for verdicts: `openssl dgst -verify -signature FILE` reads at most
+`EVP_PKEY_size` bytes of the signature file (72 for P-256, 104 for P-384, k for RSA), so a
+signature with bytes appended past that size is judged on its truncated prefix ("Verified OK"
+for a maximum-length DER signature plus a trailing 0x00). Every verdict therefore comes from
+libcrypto with the full buffer; the command line is still run as a cross-check whenever the
+signature fits in `EVP_PKEY_size` (where it reads everything), and the two must agree.
+
 Throw-away keys live in a temporary directory under target/ and are deleted afterwards; they
 appear in the output only as public numbers.
 
 Usage: python3 -I gen_pk.py OUT.txt SEED [--big]   (--big adds an 8192-bit RSA key)
+       python3 -I gen_pk.py --recheck FILE         (re-judges every line of FILE with libcrypto,
+                                                    whole buffers; policy lines are listed)
 
 Output, one vector per line (hex fields; '-' = empty):
   ecdsa CURVE HASH PUB_SEC1 MSG SIG_DER EXPECT COMMENT
@@ -27,6 +38,7 @@ Output, one vector per line (hex fields; '-' = empty):
 CURVE is p256 or p384; HASH sha256, sha384 or sha512; EXPECT 1 (valid) or 0.
 """
 
+import ctypes
 import hashlib
 import os
 import random
@@ -57,6 +69,115 @@ DIGEST_INFO_NO_NULL = {
 DIGEST_INFO_LONG = {
     "sha256": bytes.fromhex("308132300d06096086480165030402010500048120"),
 }
+
+
+LIBCRYPTO = [
+    "/opt/homebrew/opt/openssl/lib/libcrypto.dylib",
+    "/opt/homebrew/opt/openssl@3/lib/libcrypto.dylib",
+    "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+    "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
+    "/usr/lib64/libcrypto.so.3",
+]
+
+
+class Lib:
+    """libcrypto verification with the whole signature (see the module docs)."""
+
+    def __init__(self):
+        path = os.environ.get("LIBCRYPTO") or next((p for p in LIBCRYPTO if os.path.exists(p)), None)
+        if path is None:
+            sys.exit("no libcrypto found (set LIBCRYPTO=/path/to/libcrypto)")
+        c = ctypes.CDLL(path)
+        vp, ci, cs = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
+        c.d2i_PUBKEY.restype = vp
+        c.d2i_PUBKEY.argtypes = [vp, ctypes.POINTER(ctypes.c_char_p), ctypes.c_long]
+        c.EVP_PKEY_free.argtypes = [vp]
+        c.EVP_PKEY_get_size.argtypes = [vp]
+        c.EVP_MD_CTX_new.restype = vp
+        c.EVP_MD_CTX_free.argtypes = [vp]
+        c.EVP_get_digestbyname.restype = vp
+        c.EVP_get_digestbyname.argtypes = [ctypes.c_char_p]
+        c.EVP_DigestVerifyInit.argtypes = [vp, ctypes.POINTER(vp), vp, vp, vp]
+        c.EVP_DigestVerify.argtypes = [vp, ctypes.c_char_p, cs, ctypes.c_char_p, cs]
+        c.EVP_PKEY_CTX_set_rsa_padding.argtypes = [vp, ci]
+        c.EVP_PKEY_CTX_set_rsa_pss_saltlen.argtypes = [vp, ci]
+        c.EVP_PKEY_CTX_new.restype = vp
+        c.EVP_PKEY_CTX_new.argtypes = [vp, vp]
+        c.EVP_PKEY_CTX_free.argtypes = [vp]
+        c.EVP_PKEY_verify_init.argtypes = [vp]
+        c.EVP_PKEY_verify.argtypes = [vp, ctypes.c_char_p, cs, ctypes.c_char_p, cs]
+        c.ERR_clear_error.argtypes = []
+        self.c = c
+
+    def _pkey(self, spki):
+        p = ctypes.c_char_p(spki)
+        k = self.c.d2i_PUBKEY(None, ctypes.byref(p), len(spki))
+        if not k:
+            sys.exit("libcrypto: d2i_PUBKEY failed")
+        return k
+
+    def size(self, spki):
+        k = self._pkey(spki)
+        try:
+            return self.c.EVP_PKEY_get_size(k)
+        finally:
+            self.c.EVP_PKEY_free(k)
+
+    def verify(self, spki, hname, msg, sig, pss=False):
+        c = self.c
+        k = self._pkey(spki)
+        ctx = c.EVP_MD_CTX_new()
+        try:
+            pctx = ctypes.c_void_p()
+            md = c.EVP_get_digestbyname(hname.encode())
+            assert md, hname
+            assert c.EVP_DigestVerifyInit(ctx, ctypes.byref(pctx), md, None, k) == 1
+            if pss:
+                assert c.EVP_PKEY_CTX_set_rsa_padding(pctx, 6) == 1  # RSA_PKCS1_PSS_PADDING
+                # RSA_PSS_SALTLEN_AUTO (-2), as `-sigopt rsa_pss_saltlen:auto` on the CLI.
+                assert c.EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -2) == 1
+            r = c.EVP_DigestVerify(ctx, sig, len(sig), msg, len(msg))
+            c.ERR_clear_error()
+            return 1 if r == 1 else 0
+        finally:
+            c.EVP_MD_CTX_free(ctx)
+            c.EVP_PKEY_free(k)
+
+    def verify_digest(self, spki, digest, sig):
+        c = self.c
+        k = self._pkey(spki)
+        ctx = c.EVP_PKEY_CTX_new(k, None)
+        try:
+            assert c.EVP_PKEY_verify_init(ctx) == 1
+            r = c.EVP_PKEY_verify(ctx, sig, len(sig), digest, len(digest))
+            c.ERR_clear_error()
+            return 1 if r == 1 else 0
+        finally:
+            c.EVP_PKEY_CTX_free(ctx)
+            c.EVP_PKEY_free(k)
+
+
+LIB = None
+SPKI = {}
+
+
+def spki_of(path, private):
+    """The DER SubjectPublicKeyInfo of a PEM key file (cached)."""
+    if path not in SPKI:
+        args = ["pkey", "-in", path, "-pubout", "-outform", "DER"]
+        if not private:
+            args.insert(1, "-pubin")
+        SPKI[path] = must(args)
+    return SPKI[path]
+
+
+def judged(spki, hname, msg, sig, pss, cli):
+    """libcrypto's verdict on the whole signature; the CLI must agree when it can read it all."""
+    v = LIB.verify(spki, hname, msg, sig, pss)
+    if len(sig) <= LIB.size(spki):
+        w = cli()
+        assert v == w, f"libcrypto says {v}, the CLI {w} (signature of {len(sig)} bytes)"
+    return v
 
 
 def run(args, data=None):
@@ -122,12 +243,15 @@ def parse_der_sig(d):
 
 
 def ec_verify_openssl(tmp, pub_pem, hname, msg, sig):
-    m = os.path.join(tmp, "m.bin")
-    sg = os.path.join(tmp, "s.bin")
-    open(m, "wb").write(msg)
-    open(sg, "wb").write(sig)
-    r = run(["dgst", "-" + hname, "-verify", pub_pem, "-signature", sg, m])
-    return 1 if r.returncode == 0 else 0
+    def cli():
+        m = os.path.join(tmp, "m.bin")
+        sg = os.path.join(tmp, "s.bin")
+        open(m, "wb").write(msg)
+        open(sg, "wb").write(sig)
+        r = run(["dgst", "-" + hname, "-verify", pub_pem, "-signature", sg, m])
+        return 1 if r.returncode == 0 else 0
+
+    return judged(spki_of(pub_pem, False), hname, msg, sig, False, cli)
 
 
 def ecdsa_vectors(out, tmp, rng, keys_per_curve):
@@ -167,6 +291,17 @@ def ecdsa_vectors(out, tmp, rng, keys_per_curve):
                     ("truncated", sig[:-1]),
                     ("other-msg", None),
                 ]
+                # A signature of the maximum DER length (both integers need a sign byte), with
+                # a byte appended: the case the CLI misjudges (it reads EVP_PKEY_size bytes).
+                max_len = 2 * (flen + 3) + 2 if flen < 61 else 2 * (flen + 3) + 3
+                for _ in range(200):
+                    sm = must(["dgst", "-" + hname, "-sign", key, m])
+                    if len(sm) == max_len:
+                        variants.append(("trailing-max-length", sm + b"\x00"))
+                        variants.append(("max-length-control", sm))
+                        break
+                else:
+                    sys.exit("no maximum-length ECDSA signature in 200 tries")
                 for what, v in variants:
                     if v is None:
                         m2 = msg + b"x"
@@ -175,6 +310,11 @@ def ecdsa_vectors(out, tmp, rng, keys_per_curve):
                                  what)
                         continue
                     verdict = ec_verify_openssl(tmp, pub, hname, msg, v)
+                    if what.startswith("trailing"):
+                        # libcrypto refuses it given the whole buffer (it re-encodes and
+                        # compares); the CLI only appeared to accept it when the signature had
+                        # the maximum DER length and the appended byte was never read.
+                        assert verdict == 0, "libcrypto accepted a trailing byte"
                     out.line("ecdsa", cname, hname, hx(point), hx(msg), hx(v), str(verdict), what)
 
 
@@ -243,12 +383,16 @@ def ec_verify_digest_openssl(tmp, cname, point, digest, sig):
     open(f, "wb").write(der)
     pem = os.path.join(tmp, "pub-edge.pem")
     must(["pkey", "-pubin", "-inform", "DER", "-in", f, "-out", pem])
+    v = LIB.verify_digest(der, digest, sig)
+    # Cross-check with the CLI (`pkeyutl` reads the whole digest and signature files; the
+    # signatures here are canonical DER, within EVP_PKEY_size).
     dg = os.path.join(tmp, "dg.bin")
     sg = os.path.join(tmp, "sg.bin")
     open(dg, "wb").write(digest)
     open(sg, "wb").write(sig)
     r = run(["pkeyutl", "-verify", "-pubin", "-inkey", pem, "-in", dg, "-sigfile", sg])
-    return 1 if r.returncode == 0 else 0
+    assert v == (1 if r.returncode == 0 else 0), "libcrypto and pkeyutl disagree"
+    return v
 
 
 def ecdsa_edge_vectors(out, tmp, rng):
@@ -352,15 +496,18 @@ def raw_sign(n, d, em):
 
 
 def rsa_verify_openssl(tmp, key, hname, msg, sig, pss):
-    m = os.path.join(tmp, "m.bin")
-    sg = os.path.join(tmp, "s.bin")
-    open(m, "wb").write(msg)
-    open(sg, "wb").write(sig)
-    args = ["dgst", "-" + hname, "-prverify", key, "-signature", sg]
-    if pss:
-        args += ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:auto"]
-    r = run(args + [m])
-    return 1 if r.returncode == 0 else 0
+    def cli():
+        m = os.path.join(tmp, "m.bin")
+        sg = os.path.join(tmp, "s.bin")
+        open(m, "wb").write(msg)
+        open(sg, "wb").write(sig)
+        args = ["dgst", "-" + hname, "-prverify", key, "-signature", sg]
+        if pss:
+            args += ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:auto"]
+        r = run(args + [m])
+        return 1 if r.returncode == 0 else 0
+
+    return judged(spki_of(key, True), hname, msg, sig, pss, cli)
 
 
 def mgf1(hname, seed, length):
@@ -440,16 +587,20 @@ def odd_size_key(tmp, path, bits, e, rng):
     """OpenSSL's key generator only makes even-sized moduli; a 2049-bit key (modBits = 1 mod 8,
     so PSS's emLen is k - 1) is made here and handed to OpenSSL as a PEM file built with
     `openssl asn1parse -genconf`, so signing and verifying stay OpenSSL's."""
+    def prime(b):
+        # Top two bits set: p·q then has exactly pb + qb bits.
+        while True:
+            c = rng.getrandbits(b) | (3 << (b - 2)) | 1
+            if is_probable_prime(c, rng):
+                return c
+
     while True:
-        # Top two bits set in both: n = p·q has exactly pb + qb bits.
         pb = bits // 2 + 1
         qb = bits - pb
-        p = rng.getrandbits(pb) | (3 << (pb - 2)) | 1
-        q = rng.getrandbits(qb) | (3 << (qb - 2)) | 1
+        # One prime at a time (drawing p and q together until both are prime took minutes).
+        p, q = prime(pb), prime(qb)
         n = p * q
         if n.bit_length() != bits or p == q:
-            continue
-        if not (is_probable_prime(p, rng) and is_probable_prime(q, rng)):
             continue
         phi = (p - 1) * (q - 1)
         try:
@@ -500,10 +651,26 @@ def rsa_vectors(out, tmp, rng, specs):
                     out.line("rsa_pss", hn2, N, E, hx(msg), hx(sig),
                              str(rsa_verify_openssl(tmp, key, hn2, msg, sig, True)), "other-hash")
                     break
+            # Signature one byte too long or too short (the CLI would read only k bytes of a
+            # longer file): judged by libcrypto on the whole buffer.
+            short = "leading-zero-stripped" if sig[0] == 0 else "one-byte-short"
+            for what, v in (("appended-byte", sig + b"\x00"), ("prepended-zero", b"\x00" + sig),
+                            (short, sig[1:])):
+                verdict = rsa_verify_openssl(tmp, key, hname, msg, v, True)
+                # OpenSSL left-pads a short signature, so it accepts one whose leading zero
+                # byte was dropped; RFC 8017 8.1.2 step 1 (and this library) require exactly
+                # k bytes: a policy line.
+                assert verdict == 0 or what == "leading-zero-stripped", what
+                out.line("rsa_pss", hname, N, E, hx(msg), hx(v), "0", what)
         if bits > 4096:
             continue
         # s + n: the same residue as a valid signature, but not below the modulus.
-        for kind in ("rsa_pkcs1", "rsa_pss"):
+        # A signature s has s + n < 256^k with probability (256^k - n) / n: for a modulus
+        # close to 256^k that needs thousands of private-key operations. Such keys skip the
+        # case (other keys of the run cover it; the unit tests check s >= n directly).
+        if ((1 << (8 * k)) - n) * 2000 < n:
+            print(f"note: {bits}-bit modulus too close to 256^k: no s + n case", file=sys.stderr)
+        for kind in ("rsa_pkcs1", "rsa_pss") if ((1 << (8 * k)) - n) * 2000 >= n else ():
             for _ in range(20000):
                 msg = rng.randbytes(16)
                 d = H("sha256", msg)
@@ -615,12 +782,88 @@ def rsa_vectors(out, tmp, rng, specs):
             out.line("rsa_pss", "sha384", N, E, hx(msg), hx(sig), "1", "pss-sha384-control")
 
 
+# Lines whose expected verdict is this library's policy, not OpenSSL's (see the module docs).
+POLICY = {
+    "rsa_pkcs1": {"digestinfo-without-null", "digestinfo-long-lengths"},
+    "rsa_pss": {"salt-0", "salt-20", "salt-64", "mgf1-sha1", "mgf1-sha384",
+                "leading-zero-stripped"},
+}
+EC_SPKI = {
+    "p256": "3059301306072a8648ce3d020106082a8648ce3d030107034200",
+    "p384": "3076301006072a8648ce3d020106052b81040022036200",
+}
+
+
+def der_len_any(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def rsa_spki(n, e):
+    der_len = der_len_any
+
+    def der_int_bytes(b):
+        b = b.lstrip(b"\x00") or b"\x00"
+        if b[0] & 0x80:
+            b = b"\x00" + b
+        return b"\x02" + der_len(len(b)) + b
+
+    body = der_int_bytes(n) + der_int_bytes(e)
+    rsapub = b"\x30" + der_len(len(body)) + body
+    bits = b"\x00" + rsapub
+    alg = bytes.fromhex("300d06092a864886f70d0101010500")
+    bs = b"\x03" + der_len(len(bits)) + bits
+    return b"\x30" + der_len(len(alg) + len(bs)) + alg + bs
+
+
+def recheck(path):
+    """Every committed verdict against libcrypto given the whole signature."""
+    global LIB
+    LIB = Lib()
+    un = lambda f: b"" if f == "-" else bytes.fromhex(f)
+    long_sigs = disagree = policy = 0
+    for no, line in enumerate(open(path), 1):
+        f = line.split()
+        kind = f[0]
+        if kind == "ecdsa":
+            _, cname, hname, pub, msg, sig, exp, what = f
+            spki = bytes.fromhex(EC_SPKI[cname]) + un(pub)
+            v = LIB.verify(spki, hname, un(msg), un(sig))
+        elif kind == "ecdsa_digest":
+            _, cname, pub, dg, sig, exp, what = f
+            spki = bytes.fromhex(EC_SPKI[cname]) + un(pub)
+            v = LIB.verify_digest(spki, un(dg), un(sig))
+        else:
+            _, hname, n, e, msg, sig, exp, what = f
+            spki = rsa_spki(un(n), un(e))
+            v = LIB.verify(spki, hname, un(msg), un(sig), kind == "rsa_pss")
+        if len(un(sig)) > LIB.size(spki):
+            long_sigs += 1
+            print(f"line {no}: {kind} {what}: signature longer than EVP_PKEY_size; "
+                  f"expected {exp}, libcrypto {v}")
+        if what in POLICY.get(kind, ()):
+            policy += 1
+            continue
+        if str(v) != exp:
+            disagree += 1
+            print(f"line {no}: {kind} {what}: expected {exp}, libcrypto says {v}")
+    print(f"{path}: {no} lines, {long_sigs} with signatures longer than EVP_PKEY_size, "
+          f"{policy} policy lines, {disagree} disagreements")
+    return disagree
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--recheck":
+        sys.exit(1 if recheck(sys.argv[2]) else 0)
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     path, seed = sys.argv[1], int(sys.argv[2])
     big = "--big" in sys.argv[3:]
     rng = random.Random(seed)
+    global LIB
+    LIB = Lib()
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../target")
     os.makedirs(root, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="pk-oracle-", dir=root)

@@ -525,8 +525,8 @@ fn random_syscall() {
     check!(blocks.windows(2).all(|w| w[0] != w[1]));
 }
 
-/// No secret survives in dead stack after signing or an X25519 agreement, on the target's
-/// own code generation (the host test `tests/stack_residue.rs`, here on aarch64-unknown-none).
+/// No secret survives in dead stack after signing, an X25519 agreement, or keying AES-GCM in
+/// place and sealing/opening with it, on the target's own code generation (the host test `tests/stack_residue.rs`, here on aarch64-unknown-none).
 fn stack_residue() {
     use vibe_crypto::testing::{copy_dead_stack, paint_stack};
     const REGION: usize = 64 * 1024;
@@ -594,6 +594,63 @@ fn stack_residue() {
     unsafe { copy_dead_stack(&mut dead) };
     core::hint::black_box(h);
     check_eq!(found(&dead), 0);
+
+    // AES-GCM keyed in place (the way vibe-tls keys its records): no round key, no H.
+    const K: [u8; 16] = [
+        0x3c, 0xa1, 0x77, 0x05, 0x9e, 0x42, 0xd8, 0x6b, 0x11, 0xf0, 0x2e, 0x93, 0x5a, 0xc7, 0x88,
+        0x14,
+    ];
+    #[inline(never)]
+    fn aes_needles() -> Vec<Vec<u8>> {
+        use vibe_crypto::testing::{aes_round_key_words, gcm_h_words};
+        let w = |v: &[u64]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
+        let mid = aes_round_key_words(&K, 5);
+        let last = aes_round_key_words(&K, 10);
+        let h = gcm_h_words(&K);
+        vec![
+            K.to_vec(),
+            w(&mid[..2]),
+            w(&mid[4..6]),
+            w(&last[2..4]),
+            w(&last[6..8]),
+            h[0].to_ne_bytes().to_vec(),
+            h[1].to_ne_bytes().to_vec(),
+        ]
+    }
+    #[inline(never)]
+    fn aes_in_place() -> u8 {
+        use vibe_crypto::aead::{Aes128Gcm, OpeningKey, SealingKey};
+        let mut s = alloc::boxed::Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &[7; 12]));
+        s.aead_mut().set_key(&K);
+        let mut o = alloc::boxed::Box::new(OpeningKey::new(Aes128Gcm::unkeyed(), &[7; 12]));
+        o.aead_mut().set_key(&K);
+        let mut buf = [0x55u8; 300];
+        let t = s.seal_in_place(b"aad", &mut buf).unwrap();
+        let tb: [u8; 16] = t.as_bytes().try_into().unwrap();
+        o.open_in_place(b"aad", &mut buf, &tb).unwrap();
+        buf[0]
+    }
+    #[inline(never)]
+    fn aes_key_only() -> u8 {
+        use vibe_crypto::aead::{Aes128Gcm, SealingKey};
+        let mut s = alloc::boxed::Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &[7; 12]));
+        s.aead_mut().set_key(&K);
+        s.aead_mut().is_keyed() as u8
+    }
+    let aes = aes_needles();
+    let aes_found = |dead: &[u8]| {
+        aes.iter()
+            .filter(|n| dead.windows(n.len()).any(|w| w == &n[..]))
+            .count()
+    };
+    for f in [aes_in_place as fn() -> u8, aes_key_only] {
+        paint_stack::<REGION>(0);
+        let r = f();
+        // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+        unsafe { copy_dead_stack(&mut dead) };
+        core::hint::black_box(r);
+        check_eq!(aes_found(&dead), 0);
+    }
 }
 
 /// `tests child:dit`: 0 if PSTATE.DIT is set in this (user) thread, 1 if clear. Without

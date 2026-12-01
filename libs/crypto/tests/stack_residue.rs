@@ -167,3 +167,152 @@ fn x25519_diffie_hellman_leaves_no_key_material_on_the_stack() {
         "left on the stack after X25519 diffie_hellman: {left:?}"
     );
 }
+
+// ---- AEAD keys ---------------------------------------------------------------------------
+
+const K128: [u8; 16] = [
+    0x3c, 0xa1, 0x77, 0x05, 0x9e, 0x42, 0xd8, 0x6b, 0x11, 0xf0, 0x2e, 0x93, 0x5a, 0xc7, 0x88, 0x14,
+];
+const K256: [u8; 32] = [
+    0xd1, 0x5e, 0x02, 0x9b, 0x46, 0xe8, 0x7a, 0x33, 0xc0, 0x19, 0xfd, 0x64, 0x2b, 0xb7, 0x80, 0x5f,
+    0x92, 0x0e, 0x6d, 0xa4, 0x37, 0xcb, 0x58, 0x01, 0xef, 0x76, 0x2a, 0x9d, 0x43, 0xb8, 0x15, 0xc6,
+];
+
+fn words(w: &[u64]) -> Vec<u8> {
+    w.iter().flat_map(|x| x.to_ne_bytes()).collect()
+}
+
+/// The raw key, two words of a middle round key, two of the last, and H as stored.
+#[inline(never)]
+fn aes_needles(key: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    use vibe_crypto::testing::{aes_round_key_words, gcm_h_words};
+    let rounds = if key.len() == 16 { 10 } else { 14 };
+    let mid = aes_round_key_words(key, 5);
+    let last = aes_round_key_words(key, rounds);
+    let h = gcm_h_words(key);
+    vec![
+        ("raw key", key[..16].to_vec()),
+        ("middle round key words 0-1", words(&mid[..2])),
+        ("middle round key words 4-5", words(&mid[4..6])),
+        ("last round key words 2-3", words(&last[2..4])),
+        ("last round key words 6-7", words(&last[6..8])),
+        ("H high word", h[0].to_ne_bytes().to_vec()),
+        ("H low word", h[1].to_ne_bytes().to_vec()),
+    ]
+}
+
+/// The construction the review measured: `new` then moved into the sequence keys.
+#[inline(never)]
+fn aes128_by_value() -> u8 {
+    use vibe_crypto::aead::{Aes128Gcm, OpeningKey, SealingKey};
+    let mut s = SealingKey::new(Aes128Gcm::new(&K128), &[7u8; 12]);
+    let mut buf = [0x55u8; 200];
+    let t = s.seal_in_place(b"aad", &mut buf).unwrap();
+    let mut o = OpeningKey::new(Aes128Gcm::new(&K128), &[7u8; 12]);
+    let tb: [u8; 16] = t.as_bytes().try_into().unwrap();
+    o.open_in_place(b"aad", &mut buf, &tb).unwrap();
+    buf[0]
+}
+
+/// The documented limitation of `new` (keys returned by value, then moved): copies of the
+/// round keys and of `H` may remain in the frames the value moved through (the review's
+/// finding; `--nocapture` prints how many). The raw key itself never does.
+#[test]
+fn aes_gcm_new_by_value_residue_is_the_documented_one() {
+    let needles = aes_needles(&K128);
+    let mut dead = vec![0u8; REGION];
+    paint_stack::<REGION>(0);
+    std::hint::black_box(aes128_by_value());
+    // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+    unsafe { copy_dead_stack(&mut dead) };
+    for (what, n) in &needles {
+        let c = dead.windows(n.len()).filter(|w| *w == &n[..]).count();
+        eprintln!("new() then moved: {what}: {c} copies");
+        if *what == "raw key" {
+            assert_eq!(c, 0, "the raw key is never copied");
+        }
+    }
+}
+
+/// Keys a boxed sequence key in place (the way vibe-tls does), seals and opens a few records,
+/// drops everything.
+#[inline(never)]
+fn in_place<A: vibe_crypto::aead::Aead>(unkeyed: fn() -> A, key: fn(&mut A)) -> u8 {
+    use vibe_crypto::aead::{OpeningKey, SealingKey};
+    let mut s = Box::new(SealingKey::new(unkeyed(), &[7u8; 12]));
+    key(s.aead_mut());
+    let mut o = Box::new(OpeningKey::new(unkeyed(), &[7u8; 12]));
+    key(o.aead_mut());
+    let mut acc = 0u8;
+    for n in [0usize, 1, 64, 200, 1500] {
+        let mut buf = vec![0x55u8; n];
+        let t = s.seal_in_place(b"aad", &mut buf).unwrap();
+        let tb: [u8; 16] = t.as_bytes().try_into().unwrap();
+        o.open_in_place(b"aad", &mut buf, &tb).unwrap();
+        acc ^= buf.first().copied().unwrap_or(0);
+    }
+    acc
+}
+
+fn residue_of(needles: &[(&str, Vec<u8>)], f: impl Fn() -> u8) -> Vec<String> {
+    let mut dead = vec![0u8; REGION];
+    paint_stack::<REGION>(0);
+    std::hint::black_box(f());
+    // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+    unsafe { copy_dead_stack(&mut dead) };
+    found(&dead, needles)
+}
+
+#[test]
+fn aes128_gcm_keyed_in_place_leaves_no_key_material() {
+    use vibe_crypto::aead::Aes128Gcm;
+    let needles = aes_needles(&K128);
+    let left = residue_of(&needles, || {
+        in_place(Aes128Gcm::unkeyed, |a: &mut Aes128Gcm| a.set_key(&K128))
+    });
+    assert!(left.is_empty(), "AES-128-GCM left: {left:?}");
+}
+
+#[test]
+fn aes256_gcm_keyed_in_place_leaves_no_key_material() {
+    use vibe_crypto::aead::Aes256Gcm;
+    let needles = aes_needles(&K256);
+    let mut n2 = needles.clone();
+    n2.push(("raw key, second half", K256[16..].to_vec()));
+    let left = residue_of(&n2, || {
+        in_place(Aes256Gcm::unkeyed, |a: &mut Aes256Gcm| a.set_key(&K256))
+    });
+    assert!(left.is_empty(), "AES-256-GCM left: {left:?}");
+}
+
+#[test]
+fn chacha20_poly1305_keyed_in_place_leaves_no_key() {
+    use vibe_crypto::aead::ChaCha20Poly1305;
+    let needles = vec![
+        ("key, first half", K256[..16].to_vec()),
+        ("key, second half", K256[16..].to_vec()),
+    ];
+    let left = residue_of(&needles, || {
+        in_place(ChaCha20Poly1305::unkeyed, |a: &mut ChaCha20Poly1305| {
+            a.set_key(&K256)
+        })
+    });
+    assert!(left.is_empty(), "ChaCha20-Poly1305 left: {left:?}");
+}
+
+/// Keying alone (no record afterwards to overwrite its frames): the expansion's own dead
+/// stack must hold no round key.
+#[inline(never)]
+fn key_only_128() -> u8 {
+    use vibe_crypto::aead::{Aes128Gcm, SealingKey};
+    let mut s = Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &[7u8; 12]));
+    s.aead_mut().set_key(&K128);
+    s.aead_mut().is_keyed() as u8
+}
+
+#[test]
+fn aes_gcm_set_key_alone_leaves_no_key_material() {
+    let needles = aes_needles(&K128);
+    let left = residue_of(&needles, key_only_128);
+    assert!(left.is_empty(), "set_key left: {left:?}");
+}

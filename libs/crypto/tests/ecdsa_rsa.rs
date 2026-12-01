@@ -913,6 +913,19 @@ fn wycheproof_ecdsa(file: &str, curve: &str, hash: &str) {
     };
     let (mut valid, mut invalid) = (0, 0);
     for (g, t) in &cases {
+        assert_eq!(
+            g.at("sha").str().to_lowercase().replace('-', ""),
+            hash,
+            "{file}"
+        );
+        assert_eq!(
+            g.at("publicKey").at("curve").str(),
+            if curve == "p256" {
+                "secp256r1"
+            } else {
+                "secp384r1"
+            }
+        );
         let pk = g.at("publicKey").at("uncompressed").hex();
         let id = t.at("tcId").num();
         let got = ecdsa_ok(
@@ -949,25 +962,140 @@ fn wycheproof_ecdsa_p384() {
     wycheproof_ecdsa("ecdsa_secp384r1_sha384_test.json", "p384", "sha384");
 }
 
+/// Other hashes with the same curves (digest truncated to the group order's length, or
+/// shorter than it: SHA-256 with P-384).
+#[test]
+fn wycheproof_ecdsa_other_hashes() {
+    wycheproof_ecdsa("ecdsa_secp256r1_sha512_test.json", "p256", "sha512");
+    wycheproof_ecdsa("ecdsa_secp384r1_sha512_test.json", "p384", "sha512");
+    wycheproof_ecdsa("ecdsa_secp384r1_sha256_test.json", "p384", "sha256");
+}
+
+/// Our verdict on a P1363 (`r || s`, fixed width) signature: any other length is invalid.
+fn ecdsa_p1363_ok(curve: &str, pk: &[u8], digest: &[u8], sig: &[u8]) -> bool {
+    match curve {
+        "p256" => {
+            let Ok(k) = p256::VerifyingKey::from_sec1_bytes(pk) else {
+                return false;
+            };
+            if sig.len() != 64 {
+                return false;
+            }
+            let (r, s) = sig.split_at(32);
+            let Ok(s) = p256::Signature::from_scalars(r.try_into().unwrap(), s.try_into().unwrap())
+            else {
+                return false;
+            };
+            k.verify_digest_vartime(digest, &s).is_ok()
+        }
+        "p384" => {
+            let Ok(k) = p384::VerifyingKey::from_sec1_bytes(pk) else {
+                return false;
+            };
+            if sig.len() != 96 {
+                return false;
+            }
+            let (r, s) = sig.split_at(48);
+            let Ok(s) = p384::Signature::from_scalars(r.try_into().unwrap(), s.try_into().unwrap())
+            else {
+                return false;
+            };
+            k.verify_digest_vartime(digest, &s).is_ok()
+        }
+        c => panic!("curve {c}"),
+    }
+}
+
+/// `ecdsa_*_p1363_test.json` (schema `ecdsa_p1363_verify_schema_v1`): like the DER files,
+/// signatures as fixed-width `r || s` through `Signature::from_scalars`.
+fn wycheproof_ecdsa_p1363(file: &str, curve: &str, hash: &str) {
+    let cases = common::wycheproof(file);
+    let (mut valid, mut invalid) = (0, 0);
+    for (g, t) in &cases {
+        assert_eq!(g.at("type").str(), "EcdsaP1363Verify");
+        assert_eq!(
+            g.at("sha").str().to_lowercase().replace('-', ""),
+            hash,
+            "{file}"
+        );
+        let pk = g.at("publicKey").at("uncompressed").hex();
+        let id = t.at("tcId").num();
+        let got = ecdsa_p1363_ok(
+            curve,
+            &pk,
+            &digest(hash, &t.at("msg").hex()),
+            &t.at("sig").hex(),
+        );
+        match t.at("result").str() {
+            "valid" => {
+                assert!(got, "tc {id}");
+                valid += 1
+            }
+            "invalid" => {
+                assert!(!got, "tc {id} {}", t.at("comment").str());
+                invalid += 1
+            }
+            // Strict; the pinned files have no acceptable case.
+            r => panic!("tc {id}: {r} case with flags {:?}", t.flags()),
+        }
+    }
+    eprintln!("{file}: {valid} valid, {invalid} invalid");
+    assert!(valid > 0 && invalid > 0);
+}
+
+#[test]
+fn wycheproof_ecdsa_p1363_files() {
+    wycheproof_ecdsa_p1363("ecdsa_secp256r1_sha256_p1363_test.json", "p256", "sha256");
+    wycheproof_ecdsa_p1363("ecdsa_secp256r1_sha512_p1363_test.json", "p256", "sha512");
+    wycheproof_ecdsa_p1363("ecdsa_secp384r1_sha384_p1363_test.json", "p384", "sha384");
+    wycheproof_ecdsa_p1363("ecdsa_secp384r1_sha512_p1363_test.json", "p384", "sha512");
+}
+
+/// What a Wycheproof RSA file gave: (valid accepted, invalid refused, acceptable refused,
+/// valid refused by our PSS policy, refused because the hash is not one we verify).
+#[derive(Debug, Default)]
+struct RsaCounts {
+    valid: usize,
+    invalid: usize,
+    acceptable_refused: usize,
+    policy_refused: usize,
+    unsupported_hash: usize,
+    /// Invalid for the file's parameters but a correct signature under ours (only "salt
+    /// length changed to the hash length" in a salt-length-0 group).
+    valid_under_our_params: usize,
+}
+
 /// `rsa_signature_*_test.json` / `rsa_pss_*_test.json`: groups carry `publicKey.modulus` and
 /// `publicKey.publicExponent` (hex, possibly with a leading 00 byte), `sha`, and for PSS
-/// `mgfSha` and `sLen`; tests `msg`, `sig`, `result`.
-fn wycheproof_rsa(file: &str, pss: bool) {
-    let Some(cases) = wycheproof_or_skip(file) else {
-        return;
-    };
+/// `mgf`, `mgfSha` and `sLen`; tests `msg`, `sig`, `result`.
+///
+/// PSS policy (what TLS 1.3 and X.509 in practice use, and all this crate implements): MGF1
+/// with the message hash, salt length = hash length. A signature Wycheproof calls valid with
+/// other parameters must be refused (counted as `policy_refused`); a message hash this crate
+/// does not verify with (SHA-1, SHA-224, SHA-512/t) cannot be checked at all and counts as
+/// `unsupported_hash` (callers refuse those algorithms before verification).
+fn wycheproof_rsa(file: &str, pss: bool) -> RsaCounts {
+    let cases = common::wycheproof(file);
     let strip = |v: Vec<u8>| -> Vec<u8> { v.into_iter().skip_while(|&b| b == 0).collect() };
-    let mut counts = [0usize; 3];
+    let mut c = RsaCounts::default();
     for (g, t) in &cases {
         let id = t.at("tcId").num();
         let hash = match g.at("sha").str() {
             "SHA-256" => "sha256",
             "SHA-384" => "sha384",
             "SHA-512" => "sha512",
-            h => panic!("hash {h}"),
+            h => {
+                assert!(
+                    matches!(h, "SHA-1" | "SHA-224" | "SHA-512/224" | "SHA-512/256"),
+                    "tc {id}: hash {h}"
+                );
+                c.unsupported_hash += 1;
+                continue;
+            }
         };
         let policy_ok = !pss
-            || (g.at("mgfSha").str() == g.at("sha").str()
+            || (g.at("mgf").str() == "MGF1"
+                && g.at("mgfSha").str() == g.at("sha").str()
                 && g.at("sLen").num() as usize == rsa_hash(hash).output_len());
         let Ok(key) = PublicKey::from_components(
             &strip(g.at("publicKey").at("modulus").hex()),
@@ -986,12 +1114,26 @@ fn wycheproof_rsa(file: &str, pss: bool) {
         match t.at("result").str() {
             "valid" if policy_ok => {
                 assert!(got, "tc {id}");
-                counts[0] += 1
+                c.valid += 1
             }
-            "valid" => assert!(!got, "tc {id}: outside the salt/MGF policy"),
+            "valid" => {
+                assert!(
+                    !got,
+                    "tc {id}: valid outside the salt/MGF policy was accepted"
+                );
+                c.policy_refused += 1
+            }
+            // A group with other PSS parameters: its "invalid" verdicts are for those
+            // parameters. The one way such a signature can verify under ours is a salt of the
+            // hash's length, which Wycheproof makes from a salt-0 group's message.
+            "invalid" if got && !policy_ok => {
+                let want = format!("s_len changed to {}", rsa_hash(hash).output_len());
+                assert_eq!(t.at("comment").str(), want, "tc {id}");
+                c.valid_under_our_params += 1
+            }
             "invalid" => {
                 assert!(!got, "tc {id} {}", t.at("comment").str());
-                counts[1] += 1
+                c.invalid += 1
             }
             _ => {
                 // Policy for "acceptable": strict. The only flag at the pinned commit is
@@ -1003,29 +1145,56 @@ fn wycheproof_rsa(file: &str, pss: bool) {
                     "tc {id}: acceptable case with unpinned flags {flags:?}"
                 );
                 assert!(!got, "tc {id}: acceptable case accepted");
-                counts[2] += 1
+                c.acceptable_refused += 1
             }
         }
     }
-    eprintln!("{file}: {counts:?} (valid, invalid, acceptable-refused)");
+    eprintln!("{file}: {c:?}");
+    c
 }
 
 #[test]
 fn wycheproof_rsa_pkcs1() {
-    for bits in [2048, 3072, 4096] {
+    for bits in [2048, 3072, 4096, 8192] {
         for sha in [256, 384, 512] {
-            wycheproof_rsa(&format!("rsa_signature_{bits}_sha{sha}_test.json"), false);
+            let c = wycheproof_rsa(&format!("rsa_signature_{bits}_sha{sha}_test.json"), false);
+            assert!(c.valid > 0 && c.invalid > 0 && c.unsupported_hash == 0);
         }
     }
 }
 
 #[test]
 fn wycheproof_rsa_pss() {
-    wycheproof_rsa("rsa_pss_2048_sha256_mgf1_32_test.json", true);
-    wycheproof_rsa("rsa_pss_2048_sha384_mgf1_48_test.json", true);
-    wycheproof_rsa("rsa_pss_3072_sha256_mgf1_32_test.json", true);
-    wycheproof_rsa("rsa_pss_4096_sha384_mgf1_48_test.json", true);
-    wycheproof_rsa("rsa_pss_4096_sha512_mgf1_64_test.json", true);
+    for f in [
+        "rsa_pss_2048_sha256_mgf1_32_test.json",
+        "rsa_pss_2048_sha384_mgf1_48_test.json",
+        "rsa_pss_3072_sha256_mgf1_32_test.json",
+        "rsa_pss_4096_sha384_mgf1_48_test.json",
+        "rsa_pss_4096_sha512_mgf1_64_test.json",
+    ] {
+        let c = wycheproof_rsa(f, true);
+        assert!(c.valid > 0 && c.invalid > 0 && c.policy_refused == 0);
+    }
+}
+
+/// PSS parameters outside our policy: every signature Wycheproof calls valid there is refused.
+#[test]
+fn wycheproof_rsa_pss_outside_policy() {
+    // Salt length 0 with SHA-256: all valid signatures refused, all invalid ones too.
+    let c = wycheproof_rsa("rsa_pss_2048_sha256_mgf1_0_test.json", true);
+    assert_eq!((c.valid, c.policy_refused), (0, 61));
+    assert_eq!(c.invalid + c.valid_under_our_params, 42);
+    assert_eq!(c.valid_under_our_params, 1, "{c:?}");
+    // Every hash x MGF1 hash x salt length (0, 20, 28, 32, 48, 64): only the three
+    // combinations of our policy verify (SHA-256/MGF1-SHA-256/32, SHA-384/48, SHA-512/64).
+    let c = wycheproof_rsa("rsa_pss_misc_test.json", true);
+    assert_eq!(c.valid, 3, "{c:?}");
+    assert_eq!(c.policy_refused, 3 * 5 * 6 - 3, "{c:?}");
+    assert_eq!(c.unsupported_hash, 2 * 5 * 6, "{c:?}");
+    assert_eq!(
+        c.invalid + c.acceptable_refused + c.valid_under_our_params,
+        0
+    );
 }
 
 // ---- timings and stack depth ------------------------------------------------------------------

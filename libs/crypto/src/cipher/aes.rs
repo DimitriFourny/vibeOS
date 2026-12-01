@@ -20,6 +20,11 @@
 //! There is no decryption: GCM (the only mode this crate builds on AES) needs only the
 //! forward cipher.
 //!
+//! The expanded key (`AesKey`, about 1 KB) is built in place (`set_key` writes the round keys
+//! into the key object, its temporaries are erased), so a key keyed where it lives has no
+//! moved copy; `Aes128::new`/`Aes256::new` return by value, which may leave copies in the
+//! frames the value moves through (see `zeroize`).
+//!
 //! ## Constant time
 //! Every operation on key or data bits is AND/XOR/NOT/shift/rotate on full 64-bit words; the
 //! only branches and memory indices depend on the round count, the loop counters and the data
@@ -312,9 +317,33 @@ pub(crate) struct AesKey {
 }
 
 impl AesKey {
-    /// FIPS 197 section 5.2 key expansion (BearSSL `br_aes_ct64_keysched` +
-    /// `br_aes_ct64_skey_expand`). `key` is 16 or 32 bytes (callers pass fixed arrays).
+    /// An all-zero key (no rounds): only a placeholder to be keyed in place with
+    /// [`set_key`](Self::set_key); callers track whether it was.
+    pub(crate) const fn zeroed() -> AesKey {
+        AesKey {
+            sk: [0; SK_WORDS],
+            rounds: 0,
+        }
+    }
+
+    /// Whether [`set_key`](Self::set_key) ran (a zeroed key has no rounds).
+    pub(crate) fn is_keyed(&self) -> bool {
+        self.rounds != 0
+    }
+
+    /// FIPS 197 section 5.2 key expansion.
     pub(crate) fn new(key: &[u8]) -> AesKey {
+        let mut k = AesKey::zeroed();
+        k.set_key(key);
+        k
+    }
+
+    /// FIPS 197 section 5.2 key expansion (BearSSL `br_aes_ct64_keysched` +
+    /// `br_aes_ct64_skey_expand`) written straight into `self`, so the expanded key exists in
+    /// one place only (no value of this ~1 KB type is returned and moved). `key` is 16 or 32
+    /// bytes (callers pass fixed arrays). The temporaries are erased; the dead stack of this
+    /// frame is the caller's to scrub (`aead::aes_gcm` does).
+    pub(crate) fn set_key(&mut self, key: &[u8]) {
         let nk = key.len() / 4;
         let rounds = nk + 6;
         let nkf = (rounds + 1) * 4;
@@ -341,16 +370,15 @@ impl AesKey {
         }
         tmp.zeroize();
 
-        let mut out = AesKey {
-            sk: [0; SK_WORDS],
-            rounds,
-        };
+        self.sk.zeroize();
+        self.rounds = rounds;
         let mut q = [0u64; 8];
+        let mut comp = [0u64; 2];
         for (r, words) in w[..nkf].as_chunks::<4>().0.iter().enumerate() {
             let (a, b) = interleave_in(words);
             q = [a, a, a, a, b, b, b, b];
             ortho(&mut q);
-            let comp = [
+            comp = [
                 (q[0] & 0x1111_1111_1111_1111)
                     | (q[1] & 0x2222_2222_2222_2222)
                     | (q[2] & 0x4444_4444_4444_4444)
@@ -367,15 +395,23 @@ impl AesKey {
                 let x2 = (c & 0x4444_4444_4444_4444) >> 2;
                 let x3 = (c & 0x8888_8888_8888_8888) >> 3;
                 let v = r * 8 + h * 4;
-                out.sk[v] = (x0 << 4).wrapping_sub(x0);
-                out.sk[v + 1] = (x1 << 4).wrapping_sub(x1);
-                out.sk[v + 2] = (x2 << 4).wrapping_sub(x2);
-                out.sk[v + 3] = (x3 << 4).wrapping_sub(x3);
+                self.sk[v] = (x0 << 4).wrapping_sub(x0);
+                self.sk[v + 1] = (x1 << 4).wrapping_sub(x1);
+                self.sk[v + 2] = (x2 << 4).wrapping_sub(x2);
+                self.sk[v + 3] = (x3 << 4).wrapping_sub(x3);
             }
         }
+        comp.zeroize();
         q.zeroize();
         w.zeroize();
-        out
+    }
+
+    /// The 8 stored words of round key `r` (tests only).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn round_words(&self, r: usize) -> [u64; 8] {
+        let mut o = [0u64; 8];
+        o.copy_from_slice(&self.sk[r * 8..r * 8 + 8]);
+        o
     }
 
     /// Encrypts the four blocks in `w` (4 little-endian words each) in place.

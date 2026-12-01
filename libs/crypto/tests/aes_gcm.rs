@@ -607,7 +607,7 @@ fn bytes_after_drop<T>(v: T) -> Vec<u8> {
 }
 
 /// Round keys, `H` and its derived values are gone after drop; only the round count (a small
-/// public integer) may remain.
+/// public integer, which also says the key was set) may remain.
 #[test]
 fn keys_are_erased_on_drop() {
     let nonzero = |m: &[u8]| m.iter().filter(|&&b| b != 0).count();
@@ -623,4 +623,84 @@ fn keys_are_erased_on_drop() {
         .filter(|&i| unsafe { *p.add(i) } != 0)
         .count();
     assert!(live > 100);
+}
+
+/// The in-place keying API: an unkeyed AEAD refuses everything (it never runs with its
+/// all-zero placeholder), `set_key` gives exactly `new`'s cipher (round keys and `H`
+/// recomputed on every call), and the sequence keys can be keyed in place without touching
+/// their counters.
+macro_rules! in_place_case {
+    ($t:ty, $klen:literal) => {{
+        let k1 = [0x11u8; $klen];
+        let k2 = [0x22u8; $klen];
+        let n = [3u8; 12];
+        let u = <$t>::unkeyed();
+        assert!(!u.is_keyed());
+        let mut buf = [9u8; 40];
+        assert_eq!(
+            u.encrypt_in_place_detached(&n, b"a", &mut buf).unwrap_err(),
+            Error::NoKey
+        );
+        assert_eq!(buf, [9u8; 40], "nothing encrypted");
+        assert_eq!(
+            u.decrypt_in_place_detached(&n, b"a", &mut buf, &[0; 16]),
+            Err(Error::NoKey)
+        );
+        let mut out = [1u8; 56];
+        assert_eq!(u.encrypt(&n, b"", &buf, &mut out), Err(Error::NoKey));
+        let mut back = [1u8; 40];
+        assert_eq!(u.decrypt(&n, b"", &out, &mut back), Err(Error::NoKey));
+        assert_eq!(back, [0u8; 40], "decrypt output zero-filled on failure");
+        // Keyed in place, re-keyed: the same cipher as `new(k2)`.
+        let mut a = <$t>::unkeyed();
+        a.set_key(&k1);
+        a.set_key(&k2);
+        assert!(a.is_keyed());
+        let b = <$t>::new(&k2);
+        for len in [0usize, 1, 16, 17, 100] {
+            let mut x = vec![0x5au8; len];
+            let mut y = x.clone();
+            let tx = a.encrypt_in_place_detached(&n, b"aad", &mut x).unwrap();
+            let ty = b.encrypt_in_place_detached(&n, b"aad", &mut y).unwrap();
+            assert_eq!(x, y);
+            assert!(tx == ty, "tags differ: H not recomputed?");
+        }
+        // And differs from k1's.
+        let c = <$t>::new(&k1);
+        let mut x = [0u8; 16];
+        let mut y = [0u8; 16];
+        let tx = a.encrypt_in_place_detached(&n, b"", &mut x).unwrap();
+        let ty = c.encrypt_in_place_detached(&n, b"", &mut y).unwrap();
+        assert!(x != y && tx != ty);
+        // Sequence keys keyed in place: an unkeyed one uses no nonce and is not killed.
+        let iv = [5u8; 12];
+        let mut s = Box::new(SealingKey::new(<$t>::unkeyed(), &iv));
+        let mut buf = [7u8; 30];
+        assert_eq!(s.seal_in_place(b"h", &mut buf).unwrap_err(), Error::NoKey);
+        assert_eq!(s.sequence(), 0);
+        s.aead_mut().set_key(&k2);
+        let mut o = Box::new(OpeningKey::new(<$t>::unkeyed(), &iv));
+        assert_eq!(o.open_in_place(b"h", &mut buf, &[0; 16]), Err(Error::NoKey));
+        o.aead_mut().set_key(&k2);
+        let mut r = SealingKey::new(<$t>::new(&k2), &iv);
+        for i in 0..3u8 {
+            let mut p1 = [i; 30];
+            let mut p2 = [i; 30];
+            let t1 = s.seal_in_place(b"h", &mut p1).unwrap();
+            let t2 = r.seal_in_place(b"h", &mut p2).unwrap();
+            assert!(p1 == p2 && t1 == t2);
+            let tb: [u8; 16] = t1.as_bytes().try_into().unwrap();
+            o.open_in_place(b"h", &mut p1, &tb).unwrap();
+            assert_eq!(p1, [i; 30]);
+        }
+        assert_eq!(s.sequence(), 3);
+    }};
+}
+
+#[test]
+fn keyed_in_place_and_unkeyed_refusals() {
+    use vibe_crypto::aead::ChaCha20Poly1305;
+    in_place_case!(Aes128Gcm, 16);
+    in_place_case!(Aes256Gcm, 32);
+    in_place_case!(ChaCha20Poly1305, 32);
 }

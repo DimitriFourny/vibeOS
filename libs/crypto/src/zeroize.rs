@@ -18,14 +18,26 @@
 //!   the dev and release profiles.
 //! * `SecretKey::agree` never returns the shared secret: it is lent to a KDF closure and
 //!   erased, and the closure's frames are inside the scrubbed region.
+//! * AEAD keys keyed **in place** — `Aes128Gcm`/`Aes256Gcm`/`ChaCha20Poly1305::unkeyed()` put
+//!   where the key will live (e.g. a boxed `SealingKey`/`OpeningKey`, through `aead_mut`), then
+//!   `set_key` — exist in that one place: AES round keys and GCM's `H` are written straight
+//!   into it, the expansion's temporaries are erased and its dead stack scrubbed, GHASH keeps
+//!   `H` only in the key (each message has its own erased accumulator). `tests/stack_residue.rs`
+//!   and `t_crypto` find neither the key, nor round-key words of a middle and of the last
+//!   round, nor `H` in dead stack after keying alone and after sealing and opening records
+//!   (dev and release).
 //!
 //! **Not guaranteed:**
 //! * Copies a *caller* makes, including the bytes a move of a returned secret value leaves in
-//!   the frames it passes through (`SigningKey::from_seed`, `diffie_hellman` return values;
-//!   unoptimized builds move more). Keep long-lived keys in one place; prefer `agree`.
-//! * Stack residue of the other operations (HMAC, HKDF, Poly1305, ChaCha20, AES, GHASH, the
-//!   CSPRNG): they
-//!   erase their own states and buffers, but compiler spills in their frames are not scrubbed.
+//!   the frames it passes through (`SigningKey::from_seed`, `diffie_hellman` return values,
+//!   and the AEADs' `new(key)`: an AES-GCM key built by `new` and moved into a `SealingKey`
+//!   leaves one to three copies of its round keys and `H` in dead stack — the security review's
+//!   measurement, kept as a test; unoptimized builds move more). Keep long-lived keys in one
+//!   place (key AEADs in place, above); prefer `agree`.
+//! * Stack residue of the other operations (HMAC, HKDF, Poly1305, ChaCha20, the per-record AES
+//!   and GHASH work, the CSPRNG): they erase their own states and buffers (counter blocks,
+//!   keystream, the bitsliced state, `Y`), but compiler spills in their frames are not
+//!   scrubbed (none of the AES key material shows up there in the residue tests).
 //! * Callee-saved registers and stack beyond `STACK_SCRUB_BYTES` (a computation deeper than
 //!   that fails the `stack_depth` unit test); memory the OS copied (swap, core dumps — vibeOS
 //!   has neither today); the kernel, which uses only the CSPRNG and erases its keys and
