@@ -9,14 +9,14 @@
 //!
 //! ## Bounds
 //! Invariant: every limb of every `FieldElement` this module returns is `< 2^52` ("tight").
-//! [`weak_reduce`] establishes it from any limbs `< 2^63`. Each operation states what it needs
+//! `weak_reduce` establishes it from any limbs `< 2^63`. Each operation states what it needs
 //! and why the intermediate values fit:
 //!
 //! * `add`: `a + b < 2^53` per limb, then `weak_reduce`.
 //! * `sub`: `a + 16p - b` per limb; `16p`'s limbs are `2^55 - 304` and `2^55 - 16`, larger than
 //!   any tight `b`, so no underflow; the sum is `< 2^56`, then `weak_reduce`.
 //! * `mul`/`square`: inputs `< 2^54` (tight values qualify with room to spare). See
-//!   [`carry_wide`] for the product bounds.
+//!   `carry_wide` for the product bounds.
 //!
 //! Every operation is straight-line code: no branch or index depends on a value.
 
