@@ -192,11 +192,21 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     s.type_text("}")?;
     sleep(200);
     let typed = shot(s, "editor-02-typed", out)?;
-    // Text drawn: many more dark pixels in the window's upper-left text area.
+    // Text drawn: many more dark pixels in the window's upper-left text area: the first
+    // lines below the toolbar, from the window's content rectangle (`wmlog`), wherever the
+    // screen size put the window.
+    let (ax, ay) = s
+        .serial_lines()
+        .iter()
+        .rev()
+        .find(|l| l.contains("compositor: window c"))
+        .and_then(|l| content_rect(l))
+        .map_or((300, 120), |(x, y, _, _)| (x, y + 40));
+    let (ax, ay) = (ax.max(0) as u32, ay.max(0) as u32);
     let dark = |img: &crate::e2e::Image| {
         let mut n = 0;
-        for y in 120..260u32 {
-            for x in 300..700u32 {
+        for y in ay..(ay + 140).min(img.h) {
+            for x in ax..(ax + 500).min(img.w) {
                 if luma(img.at(x, y)) < 110 {
                     n += 1;
                 }

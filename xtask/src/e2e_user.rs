@@ -391,8 +391,6 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     } else {
         l.contains(&format!("ugfx: click 0x110 at {x},{y} (kernel cursor "))
     };
-    r.check(ok, || {
-        format!("restarted instance: click saw \"{l}\"")
-    });
+    r.check(ok, || format!("restarted instance: click saw \"{l}\""));
     Ok(r)
 }

@@ -130,6 +130,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-efi"
+version = "0.1.0"
+dependencies = [
+ "vibe-fdt",
+]
+
+[[package]]
 name = "vibe-fdt"
 version = "0.1.0"
 
