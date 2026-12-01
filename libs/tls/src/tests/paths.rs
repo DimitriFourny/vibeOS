@@ -505,6 +505,7 @@ fn alpn_negotiation() {
         vec![0, 3, 2, b'h', b'2'],                               // not offered
         vec![0, 0],                                              // empty list
         vec![0, 6, 2, b'h', b'2', 2, b'h', b'2'],                // two protocols
+        [&[0u8, 12, 8][..], b"http/1.1", &[2], b"h2"].concat(), // two, the first offered
         vec![0, 9, 8, b'h', b't', b't', b'p', b'/', b'1', b'.'], // short
     ] {
         let (mut c, r, _) = run(&[b"http/1.1"], Some(bad));
@@ -687,6 +688,11 @@ fn record_layer_limits() {
 
     // A handshake message larger than the limit.
     let (mut c, r) = handshake_with(CHACHA, |_| {}, |f| f[1] = M::Raw(11, vec![0; 70_000]));
+    assert_failed(&mut c, r, proto(alert::DECODE_ERROR));
+    // ... refused as soon as its header announces it, before buffering anything.
+    let mut c = client(config(&pki), 9);
+    take(&mut c);
+    let r = feed(&mut c, &[22, 3, 3, 0, 4, 2, 0x01, 0x11, 0x70]);
     assert_failed(&mut c, r, proto(alert::DECODE_ERROR));
 }
 

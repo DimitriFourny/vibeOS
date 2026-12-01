@@ -44,13 +44,18 @@ libs/agent/    vibe-agent    the agent's core: provider wire formats (Anthropic 
                              the loop as a state machine, tools, sessions, agent.conf (pure library; also the
                              scripted fake model the tests use)
 libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, HMAC, HKDF, ChaCha20, Poly1305,
-                             ChaCha20-Poly1305, X25519, Ed25519, constant-time helpers, zeroization, and the
-                             ChaCha20 fast-key-erasure `Csprng` the kernel uses; vectors in libs/crypto/tests/vectors
+                             ChaCha20-Poly1305, AES-128/256-GCM (bitsliced, constant time), X25519, Ed25519,
+                             verify-only ECDSA P-256/P-384 and RSA PKCS#1 v1.5/PSS, constant-time helpers,
+                             zeroization, and the ChaCha20 fast-key-erasure `Csprng` the kernel uses; vectors in
+                             libs/crypto/tests/vectors
+libs/tls/      vibe-tls      TLS 1.3 client (pure library): the RFC 8446 state machine, record layer, key schedule,
+                             X.509 path validation and host names, the root store format
 libs/ssh/      vibe-ssh      SSH-2 server protocol (pure library): version exchange, binary packets, curve25519
                              key exchange and re-keys (strict KEX), public-key authentication, session channels,
                              `authorized_keys`, host key file, sshd.conf; feature `client`: a client half for tests
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
-                             std-like sockets and the DNS resolver (`net`), command-line plumbing (`cli`),
+                             std-like sockets and the DNS resolver (`net`), TLS streams and the trust store
+                             (`tls`), command-line plumbing (`cli`),
                              working directory and variables (`env`), terminal sessions and `capture`
                              (`session`), the line editor (`lineedit`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
@@ -63,7 +68,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `agent`, `crypto`, `ssh`) never make syscalls: OS glue feeds them events and time.
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `agent`, `crypto`, `ssh`, `tls`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -128,9 +133,9 @@ userspace).
   persistent `vibe-fs` volume on virtio-blk at `/data` (`kernel/src/fs/disk.rs`; copy-on-write, committed in
   the background, on sync and at power off). A small VFS with a mount table in the kernel. Userspace uses
   the std-like API in `libs/rt/src/fs.rs`.
-- **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): one virtio-net interface plus loopback, IPv4 only, no
-  TLS. The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and time-driven work
-  (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups). Sockets are
+- **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): one virtio-net interface plus loopback, IPv4 only (TLS
+  is userspace: see TLS below). The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device-
+  and time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups). Sockets are
   `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents the
   model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`.
   Name resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`.
@@ -146,6 +151,20 @@ userspace).
 - **Data-independent timing**: on CPUs with FEAT_DIT (Apple Silicon under HVF; not TCG's cortex-a72) every CPU
   sets PSTATE.DIT at bring-up and every user thread starts with it in its SPSR (`arch::cpu::enable_dit`,
   `TrapFrame::new_user`); the `nodit` boot argument turns it off for measurements.
+- **TLS** (`libs/tls`, glue `vibe_rt::tls`): a TLS 1.3 client only (RFC 8446). Suites
+  `TLS_CHACHA20_POLY1305_SHA256` (preferred), `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`; x25519 only (a
+  HelloRetryRequest for another group is a clear error: no constant-time P-256 yet); server certificates ECDSA
+  P-256/P-384, RSA 2048..8192 (PSS in CertificateVerify, PKCS#1 v1.5 in certificates), Ed25519; SHA-1/MD5 refused.
+  X.509 validation: strict DER, path building with backtracking and budgets, basicConstraints/pathLen, keyUsage,
+  EKU (serverAuth, chained), DNS/IP name constraints (other forms fail closed), host names from subjectAltName only
+  (RFC 6125 wildcards). An EOF without close_notify is an error, never a clean end. Absent: TLS 1.2 and older,
+  resumption/PSK, 0-RTT, client certificates (a CertificateRequest gets an empty Certificate), revocation (no
+  CRL/OCSP), an "insecure" switch. Trust store: `/etc/ssl/roots.bin`, built by xtask at image-build time from the
+  build host's CA bundle (`--ca-bundle FILE`; no bundle = no roots, HTTPS fails closed; never committed or
+  downloaded), indexed by subject, mapped zero-copy; plus the user's `/data/etc/ssl/certs/*.pem`. No entropy or no
+  wall clock: fails closed. `curl`/`wget` speak `https://` (curl exit 60 certificate refused, 35 handshake/no TLS
+  1.3/no entropy, 56 truncated; wget 5 verification, 4 network). Programs that only use `net::HttpConnector` do
+  not link TLS (`tls::HttpsConnector` does both schemes).
 
 ## Graphics and UI
 
@@ -241,27 +260,32 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
                              # in the data disk (target/vibeos/disk.img unless --disk)
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent, vibe-crypto, vibe-ssh; `-p sh` the
+                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent, vibe-crypto, vibe-ssh, vibe-tls; `-p sh` the
                              # shell's parser and patterns, `-p vibe-rt` the runtime's pure parts: paths,
                              # environment encoding, line editor)
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
+cargo test -p vibe-tls --release -- --ignored --test-threads 1   # + openssl s_server on 127.0.0.1 (each suite and
+                             # key type, HRR, KeyUpdate both ways, large transfers, TLS 1.2-only, bad chains) and the
+                             # X.509 corpus regenerated live (OpenSSL 3+, python3; throw-away keys under target/)
 ```
 
 `cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile; `--uefi` boots
 through EDK2 from the disk image; `--no-rng` boots without virtio-rng (the CSPRNG must fail closed);
-`--gpu virtio|ramfb|none` picks the display device; `--bus pci` puts the
+`--gpu virtio|ramfb|none` picks the display device; `--ca-bundle FILE` picks the CA bundle the image's trust
+store is built from; `--bus pci` puts the
 virtio devices on PCI (`--bus mixed`: some on each bus).
 `run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
 Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless
 `--no-net`. Network tests are hermetic: `test` and `e2e` start small servers on the host's 127.0.0.1
 (`xtask/src/netserve.rs`: HTTP routes, TCP/UDP echo, DNS) and pass their ports as `nettest=`; tests needing
-them say `skipped` without them. Nothing reaches the Internet or the host's DNS. The agent's tests use a scripted
+them say `skipped` without them. With OpenSSL 3+ on the host, `openssl s_server` peers (`xtask/src/tlsserve.rs`, ports
+as `tlstest=`) serve HTTPS with a throw-away CA under `target/tls-test/` that the test image trusts (its
+`/etc/hosts` maps `tls.test`, `x.wild.test`, `other.test` to 10.0.2.2). Nothing reaches the Internet or the host's DNS. The agent's tests use a scripted
 fake model server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`); no test uses an API key.
 
-The agent (`/bin/agent`, launcher entry "Agent"): no TLS in the guest, so it speaks plain HTTP to the relay, which
-holds the keys (never in the guest, a command line or a log) and forwards over HTTPS with the host's curl. The
+The agent (`/bin/agent`, launcher entry "Agent") speaks plain HTTP to the relay, which holds the keys (never in the guest, a command line or a log) and forwards over HTTPS with the host's curl. The
 provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`, `max_tokens`, `effort`;
 `fallbacks = on` enables Anthropic's beta server-side refusal fallback, off by default) or, when unset, from the
 relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
