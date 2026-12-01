@@ -505,7 +505,7 @@ fn alpn_negotiation() {
         vec![0, 3, 2, b'h', b'2'],                               // not offered
         vec![0, 0],                                              // empty list
         vec![0, 6, 2, b'h', b'2', 2, b'h', b'2'],                // two protocols
-        [&[0u8, 12, 8][..], b"http/1.1", &[2], b"h2"].concat(), // two, the first offered
+        [&[0u8, 12, 8][..], b"http/1.1", &[2], b"h2"].concat(),  // two, the first offered
         vec![0, 9, 8, b'h', b't', b't', b'p', b'/', b'1', b'.'], // short
     ] {
         let (mut c, r, _) = run(&[b"http/1.1"], Some(bad));
@@ -822,6 +822,13 @@ fn alerts_and_closure() {
     assert!(proto(alert::UNEXPECTED_MESSAGE)(
         &feed(&mut c, &[21, 3, 3, 0, 2, 2, 40]).unwrap_err()
     ));
+    // close_notify during the handshake: it will never complete.
+    let mut c = client(config(&pki), 9);
+    take(&mut c);
+    let r = feed(&mut c, &[21, 3, 3, 0, 2, 1, 0]);
+    assert_eq!(r, Err(Error::Truncated { in_handshake: true }));
+    assert!(c.is_handshaking());
+    assert_eq!(c.input_eof(), Err(Error::Truncated { in_handshake: true }));
     // EOF during the handshake.
     let mut c = client(config(&pki), 9);
     take(&mut c);

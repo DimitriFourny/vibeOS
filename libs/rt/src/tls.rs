@@ -275,14 +275,20 @@ impl TlsStream {
         if self.eof {
             return Ok(false);
         }
-        let space = self.tls.input_space();
-        if space.is_empty() {
-            return match self.tls.error() {
-                Some(e) => Err(e.into()),
-                None => Ok(true),
-            };
+        if self.tls.input_space().is_empty() {
+            // An error, or the server's close_notify; nothing else leaves the buffer full
+            // (a full buffer holds a complete record, which `input_filled` handled).
+            if let Some(e) = self.tls.error() {
+                return Err(e.into());
+            }
+            if self.tls.peer_closed() {
+                return Ok(false);
+            }
+            return Err(TlsError::Tls(ProtocolError::Internal(
+                "receive buffer full",
+            )));
         }
-        match self.tcp.read(space) {
+        match self.tcp.read(self.tls.input_space()) {
             Ok(0) | Err(Error::CONN_RESET) | Err(Error::PEER_CLOSED) => {
                 self.eof = true;
                 self.tls.input_eof()?;

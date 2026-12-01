@@ -502,6 +502,10 @@ impl Client {
                     return Err(Error::decode("alert length"));
                 }
                 match body[1] {
+                    // A close before the handshake completed: it never will.
+                    alert::CLOSE_NOTIFY if self.state != State::Connected => {
+                        Err(Error::Truncated { in_handshake: true })
+                    }
                     alert::CLOSE_NOTIFY => {
                         // Anything after it is ignored (6.1).
                         self.peer_closed = true;
