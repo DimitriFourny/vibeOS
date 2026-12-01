@@ -55,8 +55,10 @@ That keeps them testable on the host with pixel-exact damage harnesses — keep 
 ```
 assets/                      fonts (OFL-licensed) and other data baked into the image (same paths,
                              e.g. assets/etc/apps.conf -> /etc/apps.conf, the launcher's app list;
-                             its optional 4th field `process` gives that app a resource handle that
-                             can only open processes by pid — the System Monitor's "End process")
+                             its optional 4th field lists capabilities, each a resource handle
+                             reduced to one right: `process` opens processes by pid — the System
+                             Monitor's "End process"; `network` reconfigures the network —
+                             Settings -> Network)
 ```
 
 Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for
@@ -98,9 +100,10 @@ userspace).
 - **Objects and handles** (userspace sees `u32` handles with rights):
   `Process`, `Thread`, `Vmo` (memory object, mappable and shareable — this is how window surfaces and the
   framebuffer are shared), `Channel` (message pipe carrying bytes + handles), `File`, `Display`, `InputQueue`,
-  `Socket`.
+  `Socket`, `NetWatch`.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
-  one (init) powers off (`MANAGE`) and opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`).
+  one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`) and
+  reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`); duplicates carry a subset of those rights.
 - **Syscalls**: `svc #0`, number in `x8`, arguments in `x0..x5`, result in `x0` (negative = `-errno`).
   Numbers and structs live in `libs/abi` and nowhere else.
 - **Filesystem**: read-only system image at `/` (loaded by QEMU `-initrd`, files mapped zero-copy) and the
@@ -113,6 +116,9 @@ userspace).
   `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents the
   model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`.
   Name resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`.
+  Whoever shows the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes,
+  never for traffic) instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in
+  `vibe_http::netconf`; written by Settings, applied by init): defaults (DHCP) < the file < the command line.
 
 ## Graphics and UI
 
