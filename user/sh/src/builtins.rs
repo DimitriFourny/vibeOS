@@ -1,5 +1,5 @@
 //! Shell builtins that are not file commands: `help`, `clear`, `history`, `uname`, `date`,
-//! `uptime`, `export`, `unset`; the `help` table and the builtin names.
+//! `uptime`, `export`, `unset`, `shift`; the `help` table and the builtin names.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -14,7 +14,7 @@ use crate::Shell;
 pub const NAMES: &[&str] = &[
     "cat", "cd", "clear", "cp", "date", "df", "echo", "exit", "export", "help", "history", "jobs",
     "kill", "ls", "mem", "mkdir", "mv", "poweroff", "ps", "pwd", "reboot", "rm", "rmdir", "run",
-    "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write",
+    "shift", "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write",
 ];
 
 /// `name` runs inside the shell rather than as `/bin/<name>`.
@@ -81,6 +81,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "NAME=value, export, unset",
         "set a variable; pass it to programs; remove it",
     ),
+    (
+        "",
+        "shift [n]",
+        "drop the first n (1) arguments: $2 becomes $1",
+    ),
     ("", "clear, history", "clear the screen; list the history"),
     ("", "help, exit [n]", ""),
 ];
@@ -89,6 +94,10 @@ const NOTES: &[(&str, &str)] = &[
     (
         "Syntax",
         "\"a b\", 'a b' and \\ quote; $NAME ${NAME} $?; * and ? match files",
+    ),
+    (
+        "",
+        "$0 name, $1..$9 ${10} arguments, $# count, $@ each one, $* joined",
     ),
     ("", "a | b, a; b, a && b, a || b, > f, >> f, < f, # comment"),
     (
@@ -167,6 +176,7 @@ impl Shell {
                 }
             }
             "help" => self.help(),
+            "shift" => self.shift(args.first().copied()),
             "clear" => {
                 let _ = self.out.write(b"\x1b[H\x1b[2J\x1b[3J");
             }
@@ -240,6 +250,18 @@ impl Shell {
             {
                 err!(self, "export: {}: invalid value\n", name);
             }
+        }
+    }
+
+    /// `shift [n]`: `$n+1` becomes `$1`; more than `$#` is an error and changes nothing.
+    fn shift(&mut self, arg: Option<&str>) {
+        let count = self.params.len().saturating_sub(1);
+        match arg.map_or(Ok(1), str::parse::<usize>) {
+            Ok(n) if n <= count => {
+                self.params.drain(1..=n);
+            }
+            Ok(n) => err!(self, "shift: {}: more than the {} arguments\n", n, count),
+            Err(_) => err!(self, "shift: {}: not a number\n", arg.unwrap_or("")),
         }
     }
 

@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! sh                     interactive (prompt, line editor, history, Tab completion)
-//! sh -c '<commands>'     runs the commands, exits with the status of the last one
-//! sh <script> [args]     runs a script file the same way (args are ignored)
+//! sh -c '<commands>' [name [args]]   runs the commands, exits with the status of the last
+//!                                    one (`$0` = name, else `sh`; `$1`... = args)
+//! sh <script> [args]                 runs a script file the same way (`$0` = script)
 //! ```
 //!
 //! I/O is abstract: the shell reads and writes byte streams over the handles it was given
@@ -21,7 +22,9 @@
 //! `-c` and scripts: no prompt, no line editor, no colours.
 //!
 //! **Language** (the parser is the pure [`sh::syntax`], tested on the host): words with
-//! `"..."`, `'...'`, `\` quoting; `$NAME`, `${NAME}`, `$?`; `NAME=value` (shell variable, or
+//! `"..."`, `'...'`, `\` quoting; `$NAME`, `${NAME}`, `$?`; positional parameters `$0`..`$9`,
+//! `${10}`, `$#`, `$@` (one word each), `$*` (joined) and `shift`, the shell's own (not
+//! inherited: pass them on, `./other.sh "$@"`); `NAME=value` (shell variable, or
 //! for one command: `NAME=value cmd`); `export`, `unset`; `a | b | c` (builtins too);
 //! `> file`, `>> file`, `< file` on any command; `;`, `&&`, `||`, `&`, newlines; `#`
 //! comments; `*` and `?` filename patterns ([`sh::glob`]). Statuses: a program's exit code;

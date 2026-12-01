@@ -184,19 +184,23 @@ userspace).
   paths in `vibe_rt::fs` resolve against the working directory (default `/data`, else `/`); the kernel and
   `Command::new` take absolute paths only.
 - **Shell** (`/bin/sh`; its parser is the host-tested library `user/sh/src/syntax.rs`): interactive,
-  `sh -c '<commands>'` or `sh <script>`, exit status of the last command. A command is a builtin,
-  a path, or a name in `/bin` (no search path). A file the kernel refuses as not a program runs as a
-  script (`user/sh/src/script.rs`): `#!/abs/interpreter [one-arg]` → `interpreter [arg] <path> <args>`
-  (an interpreter that is not a program is an error, 126); text without `#!` → `/bin/sh <path>`; binary
-  → 126. No permission bits: any text file named with a path runs this way (`./hello.sh`). Scripts get
-  no positional parameters (`sh <script> args` ignores them). Quoting `"..."`, `'...'`, `\`;
-  `$NAME`, `${NAME}`, `$?`; `NAME=value` (with a command: for it only), `export`, `unset`; `a | b | c`
-  (builtins too, at most 16), `;`, `&&`, `||`, `&`, newlines, `#` comments; `> f`, `>> f`, `< f` on any
-  command; `*`/`?` filename patterns. Status: 127 not found, 126 cannot execute, 130 Ctrl-C, 128+n
-  killed/crashed. Deliberately not POSIX: no `if`/`for`/`while`, functions, subshells, command
-  substitution, here-documents, `2>`, field splitting. On the serial console the shell runs a second shell
-  in a session, so Ctrl-C (byte 0x03) follows the same rule as in the GUI terminal; `TERM=dumb` keeps the
-  output plain text.
+  `sh -c '<commands>' [name [args]]` or `sh <script> [args]`, exit status of the last command. A command
+  is a builtin, a path, or a name in `/bin` (no search path). A file the kernel refuses as not a program
+  runs as a script (`user/sh/src/script.rs`): `#!/abs/interpreter [one-arg]` → `interpreter [arg] <path>
+  <args>` (`<path>` as named; an interpreter that is not a program is an error, 126); text without `#!` →
+  `/bin/sh <path> <args>`; binary → 126. No permission bits: any text file named with a path runs this way
+  (`./hello.sh`). Positional parameters, the shell's own (never inherited: a script passes them on,
+  `./b.sh "$@"`): `$0` (the script as named; `sh -c`: the name after the commands, else `sh`), `$1`..`$9`
+  (`$10` is `$1` then `0`), `${10}`.., `$#`; like a variable, `$1` is one word, never split nor a pattern.
+  `$@` and `"$@"`: one word per argument as given (the only expansion making several words; none for no
+  arguments); `$*` and `"$*"`: the arguments joined by spaces, one word; `shift [n]` (past `$#`: error,
+  status 1). Quoting `"..."`, `'...'`, `\`; `$NAME`, `${NAME}`, `$?`; `NAME=value` (with a command: for
+  it only), `export`, `unset`; `a | b | c` (builtins too, at most 16), `;`, `&&`, `||`, `&`, newlines, `#`
+  comments; `> f`, `>> f`, `< f` on any command; `*`/`?` filename patterns. Status: 127 not found, 126
+  cannot execute, 130 Ctrl-C, 128+n killed/crashed. Deliberately not POSIX: no `if`/`for`/`while`,
+  functions, subshells, command substitution, here-documents, `2>`, field splitting. On the serial console
+  the shell runs a second shell in a session, so Ctrl-C (byte 0x03) follows the same rule as in the GUI
+  terminal; `TERM=dumb` keeps the output plain text.
 - **Tools**: `grep TEXT` (fixed strings; `-i -n -v -r -l`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`),
   `find` (`-name PATTERN`, `-type f|d`), `env`, `true`, `false`; files as arguments, or the input stream.
 - **Remote shell** (`/bin/sshd` on the pure `vibe-ssh`, whose docs hold the threat model): off by default;

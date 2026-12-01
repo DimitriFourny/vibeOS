@@ -6,7 +6,8 @@
 //! pipeline  := command { '|' command }                  (at most PIPELINE_MAX commands)
 //! command   := { NAME=word } { word | redirection }    (at least one of them)
 //! redirection := ('>' | '>>' | '<') word
-//! word      := { plain | 'single' | "double" | \c | $NAME | ${NAME} | $? }
+//! word      := { plain | 'single' | "double" | \c | $NAME | ${NAME} | $? | param }
+//! param     := $DIGIT | ${DIGITS} | $# | $@ | $*
 //! ```
 //!
 //! * Quoting is the shell's historical one: `'...'` is literal, `"..."` groups and expands
@@ -16,6 +17,13 @@
 //!   blank lines are fine.
 //! * There is one output stream per program: `2>` is refused with an explanation rather than
 //!   being read as the word `2` and a redirection.
+//! * Positional parameters (the list is an input of expansion: `$0`, then the arguments):
+//!   `$0`..`$9` (one digit: `$10` is `$1` then `0`), `${10}` and up, `$#` their count. Like a
+//!   variable, `$1` is one word, never split nor a pattern, and vanishes unquoted when empty
+//!   (or unset). `$@` (quoted or not) is the one expansion that makes several words: one per
+//!   argument, exactly as given (empty ones too), text around it joining the first and the
+//!   last; no arguments, no word (`"$@"` included). `$*` and `"$*"` are the arguments joined
+//!   by single spaces, one word. Where one word is needed (`NAME=$@`, `> $@`), `$@` is `$*`.
 //! * Deliberately absent: `if`/`for`/`while`, functions, subshells `( )`, command
 //!   substitution, here-documents, field splitting of `$VAR` (a variable is one word).
 //!
@@ -40,6 +48,14 @@ pub enum Part {
     Var { name: String, quoted: bool },
     /// `$?`.
     Status,
+    /// `$0`..`$9`, `${N}`: positional parameter `n` (`$0` is the script's name).
+    Arg { n: usize, quoted: bool },
+    /// `$#`.
+    ArgCount,
+    /// `$@`: one word per argument.
+    Args,
+    /// `$*`: the arguments joined by spaces.
+    ArgsJoined { quoted: bool },
 }
 
 /// A word before expansion.
@@ -84,54 +100,129 @@ impl Word {
         }
     }
 
-    /// Expands variables (`lookup`) and `$?` (`status`). Returns the text, the glob pattern
-    /// (the text with quoted `*?[\` escaped by `\`) when an unquoted `*` or `?` occurs, and
-    /// whether the word vanishes (nothing quoted and it expanded to nothing, like an unset
-    /// `$X`).
-    pub fn expand(&self, lookup: &mut dyn FnMut(&str) -> Option<String>, status: i32) -> Expanded {
-        let mut e = Expanded::default();
-        let mut pattern = String::new();
-        let mut glob = false;
-        let mut any_quoted = false;
+    /// Expands variables (`lookup`), `$?` (`status`) and the positional parameters
+    /// (`params`: `$0` first) into one word: `$@` is joined like `$*` (assignments,
+    /// redirections). Returns the text, the glob pattern (the text with quoted `*?[\`
+    /// escaped by `\`) when an unquoted `*` or `?` occurs, and whether the word vanishes
+    /// (nothing quoted and it expanded to nothing, like an unset `$X`).
+    pub fn expand(
+        &self,
+        lookup: &mut dyn FnMut(&str) -> Option<String>,
+        status: i32,
+        params: &[String],
+    ) -> Expanded {
+        let mut out = Vec::new();
+        self.expand_into(lookup, status, params, false, &mut out);
+        out.pop().unwrap_or_default()
+    }
+
+    /// Like [`Word::expand`], but `$@` makes one word per argument: pushes zero or more
+    /// words to `out` (vanishing ones included; the caller drops them).
+    pub fn fields(
+        &self,
+        lookup: &mut dyn FnMut(&str) -> Option<String>,
+        status: i32,
+        params: &[String],
+        out: &mut Vec<Expanded>,
+    ) {
+        self.expand_into(lookup, status, params, true, out);
+    }
+
+    // One copy for both (the binary stays small).
+    #[inline(never)]
+    fn expand_into(
+        &self,
+        lookup: &mut dyn FnMut(&str) -> Option<String>,
+        status: i32,
+        params: &[String],
+        split: bool,
+        out: &mut Vec<Expanded>,
+    ) {
+        let mut b = Builder::default();
+        let args = params.get(1..).unwrap_or_default();
         for p in &self.parts {
             match p {
-                Part::Lit { text, quoted } => {
-                    any_quoted |= *quoted;
-                    e.text.push_str(text);
-                    if *quoted {
-                        escape_into(text, &mut pattern);
-                    } else {
-                        glob |= text.contains(['*', '?']);
-                        // `[` is not special here; escape it and `\` so the matcher does not
-                        // read them as syntax.
-                        for c in text.chars() {
-                            if matches!(c, '\\' | '[') {
-                                pattern.push('\\');
-                            }
-                            pattern.push(c);
+                Part::Lit { text, quoted } => b.lit(text, *quoted),
+                Part::Var { name, quoted } => b.value(&lookup(name).unwrap_or_default(), *quoted),
+                Part::Status => b.number(status as i64),
+                Part::Arg { n, quoted } => {
+                    b.value(params.get(*n).map_or("", String::as_str), *quoted);
+                }
+                Part::ArgCount => b.number(args.len() as i64),
+                Part::Args if split => {
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push(core::mem::take(&mut b).finish());
                         }
+                        // Present even when empty: "exactly as given".
+                        b.value(a, true);
                     }
                 }
-                Part::Var { name, quoted } => {
-                    any_quoted |= *quoted;
-                    let v = lookup(name).unwrap_or_default();
-                    // A variable's value is never a pattern.
-                    escape_into(&v, &mut pattern);
-                    e.text.push_str(&v);
-                }
-                Part::Status => {
-                    let mut b = [0u8; 12];
-                    let s = fmt_i32(status, &mut b);
-                    pattern.push_str(s);
-                    e.text.push_str(s);
-                }
+                Part::Args => b.joined(args, false),
+                Part::ArgsJoined { quoted } => b.joined(args, *quoted),
             }
         }
-        e.vanishes = !any_quoted && e.text.is_empty();
-        if glob {
-            e.pattern = Some(pattern);
+        out.push(b.finish());
+    }
+}
+
+/// One word being expanded.
+#[derive(Default)]
+struct Builder {
+    text: String,
+    pattern: String,
+    glob: bool,
+    quoted: bool,
+}
+
+impl Builder {
+    fn lit(&mut self, text: &str, quoted: bool) {
+        self.quoted |= quoted;
+        self.text.push_str(text);
+        if quoted {
+            escape_into(text, &mut self.pattern);
+        } else {
+            self.glob |= text.contains(['*', '?']);
+            // `[` is not special here; escape it and `\` so the matcher does not read them
+            // as syntax.
+            for c in text.chars() {
+                if matches!(c, '\\' | '[') {
+                    self.pattern.push('\\');
+                }
+                self.pattern.push(c);
+            }
         }
-        e
+    }
+
+    /// A value is never a pattern.
+    fn value(&mut self, v: &str, quoted: bool) {
+        self.quoted |= quoted;
+        escape_into(v, &mut self.pattern);
+        self.text.push_str(v);
+    }
+
+    fn number(&mut self, n: i64) {
+        let start = self.text.len();
+        let _ = fmt::Write::write_fmt(&mut self.text, format_args!("{n}"));
+        self.pattern.push_str(&self.text[start..]);
+    }
+
+    fn joined(&mut self, args: &[String], quoted: bool) {
+        self.quoted |= quoted;
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                self.value(" ", false);
+            }
+            self.value(a, false);
+        }
+    }
+
+    fn finish(self) -> Expanded {
+        Expanded {
+            vanishes: !self.quoted && self.text.is_empty(),
+            pattern: self.glob.then_some(self.pattern),
+            text: self.text,
+        }
     }
 }
 
@@ -142,24 +233,6 @@ fn escape_into(s: &str, out: &mut String) {
         }
         out.push(c);
     }
-}
-
-fn fmt_i32(v: i32, b: &mut [u8; 12]) -> &str {
-    let mut i = b.len();
-    let mut n = (v as i64).unsigned_abs();
-    loop {
-        i -= 1;
-        b[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if v < 0 {
-        i -= 1;
-        b[i] = b'-';
-    }
-    core::str::from_utf8(&b[i..]).unwrap_or("0")
 }
 
 /// A word after expansion.
@@ -335,10 +408,20 @@ fn tokenize(text: &str) -> Result<Vec<Tok>, Error> {
             }
             '"' => {
                 let w = cur.get_or_insert_with(Word::default);
+                let start = w.parts.len();
                 w.mark_quoted();
                 loop {
                     match it.next() {
-                        Some((_, '"')) => break,
+                        Some((_, '"')) => {
+                            // `"$@"` alone in its quotes: with no arguments it makes no word,
+                            // so the empty quoted text that marks the quotes goes.
+                            if let [Part::Lit { text, .. }, Part::Args] = &w.parts[start..]
+                                && text.is_empty()
+                            {
+                                w.parts.remove(start);
+                            }
+                            break;
+                        }
                         Some((_, '\\')) => match it.next() {
                             Some((_, c)) => w.push_char(c, true),
                             None => return Err(Error::UnterminatedQuote),
@@ -386,18 +469,35 @@ fn tokenize(text: &str) -> Result<Vec<Tok>, Error> {
     Ok(toks)
 }
 
-/// After a `$`: `?`, `{NAME}`, `NAME`, or a literal `$`.
+/// After a `$`: `?`, `#`, `@`, `*`, a digit, `{NAME}`, `{DIGITS}`, `NAME`, or a literal `$`.
 fn dollar(
     it: &mut core::iter::Peekable<core::str::CharIndices>,
     w: &mut Word,
     quoted: bool,
 ) -> Result<(), Error> {
-    match it.peek().map(|&(_, c)| c) {
-        Some('?') => {
-            it.next();
-            w.parts.push(Part::Status);
-        }
-        Some('{') => {
+    let Some(&(_, c)) = it.peek() else {
+        w.push_char('$', quoted);
+        return Ok(());
+    };
+    let special = match c {
+        '?' => Some(Part::Status),
+        '#' => Some(Part::ArgCount),
+        '@' => Some(Part::Args),
+        '*' => Some(Part::ArgsJoined { quoted }),
+        // One digit: `$10` is `$1` then `0`.
+        '0'..='9' => Some(Part::Arg {
+            n: (c as u8 - b'0') as usize,
+            quoted,
+        }),
+        _ => None,
+    };
+    if let Some(p) = special {
+        it.next();
+        w.parts.push(p);
+        return Ok(());
+    }
+    match c {
+        '{' => {
             it.next();
             let mut name = String::new();
             loop {
@@ -407,12 +507,17 @@ fn dollar(
                     _ => return Err(Error::BadSubstitution),
                 }
             }
-            if !valid_name(&name) {
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+                // Past any real count: unset.
+                let n = name.parse().unwrap_or(usize::MAX);
+                w.parts.push(Part::Arg { n, quoted });
+            } else if valid_name(&name) {
+                w.parts.push(Part::Var { name, quoted });
+            } else {
                 return Err(Error::BadSubstitution);
             }
-            w.parts.push(Part::Var { name, quoted });
         }
-        Some(c) if is_name_start(c) => {
+        c if is_name_start(c) => {
             let mut name = String::new();
             while let Some((_, c)) = it.next_if(|&(_, c)| is_name(c)) {
                 name.push(c);
