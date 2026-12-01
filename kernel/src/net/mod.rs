@@ -42,6 +42,23 @@ use crate::sync::{Mutex, Once, SpinLock, WaitQueue};
 use crate::time::{self, Instant};
 use crate::{bootargs, info, sched, warn};
 
+/// The stack's randomness: the ISN/port SipHash key and the seed of the generator for values
+/// sent in the clear, two separate CSPRNG draws (see `vibe_net::rng` for why they must stay
+/// unrelated). Without an entropy source the network still runs, on clock-derived values that
+/// an observer can guess: say so once.
+/// Filled in place: no copy of the key is left in a returned value.
+fn stack_seed(seed: &mut vibe_net::rng::Seed) {
+    let ok = crate::random::fill(&mut seed.isn_key).is_ok()
+        && crate::random::fill(&mut seed.stream).is_ok();
+    if !ok {
+        warn!("net: no entropy source: TCP sequence numbers, ports and DHCP ids are predictable");
+        let t = time::ticks();
+        seed.isn_key[..8].copy_from_slice(&t.to_le_bytes());
+        seed.stream[..8].copy_from_slice(&t.rotate_left(29).to_le_bytes());
+        seed.stream[8] = 1;
+    }
+}
+
 pub use socket::Socket;
 pub use watch::NetWatch;
 
@@ -173,13 +190,14 @@ pub fn init() {
         buffer_budget: (ram / 8).min(64 << 20),
         ..Config::default()
     };
-    let mut seed = [0u8; 8];
-    // From the CSPRNG; without an entropy source it stays zero and only the clock varies
-    // it (the stack still runs: ports, ISNs and DHCP ids are just predictable then).
-    let _ = crate::random::fill(&mut seed);
-    let seed = u64::from_le_bytes(seed) ^ time::ticks().rotate_left(29);
+    let mut seed = vibe_net::rng::Seed {
+        isn_key: [0; 16],
+        stream: [0; 32],
+    };
+    stack_seed(&mut seed);
     let now = time::now_ns();
-    let mut stack = Stack::new(cfg, seed, now);
+    let mut stack = Stack::new(cfg, &seed, now);
+    drop(seed); // erases the kernel's copy
     let mut how = "loopback only";
     if let Some(d) = dev {
         stack.set_link(d.link_up(), now);

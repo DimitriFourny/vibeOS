@@ -125,6 +125,27 @@ pub fn config(n: u8) -> Config {
     }
 }
 
+/// A deterministic stack seed for simulations (the kernel draws real ones from its CSPRNG):
+/// both parts expanded from `x` with SplitMix64.
+pub fn seed(x: u64) -> vibe_net::rng::Seed {
+    let mut s = x;
+    let mut next = || {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let mut seed = vibe_net::rng::Seed {
+        isn_key: [0; 16],
+        stream: [0; 32],
+    };
+    for c in seed.isn_key.chunks_mut(8).chain(seed.stream.chunks_mut(8)) {
+        c.copy_from_slice(&next().to_le_bytes());
+    }
+    seed
+}
+
 impl Net {
     /// `n` hosts 10.0.0.1.. on one /24, static addresses, seeded.
     pub fn new(n: usize, seed: u64) -> Net {
@@ -136,7 +157,7 @@ impl Net {
         for k in 0..n {
             let mut c = config(k as u8 + 1);
             tweak(k, &mut c);
-            let mut s = Stack::new(c, seed.wrapping_add(k as u64 * 7919), 0);
+            let mut s = Stack::new(c, &self::seed(seed.wrapping_add(k as u64 * 7919)), 0);
             s.configure_static(Some((ip(k as u8 + 1), 24)), Some(ip(254)), &[])
                 .unwrap();
             hosts.push(Host {

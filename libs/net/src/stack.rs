@@ -333,7 +333,8 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub fn new(cfg: Config, seed: u64, now: u64) -> Stack {
+    /// `seed`: the stack's randomness (see [`crate::rng`]); the caller erases its copy.
+    pub fn new(cfg: Config, seed: &crate::rng::Seed, now: u64) -> Stack {
         Stack {
             cfg,
             rng: Rng::new(seed),
