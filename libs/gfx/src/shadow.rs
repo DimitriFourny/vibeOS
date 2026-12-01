@@ -175,36 +175,45 @@ impl Canvas<'_> {
             if o < c64 { o as usize } else if o >= len - c64 { n - (len - o) as usize } else { c as usize }
         };
         let stretch_x = mask.fit_w.is_none();
-        // Mask span `[a, b)` (absolute columns, `m` its coverage), minus the occluder on rows it
-        // spans: a window's corner tiles reach `radius + blur` px under the window itself.
-        let blend = |cv: &mut Self, y: i32, a: i32, b: i32, m: &[u8]| {
-            if y >= hole.y && y < hole.bottom() && hole.x < b && hole.right() > a {
-                if a < hole.x {
-                    blend_mask_span(cv.row_mut(y, a, hole.x), &m[..(hole.x - a) as usize], color.0);
-                }
-                if hole.right() < b {
-                    blend_mask_span(cv.row_mut(y, hole.right(), b), &m[(hole.right() - a) as usize..], color.0);
-                }
-            } else {
-                blend_mask_span(cv.row_mut(y, a, b), m, color.0);
-            }
-        };
         // Column segments in absolute x: [left corner][solid middle][right corner].
         let (lx0, lx1) = (out.x, out.x.saturating_add(c));
         let (rx0, rx1) = (out.right().saturating_sub(c), out.right());
+        /// Blends mask span `m` (absolute columns `[a, b)`) except where it crosses the hole.
+        /// Out of line: the common, hole-free spans keep their inlined blend.
+        #[inline(never)]
+        fn blend_around(cv: &mut Canvas<'_>, y: i32, a: i32, b: i32, m: &[u8], hole: Rect, color: u32) {
+            if a < hole.x {
+                blend_mask_span(cv.row_mut(y, a, hole.x), &m[..(hole.x - a) as usize], color);
+            }
+            if hole.right() < b {
+                blend_mask_span(cv.row_mut(y, hole.right(), b), &m[(hole.right() - a) as usize..], color);
+            }
+        }
+        let in_hole = |y: i32, a: i32, b: i32| y >= hole.y && y < hole.bottom() && hole.x < b && hole.right() > a;
         for y in vis.y..vis.bottom() {
             let o = y as i64 - out.y as i64;
             let my = if mask.fit_h.is_some() { o as usize } else { map(o, (out.bottom() as i64 - out.y as i64).max(2 * c64), ny) };
             let mrow = &data[my * nx..my * nx + nx];
             if !stretch_x {
                 let (a, b) = (vis.x, vis.right());
-                blend(self, y, a, b, &mrow[(a - out.x) as usize..(b - out.x) as usize]);
+                let m = &mrow[(a - out.x) as usize..(b - out.x) as usize];
+                if in_hole(y, a, b) {
+                    blend_around(self, y, a, b, m, hole, color.0);
+                } else {
+                    blend_mask_span(self.row_mut(y, a, b), m, color.0);
+                }
                 continue;
             }
-            // Left corner columns.
+            // Left corner columns (a window's corner tiles reach `radius + blur` px under the
+            // window itself: skip the occluder there too).
             let (a, b) = (lx0.max(vis.x), lx1.min(vis.right()));
             if a < b {
-                blend(self, y, a, b, &mrow[(a - out.x) as usize..(b - out.x) as usize]);
+                let m = &mrow[(a - out.x) as usize..(b - out.x) as usize];
+                if in_hole(y, a, b) {
+                    blend_around(self, y, a, b, m, hole, color.0);
+                } else {
+                    blend_mask_span(self.row_mut(y, a, b), m, color.0);
+                }
             }
             let (a, b) = (lx1.max(vis.x), rx0.min(vis.right()));
             if a < b {
@@ -223,7 +232,12 @@ impl Canvas<'_> {
             let (a, b) = (rx0.max(vis.x), rx1.min(vis.right()));
             if a < b {
                 let off = nx - (out.right() - a) as usize;
-                blend(self, y, a, b, &mrow[off..off + (b - a) as usize]);
+                let m = &mrow[off..off + (b - a) as usize];
+                if in_hole(y, a, b) {
+                    blend_around(self, y, a, b, m, hole, color.0);
+                } else {
+                    blend_mask_span(self.row_mut(y, a, b), m, color.0);
+                }
             }
         }
     }

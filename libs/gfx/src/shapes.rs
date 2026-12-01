@@ -154,7 +154,7 @@ fn ellipse_half_width(dy: f32, rx: f32, ry: f32) -> f32 {
 impl Canvas<'_> {
     /// Visits absolute pixels `(x0..x1, y)` inside the clip, painting `c` with `cov(px, py)`.
     #[inline]
-    fn aa_span<F: Fn(f32, f32) -> f32>(&mut self, y: i32, x0: i32, x1: i32, c: u32, cov: &F) {
+    fn aa_span(&mut self, y: i32, x0: i32, x1: i32, c: u32, cov: &dyn Fn(f32, f32) -> f32) {
         let x0 = x0.max(self.clip.x);
         let x1 = x1.min(self.clip.right());
         if x0 >= x1 {
