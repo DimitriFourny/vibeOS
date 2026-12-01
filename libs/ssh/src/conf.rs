@@ -110,15 +110,34 @@ mod tests {
     fn file_and_boot_precedence() {
         let mut c = SshdConf::default();
         assert!(!c.enabled);
-        c.apply_file("# remote shell\nenabled = yes\n port=2200 # comment\n\n").unwrap();
-        assert_eq!(c, SshdConf { enabled: true, port: 2200 });
+        c.apply_file("# remote shell\nenabled = yes\n port=2200 # comment\n\n")
+            .unwrap();
+        assert_eq!(
+            c,
+            SshdConf {
+                enabled: true,
+                port: 2200
+            }
+        );
         c.apply_boot("off").unwrap();
         assert!(!c.enabled);
         c.apply_boot("2222").unwrap();
-        assert_eq!(c, SshdConf { enabled: true, port: 2222 });
+        assert_eq!(
+            c,
+            SshdConf {
+                enabled: true,
+                port: 2222
+            }
+        );
         let mut c = SshdConf::default();
         c.apply_boot("").unwrap();
-        assert_eq!(c, SshdConf { enabled: true, port: 22 });
+        assert_eq!(
+            c,
+            SshdConf {
+                enabled: true,
+                port: 22
+            }
+        );
         assert!(c.apply_boot("0").is_ok()); // "0" means off
         assert!(!c.enabled);
         assert!(c.apply_boot("70000").is_err());
@@ -127,9 +146,18 @@ mod tests {
 
     #[test]
     fn bad_files_change_nothing() {
-        for bad in ["enabled = maybe", "port = 0", "port = 99999", "Port = 22", "permitrootlogin = yes", "enabled"] {
+        for bad in [
+            "enabled = maybe",
+            "port = 0",
+            "port = 99999",
+            "Port = 22",
+            "permitrootlogin = yes",
+            "enabled",
+        ] {
             let mut c = SshdConf::default();
-            let e = c.apply_file(&alloc::format!("enabled = yes\n{bad}\n")).unwrap_err();
+            let e = c
+                .apply_file(&alloc::format!("enabled = yes\n{bad}\n"))
+                .unwrap_err();
             assert_eq!(e.line, 2, "{bad}");
             assert_eq!(c, SshdConf::default(), "{bad}");
         }

@@ -46,6 +46,9 @@ libs/agent/    vibe-agent    the agent's core: provider wire formats (Anthropic 
 libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, HMAC, HKDF, ChaCha20, Poly1305,
                              ChaCha20-Poly1305, X25519, Ed25519, constant-time helpers, zeroization, and the
                              ChaCha20 fast-key-erasure `Csprng` the kernel uses; vectors in libs/crypto/tests/vectors
+libs/ssh/      vibe-ssh      SSH-2 server protocol (pure library): version exchange, binary packets, curve25519
+                             key exchange and re-keys (strict KEX), public-key authentication, session channels,
+                             `authorized_keys`, host key file, sshd.conf; feature `client`: a client half for tests
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
                              std-like sockets and the DNS resolver (`net`), command-line plumbing (`cli`),
                              working directory and variables (`env`), terminal sessions and `capture`
@@ -55,12 +58,12 @@ libs/app/      vibe-app      GUI app glue: compositor connection, window buffers
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
                              files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
                              ifconfig, host, cksum), text tools (grep, head, tail, wc, find, env, true,
-                             false), agent (the coding/operations agent), tests, gfxdemo; every crate here
-                             is built and installed as /bin/<name> in the system image
+                             false), agent (the coding/operations agent), sshd (the SSH server), tests,
+                             gfxdemo; every crate here is built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `agent`, `crypto`) never make syscalls: OS glue feeds them events and time.
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `agent`, `crypto`, `ssh`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -185,6 +188,18 @@ userspace).
   output plain text.
 - **Tools**: `grep TEXT` (fixed strings; `-i -n -v -r -l`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`),
   `find` (`-name PATTERN`, `-type f|d`), `env`, `true`, `false`; files as arguments, or the input stream.
+- **Remote shell** (`/bin/sshd` on the pure `vibe-ssh`, whose docs hold the threat model): off by default;
+  enabled by `/data/etc/sshd.conf` (`enabled = yes`, `port = 22`) or the boot argument `sshd=on|off|PORT`
+  (defaults < file < command line; init starts it). One suite only: `curve25519-sha256`, `ssh-ed25519`,
+  `chacha20-poly1305@openssh.com`, strict KEX required (OpenSSH >= 9.6). Public-key login only, `ssh-ed25519`
+  keys from `/data/etc/ssh/authorized_keys` (re-read per connection; lines with options are refused); any
+  user name. Host key `/data/etc/ssh/host_ed25519_key` (+ `.pub`), made on first start; no entropy
+  source, no sshd. `ssh host` gets `/bin/sh` in a pty (Ctrl-C byte -> the Ctrl-C rule, window changes),
+  `ssh host CMD` runs `sh -c CMD` on plain streams (`TERM=dumb`) with its exit status; `env` passes `LANG`/
+  `LC_*`. Refused: forwarding of any kind, agent/X11, subsystems (no sftp/scp). The shell gets no root
+  resource (no `poweroff`). Limits: 6 connections (3 authenticating), 2 sessions each, 30 s to log in.
+  From the host: `cargo xtask run --ssh --ssh-key FILE.pub`, then `ssh -p 2222 vibe@127.0.0.1` (OpenSSH 10
+  prints a post-quantum warning: `-o WarnWeakCrypto=no`).
 
 ## Build, run, test
 
@@ -202,11 +217,15 @@ cargo xtask e2e              # boot headless, check screen pixels and injected i
 cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http://10.0.2.2:8787); keys from the
                              # host's ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `run --relay` starts it with QEMU
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
+cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222) forwarded; authorizes FILE.pub
+                             # in the data disk (target/vibeos/disk.img unless --disk)
+cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent, vibe-crypto; `-p sh` the
+                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent, vibe-crypto, vibe-ssh; `-p sh` the
                              # shell's parser and patterns, `-p vibe-rt` the runtime's pure parts: paths,
                              # environment encoding, line editor)
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
+cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
 ```
 
 `cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile; `--uefi` boots

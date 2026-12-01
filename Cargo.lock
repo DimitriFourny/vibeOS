@@ -219,6 +219,7 @@ dependencies = [
  "vibe-http",
  "vibe-proto",
  "vibe-rt",
+ "vibe-ssh",
  "vibe-term",
 ]
 

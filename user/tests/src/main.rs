@@ -34,6 +34,7 @@ mod t_review;
 mod t_sched;
 mod t_shell;
 mod t_soak;
+mod t_ssh;
 mod t_stress;
 mod t_term;
 
@@ -145,6 +146,7 @@ static TESTS: &[&[Test]] = &[
     t_net::TESTS,
     t_agent::TESTS,
     t_crypto::TESTS,
+    t_ssh::TESTS,
 ];
 
 fn main() -> i32 {
