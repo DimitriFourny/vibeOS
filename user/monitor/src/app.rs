@@ -254,14 +254,16 @@ impl Monitor {
                                         .on_event(Msg::Cores)
                                         .bind(&mut m.cores);
                                 });
-                                b.card().flex(2).spacing(8).children(|b| {
+                                // No taller than the processors card beside it (one row of
+                                // cores): the graph takes whatever height the row has.
+                                b.card().flex(2).spacing(6).children(|b| {
                                     b.row().spacing(8).align_items(Align::Center).children(|b| {
                                         b.heading("Network").fill();
                                         b.label("").small().bind(&mut m.net_rates);
                                     });
                                     b.canvas(Color::TRANSPARENT)
                                         .fill()
-                                        .min_height(CORE_ROW_H - 30)
+                                        .min_height(40)
                                         .on_event(Msg::Net)
                                         .bind(&mut m.net_graph);
                                     b.caption("").bind(&mut m.net_caption);

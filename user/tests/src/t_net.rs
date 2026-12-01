@@ -1222,6 +1222,26 @@ fn watch_and_configure() {
     };
     let w = net::Watch::new().unwrap();
     let w2 = net::Watch::new().unwrap();
+    // NET_INFO's watch argument: a watch with READ, nothing else.
+    let mut ni = vibe_rt::abi::NetInfo::default();
+    let v = vibe_rt::vmo::Vmo::create(4096).unwrap();
+    check_eq!(
+        sys::net_info_watched(&mut ni, v.as_handle().raw()),
+        Err(Error::WRONG_TYPE)
+    );
+    check_eq!(
+        sys::net_info_watched(&mut ni, 0x7fff_0001),
+        Err(Error::BAD_HANDLE)
+    );
+    let ro = w
+        .as_handle()
+        .duplicate(vibe_rt::abi::rights::BASIC)
+        .unwrap();
+    check_eq!(sys::net_info_watched(&mut ni, ro.raw()), Err(Error::ACCESS));
+    check_eq!(
+        w.as_handle().info().unwrap().obj_type,
+        vibe_rt::abi::obj::NET_WATCH
+    );
     let i0 = w.interface().unwrap();
     let _ = w2.interface().unwrap();
     // Idle (and loopback traffic): nothing fires, and the waiting thread is not woken early.
