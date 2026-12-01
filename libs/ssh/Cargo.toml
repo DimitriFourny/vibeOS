@@ -1,0 +1,12 @@
+[package]
+name = "vibe-ssh"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# The client half (`vibe_ssh::client`): only for tests (the host tests and /bin/tests drive
+# sshd with it). Production binaries do not enable it.
+client = []
+
+[dependencies]
+vibe-crypto = { workspace = true }

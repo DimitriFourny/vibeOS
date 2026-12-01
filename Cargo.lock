@@ -305,6 +305,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-ssh"
+version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+]
+
+[[package]]
 name = "vibe-term"
 version = "0.1.0"
 dependencies = [
