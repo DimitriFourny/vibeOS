@@ -385,7 +385,10 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             let m = crate::fakemodel::FakeModel::start()?;
             let cfg = crate::relay::Config {
                 anthropic: None,
-                deepseek: Some(crate::relay::Route::deepseek(Some(&format!("http://127.0.0.1:{}", m.port)))),
+                deepseek: Some(crate::relay::Route::deepseek(Some(&format!(
+                    "http://127.0.0.1:{}",
+                    m.port
+                )))),
                 body_max: 32 << 20,
                 log: !quiet,
             };

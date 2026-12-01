@@ -556,7 +556,9 @@ fn start_relay() {
     };
     relay::announce(&cfg);
     match relay::start(relay::DEFAULT_PORT, cfg) {
-        Ok(p) => eprintln!("xtask: relay on 127.0.0.1:{p} (the guest's agent uses http://10.0.2.2:{p})"),
+        Ok(p) => {
+            eprintln!("xtask: relay on 127.0.0.1:{p} (the guest's agent uses http://10.0.2.2:{p})")
+        }
         Err(e) => eprintln!("xtask: {e} (another relay running?); continuing"),
     }
 }
