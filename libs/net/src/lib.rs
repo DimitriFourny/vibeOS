@@ -8,7 +8,7 @@
 //! | layer | what |
 //! |---|---|
 //! | Ethernet II, ARP | neighbour cache with expiry and request rate limiting ([`arp`]) |
-//! | IPv4 | no options sent, DF always set, **no fragmentation**: fragments are dropped (counted) |
+//! | IPv4 | no options sent, DF always set and IP ID 0 (RFC 6864: atomic datagrams), **no fragmentation**: fragments are dropped (counted) |
 //! | ICMP | echo replies, echo "ping sockets", destination-unreachable to sockets |
 //! | UDP | datagram sockets, port-unreachable replies |
 //! | TCP | full state machine ([`tcp`]): MSS, window scaling, RFC 6298 RTO, NewReno, SACK-less OOO reassembly, zero-window probes, TIME-WAIT, RST/challenge ACKs, bounded listen backlog and half-open queue |

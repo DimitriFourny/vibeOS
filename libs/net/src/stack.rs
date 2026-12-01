@@ -304,7 +304,6 @@ pub struct Stack {
     mode: AddrMode,
     dhcp: Option<dhcp::Client>,
     arp: arp::Cache,
-    ip_id: u16,
     // sockets
     slots: Vec<Slot>,
     free_slots: Vec<u16>,
@@ -345,7 +344,6 @@ impl Stack {
             mode: AddrMode::Static,
             dhcp: cfg.mac.map(dhcp::Client::new),
             arp: arp::Cache::new(),
-            ip_id: 0,
             slots: Vec::new(),
             free_slots: Vec::new(),
             live: 0,
@@ -1945,9 +1943,13 @@ impl Stack {
         }
     }
 
+    /// The IPv4 identification of an outgoing datagram: always 0. Every datagram we send is
+    /// atomic (DF set, never fragmented), and RFC 6864 section 4.1 gives the field of an
+    /// atomic datagram no meaning and lets the source set any value. A counter shared by all
+    /// traffic (what this used to be) lets anyone who can make us send count our packets or
+    /// run an idle scan through us; a constant reveals nothing.
     fn next_ip_id(&mut self) -> u16 {
-        self.ip_id = self.ip_id.wrapping_add(1);
-        self.ip_id
+        0
     }
 
     /// Writes Ethernet + IPv4 headers in front of a transport payload at
