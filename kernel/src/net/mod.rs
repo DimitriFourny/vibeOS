@@ -7,7 +7,9 @@
 //! * The `net` kernel thread does everything time- or device-driven: it drains received
 //!   frames when the NIC interrupt kicks it, runs the stack's timers when its one-shot
 //!   deadline passes (a `WaitQueue` wait with that deadline: an idle stack has no deadline,
-//!   so an idle system takes no wakeups), and finishes closes of dropped sockets.
+//!   so an idle system takes no wakeups), and finishes closes of dropped sockets when no
+//!   other step did it first (a drop may happen with the stack lock held, so it only queues
+//!   the close; the next step, whoever runs it, applies it).
 //! * [`socket::Socket`] is the kernel object (`obj::SOCKET`): a stack socket id plus a
 //!   `SignalState` (`READABLE` / `WRITABLE` / `PEER_CLOSED`), so sockets work with
 //!   `OBJECT_WAIT_MANY` like everything else. Blocking calls wait on those signals.
@@ -249,13 +251,31 @@ pub fn init() {
 pub fn with<R>(f: impl FnOnce(&mut Stack, u64) -> R) -> Option<R> {
     let net = NET.get()?;
     let mut g = net.inner.lock();
-    let now = time::now_ns();
-    let r = f(&mut g.stack, now);
-    net.after(&mut g, now);
-    Some(r)
+    Some(net.step(&mut g, f))
 }
 
 impl Net {
+    /// One step with the stack lock held: queued closes, `f`, then progress and signals.
+    fn step<R>(&self, g: &mut Inner, f: impl FnOnce(&mut Stack, u64) -> R) -> R {
+        let now = time::now_ns();
+        self.close_dropped(&mut g.stack, now);
+        let r = f(&mut g.stack, now);
+        self.after(g, now);
+        r
+    }
+
+    /// Closes the stack sockets of dropped socket objects. Every step does this first, not
+    /// only the network thread: a closed connection keeps its buffers until then, and a
+    /// thread busy with loopback traffic never waits for the network thread, so while that
+    /// thread is not scheduled (busy CPUs, a descheduled vCPU) a connect/close loop would
+    /// pile up closes until the stack's buffer budget ran out.
+    fn close_dropped(&self, st: &mut Stack, now: u64) {
+        let closing = core::mem::take(&mut *self.closing.lock());
+        for id in closing {
+            st.close(id, now);
+        }
+    }
+
     /// Timers, loopback and transmission; signals; makes sure the thread's deadline is
     /// early enough.
     fn after(&self, g: &mut Inner, now: u64) {
@@ -380,8 +400,8 @@ impl Net {
             .insert(s.id().0, (alloc::sync::Arc::downgrade(s), s.pid()));
     }
 
-    /// A socket object went away: its stack socket is closed by the thread (the drop may
-    /// happen with the stack lock held).
+    /// A socket object went away: its stack socket is closed by the next step (the drop may
+    /// happen with the stack lock held); the kick makes sure there is one.
     fn dropped(&self, id: SocketId) {
         self.sockets.lock().remove(&id.0);
         self.closing.lock().push(id);
@@ -422,10 +442,7 @@ fn worker() {
         let deadline = {
             let mut g = net.inner.lock();
             let now = time::now_ns();
-            let closing = core::mem::take(&mut *net.closing.lock());
-            for id in closing {
-                g.stack.close(id, now);
-            }
+            net.close_dropped(&mut g.stack, now);
             if let Some(d) = net.dev {
                 g.stack.set_link(net.link_up(), now);
                 let stack = &mut g.stack;
