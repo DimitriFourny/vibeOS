@@ -62,6 +62,14 @@ impl Engine {
         self.damage.add(self.panel.rect);
     }
 
+    /// Only panel item `h` changed: repaint (and damage) its band, not the whole panel.
+    pub(crate) fn dirty_panel_item(&mut self, h: crate::shell::PanelHit) {
+        if let Some(b) = self.panel.band(h) {
+            self.panel.part = if self.panel.part.is_empty() { b } else { self.panel.part.union(&b) };
+            self.damage.add(b.translate(self.panel.rect.x, self.panel.rect.y));
+        }
+    }
+
     /// Recomputes taskbar buttons (after windows appear, vanish or change order).
     pub(crate) fn relayout_panel(&mut self) {
         let look = self.look;

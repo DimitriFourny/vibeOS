@@ -263,7 +263,7 @@ impl Engine {
                 w.scaled = Some(sc);
             }
         }
-        if self.panel.dirty {
+        if self.panel.dirty || !self.panel.part.is_empty() {
             let st = PanelState {
                 wins: &self.wins,
                 focus: self.focus,

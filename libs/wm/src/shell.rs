@@ -165,7 +165,11 @@ pub(crate) enum PanelHit {
 pub(crate) struct Panel {
     pub rect: Rect,
     pub cache: Surface<'static>,
+    /// The whole cache must be re-rendered.
     pub dirty: bool,
+    /// Part of the cache (local) to re-render when not `dirty`: the bands of items whose
+    /// look changed (a clock tick, a status gauge, a hover), so a tick repaints its item only.
+    pub part: Rect,
     pub tasks: Vec<(u32, Rect)>,
     pub hover: Option<PanelHit>,
     pub pressed: Option<PanelHit>,
@@ -177,7 +181,7 @@ const P_BTN: i32 = 38;
 
 impl Panel {
     pub fn new(screen: Size, s: Scale) -> Panel {
-        let mut p = Panel { rect: Rect::EMPTY, cache: Surface::new(0, 0), dirty: true, tasks: Vec::new(), hover: None, pressed: None, s };
+        let mut p = Panel { rect: Rect::EMPTY, cache: Surface::new(0, 0), dirty: true, part: Rect::EMPTY, tasks: Vec::new(), hover: None, pressed: None, s };
         p.place(screen, s);
         p
     }
@@ -215,6 +219,28 @@ impl Panel {
     pub fn status_rect(&self) -> Rect {
         let l = self.layout_rect();
         Rect::new(l.x - self.px(4 + 64), self.y0(), self.px(64), self.px(P_BTN))
+    }
+
+    /// What an item draws into (panel-local): its rect, `None` for the bare bar.
+    fn item_rect(&self, h: PanelHit) -> Option<Rect> {
+        match h {
+            PanelHit::Bar => None,
+            PanelHit::Launcher => Some(self.launcher_btn()),
+            PanelHit::Task(id) => self.tasks.iter().find(|(i, _)| *i == id).map(|(_, r)| *r),
+            PanelHit::Layout => Some(self.layout_rect()),
+            PanelHit::Status => Some(self.status_rect()),
+            PanelHit::Clock => Some(self.clock_rect()),
+            PanelHit::Power => Some(self.power_btn()),
+        }
+    }
+
+    /// The panel-local band repainted when only item `h` changes: the item's columns (plus
+    /// a margin for text overhang) over the full panel height (task indicators sit below
+    /// the button).
+    pub fn band(&self, h: PanelHit) -> Option<Rect> {
+        let r = self.item_rect(h)?;
+        let m = self.px(4);
+        Some(Rect::new(r.x - m, 0, r.w + 2 * m, self.rect.h).intersect(&Rect::new(0, 0, self.rect.w, self.rect.h)))
     }
 
     /// Lays out taskbar buttons: `items` are (window id, preferred width) in taskbar order.
@@ -288,11 +314,19 @@ pub(crate) struct PanelState<'a> {
     pub layout: Layout,
 }
 
+/// Re-renders the panel cache: all of it when `p.dirty` (or resized), else only `p.part`
+/// (everything is drawn clipped to it, so those pixels come out exactly as in a full render).
 pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &mut GlyphCache, icons: &mut IconCache) {
-    p.dirty = false;
     let size = p.rect.size();
+    let mut area = if p.dirty { Rect::new(0, 0, size.w, size.h) } else { p.part };
     if p.cache.size() != size {
         p.cache = Surface::new(size.w, size.h);
+        area = Rect::new(0, 0, size.w, size.h);
+    }
+    p.dirty = false;
+    p.part = Rect::EMPTY;
+    if area.is_empty() {
+        return;
     }
     let (hover, pressed) = (p.hover, p.pressed);
     let lb = p.launcher_btn();
@@ -300,6 +334,8 @@ pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &
     let tasks = p.tasks.clone();
     let colors = look.ui.colors;
     let mut c = p.cache.canvas();
+    // Nothing below resets the clip: every operation stays inside `area`.
+    c.set_clip(area);
     c.clear(Color::TRANSPARENT);
     let bg_for = |h: PanelHit, active: bool| -> Option<Color> {
         if pressed == Some(h) {
