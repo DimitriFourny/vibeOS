@@ -48,6 +48,14 @@ impl Csprng {
         }
     }
 
+    /// Replaces the whole state with a fresh `seed`, in place (no copy of the key is left in a
+    /// moved-from value, as constructing a new generator and assigning it would).
+    pub fn rekey(&mut self, seed: &[u8; 32]) {
+        self.key = *seed;
+        self.buf.zeroize();
+        self.avail = 0;
+    }
+
     /// Mixes `entropy` into the state: `key = SHA-256(label || key || entropy)`. Buffered
     /// output from the old key is discarded.
     pub fn reseed(&mut self, entropy: &[u8]) {

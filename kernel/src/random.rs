@@ -85,7 +85,9 @@ fn maybe_reseed() -> KResult<()> {
             match b.rng.as_mut() {
                 Some(r) => r.reseed(&e),
                 None => {
-                    b.rng = Some(Csprng::new(&e));
+                    // Built with a zero key, then rekeyed where it lives: a generator made
+                    // from `e` and moved in would leave a copy of the seed on this stack.
+                    b.rng.insert(Csprng::new(&[0; 32])).rekey(&e);
                     first = true;
                 }
             }
@@ -107,28 +109,27 @@ fn maybe_reseed() -> KResult<()> {
     }
 }
 
-/// A fresh one-use key from the base generator.
-fn request_key() -> KResult<[u8; 32]> {
+/// Keys `rng` (in place, so no copy of the key travels in a returned value) with a fresh
+/// one-use key from the base generator.
+fn request_rng(rng: &mut Csprng) -> KResult<()> {
     maybe_reseed()?;
-    let mut b = BASE.lock();
-    let rng = b.rng.as_mut().ok_or(Error::UNSUPPORTED)?;
-    let mut k = [0u8; 32];
-    rng.fill(&mut k);
-    Ok(k)
-}
-
-/// A private generator for one request.
-fn request_rng() -> KResult<Csprng> {
-    let mut key = request_key()?;
-    let rng = Csprng::new(&key);
+    let mut key = [0u8; 32];
+    {
+        let mut b = BASE.lock();
+        let base = b.rng.as_mut().ok_or(Error::UNSUPPORTED)?;
+        base.fill(&mut key);
+    }
+    rng.rekey(&key);
     key.zeroize();
-    Ok(rng)
+    Ok(())
 }
 
 /// Fills `out` with random bytes, or fails with `UNSUPPORTED` (no entropy source). May sleep
 /// (the first call, and reseeds, read the entropy device).
 pub fn fill(out: &mut [u8]) -> KResult<()> {
-    request_rng()?.fill(out);
+    let mut rng = Csprng::new(&[0; 32]);
+    request_rng(&mut rng)?;
+    rng.fill(out);
     Ok(())
 }
 
@@ -142,7 +143,8 @@ pub fn available() -> bool {
 /// for `len == 0`, so userspace can probe. `FAULT` may leave a prefix written.
 pub fn fill_user(addr: usize, len: usize) -> KResult<()> {
     check_range(addr, len)?;
-    let mut rng = request_rng()?;
+    let mut rng = Csprng::new(&[0; 32]);
+    request_rng(&mut rng)?;
     let mut buf = [0u8; 1024];
     let mut done = 0;
     let r = loop {

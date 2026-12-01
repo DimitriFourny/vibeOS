@@ -616,4 +616,13 @@ fn csprng_properties() {
     assert!(chi < 400.0, "chi-square {chi}");
     let mut empty: [u8; 0] = [];
     r.fill(&mut empty);
+    // rekey: in place, the same as a fresh generator from that seed (buffer discarded).
+    let mut r = Csprng::new(&[5; 32]);
+    r.fill(&mut [0u8; 7]);
+    r.rekey(&[6; 32]);
+    let mut fresh = Csprng::new(&[6; 32]);
+    let (mut a, mut b) = ([0u8; 300], [0u8; 300]);
+    r.fill(&mut a);
+    fresh.fill(&mut b);
+    assert_eq!(a, b);
 }
