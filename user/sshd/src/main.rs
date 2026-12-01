@@ -20,10 +20,10 @@
 //!
 //! Limits: [`MAX_CONNECTIONS`] connections, at most [`MAX_UNAUTHENTICATED`] of them still
 //! authenticating, 2 sessions per connection; a few connections accepted per loop turn.
-//! When the slots are full, a newcomer pushes out a random connection that has made no
-//! progress either (no identification line yet), and is refused if all got further
-//! (`vibe_ssh::admit`), so plain connections cannot lock the owner out, however slow its
-//! login; each phase has a deadline from the connection's start (identification 5 s, key
+//! When the slots are full, a newcomer pushes out a random connection of the lowest class
+//! present (no identification line yet, else key exchange not finished), and is refused only
+//! if every unauthenticated connection has its keys in place (`vibe_ssh::admit`), so silent
+//! and banner-only connections cannot lock the owner out, however slow its login; each phase has a deadline from the connection's start (identification 5 s, key
 //! exchange 10 s, login 30 s). `authorized_keys` is read when a connection first offers a
 //! key, not at accept. Lines about connections that never authenticated are rate-limited
 //! (`log`).

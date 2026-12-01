@@ -398,13 +398,14 @@ fn closes_within(c: &mut std::net::TcpStream, limit: Duration) -> bool {
     }
 }
 
-/// Silent connections (TCP open, nothing sent after the server's greeting) do not keep the
-/// owner out: newcomers push out connections that made no progress, the owner's is never
-/// pushed out once it sent its identification, and the silent ones end at their deadline.
+/// Silent connections (nothing sent) and banner-only ones (an identification line, then
+/// nothing) do not keep the owner out: newcomers push out the least advanced (silent first,
+/// then banner-only), the owner's is never pushed out once its keys are in place, and the
+/// idle ones end at their deadlines (identification 5 s, key exchange 10 s).
 fn idle_connections_do_not_lock_out(h: &Host, s: &Session, r: &mut Report) -> Result<(), String> {
     let _ = s;
     let mut idle = Vec::new();
-    for _ in 0..5 {
+    for i in 0..5 {
         let mut c =
             std::net::TcpStream::connect(("127.0.0.1", h.port)).map_err(|e| e.to_string())?;
         // One at a time (see the note on QEMU's user networking below): the server's
@@ -425,6 +426,10 @@ fn idle_connections_do_not_lock_out(h: &Host, s: &Session, r: &mut Report) -> Re
                 String::from_utf8_lossy(&greeting)
             )
         });
+        if i % 2 == 1 {
+            c.write_all(b"SSH-2.0-idle\r\n")
+                .map_err(|e| e.to_string())?;
+        }
         idle.push(c);
     }
     let t = Instant::now();
@@ -443,8 +448,8 @@ fn idle_connections_do_not_lock_out(h: &Host, s: &Session, r: &mut Report) -> Re
             t.elapsed().as_millis()
         )
     });
-    // Three were pushed out at once (two by later idle ones, one by the login); the others
-    // end at the identification deadline (5 s from their start).
+    // Three were pushed out at once (the silent ones: two by later idle ones, one by the
+    // login); the banner-only ones end at the key exchange deadline (10 s from their start).
     let closed: Vec<bool> = idle
         .iter_mut()
         .map(|c| closes_within(c, Duration::from_millis(500)))
@@ -455,7 +460,7 @@ fn idle_connections_do_not_lock_out(h: &Host, s: &Session, r: &mut Report) -> Re
     });
     let mut late = 0;
     for (c, done) in idle.iter_mut().zip(&closed) {
-        if !done && !closes_within(c, Duration::from_secs(8)) {
+        if !done && !closes_within(c, Duration::from_secs(13)) {
             late += 1;
         }
     }

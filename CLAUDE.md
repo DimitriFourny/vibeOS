@@ -200,8 +200,9 @@ userspace).
   already took stays ahead of it, type-ahead still waiting for room is discarded (a tty's INTR;
   `vibe_ssh::typed`). Refused: forwarding of any kind, agent/X11, subsystems (no sftp/scp). The shell
   gets no root resource (no `poweroff`); ending a session kills `sh`, not what it started. Limits: 6
-  connections, 3 authenticating (when full, a newcomer pushes out a random connection that has not sent
-  its identification yet, else is refused: `vibe_ssh::admit`; identification 5 s, key exchange 10 s, login
+  connections, 3 authenticating (when full, a newcomer pushes out a random connection of the lowest class
+  present: no identification yet, else key exchange not finished; refused if all have keys in place:
+  `vibe_ssh::admit`; identification 5 s, key exchange 10 s, login
   30 s from the connection's start), 2 sessions each, 4 accepts per loop turn, `authorized_keys` read at
   the first key offered, lines about unauthenticated connections rate-limited; an idle client is probed every
   `alive_interval` s (sshd.conf, 60) and dropped after `alive_count` (3) unanswered probes. init restarts
