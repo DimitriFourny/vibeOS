@@ -143,6 +143,36 @@ fn syn_retransmission_timing() {
 }
 
 #[test]
+fn syn_ack_retransmission_timing() {
+    let mut n = Net::new(2, 3);
+    // The client's SYN gets through, nothing after it does.
+    n.filter = Some(Box::new(|_, from, f| {
+        from == 0 && parse_tcp(f).is_some_and(|t| t.4 & wtcp::SYN == 0)
+    }));
+    n.keep_log = true;
+    let l = n.s(1).socket(Kind::Tcp).unwrap();
+    n.s(1).bind(l, sa(2, 80)).unwrap();
+    n.s(1).listen(l, 4).unwrap();
+    let c = n.s(0).socket(Kind::Tcp).unwrap();
+    let t0 = n.now;
+    n.s(0).connect(c, sa(2, 80), t0).unwrap();
+    n.run_for(200 * S);
+    let syn_acks: Vec<u64> = n
+        .log
+        .iter()
+        .filter(|(_, from, f)| *from == 1 && parse_tcp(f).is_some_and(|t| t.4 & wtcp::SYN != 0))
+        .map(|(t, _, _)| (t - t0) / MS)
+        .collect();
+    // Like the SYN: a first transmission, then 6 retries from an initial RTO of 1 s.
+    assert_eq!(
+        syn_acks,
+        vec![0, 1000, 3000, 7000, 15000, 31000, 63000],
+        "SYN-ACK times {syn_acks:?}"
+    );
+    assert_eq!(n.s(1).socket_count(), 1, "the half-open child gave up");
+}
+
+#[test]
 fn data_retransmission_and_rto_backoff() {
     let mut n = Net::new(2, 4);
     let (c, _s, _l) = n.connect_pair(0, 1, 80);
@@ -167,6 +197,8 @@ fn data_retransmission_and_rto_backoff() {
         .map(|(t, _, _)| t - now)
         .collect();
     assert_eq!(times.len(), 11, "1 send + 10 retries: {times:?}");
+    assert_eq!(n.s(0).info().counters.tcp_retransmits, 10);
+    assert_eq!(n.s(0).info().counters.tcp_timeouts, 10);
     for w in times.windows(3) {
         let (a, b) = (w[1] - w[0], w[2] - w[1]);
         assert!(
@@ -578,6 +610,139 @@ fn loopback_tcp_in_one_stack() {
     n.pump();
     assert!(n.s(0).accept(l2).is_ok());
     assert!(n.hosts[0].link.out.is_empty());
+}
+
+/// An ACK that does not acknowledge a half-open connection's SYN-ACK is answered with RST
+/// (RFC 9293 3.10.7.4) and costs no buffers: only the real completing ACK allocates them.
+#[test]
+fn bogus_ack_to_half_open_connection_allocates_nothing() {
+    let mut n = Net::new(2, 25);
+    // Host 1's SYN gets through, its ACKs do not: we play them.
+    n.filter = Some(Box::new(|_, from, f| {
+        from == 1 && parse_tcp(f).is_some_and(|t| t.4 & wtcp::SYN == 0)
+    }));
+    n.keep_log = true;
+    let l = n.s(0).socket(Kind::Tcp).unwrap();
+    n.s(0).bind(l, sa(1, 80)).unwrap();
+    n.s(0).listen(l, 4).unwrap();
+    let c = n.s(1).socket(Kind::Tcp).unwrap();
+    let now = n.now;
+    n.s(1).connect(c, sa(1, 80), now).unwrap();
+    n.run_for(10 * MS);
+    let (_, peer, iss, ack, ..) = n
+        .log
+        .iter()
+        .filter(|(_, from, _)| *from == 0)
+        .filter_map(|(_, _, f)| parse_tcp(f))
+        .find(|t| t.4 & wtcp::SYN != 0)
+        .expect("SYN-ACK");
+    let resets = n.s(0).info().counters.tcp_resets_sent;
+    let seg = |a: u32| tcp_frame(mac(2), mac(1), peer, sa(1, 80), ack, a, wtcp::ACK, &[]);
+    for bad in [iss, iss.wrapping_add(2), iss.wrapping_add(100_000)] {
+        n.inject(0, seg(bad));
+        n.pump();
+        assert_eq!(n.s(0).buffer_bytes(), 0, "ack {bad}: buffers allocated");
+    }
+    assert_eq!(n.s(0).info().counters.tcp_resets_sent, resets + 3);
+    // The right one completes the handshake.
+    n.inject(0, seg(iss.wrapping_add(1)));
+    n.pump();
+    assert!(n.s(0).accept(l).is_ok());
+    assert_eq!(n.s(0).buffer_bytes(), 2 * 64 * 1024);
+}
+
+/// A clean handshake retransmits nothing on either side and leaves both with an RTT sample
+/// (RFC 6298 2.2): the passive side's SYN-ACK is a first transmission, not a timeout.
+#[test]
+fn clean_handshake_has_no_timeouts() {
+    for loopback in [false, true] {
+        let mut n = Net::new(2, 24);
+        let (c, s) = if loopback {
+            let lo = SocketAddr::v4(Ipv4Addr::LOCALHOST, 80);
+            let l = n.s(0).socket(Kind::Tcp).unwrap();
+            n.s(0).bind(l, lo).unwrap();
+            n.s(0).listen(l, 4).unwrap();
+            let c = n.s(0).socket(Kind::Tcp).unwrap();
+            let now = n.now;
+            n.s(0).connect(c, lo, now).unwrap();
+            n.pump();
+            (c, n.s(0).accept(l).unwrap().0)
+        } else {
+            n.impair.delay = 10 * MS;
+            let (c, s, _) = n.connect_pair(0, 1, 80);
+            (c, s)
+        };
+        let h = if loopback { 0 } else { 1 };
+        for (host, id) in [(0, c), (h, s)] {
+            let i = n.s(host).socket_info(id).unwrap();
+            assert_eq!(i.retransmits, 0, "loopback {loopback} host {host}");
+            assert!(
+                i.srtt_ns > 0,
+                "loopback {loopback} host {host}: no RTT sample"
+            );
+            assert!(
+                i.rto_ns < S,
+                "loopback {loopback} host {host}: rto {}",
+                i.rto_ns
+            );
+        }
+        for host in [0, h] {
+            assert_eq!(n.s(host).info().counters.tcp_timeouts, 0);
+            assert_eq!(n.s(host).info().counters.tcp_retransmits, 0);
+        }
+    }
+}
+
+/// The buffer budget runs out between a connect (whose own buffers still fit) and the
+/// completing ACK of its passive side (whose buffers no longer do). The client is already
+/// ESTABLISHED, so a reset would kill a connection it considers open; like an accept queue
+/// overflow (and like Linux), the ACK is dropped instead and the handshake completes on a
+/// retransmission once memory is back.
+#[test]
+fn passive_open_without_buffers_waits_instead_of_resetting() {
+    let conn = 2 * 64 * 1024;
+    let mut n = Net::with(1, 23, |_, c| c.buffer_budget = 3 * conn + conn / 2);
+    let lo = |p| SocketAddr::v4(Ipv4Addr::LOCALHOST, p);
+    let l = n.s(0).socket(Kind::Tcp).unwrap();
+    n.s(0).bind(l, lo(7000)).unwrap();
+    n.s(0).listen(l, 4).unwrap();
+    // One open connection holds two connections' worth of buffers (both ends are here).
+    let c0 = n.s(0).socket(Kind::Tcp).unwrap();
+    let now = n.now;
+    n.s(0).connect(c0, lo(7000), now).unwrap();
+    n.pump();
+    let (a0, _) = n.s(0).accept(l).unwrap();
+    assert_eq!(n.s(0).buffer_bytes(), 2 * conn);
+    let resets = n.s(0).info().counters.tcp_resets_sent;
+    // The client's buffers fit, the accepted side's do not.
+    let c1 = n.s(0).socket(Kind::Tcp).unwrap();
+    let now = n.now;
+    n.s(0).connect(c1, lo(7000), now).unwrap();
+    n.pump();
+    assert_eq!(n.s(0).connect_status(c1), Ok(()));
+    let msg = [7u8; 100];
+    assert_eq!(n.s(0).send(c1, &msg, now), Ok(100));
+    n.run_for(3 * S);
+    assert_eq!(n.s(0).connect_status(c1), Ok(()), "the client was reset");
+    assert_eq!(n.s(0).accept(l).err(), Some(Error::WouldBlock));
+    let c = n.s(0).info().counters;
+    assert_eq!(c.tcp_resets_sent, resets, "no reset sent");
+    assert!(c.tcp_listen_drops > 0);
+    // Memory comes back: the handshake completes and the data arrives.
+    let now = n.now;
+    n.s(0).close(c0, now);
+    n.s(0).close(a0, now);
+    let mut acc = None;
+    assert!(n.run_until(30 * S, |n| {
+        if acc.is_none() {
+            acc = n.s(0).accept(l).ok().map(|a| a.0);
+        }
+        acc.is_some_and(|a| n.s(0).socket_info(a).unwrap().recv_queued == 100)
+    }));
+    let mut b = [0u8; 128];
+    assert_eq!(n.s(0).recv(acc.unwrap(), &mut b), Ok(100));
+    assert_eq!(b[..100], msg);
+    assert_eq!(n.s(0).info().counters.tcp_resets_sent, resets);
 }
 
 #[test]

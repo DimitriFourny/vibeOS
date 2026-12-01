@@ -166,6 +166,51 @@ ktest!(
 );
 
 ktest!(
+    fn net_close_does_not_wait_for_the_network_thread() {
+        // Holding the stack lock keeps the network thread from doing anything, as a busy or
+        // descheduled CPU would: the next step must apply closes queued meanwhile, or a
+        // connect/close loop over loopback (which never needs that thread) piles them up
+        // until the buffer budget runs out.
+        let net = get().expect("net initialised");
+        let mut g = net.inner.lock();
+        let base = net.step(&mut g, |st, _| (st.socket_count(), st.buffer_bytes()));
+        let objs = net.step(&mut g, |st, now| {
+            let mk = |st: &mut vibe_net::Stack| {
+                let id = st.socket(Kind::Tcp).expect("socket");
+                Socket::new(id, Kind::Tcp, st.readiness(id))
+            };
+            let l = mk(st);
+            st.bind(l.id(), lo(4244)).unwrap();
+            st.listen(l.id(), 4).unwrap();
+            let c = mk(st);
+            st.connect(c.id(), lo(4244), now).unwrap();
+            (l, c)
+        });
+        // The handshake ran in that step (loopback); take the accepted end.
+        let s = net.step(&mut g, |st, _| {
+            let (id, _) = st.accept(objs.0.id()).expect("accept");
+            Socket::new(id, Kind::Tcp, st.readiness(id))
+        });
+        let held = net.step(&mut g, |st, _| st.buffer_bytes());
+        assert!(
+            held >= base.1 + 4 * 64 * 1024,
+            "buffers {} -> {}",
+            base.1,
+            held
+        );
+        drop(objs);
+        drop(s);
+        // One step (any caller's) later: closed at both ends at once, so a simultaneous
+        // close, both in TIME-WAIT without buffers.
+        net.step(&mut g, |_, _| ());
+        let (count, bytes) = net.step(&mut g, |st, _| (st.socket_count(), st.buffer_bytes()));
+        drop(g);
+        assert_eq!(bytes, base.1, "closed connections still hold buffers");
+        assert_eq!(count, base.0 + 2, "listener freed, two TIME-WAITs left");
+    }
+);
+
+ktest!(
     fn net_socket_object_type() {
         let s = sock(Kind::Ping);
         assert_eq!(s.obj_type(), vibe_abi::obj::SOCKET);
