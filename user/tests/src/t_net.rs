@@ -8,6 +8,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use vibe_http::http::{self, Error as HErr, Options, Request};
 use vibe_http::url::Url;
@@ -955,9 +956,17 @@ fn fetch_churn() {
     let _ = process::pid();
 }
 
-/// `soak=SECONDS`: four threads fetch from the host (small, chunked and 8 MiB bodies) and
-/// churn loopback connections for that long; then sockets, kernel heap and free RAM must be
-/// back and the idle system must take no wakeups.
+/// Connections one soak run may open to the host's servers. Each one leaves a socket in
+/// TIME_WAIT on the *host's* loopback for 30 s (macOS: 2 x 15 s MSL) and the host has 16384
+/// ephemeral ports: an unbounded run at release speed used them all, at which point SLIRP
+/// answers a SYN with an ICMP unreachable (seen as `Connect(UNREACHABLE)`) and every other
+/// program on the host fails to connect too. A fixed budget, spent evenly over the run, keeps
+/// the soak independent of how fast the machine is; connection churn comes from loopback.
+const SOAK_HOST_FETCHES: u64 = 3000;
+
+/// `soak=SECONDS`: four threads fetch from the host (small, chunked and 8 MiB bodies, at most
+/// [`SOAK_HOST_FETCHES`] in all) and churn loopback connections for that long; then sockets,
+/// kernel heap and free RAM must be back and the idle system must take no wakeups.
 fn soak() {
     let secs = crate::t_soak::soak_secs();
     if secs == 0 {
@@ -969,7 +978,10 @@ fn soak() {
     let ext = servers().filter(|_| net::interface().is_ok_and(|i| i.addr.is_some()));
     let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
     let addr = l.local_addr().unwrap();
+    let start = Instant::now();
     let end = Instant::after(Duration::from_secs(secs));
+    static HOST_FETCHES: AtomicU64 = AtomicU64::new(0);
+    HOST_FETCHES.store(0, Ordering::Relaxed);
     let acceptor = thread::spawn(move || {
         let mut n = 0u64;
         while let Ok((mut s, _)) = l.accept_deadline(Some(end + Duration::from_secs(5))) {
@@ -986,7 +998,16 @@ fn soak() {
         workers.push(thread::spawn(move || {
             let (mut fetches, mut conns, mut bytes) = (0u64, 0u64, 0u64);
             while Instant::now() < end {
-                if let Some((port, ..)) = ext {
+                // The share of the budget that the elapsed time allows, claimed atomically.
+                let allowed = SOAK_HOST_FETCHES * start.elapsed().as_millis() as u64
+                    / (secs * 1000)
+                    + 4;
+                let claimed = HOST_FETCHES
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < allowed.min(SOAK_HOST_FETCHES)).then_some(n + 1)
+                    })
+                    .is_ok();
+                if let Some((port, ..)) = ext.filter(|_| claimed) {
                     let path = match (fetches + w as u64) % 10 {
                         0 => "/big",
                         1..=3 => "/chunked",
@@ -1011,6 +1032,10 @@ fn soak() {
                         bytes += n as u64;
                     }
                     fetches += 1;
+                } else {
+                    // Pace the loopback-only rounds: the point is churn over time, not
+                    // exhausting the guest's own ephemeral ports within one TIME-WAIT.
+                    vibe_rt::time::sleep(Duration::from_millis(1));
                 }
                 let mut c = TcpStream::connect(addr).unwrap();
                 c.set_read_timeout(Some(Duration::from_secs(10)));
