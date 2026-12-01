@@ -33,7 +33,11 @@
 //!
 //! 10. Several boots on a scratch disk: settings persistence (see `e2e_settings.rs`).
 //!
-//! `--only kernel|user|desktop|terminal|apps|files|editor|settings` runs one phase. PNG
+//! 11. Boots the desktop with a scratch disk and the hermetic host servers and uses the
+//!     network tools in the Terminal: ifconfig, ping, curl, host, wget + cksum, Ctrl-C on
+//!     ping, https refused (see `e2e_net.rs`). Skipped with `--no-net`.
+//!
+//! `--only kernel|user|desktop|terminal|apps|files|editor|settings|net` runs one phase. PNG
 //! copies of the screenshots go to `target/e2e/`, serial logs to
 //! `target/e2e/serial-<phase>.log`.
 
@@ -255,7 +259,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         .find(|(k, _)| k == "--only")
         .map(|(_, v)| v.clone());
     let quiet = own.iter().any(|(k, _)| k == "--quiet");
-    let phases: [(&str, &str, &str, Phase); 7] = [
+    let phases: [(&str, &str, &str, Phase); 8] = [
         ("kernel", "gfxdemo", "gfxdemo: ready", run),
         ("user", "ugfx", "ugfx: ready", crate::e2e_user::run),
         (
@@ -278,13 +282,14 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             "compositor: ready",
             crate::e2e_editor::run,
         ),
+        ("net", "wmlog", "compositor: ready", crate::e2e_net::run),
     ];
     if let Some(o) = &only
         && !phases.iter().any(|p| p.0 == o)
         && o != "settings"
     {
         return Err(format!(
-            "--only takes kernel, user, desktop, terminal, apps, files, editor or settings, not '{o}'"
+            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings or net, not '{o}'"
         ));
     }
     let out: PathBuf = crate::root().join("target").join("e2e");
@@ -305,7 +310,21 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             // Several editor sessions: more than the default minute under TCG.
             common.timeout.get_or_insert(400);
         }
+        // The network phase: a data disk and the host servers (alive until the phase ends).
+        let mut _servers = None;
         let mut append = String::from(flag);
+        if name == "net" {
+            if common.no_net {
+                eprintln!("xtask: e2e net: skipped (--no-net)");
+                continue;
+            }
+            common.disk = Some(crate::e2e_net::prepare_disk(&out)?);
+            let sv = crate::netserve::Servers::start()?;
+            let _ = crate::e2e_net::PORTS.set((sv.http, sv.tcp_echo, sv.udp_echo, sv.dns));
+            append.push(' ');
+            append.push_str(&sv.cmdline());
+            _servers = Some(sv);
+        }
         if !common.append.is_empty() {
             append.push(' ');
             append.push_str(&std::mem::take(&mut common.append));

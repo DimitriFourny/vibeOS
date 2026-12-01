@@ -6,6 +6,7 @@ mod e2e_apps;
 mod e2e_desktop;
 mod e2e_editor;
 mod e2e_files;
+mod e2e_net;
 mod e2e_settings;
 mod e2e_terminal;
 mod e2e_user;
