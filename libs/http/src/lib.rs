@@ -11,6 +11,9 @@
 //!   open one ([`http::Connector`]): request encoding, response heads, `Content-Length`,
 //!   chunked and until-close bodies, redirects (with loop and count limits). No TLS:
 //!   `https://` fails with [`http::Error::TlsUnsupported`].
+//! * [`push`] — the same response framing driven by the caller (bytes in as they arrive), for
+//!   event loops and long streamed responses.
+//! * [`sse`] — server-sent events (`text/event-stream`), decoded incrementally.
 //!
 //! `vibe-rt` uses [`dns`] for its resolver; `curl` and `wget` use [`http`] over
 //! `vibe_rt::net::TcpStream`.
@@ -22,4 +25,6 @@ extern crate alloc;
 pub mod dns;
 pub mod http;
 pub mod netconf;
+pub mod push;
+pub mod sse;
 pub mod url;

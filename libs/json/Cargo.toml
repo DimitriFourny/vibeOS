@@ -1,0 +1,6 @@
+[package]
+name = "vibe-json"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -88,6 +88,16 @@ impl Request {
         }
     }
 
+    /// A `POST` of `body` with its `Content-Type`.
+    pub fn post(url: Url, content_type: &str, body: Vec<u8>) -> Request {
+        Request {
+            method: String::from("POST"),
+            url,
+            headers: vec![(String::from("Content-Type"), String::from(content_type))],
+            body,
+        }
+    }
+
     fn has(&self, name: &str) -> bool {
         self.headers
             .iter()
