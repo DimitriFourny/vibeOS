@@ -199,7 +199,7 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     let crc = netserve::posix_cksum(&netserve::big_body());
     let rows = run_cmd(s, "cksum big.bin", 20, |rows| has(rows, " big.bin"))?;
     let want = format!("{crc} {want_len} big.bin");
-    r.check(rows.iter().any(|l| *l == want), || {
+    r.check(rows.contains(&want), || {
         format!("cksum: want {want:?}, got {rows:?}")
     });
 
