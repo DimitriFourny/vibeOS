@@ -652,6 +652,19 @@ pub fn net_info(out: &mut vibe_abi::NetInfo) -> Result<u64> {
     ))
 }
 
+pub fn net_sockets(out: &mut [vibe_abi::NetSocket]) -> Result<usize> {
+    ret(raw(
+        sys::NET_SOCKETS,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+    .map(|v| v as usize)
+}
+
 pub fn net_configure(resource: u32, cfg: &vibe_abi::NetConfig) -> Result<u64> {
     ret(raw(
         sys::NET_CONFIGURE,

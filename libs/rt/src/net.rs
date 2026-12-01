@@ -617,6 +617,39 @@ pub fn interface() -> Result<Interface> {
     })
 }
 
+/// Every socket the network stack holds (all processes, plus connections closing in the
+/// background and ones waiting to be accepted).
+pub fn sockets() -> Result<Vec<vibe_abi::NetSocket>> {
+    let mut cap = 64;
+    loop {
+        let mut v = vec![vibe_abi::NetSocket::default(); cap];
+        let total = sys::net_sockets(&mut v)?;
+        if total <= cap {
+            v.truncate(total);
+            return Ok(v);
+        }
+        cap = total + 16;
+    }
+}
+
+/// TCP state name (`vibe_abi::net::TCP_*`).
+pub fn tcp_state_name(s: u32) -> &'static str {
+    match s {
+        nabi::TCP_CLOSED => "CLOSED",
+        nabi::TCP_LISTEN => "LISTEN",
+        nabi::TCP_SYN_SENT => "SYN-SENT",
+        nabi::TCP_SYN_RECEIVED => "SYN-RECEIVED",
+        nabi::TCP_ESTABLISHED => "ESTABLISHED",
+        nabi::TCP_FIN_WAIT1 => "FIN-WAIT-1",
+        nabi::TCP_FIN_WAIT2 => "FIN-WAIT-2",
+        nabi::TCP_CLOSE_WAIT => "CLOSE-WAIT",
+        nabi::TCP_CLOSING => "CLOSING",
+        nabi::TCP_LAST_ACK => "LAST-ACK",
+        nabi::TCP_TIME_WAIT => "TIME-WAIT",
+        _ => "?",
+    }
+}
+
 /// Reconfigures the interface (needs a resource handle with `MANAGE`, i.e. the root
 /// resource init holds). `addr: None` with `dhcp` false removes the address.
 pub fn configure(
