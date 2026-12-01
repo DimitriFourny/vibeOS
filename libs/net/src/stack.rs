@@ -1,0 +1,2312 @@
+//! The stack: one Ethernet interface (optional) plus loopback, the socket table, demux,
+//! timers, transmit scheduling.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::Error;
+use crate::addr::{IpAddr, Ipv4Addr, MacAddr, SocketAddr};
+use crate::arp::{self, Resolve};
+use crate::dhcp::{self, Lease};
+use crate::rng::Rng;
+use crate::tcp::{self, State as TcpState, Tcb};
+use crate::wire::{self, eth, icmp, ipv4, udp};
+
+/// What the stack needs from a network device.
+pub trait Link {
+    /// A buffer for one frame of up to `eth::MAX_FRAME` bytes, or `None` when the device's
+    /// transmit queue is full (the stack retries on its next `process`). Calling it again
+    /// without [`commit`](Link::commit) returns the same buffer.
+    fn tx_buffer(&mut self) -> Option<&mut [u8]>;
+    /// Sends the first `len` bytes of the buffer last returned by `tx_buffer`.
+    fn commit(&mut self, len: usize);
+}
+
+/// A link that accepts nothing (machines without a NIC).
+pub struct NoLink;
+
+impl Link for NoLink {
+    fn tx_buffer(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+    fn commit(&mut self, _len: usize) {}
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// The Ethernet interface's address; `None` = loopback only.
+    pub mac: Option<MacAddr>,
+    pub mtu: usize,
+    pub loopback_mtu: usize,
+    /// Sockets of all kinds (TIME-WAIT connections and listener children included).
+    pub max_sockets: usize,
+    pub tcp: tcp::Params,
+    /// Receive queue of a UDP / ping socket, in bytes.
+    pub udp_rx_buf: usize,
+    /// Total bytes of socket buffers (TCP rings, datagram queues) allowed at once.
+    pub buffer_budget: usize,
+    /// Listen backlog limit (established connections awaiting `accept`).
+    pub max_backlog: usize,
+    /// Half-open (SYN-RECEIVED) connections per listener; the oldest is dropped beyond it.
+    pub max_half_open: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mac: None,
+            mtu: 1500,
+            loopback_mtu: 16384,
+            max_sockets: 1024,
+            tcp: tcp::Params::default(),
+            udp_rx_buf: 64 * 1024,
+            buffer_budget: 32 << 20,
+            max_backlog: 128,
+            max_half_open: 64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Tcp,
+    Udp,
+    /// ICMP echo ("ping socket"): send echo requests, receive the matching replies.
+    Ping,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SocketId(pub u32);
+
+impl SocketId {
+    fn new(index: usize, generation: u16) -> Self {
+        SocketId(((generation as u32) << 16) | index as u32)
+    }
+    fn index(self) -> usize {
+        (self.0 & 0xffff) as usize
+    }
+    fn generation(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Readiness {
+    pub readable: bool,
+    pub writable: bool,
+    /// The peer is gone (FIN received, reset, closed) — or an error is pending.
+    pub hangup: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    Read,
+    Write,
+    Both,
+}
+
+/// Where a datagram came from.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DatagramMeta {
+    pub from: SocketAddr,
+    /// IP TTL it arrived with.
+    pub ttl: u8,
+    /// The datagram did not fit the buffer (the rest was discarded).
+    pub truncated: bool,
+    /// Full length of the datagram.
+    pub len: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SocketInfo {
+    pub kind: Option<Kind>,
+    pub tcp_state: Option<TcpState>,
+    pub local: SocketAddr,
+    pub remote: Option<SocketAddr>,
+    pub recv_queued: usize,
+    pub send_queued: usize,
+    pub error: Option<Error>,
+    pub mss: u32,
+    pub cwnd: u32,
+    pub srtt_ns: u64,
+    pub rto_ns: u64,
+    pub retransmits: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counters {
+    pub rx_frames: u64,
+    pub rx_bytes: u64,
+    pub tx_frames: u64,
+    pub tx_bytes: u64,
+    /// Frames/packets discarded: malformed, bad checksum, not for us, queue overflow.
+    pub rx_dropped: u64,
+    pub tx_dropped: u64,
+    pub rx_errors: u64,
+    pub fragments_dropped: u64,
+    pub arp_failures: u64,
+    pub loopback_packets: u64,
+    pub tcp_active_opens: u64,
+    pub tcp_passive_opens: u64,
+    pub tcp_resets_sent: u64,
+    pub tcp_retransmits: u64,
+    pub tcp_timeouts: u64,
+    /// SYNs or handshakes dropped (backlog full, half-open limit, no memory).
+    pub tcp_listen_drops: u64,
+    pub udp_no_port: u64,
+    pub icmp_echo_replies: u64,
+}
+
+/// Interface state, for `NET_INFO`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IfaceInfo {
+    pub present: bool,
+    pub link_up: bool,
+    pub mac: MacAddr,
+    pub mtu: usize,
+    pub addr: Option<(Ipv4Addr, u8)>,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: [Option<Ipv4Addr>; dhcp::MAX_DNS],
+    pub dhcp: Option<dhcp::State>,
+    pub lease: Option<Lease>,
+    pub sockets: usize,
+    pub tcp_connections: usize,
+    pub buffer_bytes: usize,
+    pub counters: Counters,
+}
+
+// ------------------------------------------------------------------------------------------
+// Sockets
+// ------------------------------------------------------------------------------------------
+
+struct Datagram {
+    from: SocketAddr,
+    ttl: u8,
+    data: Vec<u8>,
+}
+
+struct DgramSock {
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+    rxq: VecDeque<Datagram>,
+    rx_bytes: usize,
+    error: Option<Error>,
+}
+
+struct Listener {
+    backlog: usize,
+    /// Established children waiting for `accept`.
+    accept_q: VecDeque<u16>,
+    /// SYN-RECEIVED children, oldest first.
+    half_open: VecDeque<u16>,
+}
+
+enum TcpMode {
+    /// Fresh or bound socket.
+    Idle,
+    Listen(Listener),
+    Conn(alloc::boxed::Box<Tcb>),
+}
+
+struct TcpSock {
+    local: SocketAddr,
+    mode: TcpMode,
+    /// Listener of a child not yet accepted.
+    parent: Option<u16>,
+    /// Holds a reservation of `local.port` in `tcp_ports`.
+    port_held: bool,
+    /// Error of a connect that failed before a TCB existed.
+    error: Option<Error>,
+}
+
+enum Proto {
+    Tcp(TcpSock),
+    Dgram(Kind, DgramSock),
+}
+
+struct Socket {
+    proto: Proto,
+    /// The application holds it (false: orphan, freed once its connection is done).
+    open: bool,
+    timer: Option<u64>,
+    in_txq: bool,
+    dirty: bool,
+    buf_bytes: usize,
+    last_ready: Readiness,
+}
+
+struct Slot {
+    generation: u16,
+    sock: Option<Socket>,
+}
+
+/// A non-TCP packet waiting to be sent (ICMP, UDP, DHCP): transport header + payload.
+struct CtlPkt {
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: u8,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Loopback,
+    Broadcast,
+    Via(Ipv4Addr),
+}
+
+const MAX_CTL: usize = 128;
+const MAX_CTL_BYTES: usize = 256 * 1024;
+const MAX_ARP_OUT: usize = 32;
+const MAX_LOOP: usize = 512;
+const EPHEMERAL: (u16, u16) = (49152, 65535);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddrMode {
+    Dhcp,
+    Static,
+}
+
+pub struct Stack {
+    cfg: Config,
+    rng: Rng,
+    // interface
+    link_up: bool,
+    addr: Option<(Ipv4Addr, u8)>,
+    gateway: Option<Ipv4Addr>,
+    dns: [Option<Ipv4Addr>; dhcp::MAX_DNS],
+    mode: AddrMode,
+    dhcp: Option<dhcp::Client>,
+    arp: arp::Cache,
+    ip_id: u16,
+    // sockets
+    slots: Vec<Slot>,
+    free_slots: Vec<u16>,
+    live: usize,
+    tcp_conns: BTreeMap<(SocketAddr, SocketAddr), u16>,
+    tcp_listen: BTreeMap<u16, u16>,
+    tcp_ports: BTreeMap<u16, u32>,
+    udp_ports: BTreeMap<u16, u16>,
+    ping_ids: BTreeMap<u16, u16>,
+    timers: BTreeSet<(u64, u16)>,
+    txq: VecDeque<u16>,
+    /// TCP sockets waiting for a neighbour to resolve.
+    arp_wait: Vec<(Ipv4Addr, u16)>,
+    changed: Vec<u16>,
+    buffer_used: usize,
+    // queues
+    ctlq: VecDeque<CtlPkt>,
+    ctl_bytes: usize,
+    arp_out: VecDeque<wire::arp::Packet>,
+    loopq: VecDeque<Vec<u8>>,
+    pub counters: Counters,
+    scratch: Vec<Ipv4Addr>,
+}
+
+impl Stack {
+    pub fn new(cfg: Config, seed: u64, now: u64) -> Stack {
+        let _ = now;
+        Stack {
+            cfg,
+            rng: Rng::new(seed),
+            link_up: cfg.mac.is_some(),
+            addr: None,
+            gateway: None,
+            dns: [None; dhcp::MAX_DNS],
+            mode: AddrMode::Static,
+            dhcp: cfg.mac.map(dhcp::Client::new),
+            arp: arp::Cache::new(),
+            ip_id: 0,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            live: 0,
+            tcp_conns: BTreeMap::new(),
+            tcp_listen: BTreeMap::new(),
+            tcp_ports: BTreeMap::new(),
+            udp_ports: BTreeMap::new(),
+            ping_ids: BTreeMap::new(),
+            timers: BTreeSet::new(),
+            txq: VecDeque::new(),
+            arp_wait: Vec::new(),
+            changed: Vec::new(),
+            buffer_used: 0,
+            ctlq: VecDeque::new(),
+            ctl_bytes: 0,
+            arp_out: VecDeque::new(),
+            loopq: VecDeque::new(),
+            counters: Counters::default(),
+            scratch: Vec::new(),
+        }
+    }
+
+    // --------------------------------------------------------------------------------------
+    // Interface configuration
+    // --------------------------------------------------------------------------------------
+
+    /// Starts DHCP (the default configuration method).
+    pub fn start_dhcp(&mut self, now: u64) {
+        self.mode = AddrMode::Dhcp;
+        if let Some(d) = &mut self.dhcp {
+            if self.link_up {
+                d.start(now, &mut self.rng);
+            } else {
+                d.state = dhcp::State::Init;
+            }
+        }
+    }
+
+    /// Static configuration (stops DHCP).
+    pub fn configure_static(
+        &mut self,
+        addr: Option<(Ipv4Addr, u8)>,
+        gateway: Option<Ipv4Addr>,
+        dns: &[Ipv4Addr],
+    ) -> Result<(), Error> {
+        if let Some((a, p)) = addr
+            && (!a.is_unicast() || a.is_loopback() || p == 0 || p > 32)
+        {
+            return Err(Error::Invalid);
+        }
+        if gateway.is_some_and(|g| !g.is_unicast()) || dns.len() > dhcp::MAX_DNS {
+            return Err(Error::Invalid);
+        }
+        self.mode = AddrMode::Static;
+        if let Some(d) = &mut self.dhcp {
+            d.stop();
+        }
+        self.set_addr(addr);
+        self.gateway = gateway;
+        self.dns = [None; dhcp::MAX_DNS];
+        for (s, d) in self.dns.iter_mut().zip(dns) {
+            *s = Some(*d);
+        }
+        Ok(())
+    }
+
+    /// Link state from the device (carrier).
+    pub fn set_link(&mut self, up: bool, now: u64) {
+        if self.cfg.mac.is_none() || up == self.link_up {
+            return;
+        }
+        self.link_up = up;
+        if up {
+            self.arp.clear();
+            if self.mode == AddrMode::Dhcp
+                && let Some(d) = &mut self.dhcp
+            {
+                d.link_up(now, &mut self.rng);
+            }
+        }
+    }
+
+    pub fn set_dns(&mut self, dns: &[Ipv4Addr]) {
+        self.dns = [None; dhcp::MAX_DNS];
+        for (s, d) in self.dns.iter_mut().zip(dns) {
+            *s = Some(*d);
+        }
+    }
+
+    fn set_addr(&mut self, addr: Option<(Ipv4Addr, u8)>) {
+        if self.addr.map(|a| a.0) != addr.map(|a| a.0) {
+            // Connections bound to the old address cannot survive.
+            if let Some((old, _)) = self.addr {
+                self.abort_local_addr(old);
+            }
+        }
+        self.addr = addr;
+    }
+
+    fn abort_local_addr(&mut self, old: Ipv4Addr) {
+        let keys: Vec<u16> = self
+            .tcp_conns
+            .iter()
+            .filter(|((l, _), _)| l.ip == IpAddr::V4(old))
+            .map(|(_, &i)| i)
+            .collect();
+        for i in keys {
+            if let Some(Proto::Tcp(t)) = self.proto_mut(i)
+                && let TcpMode::Conn(tcb) = &mut t.mode
+            {
+                let _ = tcb.abort();
+                tcb.error = Some(Error::NetDown);
+            }
+            self.touched(i);
+        }
+    }
+
+    pub fn info(&self) -> IfaceInfo {
+        IfaceInfo {
+            present: self.cfg.mac.is_some(),
+            link_up: self.link_up,
+            mac: self.cfg.mac.unwrap_or_default(),
+            mtu: self.cfg.mtu,
+            addr: self.addr,
+            gateway: self.gateway,
+            dns: self.dns,
+            dhcp: (self.mode == AddrMode::Dhcp)
+                .then(|| self.dhcp.as_ref().map(|d| d.state))
+                .flatten(),
+            lease: self.dhcp.as_ref().and_then(|d| d.lease),
+            sockets: self.live,
+            tcp_connections: self.tcp_conns.len(),
+            buffer_bytes: self.buffer_used,
+            counters: self.counters,
+        }
+    }
+
+    pub fn addr(&self) -> Option<(Ipv4Addr, u8)> {
+        self.addr
+    }
+
+    // --------------------------------------------------------------------------------------
+    // Socket table
+    // --------------------------------------------------------------------------------------
+
+    fn alloc_slot(&mut self, proto: Proto) -> Result<u16, Error> {
+        if self.live >= self.cfg.max_sockets.min(0xffff) {
+            self.reclaim_time_wait();
+            if self.live >= self.cfg.max_sockets.min(0xffff) {
+                return Err(Error::NoBuffers);
+            }
+        }
+        let sock = Socket {
+            proto,
+            open: true,
+            timer: None,
+            in_txq: false,
+            dirty: false,
+            buf_bytes: 0,
+            last_ready: Readiness::default(),
+        };
+        let idx = match self.free_slots.pop() {
+            Some(i) => i,
+            None => {
+                if self.slots.try_reserve(1).is_err() {
+                    return Err(Error::NoBuffers);
+                }
+                self.slots.push(Slot {
+                    generation: 1,
+                    sock: None,
+                });
+                (self.slots.len() - 1) as u16
+            }
+        };
+        self.slots[idx as usize].sock = Some(sock);
+        self.live += 1;
+        Ok(idx)
+    }
+
+    /// Frees the oldest TIME-WAIT connection (the table is full).
+    fn reclaim_time_wait(&mut self) {
+        let victim = self
+            .tcp_conns
+            .values()
+            .copied()
+            .filter(|&i| {
+                matches!(self.proto(i), Some(Proto::Tcp(TcpSock { mode: TcpMode::Conn(t), .. })) if t.state == TcpState::TimeWait)
+            })
+            .min_by_key(|&i| self.slots[i as usize].sock.as_ref().and_then(|s| s.timer).unwrap_or(0));
+        if let Some(i) = victim {
+            self.free_socket(i);
+        }
+    }
+
+    fn id_of(&self, idx: u16) -> SocketId {
+        SocketId::new(idx as usize, self.slots[idx as usize].generation)
+    }
+
+    fn lookup(&self, id: SocketId) -> Result<u16, Error> {
+        let i = id.index();
+        match self.slots.get(i) {
+            Some(s)
+                if s.generation == id.generation() && s.sock.as_ref().is_some_and(|s| s.open) =>
+            {
+                Ok(i as u16)
+            }
+            _ => Err(Error::BadSocket),
+        }
+    }
+
+    fn sock(&self, i: u16) -> Option<&Socket> {
+        self.slots.get(i as usize)?.sock.as_ref()
+    }
+
+    fn sock_mut(&mut self, i: u16) -> Option<&mut Socket> {
+        self.slots.get_mut(i as usize)?.sock.as_mut()
+    }
+
+    fn proto(&self, i: u16) -> Option<&Proto> {
+        self.sock(i).map(|s| &s.proto)
+    }
+
+    fn proto_mut(&mut self, i: u16) -> Option<&mut Proto> {
+        self.sock_mut(i).map(|s| &mut s.proto)
+    }
+
+    fn tcb_mut(&mut self, i: u16) -> Option<&mut Tcb> {
+        match self.proto_mut(i)? {
+            Proto::Tcp(TcpSock {
+                mode: TcpMode::Conn(t),
+                ..
+            }) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Releases everything a socket holds and its slot.
+    fn free_socket(&mut self, i: u16) {
+        let Some(mut s) = self.slots[i as usize].sock.take() else {
+            return;
+        };
+        if let Some(t) = s.timer.take() {
+            self.timers.remove(&(t, i));
+        }
+        self.buffer_used -= s.buf_bytes;
+        self.arp_wait.retain(|&(_, j)| j != i);
+        match &mut s.proto {
+            Proto::Tcp(t) => {
+                if t.port_held {
+                    self.release_tcp_port(t.local.port);
+                }
+                match &mut t.mode {
+                    TcpMode::Conn(tcb) => {
+                        if self.tcp_conns.get(&(tcb.local, tcb.remote)) == Some(&i) {
+                            self.tcp_conns.remove(&(tcb.local, tcb.remote));
+                        }
+                    }
+                    TcpMode::Listen(l) => {
+                        if self.tcp_listen.get(&t.local.port) == Some(&i) {
+                            self.tcp_listen.remove(&t.local.port);
+                        }
+                        let children: Vec<u16> =
+                            l.accept_q.drain(..).chain(l.half_open.drain(..)).collect();
+                        for c in children {
+                            if let Some(tcb) = self.tcb_mut(c) {
+                                let rst = tcb.abort();
+                                let (l, r) = (tcb.local, tcb.remote);
+                                if let Some(rst) = rst {
+                                    self.queue_rst(l, r, rst);
+                                }
+                            }
+                            self.free_socket(c);
+                        }
+                    }
+                    TcpMode::Idle => {}
+                }
+                if let Some(p) = t.parent {
+                    self.unlink_child(p, i);
+                }
+            }
+            Proto::Dgram(k, d) => {
+                let map = if *k == Kind::Udp {
+                    &mut self.udp_ports
+                } else {
+                    &mut self.ping_ids
+                };
+                if map.get(&d.local.port) == Some(&i) {
+                    map.remove(&d.local.port);
+                }
+            }
+        }
+        let slot = &mut self.slots[i as usize];
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_slots.push(i);
+        self.live -= 1;
+    }
+
+    fn unlink_child(&mut self, parent: u16, child: u16) {
+        if let Some(Proto::Tcp(TcpSock {
+            mode: TcpMode::Listen(l),
+            ..
+        })) = self.proto_mut(parent)
+        {
+            l.accept_q.retain(|&c| c != child);
+            l.half_open.retain(|&c| c != child);
+        }
+    }
+
+    /// Bookkeeping after anything changed on socket `i`: timer, transmit queue, readiness
+    /// notification, buffer accounting, and freeing finished orphans.
+    fn touched(&mut self, i: u16) {
+        let Some(s) = self.slots.get_mut(i as usize).and_then(|s| s.sock.as_mut()) else {
+            return;
+        };
+        let (deadline, wants_tx, bytes, finished) = match &s.proto {
+            Proto::Tcp(t) => match &t.mode {
+                TcpMode::Conn(tcb) => (
+                    tcb.next_deadline(),
+                    tcb.wants_output(),
+                    tcb.buffer_bytes(),
+                    tcb.state == TcpState::Closed,
+                ),
+                _ => (None, false, 0, false),
+            },
+            Proto::Dgram(_, d) => (None, false, d.rx_bytes, false),
+        };
+        let free_it =
+            finished && (!s.open || matches!(&s.proto, Proto::Tcp(t) if t.parent.is_some()));
+        if s.timer != deadline {
+            if let Some(t) = s.timer {
+                self.timers.remove(&(t, i));
+            }
+            if let Some(t) = deadline {
+                self.timers.insert((t, i));
+            }
+            s.timer = deadline;
+        }
+        if wants_tx && !s.in_txq {
+            s.in_txq = true;
+            self.txq.push_back(i);
+        }
+        self.buffer_used = self.buffer_used - s.buf_bytes + bytes;
+        s.buf_bytes = bytes;
+        if s.open && !s.dirty {
+            s.dirty = true;
+            self.changed.push(i);
+        }
+        if free_it {
+            self.free_socket(i);
+        }
+    }
+
+    fn readiness_of(&self, i: u16) -> Readiness {
+        let Some(s) = self.sock(i) else {
+            return Readiness {
+                readable: true,
+                writable: true,
+                hangup: true,
+            };
+        };
+        match &s.proto {
+            Proto::Tcp(t) => match &t.mode {
+                TcpMode::Idle => Readiness {
+                    readable: t.error.is_some(),
+                    writable: t.error.is_some(),
+                    hangup: t.error.is_some(),
+                },
+                TcpMode::Listen(l) => Readiness {
+                    readable: !l.accept_q.is_empty(),
+                    writable: false,
+                    hangup: false,
+                },
+                TcpMode::Conn(tcb) => Readiness {
+                    readable: tcb.readable(),
+                    writable: tcb.writable(),
+                    hangup: tcb.peer_closed(),
+                },
+            },
+            Proto::Dgram(_, d) => Readiness {
+                readable: !d.rxq.is_empty() || d.error.is_some(),
+                writable: true,
+                hangup: false,
+            },
+        }
+    }
+
+    /// Readiness of a socket now.
+    pub fn readiness(&self, id: SocketId) -> Readiness {
+        match self.lookup(id) {
+            Ok(i) => self.readiness_of(i),
+            Err(_) => Readiness {
+                readable: true,
+                writable: true,
+                hangup: true,
+            },
+        }
+    }
+
+    /// Sockets whose readiness may have changed since the last call, with their readiness.
+    pub fn take_events(&mut self, out: &mut Vec<(SocketId, Readiness)>) {
+        let changed = core::mem::take(&mut self.changed);
+        for &i in &changed {
+            let r = self.readiness_of(i);
+            let id = self.id_of(i);
+            if let Some(s) = self.sock_mut(i) {
+                s.dirty = false;
+                if s.open && s.last_ready != r {
+                    s.last_ready = r;
+                    out.push((id, r));
+                }
+            }
+        }
+        self.changed = changed;
+        self.changed.clear();
+    }
+
+    pub fn socket_count(&self) -> usize {
+        self.live
+    }
+
+    pub fn buffer_bytes(&self) -> usize {
+        self.buffer_used
+    }
+
+    // --------------------------------------------------------------------------------------
+    // Socket API
+    // --------------------------------------------------------------------------------------
+
+    pub fn socket(&mut self, kind: Kind) -> Result<SocketId, Error> {
+        let proto = match kind {
+            Kind::Tcp => Proto::Tcp(TcpSock {
+                local: SocketAddr::UNSPECIFIED,
+                mode: TcpMode::Idle,
+                parent: None,
+                port_held: false,
+                error: None,
+            }),
+            k => Proto::Dgram(
+                k,
+                DgramSock {
+                    local: SocketAddr::UNSPECIFIED,
+                    remote: None,
+                    rxq: VecDeque::new(),
+                    rx_bytes: 0,
+                    error: None,
+                },
+            ),
+        };
+        let i = self.alloc_slot(proto)?;
+        self.touched(i);
+        Ok(self.id_of(i))
+    }
+
+    fn local_ip_ok(&self, ip: IpAddr) -> bool {
+        let a = ip.v4();
+        a.is_unspecified() || a.is_loopback() || self.addr.is_some_and(|(x, _)| x == a)
+    }
+
+    fn take_tcp_port(&mut self, port: u16) {
+        *self.tcp_ports.entry(port).or_insert(0) += 1;
+    }
+
+    fn release_tcp_port(&mut self, port: u16) {
+        if let Some(c) = self.tcp_ports.get_mut(&port) {
+            *c -= 1;
+            if *c == 0 {
+                self.tcp_ports.remove(&port);
+            }
+        }
+    }
+
+    /// A free ephemeral port for `kind` (random start, linear probe).
+    fn ephemeral(&mut self, kind: Kind) -> Result<u16, Error> {
+        let span = (EPHEMERAL.1 - EPHEMERAL.0) as u32 + 1;
+        let start = self.rng.below(span as u64) as u32;
+        for k in 0..span {
+            let p = EPHEMERAL.0 + ((start + k) % span) as u16;
+            let used = match kind {
+                Kind::Tcp => self.tcp_ports.contains_key(&p) || self.tcp_listen.contains_key(&p),
+                Kind::Udp => self.udp_ports.contains_key(&p),
+                Kind::Ping => self.ping_ids.contains_key(&p),
+            };
+            if !used {
+                return Ok(p);
+            }
+        }
+        Err(Error::AddrInUse)
+    }
+
+    pub fn bind(&mut self, id: SocketId, addr: SocketAddr) -> Result<(), Error> {
+        let i = self.lookup(id)?;
+        if !self.local_ip_ok(addr.ip) {
+            return Err(Error::Unreachable);
+        }
+        match self.proto(i) {
+            Some(Proto::Tcp(t)) => {
+                if !matches!(t.mode, TcpMode::Idle) || t.port_held {
+                    return Err(Error::BadState);
+                }
+                let port = match addr.port {
+                    0 => self.ephemeral(Kind::Tcp)?,
+                    p if self.tcp_ports.contains_key(&p) || self.tcp_listen.contains_key(&p) => {
+                        return Err(Error::AddrInUse);
+                    }
+                    p => p,
+                };
+                self.take_tcp_port(port);
+                if let Some(Proto::Tcp(t)) = self.proto_mut(i) {
+                    t.local = SocketAddr::new(addr.ip, port);
+                    t.port_held = true;
+                }
+            }
+            Some(Proto::Dgram(k, d)) => {
+                let k = *k;
+                if d.local.port != 0 {
+                    return Err(Error::BadState);
+                }
+                let port = match addr.port {
+                    0 => self.ephemeral(k)?,
+                    p => p,
+                };
+                let map = if k == Kind::Udp {
+                    &mut self.udp_ports
+                } else {
+                    &mut self.ping_ids
+                };
+                if map.contains_key(&port) {
+                    return Err(Error::AddrInUse);
+                }
+                map.insert(port, i);
+                if let Some(Proto::Dgram(_, d)) = self.proto_mut(i) {
+                    d.local = SocketAddr::new(addr.ip, port);
+                }
+            }
+            None => return Err(Error::BadSocket),
+        }
+        Ok(())
+    }
+
+    /// Route MTU towards `dst`.
+    fn mtu_to(&self, dst: Ipv4Addr) -> usize {
+        match self.route(dst) {
+            Ok(Route::Loopback) => self.cfg.loopback_mtu,
+            _ => self.cfg.mtu,
+        }
+    }
+
+    fn route(&self, dst: Ipv4Addr) -> Result<Route, Error> {
+        if dst.is_loopback() || self.addr.is_some_and(|(a, _)| a == dst) {
+            return Ok(Route::Loopback);
+        }
+        if self.cfg.mac.is_none() {
+            return Err(Error::NetDown);
+        }
+        if !self.link_up {
+            return Err(Error::NetDown);
+        }
+        if dst.is_broadcast() {
+            return Ok(Route::Broadcast);
+        }
+        let Some((a, p)) = self.addr else {
+            return Err(Error::Unreachable);
+        };
+        if !dst.is_unicast() {
+            return Err(Error::Unreachable);
+        }
+        if a.same_net(dst, p) {
+            let bcast = Ipv4Addr::from_u32(a.to_u32() | !Ipv4Addr::mask(p).to_u32());
+            if dst == bcast {
+                return Ok(Route::Broadcast);
+            }
+            return Ok(Route::Via(dst));
+        }
+        match self.gateway {
+            Some(g) => Ok(Route::Via(g)),
+            None => Err(Error::Unreachable),
+        }
+    }
+
+    /// Source address for packets to `dst`.
+    fn source_for(&self, dst: Ipv4Addr) -> Ipv4Addr {
+        if dst.is_loopback() {
+            return Ipv4Addr::LOCALHOST;
+        }
+        self.addr.map_or(Ipv4Addr::UNSPECIFIED, |a| a.0)
+    }
+
+    fn isn(&mut self, local: SocketAddr, remote: SocketAddr, now: u64) -> u32 {
+        let mut k = [0u8; 12];
+        k[0..4].copy_from_slice(&local.ip.v4().0);
+        k[4..6].copy_from_slice(&local.port.to_be_bytes());
+        k[6..10].copy_from_slice(&remote.ip.v4().0);
+        k[10..12].copy_from_slice(&remote.port.to_be_bytes());
+        // RFC 6528: a 4 µs clock plus a keyed hash of the connection id.
+        ((now / 4000) as u32).wrapping_add(self.rng.hash(&k) as u32)
+    }
+
+    fn charge(&self, bytes: usize) -> bool {
+        self.buffer_used + bytes <= self.cfg.buffer_budget
+    }
+
+    pub fn connect(&mut self, id: SocketId, remote: SocketAddr, now: u64) -> Result<(), Error> {
+        let i = self.lookup(id)?;
+        let dst = remote.ip.v4();
+        match self.proto(i) {
+            Some(Proto::Dgram(k, d)) => {
+                let k = *k;
+                if !dst.is_unicast() && !dst.is_broadcast() {
+                    return Err(Error::Invalid);
+                }
+                self.route(dst)?;
+                if d.local.port == 0 {
+                    self.bind(id, SocketAddr::UNSPECIFIED)?;
+                }
+                if let Some(Proto::Dgram(_, d)) = self.proto_mut(i) {
+                    d.remote = Some(remote);
+                }
+                let _ = k;
+                Ok(())
+            }
+            Some(Proto::Tcp(t)) => {
+                match &t.mode {
+                    TcpMode::Idle => {}
+                    TcpMode::Conn(tcb) if tcb.state == TcpState::SynSent => {
+                        return Err(Error::WouldBlock);
+                    }
+                    _ => return Err(Error::BadState),
+                }
+                let (held, bound) = (t.port_held, t.local);
+                if !dst.is_unicast() || remote.port == 0 {
+                    return Err(Error::Invalid);
+                }
+                self.route(dst)?;
+                let p = self.cfg.tcp;
+                if !self.charge(p.rx_buf + p.tx_buf) {
+                    return Err(Error::NoBuffers);
+                }
+                let src = if bound.ip.is_unspecified() {
+                    IpAddr::V4(self.source_for(dst))
+                } else {
+                    bound.ip
+                };
+                let port = if held {
+                    bound.port
+                } else {
+                    let p = self.ephemeral(Kind::Tcp)?;
+                    self.take_tcp_port(p);
+                    p
+                };
+                let local = SocketAddr::new(src, port);
+                if self.tcp_conns.contains_key(&(local, remote)) {
+                    if !held {
+                        self.release_tcp_port(port);
+                    }
+                    return Err(Error::AddrInUse);
+                }
+                let iss = self.isn(local, remote, now);
+                let mss = (self.mtu_to(dst) - 40) as u32;
+                let mut tcb = Tcb::connect(local, remote, iss, p, mss);
+                if !tcb.alloc_buffers() {
+                    if !held {
+                        self.release_tcp_port(port);
+                    }
+                    return Err(Error::NoBuffers);
+                }
+                if let Some(Proto::Tcp(t)) = self.proto_mut(i) {
+                    t.local = local;
+                    t.port_held = true;
+                    t.error = None;
+                    t.mode = TcpMode::Conn(alloc::boxed::Box::new(tcb));
+                }
+                self.tcp_conns.insert((local, remote), i);
+                self.counters.tcp_active_opens += 1;
+                self.touched(i);
+                Ok(())
+            }
+            None => Err(Error::BadSocket),
+        }
+    }
+
+    /// Progress of a TCP connect: `Ok` once established, `WouldBlock` while the handshake
+    /// runs, the error if it failed.
+    pub fn connect_status(&self, id: SocketId) -> Result<(), Error> {
+        let i = self.lookup(id)?;
+        match self.proto(i) {
+            Some(Proto::Tcp(t)) => match &t.mode {
+                TcpMode::Conn(tcb) => match (tcb.error, tcb.state) {
+                    (Some(e), _) => Err(e),
+                    (None, TcpState::SynSent | TcpState::SynReceived) => Err(Error::WouldBlock),
+                    (None, TcpState::Closed) => Err(Error::Reset),
+                    _ => Ok(()),
+                },
+                _ => Err(t.error.unwrap_or(Error::NotConnected)),
+            },
+            Some(Proto::Dgram(_, d)) => d.remote.map(|_| ()).ok_or(Error::NotConnected),
+            None => Err(Error::BadSocket),
+        }
+    }
+
+    pub fn listen(&mut self, id: SocketId, backlog: usize) -> Result<(), Error> {
+        let i = self.lookup(id)?;
+        let backlog = backlog.clamp(1, self.cfg.max_backlog);
+        let Some(Proto::Tcp(t)) = self.proto(i) else {
+            return Err(Error::Invalid);
+        };
+        match &t.mode {
+            TcpMode::Idle => {}
+            TcpMode::Listen(_) => {
+                if let Some(Proto::Tcp(TcpSock {
+                    mode: TcpMode::Listen(l),
+                    ..
+                })) = self.proto_mut(i)
+                {
+                    l.backlog = backlog;
+                }
+                return Ok(());
+            }
+            TcpMode::Conn(_) => return Err(Error::BadState),
+        }
+        if !t.port_held {
+            return Err(Error::BadState); // bind first (port 0 picks one)
+        }
+        let port = t.local.port;
+        if self.tcp_listen.contains_key(&port) {
+            return Err(Error::AddrInUse);
+        }
+        self.tcp_listen.insert(port, i);
+        if let Some(Proto::Tcp(t)) = self.proto_mut(i) {
+            t.mode = TcpMode::Listen(Listener {
+                backlog,
+                accept_q: VecDeque::new(),
+                half_open: VecDeque::new(),
+            });
+        }
+        self.touched(i);
+        Ok(())
+    }
+
+    pub fn accept(&mut self, id: SocketId) -> Result<(SocketId, SocketAddr), Error> {
+        let i = self.lookup(id)?;
+        let c = match self.proto_mut(i) {
+            Some(Proto::Tcp(TcpSock {
+                mode: TcpMode::Listen(l),
+                ..
+            })) => l.accept_q.pop_front().ok_or(Error::WouldBlock)?,
+            Some(_) => return Err(Error::BadState),
+            None => return Err(Error::BadSocket),
+        };
+        let mut remote = SocketAddr::UNSPECIFIED;
+        if let Some(s) = self.sock_mut(c) {
+            s.open = true;
+        }
+        if let Some(Proto::Tcp(t)) = self.proto_mut(c) {
+            t.parent = None;
+            if let TcpMode::Conn(tcb) = &t.mode {
+                remote = tcb.remote;
+            }
+        }
+        self.touched(i);
+        self.touched(c);
+        Ok((self.id_of(c), remote))
+    }
+
+    pub fn send(&mut self, id: SocketId, data: &[u8], now: u64) -> Result<usize, Error> {
+        let i = self.lookup(id)?;
+        match self.proto_mut(i) {
+            Some(Proto::Tcp(t)) => {
+                let r = match &mut t.mode {
+                    TcpMode::Conn(tcb) => tcb.send(data),
+                    _ => Err(t.error.unwrap_or(Error::NotConnected)),
+                };
+                self.touched(i);
+                r
+            }
+            Some(Proto::Dgram(_, d)) => match d.remote {
+                Some(r) => self.send_to(id, data, r, now),
+                None => Err(Error::NotConnected),
+            },
+            None => Err(Error::BadSocket),
+        }
+    }
+
+    pub fn recv(&mut self, id: SocketId, out: &mut [u8]) -> Result<usize, Error> {
+        let i = self.lookup(id)?;
+        match self.proto_mut(i) {
+            Some(Proto::Tcp(t)) => {
+                let r = match &mut t.mode {
+                    TcpMode::Conn(tcb) => tcb.recv(out),
+                    TcpMode::Listen(_) => Err(Error::NotConnected),
+                    TcpMode::Idle => Err(t.error.unwrap_or(Error::NotConnected)),
+                };
+                self.touched(i);
+                r
+            }
+            Some(Proto::Dgram(..)) => self.recv_from(id, out).map(|(n, _)| n),
+            None => Err(Error::BadSocket),
+        }
+    }
+
+    pub fn send_to(
+        &mut self,
+        id: SocketId,
+        data: &[u8],
+        to: SocketAddr,
+        now: u64,
+    ) -> Result<usize, Error> {
+        let _ = now;
+        let i = self.lookup(id)?;
+        let (kind, local) = match self.proto(i) {
+            Some(Proto::Dgram(k, d)) => (*k, d.local),
+            Some(Proto::Tcp(_)) => return Err(Error::Invalid),
+            None => return Err(Error::BadSocket),
+        };
+        let dst = to.ip.v4();
+        if dst.is_unspecified() || (kind == Kind::Udp && to.port == 0) {
+            return Err(Error::Invalid);
+        }
+        let route = self.route(dst)?;
+        let mtu = match route {
+            Route::Loopback => self.cfg.loopback_mtu,
+            _ => self.cfg.mtu,
+        };
+        let local = if local.port == 0 {
+            self.bind(id, SocketAddr::UNSPECIFIED)?;
+            match self.proto(i) {
+                Some(Proto::Dgram(_, d)) => d.local,
+                _ => return Err(Error::BadSocket),
+            }
+        } else {
+            local
+        };
+        let src = if local.ip.is_unspecified() {
+            self.source_for(dst)
+        } else {
+            local.ip.v4()
+        };
+        let mut pkt = Vec::new();
+        match kind {
+            Kind::Udp => {
+                if data.len() + udp::HEADER_LEN + ipv4::HEADER_LEN > mtu {
+                    return Err(Error::TooBig);
+                }
+                if pkt.try_reserve_exact(udp::HEADER_LEN + data.len()).is_err() {
+                    return Err(Error::NoBuffers);
+                }
+                pkt.resize(udp::HEADER_LEN, 0);
+                pkt.extend_from_slice(data);
+                udp::emit(&mut pkt, src, dst, local.port, to.port, data.len());
+            }
+            Kind::Ping => {
+                // The caller supplies the ICMP header (type 8, code 0, sequence); we set the
+                // identifier and the checksum (like Linux ping sockets).
+                if data.len() < icmp::HEADER_LEN || data[0] != icmp::ECHO_REQUEST || data[1] != 0 {
+                    return Err(Error::Invalid);
+                }
+                if data.len() + ipv4::HEADER_LEN > mtu {
+                    return Err(Error::TooBig);
+                }
+                if pkt.try_reserve_exact(data.len()).is_err() {
+                    return Err(Error::NoBuffers);
+                }
+                pkt.extend_from_slice(data);
+                pkt[4..6].copy_from_slice(&local.port.to_be_bytes());
+                icmp::fix_checksum(&mut pkt);
+            }
+            Kind::Tcp => return Err(Error::Invalid),
+        }
+        let proto = if kind == Kind::Udp {
+            ipv4::PROTO_UDP
+        } else {
+            ipv4::PROTO_ICMP
+        };
+        self.queue_ctl(src, dst, proto, pkt);
+        Ok(data.len())
+    }
+
+    pub fn recv_from(
+        &mut self,
+        id: SocketId,
+        out: &mut [u8],
+    ) -> Result<(usize, DatagramMeta), Error> {
+        let i = self.lookup(id)?;
+        let r = match self.proto_mut(i) {
+            Some(Proto::Dgram(_, d)) => match d.rxq.pop_front() {
+                Some(dg) => {
+                    d.rx_bytes -= dg.data.len();
+                    let n = dg.data.len().min(out.len());
+                    out[..n].copy_from_slice(&dg.data[..n]);
+                    Ok((
+                        n,
+                        DatagramMeta {
+                            from: dg.from,
+                            ttl: dg.ttl,
+                            truncated: n < dg.data.len(),
+                            len: dg.data.len(),
+                        },
+                    ))
+                }
+                None => match d.error.take() {
+                    Some(e) => Err(e),
+                    None => Err(Error::WouldBlock),
+                },
+            },
+            Some(Proto::Tcp(_)) => return Err(Error::Invalid),
+            None => return Err(Error::BadSocket),
+        };
+        self.touched(i);
+        r
+    }
+
+    pub fn shutdown(&mut self, id: SocketId, how: Shutdown) -> Result<(), Error> {
+        let i = self.lookup(id)?;
+        match self.tcb_mut(i) {
+            Some(tcb) => {
+                if matches!(how, Shutdown::Read | Shutdown::Both) {
+                    tcb.shutdown_read();
+                }
+                if matches!(how, Shutdown::Write | Shutdown::Both) {
+                    tcb.shutdown_write();
+                }
+            }
+            None => return Err(Error::NotConnected),
+        }
+        self.touched(i);
+        Ok(())
+    }
+
+    /// The application dropped the socket. TCP connections finish in the background
+    /// (FIN, TIME-WAIT) and are freed when done; everything else is freed now.
+    pub fn close(&mut self, id: SocketId, now: u64) {
+        let _ = now;
+        let Ok(i) = self.lookup(id) else { return };
+        let mut rst = None;
+        let mut keep = false;
+        if let Some(s) = self.sock_mut(i) {
+            s.open = false;
+            if let Proto::Tcp(t) = &mut s.proto
+                && let TcpMode::Conn(tcb) = &mut t.mode
+            {
+                rst = tcb.close().map(|r| (tcb.local, tcb.remote, r));
+                keep = tcb.state != TcpState::Closed;
+            }
+        }
+        if let Some((l, r, rst)) = rst {
+            self.queue_rst(l, r, rst);
+        }
+        if keep {
+            self.touched(i);
+        } else {
+            self.free_socket(i);
+        }
+    }
+
+    pub fn socket_info(&self, id: SocketId) -> Result<SocketInfo, Error> {
+        let i = self.lookup(id)?;
+        let mut si = SocketInfo::default();
+        match self.proto(i) {
+            Some(Proto::Tcp(t)) => {
+                si.kind = Some(Kind::Tcp);
+                si.local = t.local;
+                si.error = t.error;
+                match &t.mode {
+                    TcpMode::Idle => si.tcp_state = Some(TcpState::Closed),
+                    TcpMode::Listen(l) => {
+                        si.tcp_state = Some(TcpState::Listen);
+                        si.recv_queued = l.accept_q.len();
+                    }
+                    TcpMode::Conn(tcb) => {
+                        si.tcp_state = Some(tcb.state);
+                        si.local = tcb.local;
+                        si.remote = Some(tcb.remote);
+                        si.recv_queued = tcb.recv_queued();
+                        si.send_queued = tcb.send_queued();
+                        si.error = tcb.error;
+                        si.mss = tcb.mss();
+                        si.cwnd = tcb.cwnd();
+                        si.srtt_ns = tcb.srtt_ns();
+                        si.rto_ns = tcb.rto_ns();
+                        si.retransmits = tcb.stats.retransmits;
+                    }
+                }
+            }
+            Some(Proto::Dgram(k, d)) => {
+                si.kind = Some(*k);
+                si.local = d.local;
+                si.remote = d.remote;
+                si.recv_queued = d.rx_bytes;
+                si.error = d.error;
+            }
+            None => return Err(Error::BadSocket),
+        }
+        Ok(si)
+    }
+
+    // --------------------------------------------------------------------------------------
+    // Input
+    // --------------------------------------------------------------------------------------
+
+    /// Handles one received Ethernet frame.
+    pub fn ingest(&mut self, frame: &[u8], now: u64) {
+        self.counters.rx_frames += 1;
+        self.counters.rx_bytes += frame.len() as u64;
+        let Some(mac) = self.cfg.mac else {
+            self.counters.rx_dropped += 1;
+            return;
+        };
+        let Some(f) = eth::parse(frame) else {
+            self.counters.rx_errors += 1;
+            return;
+        };
+        if f.dst != mac && !f.dst.is_broadcast() {
+            self.counters.rx_dropped += 1;
+            return;
+        }
+        match f.ethertype {
+            eth::TYPE_ARP => self.arp_input(f.payload, now),
+            eth::TYPE_IPV4 => self.ip_input(f.payload, false, now),
+            _ => self.counters.rx_dropped += 1,
+        }
+    }
+
+    fn arp_input(&mut self, b: &[u8], now: u64) {
+        let Some(p) = wire::arp::parse(b) else {
+            self.counters.rx_errors += 1;
+            return;
+        };
+        let (Some(mac), Some((me, _))) = (self.cfg.mac, self.addr) else {
+            return;
+        };
+        let resolved = if p.tpa == me {
+            let r = self.arp.insert(p.spa, p.sha, now);
+            if p.op == wire::arp::OP_REQUEST
+                && p.sha.is_unicast()
+                && self.arp_out.len() < MAX_ARP_OUT
+            {
+                self.arp_out.push_back(wire::arp::Packet {
+                    op: wire::arp::OP_REPLY,
+                    sha: mac,
+                    spa: me,
+                    tha: p.sha,
+                    tpa: p.spa,
+                });
+            }
+            r
+        } else {
+            self.arp.refresh(p.spa, p.sha, now)
+        };
+        if resolved {
+            self.wake_arp_waiters(p.spa);
+        }
+    }
+
+    fn wake_arp_waiters(&mut self, ip: Ipv4Addr) {
+        let mut k = 0;
+        while k < self.arp_wait.len() {
+            if self.arp_wait[k].0 == ip {
+                let (_, i) = self.arp_wait.swap_remove(k);
+                if let Some(s) = self.sock_mut(i)
+                    && !s.in_txq
+                {
+                    s.in_txq = true;
+                    self.txq.push_back(i);
+                }
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    fn is_local_dst(&self, dst: Ipv4Addr) -> bool {
+        if dst.is_broadcast() {
+            return true;
+        }
+        match self.addr {
+            Some((a, p)) => {
+                dst == a || dst == Ipv4Addr::from_u32(a.to_u32() | !Ipv4Addr::mask(p).to_u32())
+            }
+            None => false,
+        }
+    }
+
+    fn ip_input(&mut self, b: &[u8], from_loopback: bool, now: u64) {
+        let (h, payload) = match ipv4::parse(b) {
+            Ok(v) => v,
+            Err(_) => {
+                self.counters.rx_errors += 1;
+                return;
+            }
+        };
+        if h.fragment {
+            self.counters.fragments_dropped += 1;
+            return;
+        }
+        let for_us = if from_loopback {
+            true
+        } else {
+            // Before DHCP completes only broadcast traffic (the DHCP replies) is ours.
+            self.is_local_dst(h.dst)
+                || (self.addr.is_none() && h.proto == ipv4::PROTO_UDP && !h.dst.is_multicast())
+        };
+        if !for_us || (!from_loopback && (h.src.is_loopback() || h.src.is_broadcast())) {
+            self.counters.rx_dropped += 1;
+            return;
+        }
+        match h.proto {
+            ipv4::PROTO_ICMP => self.icmp_input(&h, payload, now),
+            ipv4::PROTO_UDP => self.udp_input(&h, payload, now),
+            ipv4::PROTO_TCP => self.tcp_input(&h, payload, now),
+            _ => {
+                self.counters.rx_dropped += 1;
+                if !h.dst.is_broadcast() {
+                    self.icmp_error(&h, b, icmp::CODE_PROTO_UNREACHABLE);
+                }
+            }
+        }
+    }
+
+    /// Queues an ICMP destination-unreachable about datagram `orig` (header + payload).
+    fn icmp_error(&mut self, h: &ipv4::Header, orig: &[u8], code: u8) {
+        if !h.src.is_unicast() || h.dst.is_broadcast() {
+            return;
+        }
+        let quote = orig.len().min(ipv4::HEADER_LEN + 8 + 40);
+        let mut pkt = vec![0u8; icmp::HEADER_LEN + quote];
+        pkt[icmp::HEADER_LEN..].copy_from_slice(&orig[..quote]);
+        icmp::emit(&mut pkt, icmp::DEST_UNREACHABLE, code, [0; 4], quote);
+        let src = if h.dst.is_loopback() {
+            h.dst
+        } else {
+            self.source_for(h.src)
+        };
+        self.queue_ctl(src, h.src, ipv4::PROTO_ICMP, pkt);
+    }
+
+    fn icmp_input(&mut self, h: &ipv4::Header, b: &[u8], now: u64) {
+        let _ = now;
+        let Some(m) = icmp::parse(b) else {
+            self.counters.rx_errors += 1;
+            return;
+        };
+        match m.ty {
+            icmp::ECHO_REQUEST if m.code == 0 => {
+                if h.dst.is_broadcast() || !h.src.is_unicast() {
+                    return; // no smurf amplification
+                }
+                let mut pkt = Vec::new();
+                if pkt.try_reserve_exact(b.len()).is_err() {
+                    return;
+                }
+                pkt.extend_from_slice(b);
+                pkt[0] = icmp::ECHO_REPLY;
+                icmp::fix_checksum(&mut pkt);
+                self.counters.icmp_echo_replies += 1;
+                self.queue_ctl(h.dst, h.src, ipv4::PROTO_ICMP, pkt);
+            }
+            icmp::ECHO_REPLY => {
+                let id = m.echo_id();
+                if let Some(&i) = self.ping_ids.get(&id) {
+                    self.deliver_dgram(i, SocketAddr::v4(h.src, id), h.ttl, b);
+                }
+            }
+            icmp::DEST_UNREACHABLE => {
+                let Some((proto, qsrc, qdst, sport, dport)) = icmp::quoted(m.payload) else {
+                    return;
+                };
+                let err = match m.code {
+                    icmp::CODE_PORT_UNREACHABLE | icmp::CODE_PROTO_UNREACHABLE => Error::Refused,
+                    _ => Error::Unreachable,
+                };
+                match proto {
+                    ipv4::PROTO_TCP => {
+                        let key = (SocketAddr::v4(qsrc, sport), SocketAddr::v4(qdst, dport));
+                        if let Some(&i) = self.tcp_conns.get(&key)
+                            && let Some(tcb) = self.tcb_mut(i)
+                            && tcb.state == TcpState::SynSent
+                        {
+                            // Hard error while connecting (RFC 1122 4.2.3.9 allows aborting).
+                            tcb.error = Some(err);
+                            let _ = tcb.abort();
+                            self.touched(i);
+                        }
+                    }
+                    ipv4::PROTO_UDP => {
+                        if let Some(&i) = self.udp_ports.get(&sport)
+                            && let Some(Proto::Dgram(_, d)) = self.proto_mut(i)
+                            && d.remote.is_some_and(|r| r == SocketAddr::v4(qdst, dport))
+                        {
+                            d.error = Some(err);
+                            self.touched(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn deliver_dgram(&mut self, i: u16, from: SocketAddr, ttl: u8, data: &[u8]) {
+        let cap = self.cfg.udp_rx_buf;
+        let budget_ok = self.charge(data.len());
+        let Some(Proto::Dgram(_, d)) = self.proto_mut(i) else {
+            return;
+        };
+        if let Some(r) = d.remote
+            && r != from
+        {
+            return; // connected sockets only hear their peer
+        }
+        if d.rx_bytes + data.len() > cap || d.rxq.len() >= 256 || !budget_ok {
+            self.counters.rx_dropped += 1;
+            return;
+        }
+        let mut v = Vec::new();
+        if v.try_reserve_exact(data.len()).is_err() || d.rxq.try_reserve(1).is_err() {
+            self.counters.rx_dropped += 1;
+            return;
+        }
+        v.extend_from_slice(data);
+        d.rx_bytes += data.len();
+        d.rxq.push_back(Datagram { from, ttl, data: v });
+        self.touched(i);
+    }
+
+    fn udp_input(&mut self, h: &ipv4::Header, b: &[u8], now: u64) {
+        let Some(u) = udp::parse(b, h.src, h.dst) else {
+            self.counters.rx_errors += 1;
+            return;
+        };
+        if u.dst_port == dhcp::CLIENT_PORT
+            && u.src_port == dhcp::SERVER_PORT
+            && self.mode == AddrMode::Dhcp
+            && let Some(d) = &mut self.dhcp
+        {
+            let (out, ev) = d.input(u.payload, now);
+            self.dhcp_event(ev, now);
+            if let Some(o) = out {
+                self.queue_dhcp(o);
+            }
+            return;
+        }
+        if self.addr.is_none() && !h.src.is_loopback() {
+            return;
+        }
+        match self.udp_ports.get(&u.dst_port) {
+            Some(&i) => {
+                let local_ok = match self.proto(i) {
+                    Some(Proto::Dgram(_, d)) => {
+                        d.local.ip.is_unspecified()
+                            || d.local.ip.v4() == h.dst
+                            || h.dst.is_broadcast()
+                    }
+                    _ => false,
+                };
+                if local_ok {
+                    self.deliver_dgram(i, SocketAddr::v4(h.src, u.src_port), h.ttl, u.payload);
+                }
+            }
+            None => {
+                self.counters.udp_no_port += 1;
+                if !h.dst.is_broadcast() {
+                    // Rebuild the original datagram for the quote.
+                    let mut orig = vec![0u8; ipv4::HEADER_LEN];
+                    ipv4::emit(
+                        &mut orig,
+                        h.src,
+                        h.dst,
+                        ipv4::PROTO_UDP,
+                        h.ttl,
+                        h.id,
+                        b.len(),
+                    );
+                    orig.extend_from_slice(&b[..b.len().min(8)]);
+                    self.icmp_error(h, &orig, icmp::CODE_PORT_UNREACHABLE);
+                }
+            }
+        }
+    }
+
+    fn tcp_input(&mut self, h: &ipv4::Header, b: &[u8], now: u64) {
+        let Some(seg) = wire::tcp::parse(b, h.src, h.dst) else {
+            self.counters.rx_errors += 1;
+            return;
+        };
+        if !h.src.is_unicast() || h.dst.is_broadcast() || seg.src_port == 0 || seg.dst_port == 0 {
+            self.counters.rx_dropped += 1;
+            return;
+        }
+        let local = SocketAddr::v4(h.dst, seg.dst_port);
+        let remote = SocketAddr::v4(h.src, seg.src_port);
+        if let Some(&i) = self.tcp_conns.get(&(local, remote)) {
+            let (state, rcv_ok) = match self.tcb_mut(i) {
+                Some(t) => (t.state, true),
+                None => (TcpState::Closed, false),
+            };
+            if !rcv_ok {
+                return;
+            }
+            let new_syn = seg.has(wire::tcp::SYN) && !seg.has(wire::tcp::ACK);
+            if state == TcpState::TimeWait && new_syn {
+                // A new incarnation of the connection (RFC 9293 3.10.7.4 / RFC 6191):
+                // drop the old one and let a listener take the SYN.
+                self.free_socket(i);
+            } else {
+                self.tcp_conn_input(i, &seg, now);
+                return;
+            }
+        }
+        let listener = self.tcp_listen.get(&local.port).copied().filter(|&l| {
+            matches!(self.proto(l), Some(Proto::Tcp(t)) if t.local.ip.is_unspecified() || t.local.ip == local.ip)
+        });
+        if let Some(l) = listener {
+            self.tcp_listen_input(l, local, remote, &seg, now);
+            return;
+        }
+        if !seg.has(wire::tcp::RST) {
+            let rst = tcp::rst_for(&seg, local, remote);
+            self.queue_rst(local, remote, rst);
+        }
+    }
+
+    fn tcp_conn_input(&mut self, i: u16, seg: &wire::tcp::Segment, now: u64) {
+        let p = self.cfg.tcp;
+        let budget = self.charge(p.rx_buf + p.tx_buf);
+        let parent = match self.proto(i) {
+            Some(Proto::Tcp(t)) => t.parent,
+            _ => None,
+        };
+        let (state0, needs_alloc) = match self.tcb_mut(i) {
+            Some(t) => (
+                t.state,
+                t.state == TcpState::SynReceived && !t.rx.is_allocated(),
+            ),
+            None => return,
+        };
+        let completes = state0 == TcpState::SynReceived
+            && seg.has(wire::tcp::ACK)
+            && !seg.has(wire::tcp::RST)
+            && !seg.has(wire::tcp::SYN);
+        if completes {
+            // Room in the accept queue? If not, ignore the ACK (the peer retransmits; Linux
+            // does the same) rather than accepting a connection nobody can take.
+            if let Some(pi) = parent
+                && let Some(Proto::Tcp(TcpSock {
+                    mode: TcpMode::Listen(l),
+                    ..
+                })) = self.proto(pi)
+                && l.accept_q.len() >= l.backlog
+            {
+                self.counters.tcp_listen_drops += 1;
+                return;
+            }
+            if needs_alloc {
+                let ok = budget && self.tcb_mut(i).is_some_and(|t| t.alloc_buffers());
+                if !ok {
+                    self.counters.tcp_listen_drops += 1;
+                    if let Some(t) = self.tcb_mut(i) {
+                        let rst = t.abort();
+                        let (l, r) = (t.local, t.remote);
+                        if let Some(rst) = rst {
+                            self.queue_rst(l, r, rst);
+                        }
+                    }
+                    self.touched(i);
+                    return;
+                }
+            }
+        }
+        let Some(tcb) = self.tcb_mut(i) else { return };
+        let rst = tcb.input(seg, now);
+        let (state, l, r) = (tcb.state, tcb.local, tcb.remote);
+        let stats = tcb.stats;
+        let _ = stats;
+        if let Some(rst) = rst {
+            self.queue_rst(l, r, rst);
+        }
+        if state0 == TcpState::SynReceived
+            && state != TcpState::SynReceived
+            && let Some(pi) = parent
+            && let Some(Proto::Tcp(TcpSock {
+                mode: TcpMode::Listen(lst),
+                ..
+            })) = self.proto_mut(pi)
+        {
+            {
+                lst.half_open.retain(|&c| c != i);
+                if state != TcpState::Closed {
+                    lst.accept_q.push_back(i);
+                }
+                self.counters.tcp_passive_opens += 1;
+                self.touched(pi);
+            }
+        }
+        self.touched(i);
+    }
+
+    fn tcp_listen_input(
+        &mut self,
+        l: u16,
+        local: SocketAddr,
+        remote: SocketAddr,
+        seg: &wire::tcp::Segment,
+        now: u64,
+    ) {
+        use wire::tcp::{ACK, RST, SYN};
+        if seg.has(RST) {
+            return;
+        }
+        if seg.has(ACK) {
+            let rst = tcp::rst_for(seg, local, remote);
+            self.queue_rst(local, remote, rst);
+            return;
+        }
+        if !seg.has(SYN) {
+            return;
+        }
+        // Bound the half-open queue: the oldest SYN-RECEIVED child makes room (a SYN flood
+        // only ever costs `max_half_open` small TCBs per listener).
+        let oldest = match self.proto(l) {
+            Some(Proto::Tcp(TcpSock {
+                mode: TcpMode::Listen(lst),
+                ..
+            })) => (lst.half_open.len() >= self.cfg.max_half_open).then(|| lst.half_open[0]),
+            _ => return,
+        };
+        if let Some(o) = oldest {
+            self.counters.tcp_listen_drops += 1;
+            self.free_socket(o);
+        }
+        let iss = self.isn(local, remote, now);
+        let mss = (self.mtu_to(remote.ip.v4()).saturating_sub(40)).max(64) as u32;
+        let tcb = Tcb::accept_syn(local, remote, iss, self.cfg.tcp, mss, seg, now);
+        let c = match self.alloc_slot(Proto::Tcp(TcpSock {
+            local,
+            mode: TcpMode::Conn(alloc::boxed::Box::new(tcb)),
+            parent: Some(l),
+            port_held: false,
+            error: None,
+        })) {
+            Ok(c) => c,
+            Err(_) => {
+                self.counters.tcp_listen_drops += 1;
+                return;
+            }
+        };
+        if let Some(s) = self.sock_mut(c) {
+            s.open = false; // nobody holds it until accepted
+        }
+        self.tcp_conns.insert((local, remote), c);
+        if let Some(Proto::Tcp(TcpSock {
+            mode: TcpMode::Listen(lst),
+            ..
+        })) = self.proto_mut(l)
+        {
+            lst.half_open.push_back(c);
+        }
+        self.touched(c);
+    }
+
+    // --------------------------------------------------------------------------------------
+    // Output
+    // --------------------------------------------------------------------------------------
+
+    fn queue_ctl(&mut self, src: Ipv4Addr, dst: Ipv4Addr, proto: u8, data: Vec<u8>) {
+        if self.ctlq.len() >= MAX_CTL || self.ctl_bytes + data.len() > MAX_CTL_BYTES {
+            self.counters.tx_dropped += 1;
+            return;
+        }
+        if self.ctlq.try_reserve(1).is_err() {
+            self.counters.tx_dropped += 1;
+            return;
+        }
+        self.ctl_bytes += data.len();
+        self.ctlq.push_back(CtlPkt {
+            src,
+            dst,
+            proto,
+            data,
+        });
+    }
+
+    fn queue_rst(&mut self, local: SocketAddr, remote: SocketAddr, r: wire::tcp::Repr) {
+        let mut pkt = vec![0u8; wire::tcp::HEADER_LEN];
+        let (src, dst) = (local.ip.v4(), remote.ip.v4());
+        wire::tcp::emit(&mut pkt, &r, src, dst, 0);
+        self.counters.tcp_resets_sent += 1;
+        self.queue_ctl(src, dst, ipv4::PROTO_TCP, pkt);
+    }
+
+    fn queue_dhcp(&mut self, o: dhcp::Outgoing) {
+        let src = if o.dst.is_broadcast() {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            self.addr.map_or(Ipv4Addr::UNSPECIFIED, |a| a.0)
+        };
+        let mut pkt = vec![0u8; udp::HEADER_LEN];
+        pkt.extend_from_slice(&o.payload);
+        udp::emit(
+            &mut pkt,
+            src,
+            o.dst,
+            dhcp::CLIENT_PORT,
+            dhcp::SERVER_PORT,
+            o.payload.len(),
+        );
+        self.queue_ctl(src, o.dst, ipv4::PROTO_UDP, pkt);
+    }
+
+    fn dhcp_event(&mut self, ev: dhcp::Event, now: u64) {
+        let _ = now;
+        match ev {
+            dhcp::Event::None => {}
+            dhcp::Event::Bound(l) => {
+                self.set_addr(Some((l.addr, l.prefix)));
+                self.gateway = l.router;
+                self.dns = l.dns;
+            }
+            dhcp::Event::Lost => {
+                self.set_addr(None);
+                self.gateway = None;
+                self.dns = [None; dhcp::MAX_DNS];
+            }
+        }
+    }
+
+    fn next_ip_id(&mut self) -> u16 {
+        self.ip_id = self.ip_id.wrapping_add(1);
+        self.ip_id
+    }
+
+    /// Writes Ethernet + IPv4 headers in front of a transport payload at
+    /// `buf[eth::HEADER_LEN + ipv4::HEADER_LEN..][..len]`; returns the frame length.
+    fn finish_frame(
+        &mut self,
+        buf: &mut [u8],
+        dst_mac: MacAddr,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        proto: u8,
+        len: usize,
+    ) -> usize {
+        let mac = self.cfg.mac.unwrap_or_default();
+        eth::emit(buf, dst_mac, mac, eth::TYPE_IPV4);
+        let id = self.next_ip_id();
+        ipv4::emit(
+            &mut buf[eth::HEADER_LEN..],
+            src,
+            dst,
+            proto,
+            ipv4::DEFAULT_TTL,
+            id,
+            len,
+        );
+        let mut n = eth::HEADER_LEN + ipv4::HEADER_LEN + len;
+        // Minimum Ethernet payload: pad short frames (not every device does it for us).
+        if n < 60 {
+            buf[n..60].fill(0);
+            n = 60;
+        }
+        n
+    }
+
+    fn loop_packet(&mut self, src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) {
+        if self.loopq.len() >= MAX_LOOP {
+            self.counters.tx_dropped += 1;
+            return;
+        }
+        let mut p = Vec::new();
+        if p.try_reserve_exact(ipv4::HEADER_LEN + payload.len())
+            .is_err()
+        {
+            self.counters.tx_dropped += 1;
+            return;
+        }
+        p.resize(ipv4::HEADER_LEN, 0);
+        p.extend_from_slice(payload);
+        let id = self.next_ip_id();
+        ipv4::emit(
+            &mut p,
+            src,
+            dst,
+            proto,
+            ipv4::DEFAULT_TTL,
+            id,
+            payload.len(),
+        );
+        self.counters.loopback_packets += 1;
+        self.loopq.push_back(p);
+    }
+
+    /// Next-hop MAC for `nh`, or what to do instead.
+    fn neighbour(&mut self, nh: Ipv4Addr, now: u64) -> Option<MacAddr> {
+        match self.arp.resolve(nh, now) {
+            Resolve::Known(m) => Some(m),
+            Resolve::Request => {
+                self.arp_request(nh);
+                None
+            }
+            Resolve::Wait | Resolve::Failed => None,
+        }
+    }
+
+    fn arp_request(&mut self, ip: Ipv4Addr) {
+        let (Some(mac), Some((me, _))) = (self.cfg.mac, self.addr) else {
+            return;
+        };
+        if self.arp_out.len() < MAX_ARP_OUT {
+            self.arp_out.push_back(wire::arp::Packet {
+                op: wire::arp::OP_REQUEST,
+                sha: mac,
+                spa: me,
+                tha: MacAddr::ZERO,
+                tpa: ip,
+            });
+        }
+    }
+
+    /// Sends what can be sent: ARP, queued control packets, then TCP segments. Stops when
+    /// the link is full.
+    pub fn transmit(&mut self, link: &mut dyn Link, now: u64) {
+        // ARP first: everything else may be waiting for it.
+        if !self.flush_arp(link) {
+            return;
+        }
+        // Control packets, in order, except those waiting for ARP.
+        let mut k = 0;
+        while k < self.ctlq.len() {
+            let (src, dst, proto) = {
+                let c = &self.ctlq[k];
+                (c.src, c.dst, c.proto)
+            };
+            let route = match self.route(dst) {
+                Ok(r) => r,
+                Err(_) if dst.is_broadcast() && self.cfg.mac.is_some() && self.link_up => {
+                    Route::Broadcast
+                }
+                Err(_) => {
+                    self.drop_ctl(k);
+                    continue;
+                }
+            };
+            let mac = match route {
+                Route::Loopback => {
+                    let c = self.ctlq.remove(k).expect("index valid");
+                    self.ctl_bytes -= c.data.len();
+                    self.loop_packet(src, dst, proto, &c.data);
+                    continue;
+                }
+                Route::Broadcast => MacAddr::BROADCAST,
+                Route::Via(nh) => match self.neighbour(nh, now) {
+                    Some(m) => m,
+                    None => {
+                        if self.arp.failed(nh, now) {
+                            self.counters.arp_failures += 1;
+                            self.drop_ctl(k);
+                        } else {
+                            k += 1;
+                        }
+                        continue;
+                    }
+                },
+            };
+            let Some(buf) = link.tx_buffer() else { return };
+            let c = &self.ctlq[k];
+            let off = eth::HEADER_LEN + ipv4::HEADER_LEN;
+            let len = c.data.len();
+            if off + len > buf.len() {
+                self.drop_ctl(k);
+                continue;
+            }
+            buf[off..off + len].copy_from_slice(&c.data);
+            let n = self.finish_frame(buf, mac, src, dst, proto, len);
+            link.commit(n);
+            self.count_tx(n);
+            let c = self.ctlq.remove(k).expect("index valid");
+            self.ctl_bytes -= c.data.len();
+        }
+        // TCP.
+        let mut rounds = self.txq.len();
+        while rounds > 0 {
+            rounds -= 1;
+            let Some(i) = self.txq.pop_front() else { break };
+            if let Some(s) = self.sock_mut(i) {
+                s.in_txq = false;
+            } else {
+                continue;
+            }
+            match self.tcp_output(i, link, now) {
+                Ok(()) => {}
+                Err(()) => {
+                    // Link full: retry this socket first next time.
+                    if let Some(s) = self.sock_mut(i)
+                        && !s.in_txq
+                    {
+                        s.in_txq = true;
+                        self.txq.push_front(i);
+                    }
+                    self.touched(i);
+                    return;
+                }
+            }
+            self.touched(i);
+        }
+        // Requests queued while routing the packets above.
+        self.flush_arp(link);
+    }
+
+    /// Sends queued ARP packets; `false` if the link filled up.
+    fn flush_arp(&mut self, link: &mut dyn Link) -> bool {
+        while let Some(p) = self.arp_out.front().copied() {
+            let Some(buf) = link.tx_buffer() else {
+                return false;
+            };
+            let dst = if p.op == wire::arp::OP_REQUEST {
+                MacAddr::BROADCAST
+            } else {
+                p.tha
+            };
+            eth::emit(buf, dst, p.sha, eth::TYPE_ARP);
+            wire::arp::emit(&mut buf[eth::HEADER_LEN..], &p);
+            buf[eth::HEADER_LEN + wire::arp::LEN..60].fill(0);
+            link.commit(60);
+            self.count_tx(60);
+            self.arp_out.pop_front();
+        }
+        true
+    }
+
+    fn drop_ctl(&mut self, k: usize) {
+        if let Some(c) = self.ctlq.remove(k) {
+            self.ctl_bytes -= c.data.len();
+            self.counters.tx_dropped += 1;
+        }
+    }
+
+    fn count_tx(&mut self, n: usize) {
+        self.counters.tx_frames += 1;
+        self.counters.tx_bytes += n as u64;
+    }
+
+    /// Emits every segment socket `i` has for now. `Err` when the link is full.
+    fn tcp_output(&mut self, i: u16, link: &mut dyn Link, now: u64) -> Result<(), ()> {
+        let Some(tcb) = self.tcb_mut(i) else {
+            return Ok(());
+        };
+        if !tcb.wants_output() {
+            return Ok(());
+        }
+        let (local, remote) = (tcb.local, tcb.remote);
+        let (src, dst) = (local.ip.v4(), remote.ip.v4());
+        let route = match self.route(dst) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(tcb) = self.tcb_mut(i) {
+                    if tcb.state == TcpState::SynSent {
+                        tcb.error = Some(e);
+                        let _ = tcb.abort();
+                    } else {
+                        tcb.ensure_timer(now);
+                    }
+                }
+                return Ok(());
+            }
+        };
+        let mut sent = 0;
+        loop {
+            match route {
+                Route::Loopback => {
+                    let mtu = self.cfg.loopback_mtu;
+                    let Some(tcb) = self.tcb_mut(i) else {
+                        return Ok(());
+                    };
+                    let Some(out) = tcb.next_segment(now) else {
+                        return Ok(());
+                    };
+                    let mut seg =
+                        vec![0u8; wire::tcp::HEADER_LEN + wire::tcp::MAX_OPTIONS + out.len];
+                    let hl = wire::tcp::header_len(&out.repr.opts);
+                    let n = tcb.tx.peek_at(out.data_off, &mut seg[hl..hl + out.len]);
+                    debug_assert_eq!(n, out.len);
+                    debug_assert!(hl + out.len + ipv4::HEADER_LEN <= mtu);
+                    wire::tcp::emit(&mut seg, &out.repr, src, dst, out.len);
+                    seg.truncate(hl + out.len);
+                    self.loop_packet(src, dst, ipv4::PROTO_TCP, &seg);
+                }
+                Route::Broadcast => return Ok(()),
+                Route::Via(nh) => {
+                    let Some(mac) = self.neighbour(nh, now) else {
+                        if !self.arp_wait.iter().any(|&(_, j)| j == i) {
+                            self.arp_wait.push((nh, i));
+                        }
+                        if let Some(tcb) = self.tcb_mut(i) {
+                            tcb.ensure_timer(now);
+                        }
+                        return Ok(());
+                    };
+                    let Some(buf) = link.tx_buffer() else {
+                        return Err(());
+                    };
+                    // Borrow dance: the TCB fills the payload, then we add headers.
+                    let Some(s) = self.slots.get_mut(i as usize).and_then(|s| s.sock.as_mut())
+                    else {
+                        return Ok(());
+                    };
+                    let Proto::Tcp(TcpSock {
+                        mode: TcpMode::Conn(tcb),
+                        ..
+                    }) = &mut s.proto
+                    else {
+                        return Ok(());
+                    };
+                    let Some(out) = tcb.next_segment(now) else {
+                        return Ok(());
+                    };
+                    let off = eth::HEADER_LEN + ipv4::HEADER_LEN;
+                    let hl = wire::tcp::header_len(&out.repr.opts);
+                    let n = tcb
+                        .tx
+                        .peek_at(out.data_off, &mut buf[off + hl..off + hl + out.len]);
+                    debug_assert_eq!(n, out.len);
+                    wire::tcp::emit(&mut buf[off..], &out.repr, src, dst, out.len);
+                    let len = hl + out.len;
+                    let frame = self.finish_frame(buf, mac, src, dst, ipv4::PROTO_TCP, len);
+                    link.commit(frame);
+                    self.count_tx(frame);
+                }
+            }
+            sent += 1;
+            if sent > 1024 {
+                // Fairness between connections: let others go first.
+                if let Some(s) = self.sock_mut(i)
+                    && !s.in_txq
+                {
+                    s.in_txq = true;
+                    self.txq.push_back(i);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------------------
+    // Time
+    // --------------------------------------------------------------------------------------
+
+    /// Delivers looped-back packets and runs expired timers.
+    pub fn poll(&mut self, now: u64) {
+        let mut n = 0;
+        while n < MAX_LOOP {
+            let Some(p) = self.loopq.pop_front() else {
+                break;
+            };
+            self.ip_input(&p, true, now);
+            n += 1;
+        }
+        while let Some(&(t, i)) = self.timers.first() {
+            if t > now {
+                break;
+            }
+            self.timers.pop_first();
+            if let Some(s) = self.sock_mut(i) {
+                s.timer = None;
+            }
+            let before = self
+                .tcb_mut(i)
+                .map(|t| (t.stats.retransmits, t.stats.timeouts));
+            if let Some(tcb) = self.tcb_mut(i) {
+                tcb.on_timer(now);
+                let (st, l, r) = (tcb.state, tcb.local, tcb.remote);
+                let _ = (st, l, r);
+            }
+            if let (Some((_, to0)), Some(tcb)) = (before, self.tcb_mut(i)) {
+                let to = tcb.stats.timeouts;
+                self.counters.tcp_timeouts += to - to0;
+            }
+            self.touched(i);
+        }
+        // ARP retries and failures.
+        if self.arp.next_deadline().is_some_and(|d| d <= now) {
+            // Next hops something is waiting for.
+            let mut hops: Vec<Ipv4Addr> = self.arp_wait.iter().map(|w| w.0).collect();
+            for c in &self.ctlq {
+                if let Ok(Route::Via(nh)) = self.route(c.dst) {
+                    hops.push(nh);
+                }
+            }
+            hops.sort_unstable();
+            hops.dedup();
+            let mut due = Vec::new();
+            self.arp.due(now, &mut due);
+            for nh in due {
+                if hops.binary_search(&nh).is_ok() {
+                    if self.arp.resolve(nh, now) == Resolve::Request {
+                        self.arp_request(nh);
+                    }
+                } else {
+                    self.arp.forget(nh); // nobody waits for it any more
+                }
+            }
+            let mut failed = core::mem::take(&mut self.scratch);
+            self.arp.take_failures(now, &mut failed);
+            for &ip in &failed {
+                self.counters.arp_failures += 1;
+                self.arp_failed(ip, now);
+            }
+            failed.clear();
+            self.scratch = failed;
+        }
+        // DHCP.
+        if self.mode == AddrMode::Dhcp
+            && self.link_up
+            && let Some(d) = &mut self.dhcp
+            && d.next_deadline().is_some_and(|t| t <= now)
+        {
+            let (out, ev) = d.poll(now, &mut self.rng);
+            self.dhcp_event(ev, now);
+            if let Some(o) = out {
+                self.queue_dhcp(o);
+            }
+        }
+    }
+
+    fn arp_failed(&mut self, ip: Ipv4Addr, now: u64) {
+        // Queued datagrams for it are dropped.
+        let mut k = 0;
+        while k < self.ctlq.len() {
+            let via = match self.route(self.ctlq[k].dst) {
+                Ok(Route::Via(nh)) => nh == ip,
+                _ => false,
+            };
+            if via {
+                self.drop_ctl(k);
+            } else {
+                k += 1;
+            }
+        }
+        // Connections waiting for it: a connect fails, others keep their timers.
+        let waiting: Vec<u16> = self
+            .arp_wait
+            .iter()
+            .filter(|w| w.0 == ip)
+            .map(|w| w.1)
+            .collect();
+        self.arp_wait.retain(|w| w.0 != ip);
+        for i in waiting {
+            if let Some(tcb) = self.tcb_mut(i) {
+                if tcb.state == TcpState::SynSent {
+                    tcb.error = Some(Error::Unreachable);
+                    let _ = tcb.abort();
+                } else {
+                    // Let the retransmission timer drive the next attempt.
+                    tcb.ensure_timer(now);
+                }
+            }
+            self.touched(i);
+        }
+    }
+
+    /// When `poll` must run next (`None`: only on input or API calls).
+    pub fn next_deadline(&self) -> Option<u64> {
+        let mut d = self.timers.first().map(|&(t, _)| t);
+        let mut take = |x: Option<u64>| {
+            if let Some(x) = x {
+                d = Some(d.map_or(x, |y: u64| y.min(x)));
+            }
+        };
+        take(self.arp.next_deadline());
+        if self.mode == AddrMode::Dhcp && self.link_up {
+            take(self.dhcp.as_ref().and_then(|c| c.next_deadline()));
+        }
+        if !self.loopq.is_empty() {
+            take(Some(0));
+        }
+        d
+    }
+
+    /// True if output is queued that a `transmit` could send.
+    pub fn has_output(&self) -> bool {
+        !self.arp_out.is_empty() || !self.ctlq.is_empty() || !self.txq.is_empty()
+    }
+
+    /// Runs timers, loopback and transmission until nothing more can be done now.
+    pub fn process(&mut self, link: &mut dyn Link, now: u64) {
+        for _ in 0..64 {
+            self.poll(now);
+            self.transmit(link, now);
+            if self.loopq.is_empty() {
+                break;
+            }
+        }
+    }
+}

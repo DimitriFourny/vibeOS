@@ -1,0 +1,6 @@
+[package]
+name = "vibe-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

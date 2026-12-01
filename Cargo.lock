@@ -145,6 +145,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-net"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-proto"
 version = "0.1.0"
 

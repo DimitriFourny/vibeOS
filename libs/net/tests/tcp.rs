@@ -1,0 +1,612 @@
+//! TCP between stacks over the virtual segment.
+
+mod common;
+
+use common::*;
+use vibe_net::tcp::State;
+use vibe_net::wire::tcp as wtcp;
+use vibe_net::*;
+
+fn state(n: &mut Net, h: usize, s: SocketId) -> Option<State> {
+    n.s(h).socket_info(s).ok().and_then(|i| i.tcp_state)
+}
+
+#[test]
+fn handshake_and_both_directions() {
+    let mut n = Net::new(2, 1);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    assert_eq!(state(&mut n, 0, c), Some(State::Established));
+    assert_eq!(state(&mut n, 1, s), Some(State::Established));
+    let info = n.s(0).socket_info(c).unwrap();
+    assert_eq!(info.mss, 1460);
+    let up = pattern(300_000, 7);
+    let got = n.transfer(0, c, 1, s, &up, false, 60 * S);
+    same(&got, &up);
+    let down = pattern(500_000, 8);
+    let got = n.transfer(1, s, 0, c, &down, true, 60 * S);
+    same(&got, &down);
+    // Client saw EOF; it closes too; both sides end up freed.
+    {
+        let t = n.now;
+        n.s(0).close(c, t)
+    };
+    {
+        let t = n.now;
+        n.s(1).close(s, t)
+    };
+    n.run_for(10 * S);
+    assert_eq!(n.s(0).socket_count(), 0);
+    assert_eq!(n.s(1).socket_count(), 1); // the listener
+    assert_eq!(n.s(0).buffer_bytes(), 0);
+    assert_eq!(n.s(1).buffer_bytes(), 0);
+}
+
+fn lossy_transfer(seed: u64, im: Impair, size: usize) {
+    let mut n = Net::new(2, seed);
+    n.impair = im;
+    let (c, s, _l) = n.connect_pair(0, 1, 5000);
+    let up = pattern(size, seed);
+    let got = n.transfer(0, c, 1, s, &up, true, 600 * S);
+    same(&got, &up);
+    let down = pattern(size / 2, seed + 1);
+    let got = n.transfer(1, s, 0, c, &down, true, 600 * S);
+    same(&got, &down);
+    {
+        let t = n.now;
+        n.s(0).close(c, t)
+    };
+    {
+        let t = n.now;
+        n.s(1).close(s, t)
+    };
+    n.run_for(120 * S);
+    assert_eq!(n.s(0).socket_count(), 0, "seed {seed}: client leaked");
+    assert_eq!(n.s(1).socket_count(), 1, "seed {seed}: server leaked");
+}
+
+#[test]
+fn transfer_with_loss_reorder_duplication() {
+    for (k, (loss, dup, reorder)) in [
+        (0, 0, 0),
+        (10, 0, 0),
+        (50, 0, 0),
+        (100, 0, 0),
+        (0, 50, 0),
+        (0, 0, 100),
+        (20, 20, 100),
+        (50, 50, 200),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let im = Impair {
+            loss,
+            dup,
+            reorder,
+            delay: MS,
+            jitter: 5 * MS,
+        };
+        lossy_transfer(100 + k as u64, im, 200_000);
+    }
+}
+
+#[test]
+fn fuzz_seeds_lossy() {
+    for seed in 0..12u64 {
+        let mut r = Rng(seed * 31 + 5);
+        let im = Impair {
+            loss: r.below(80) as u32,
+            dup: r.below(50) as u32,
+            reorder: r.below(300) as u32,
+            delay: r.below(20) * MS,
+            jitter: (1 + r.below(20)) * MS,
+        };
+        lossy_transfer(1000 + seed, im, 50_000 + r.below(100_000) as usize);
+    }
+}
+
+#[test]
+fn syn_retransmission_timing() {
+    let mut n = Net::new(2, 3);
+    // Host 1 never answers (but does resolve ARP).
+    n.filter = Some(Box::new(|_, from, f| from == 1 && parse_tcp(f).is_some()));
+    n.keep_log = true;
+    let c = n.s(0).socket(Kind::Tcp).unwrap();
+    let t0 = n.now;
+    n.s(0).connect(c, sa(2, 80), t0).unwrap();
+    let ok = n.run_until(200 * S, |n| {
+        n.s(0).connect_status(c) == Err(Error::TimedOut)
+    });
+    assert!(ok, "connect never timed out");
+    let syns: Vec<u64> = n
+        .log
+        .iter()
+        .filter(|(_, from, f)| *from == 0 && parse_tcp(f).is_some_and(|t| t.4 & wtcp::SYN != 0))
+        .map(|(t, _, _)| (t - t0) / MS)
+        .collect();
+    // RFC 6298: initial RTO 1 s, doubling: 0, 1, 3, 7, 15, 31, 63 s (6 retries).
+    assert_eq!(
+        syns,
+        vec![0, 1000, 3000, 7000, 15000, 31000, 63000],
+        "SYN times {syns:?}"
+    );
+    // Then one more RTO (64 s, capped at 60 s) before giving up.
+    assert!(n.now - t0 >= 123 * S);
+}
+
+#[test]
+fn data_retransmission_and_rto_backoff() {
+    let mut n = Net::new(2, 4);
+    let (c, _s, _l) = n.connect_pair(0, 1, 80);
+    let rto0 = n.s(0).socket_info(c).unwrap().rto_ns;
+    assert!(
+        (200 * MS..1100 * MS).contains(&rto0),
+        "rto after handshake {rto0}"
+    );
+    // Cut TCP from now on (ARP still works): data is retransmitted with doubling intervals.
+    n.filter = Some(Box::new(|_, _, f| parse_tcp(f).is_some()));
+    n.keep_log = true;
+    let now = n.now;
+    n.s(0).send(c, b"hello", now).unwrap();
+    let ok = n.run_until(1000 * S, |n| {
+        n.s(0).socket_info(c).unwrap().error == Some(Error::TimedOut)
+    });
+    assert!(ok);
+    let times: Vec<u64> = n
+        .log
+        .iter()
+        .filter(|(_, from, f)| *from == 0 && parse_tcp(f).is_some_and(|t| t.5 == 5))
+        .map(|(t, _, _)| t - now)
+        .collect();
+    assert_eq!(times.len(), 11, "1 send + 10 retries: {times:?}");
+    for w in times.windows(3) {
+        let (a, b) = (w[1] - w[0], w[2] - w[1]);
+        assert!(
+            b == (2 * a).min(60 * S) || b == 60 * S,
+            "backoff {a} -> {b}"
+        );
+    }
+    assert!(n.s(0).readiness(c).hangup);
+    assert_eq!(n.s(0).recv(c, &mut [0; 4]), Err(Error::TimedOut));
+}
+
+#[test]
+fn fast_retransmit_recovers_single_loss() {
+    let mut n = Net::new(2, 5);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    // Drop exactly the 20th data segment from host 0.
+    let mut k = 0;
+    n.filter = Some(Box::new(move |_, from, f| {
+        if from == 0 && parse_tcp(f).is_some_and(|t| t.5 > 0) {
+            k += 1;
+            return k == 20;
+        }
+        false
+    }));
+    let t0 = n.now;
+    let data = pattern(200_000, 9);
+    let got = n.transfer(0, c, 1, s, &data, false, 30 * S);
+    same(&got, &data);
+    // Recovered without waiting for an RTO (≥ 200 ms): fast retransmit.
+    assert!(n.now - t0 < 150 * MS, "took {} ms", (n.now - t0) / MS);
+    let rx = n.s(0).socket_info(c).unwrap().retransmits;
+    assert!((1..=3).contains(&rx), "retransmits {rx}");
+}
+
+#[test]
+fn zero_window_probe_and_reopen() {
+    let mut n = Net::with(2, 6, |_, c| {
+        c.tcp.rx_buf = 16 * 1024;
+    });
+    n.keep_log = true;
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let data = pattern(100_000, 2);
+    let mut sent = 0;
+    // Fill: the receiver does not read.
+    let ok = n.run_until(10 * S, |n| {
+        let now = n.now;
+        while let Ok(k) = n.s(0).send(c, &data[sent..], now) {
+            sent += k;
+        }
+        n.s(1).socket_info(s).unwrap().recv_queued == 16 * 1024
+    });
+    assert!(ok, "receiver did not fill");
+    // Probes go out with backoff while the window stays closed.
+    let start = n.log.len();
+    n.run_for(30 * S);
+    let probes = n.log[start..]
+        .iter()
+        .filter(|(_, from, f)| *from == 0 && parse_tcp(f).is_some_and(|t| t.5 == 0))
+        .count();
+    assert!((3..=8).contains(&probes), "{probes} window probes in 30 s");
+    assert_eq!(state(&mut n, 0, c), Some(State::Established));
+    // Read everything: the window reopens and the transfer completes.
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    let ok = n.run_until(120 * S, |n| {
+        let now = n.now;
+        while sent < data.len() {
+            match n.s(0).send(c, &data[sent..], now) {
+                Ok(k) => sent += k,
+                Err(_) => break,
+            }
+        }
+        while let Ok(k) = n.s(1).recv(s, &mut buf) {
+            got.extend_from_slice(&buf[..k]);
+        }
+        got.len() == data.len()
+    });
+    assert!(ok, "got {} of {}", got.len(), data.len());
+    same(&got, &data);
+}
+
+#[test]
+fn simultaneous_close() {
+    let mut n = Net::new(2, 7);
+    n.impair.delay = 10 * MS;
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let now = n.now;
+    n.s(0).shutdown(c, Shutdown::Write).unwrap();
+    n.s(1).shutdown(s, Shutdown::Write).unwrap();
+    let _ = now;
+    n.run_for(5 * MS);
+    let (a, b) = (state(&mut n, 0, c), state(&mut n, 1, s));
+    assert_eq!((a, b), (Some(State::FinWait1), Some(State::FinWait1)));
+    n.run_for(50 * MS);
+    assert_eq!(state(&mut n, 0, c), Some(State::TimeWait));
+    assert_eq!(state(&mut n, 1, s), Some(State::TimeWait));
+    assert_eq!(n.s(0).recv(c, &mut [0; 8]), Ok(0));
+    n.run_for(3 * S);
+    assert_eq!(state(&mut n, 0, c), Some(State::Closed));
+    {
+        let t = n.now;
+        n.s(0).close(c, t)
+    };
+    {
+        let t = n.now;
+        n.s(1).close(s, t)
+    };
+    assert_eq!(n.s(0).socket_count(), 0);
+}
+
+#[test]
+fn simultaneous_open() {
+    let mut n = Net::new(2, 8);
+    n.impair.delay = 5 * MS;
+    let a = n.s(0).socket(Kind::Tcp).unwrap();
+    let b = n.s(1).socket(Kind::Tcp).unwrap();
+    n.s(0).bind(a, sa(1, 7000)).unwrap();
+    n.s(1).bind(b, sa(2, 7001)).unwrap();
+    let now = n.now;
+    // ARP first, so both SYNs really cross.
+    n.s(0).connect(a, sa(2, 7001), now).unwrap();
+    n.s(1).connect(b, sa(1, 7000), now).unwrap();
+    let ok = n.run_until(10 * S, |n| {
+        n.s(0).connect_status(a).is_ok() && n.s(1).connect_status(b).is_ok()
+    });
+    assert!(
+        ok,
+        "{:?} {:?}",
+        n.s(0).connect_status(a),
+        n.s(1).connect_status(b)
+    );
+    let data = pattern(10_000, 3);
+    same(&n.transfer(0, a, 1, b, &data, false, 10 * S), &data);
+}
+
+#[test]
+fn connect_refused_by_rst() {
+    let mut n = Net::new(2, 9);
+    let c = n.s(0).socket(Kind::Tcp).unwrap();
+    let now = n.now;
+    n.s(0).connect(c, sa(2, 81), now).unwrap();
+    let ok = n.run_until(5 * S, |n| {
+        n.s(0).connect_status(c) != Err(Error::WouldBlock)
+    });
+    assert!(ok);
+    assert_eq!(n.s(0).connect_status(c), Err(Error::Refused));
+    let r = n.s(0).readiness(c);
+    assert!(r.readable && r.writable && r.hangup);
+    {
+        let t = n.now;
+        n.s(0).close(c, t)
+    };
+    assert_eq!(n.s(0).socket_count(), 0);
+}
+
+#[test]
+fn rst_resets_established_and_out_of_window_rst_is_ignored() {
+    let mut n = Net::new(2, 10);
+    n.keep_log = true;
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    // Learn the current sequence numbers from the last segment host 1 sent.
+    let (src, dst, seq, _, flags, _) = n
+        .log
+        .iter()
+        .rev()
+        .find(|(_, from, f)| *from == 1 && parse_tcp(f).is_some())
+        .map(|(_, _, f)| parse_tcp(f).unwrap())
+        .unwrap();
+    let seq = seq.wrapping_add((flags & wtcp::SYN != 0) as u32);
+    // Out of window: challenge ACK, connection survives.
+    let f = tcp_frame(
+        mac(2),
+        mac(1),
+        src,
+        dst,
+        seq.wrapping_add(1 << 30),
+        0,
+        wtcp::RST,
+        &[],
+    );
+    n.inject(0, f);
+    n.run_for(10 * MS);
+    assert_eq!(state(&mut n, 0, c), Some(State::Established));
+    // In window but not exact: challenge ACK too.
+    let f = tcp_frame(
+        mac(2),
+        mac(1),
+        src,
+        dst,
+        seq.wrapping_add(10),
+        0,
+        wtcp::RST,
+        &[],
+    );
+    n.inject(0, f);
+    n.run_for(10 * MS);
+    assert_eq!(state(&mut n, 0, c), Some(State::Established));
+    // Exact: reset.
+    let f = tcp_frame(mac(2), mac(1), src, dst, seq, 0, wtcp::RST, &[]);
+    n.inject(0, f);
+    assert_eq!(n.s(0).recv(c, &mut [0; 4]), Err(Error::Reset));
+    assert!(n.s(0).readiness(c).hangup);
+    let _ = s;
+}
+
+#[test]
+fn close_with_unread_data_sends_rst() {
+    let mut n = Net::new(2, 11);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let now = n.now;
+    n.s(0).send(c, b"unread", now).unwrap();
+    n.run_for(100 * MS);
+    {
+        let t = n.now;
+        n.s(1).close(s, t)
+    };
+    n.run_for(100 * MS);
+    assert_eq!(n.s(0).recv(c, &mut [0; 4]), Err(Error::Reset));
+    assert_eq!(n.s(1).socket_count(), 1);
+}
+
+#[test]
+fn orphan_close_delivers_queued_data_then_fin() {
+    let mut n = Net::new(2, 12);
+    n.impair.loss = 30;
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let data = pattern(60_000, 4);
+    let now = n.now;
+    let k = n.s(0).send(c, &data, now).unwrap();
+    assert_eq!(k, 60_000);
+    n.s(0).close(c, now); // still sending in the background
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    let ok = n.run_until(60 * S, |n| {
+        loop {
+            match n.s(1).recv(s, &mut buf) {
+                Ok(0) => return true,
+                Ok(k) => got.extend_from_slice(&buf[..k]),
+                Err(_) => return false,
+            }
+        }
+    });
+    assert!(ok);
+    same(&got, &data);
+    {
+        let t = n.now;
+        n.s(1).close(s, t)
+    };
+    n.run_for(60 * S);
+    assert_eq!(n.s(0).socket_count(), 0);
+    assert_eq!(n.s(1).socket_count(), 1);
+}
+
+#[test]
+fn listen_backlog_overflow() {
+    let mut n = Net::new(2, 13);
+    let l = n.s(1).socket(Kind::Tcp).unwrap();
+    n.s(1).bind(l, sa(2, 80)).unwrap();
+    n.s(1).listen(l, 2).unwrap();
+    let now = n.now;
+    let clients: Vec<SocketId> = (0..5)
+        .map(|_| {
+            let c = n.s(0).socket(Kind::Tcp).unwrap();
+            n.s(0).connect(c, sa(2, 80), now).unwrap();
+            c
+        })
+        .collect();
+    n.run_for(500 * MS);
+    let info = n.s(1).socket_info(l).unwrap();
+    assert_eq!(info.recv_queued, 2, "accept queue holds the backlog");
+    assert!(n.s(1).readiness(l).readable);
+    // Accepting makes room; the others complete as their handshakes are retried.
+    let mut accepted = Vec::new();
+    let ok = n.run_until(60 * S, |n| {
+        while let Ok((a, _)) = n.s(1).accept(l) {
+            accepted.push(a);
+        }
+        accepted.len() == 5
+    });
+    assert!(ok, "accepted {}", accepted.len());
+    for c in clients {
+        assert_eq!(n.s(0).connect_status(c), Ok(()));
+    }
+}
+
+#[test]
+fn syn_flood_memory_is_bounded() {
+    let mut n = Net::with(1, 14, |_, c| {
+        c.max_half_open = 64;
+        c.max_sockets = 512;
+    });
+    let l = n.s(0).socket(Kind::Tcp).unwrap();
+    n.s(0).bind(l, sa(1, 80)).unwrap();
+    n.s(0).listen(l, 16).unwrap();
+    let mut r = Rng(77);
+    for k in 0..5000u32 {
+        let src = SocketAddr::v4(
+            Ipv4Addr::new(10, 0, 0, 2 + (k % 200) as u8),
+            1024 + (r.next() as u16 % 60000),
+        );
+        let f = tcp_frame(
+            mac(9),
+            mac(1),
+            src,
+            sa(1, 80),
+            r.next() as u32,
+            0,
+            wtcp::SYN,
+            &[],
+        );
+        n.inject(0, f);
+        if k % 64 == 0 {
+            n.pump();
+            n.hosts[0].link.out.clear();
+        }
+    }
+    n.pump();
+    assert!(
+        n.s(0).socket_count() <= 1 + 64,
+        "sockets {}",
+        n.s(0).socket_count()
+    );
+    assert_eq!(n.s(0).buffer_bytes(), 0);
+    // Half-open children give up after their SYN-ACK retries.
+    n.run_for(200 * S);
+    assert_eq!(n.s(0).socket_count(), 1);
+    // The listener still works.
+    let mut m = Net::new(2, 15);
+    let (c, s, _) = m.connect_pair(0, 1, 80);
+    let d = pattern(1000, 1);
+    same(&m.transfer(0, c, 1, s, &d, false, S), &d);
+}
+
+#[test]
+fn time_wait_reuse_and_expiry() {
+    let mut n = Net::new(2, 16);
+    let (c, s, l) = n.connect_pair(0, 1, 80);
+    {
+        let t = n.now;
+        n.s(0).close(c, t)
+    };
+    n.run_for(50 * MS);
+    {
+        let t = n.now;
+        n.s(1).close(s, t)
+    };
+    n.run_for(50 * MS);
+    // The active closer (client) is in TIME-WAIT, an orphan.
+    assert_eq!(n.s(0).socket_count(), 1);
+    n.run_for(3 * S);
+    assert_eq!(n.s(0).socket_count(), 0);
+    // Many connections in a row: no growth.
+    for k in 0..50u16 {
+        let c = n.s(0).socket(Kind::Tcp).unwrap();
+        let now = n.now;
+        n.s(0).connect(c, sa(2, 80), now).unwrap();
+        let mut acc = None;
+        assert!(n.run_until(5 * S, |n| {
+            if let Ok((a, _)) = n.s(1).accept(l) {
+                acc = Some(a);
+            }
+            acc.is_some() && n.s(0).connect_status(c).is_ok()
+        }));
+        let a = acc.unwrap();
+        let now = n.now;
+        n.s(1).send(a, &k.to_le_bytes(), now).unwrap();
+        n.s(1).close(a, now);
+        n.run_for(20 * MS);
+        let mut b = [0u8; 4];
+        assert_eq!(n.s(0).recv(c, &mut b), Ok(2));
+        {
+            let t = n.now;
+            n.s(0).close(c, t)
+        };
+    }
+    n.run_for(5 * S);
+    assert_eq!(n.s(0).socket_count(), 0);
+    assert_eq!(n.s(1).socket_count(), 1);
+}
+
+#[test]
+fn loopback_tcp_in_one_stack() {
+    let mut n = Net::new(1, 17);
+    let l = n.s(0).socket(Kind::Tcp).unwrap();
+    n.s(0)
+        .bind(l, SocketAddr::v4(Ipv4Addr::LOCALHOST, 9000))
+        .unwrap();
+    n.s(0).listen(l, 4).unwrap();
+    let c = n.s(0).socket(Kind::Tcp).unwrap();
+    let now = n.now;
+    n.s(0)
+        .connect(c, SocketAddr::v4(Ipv4Addr::LOCALHOST, 9000), now)
+        .unwrap();
+    n.pump();
+    let (a, from) = n.s(0).accept(l).unwrap();
+    assert_eq!(from.ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(n.s(0).connect_status(c), Ok(()));
+    assert_eq!(n.s(0).socket_info(c).unwrap().mss, 16384 - 40);
+    let data = pattern(2_000_000, 5);
+    let got = n.transfer(0, c, 0, a, &data, true, 10 * S);
+    same(&got, &data);
+    // Also via the interface's own address.
+    let c2 = n.s(0).socket(Kind::Tcp).unwrap();
+    let l2 = n.s(0).socket(Kind::Tcp).unwrap();
+    n.s(0).bind(l2, sa(1, 9001)).unwrap();
+    n.s(0).listen(l2, 4).unwrap();
+    let now = n.now;
+    n.s(0).connect(c2, sa(1, 9001), now).unwrap();
+    n.pump();
+    assert!(n.s(0).accept(l2).is_ok());
+    assert!(n.hosts[0].link.out.is_empty());
+}
+
+#[test]
+fn window_scaling_with_large_buffers() {
+    let mut n = Net::with(2, 18, |_, c| {
+        c.tcp.rx_buf = 1 << 20;
+        c.tcp.tx_buf = 1 << 20;
+    });
+    n.impair.delay = 20 * MS;
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let data = pattern(8 << 20, 6);
+    let t0 = n.now;
+    let got = n.transfer(0, c, 1, s, &data, false, 600 * S);
+    same(&got, &data);
+    // 8 MiB over a 40 ms RTT path close to the 1 MiB-window limit (8 RTTs + slow start),
+    // far from the 5.1 s an unscaled 64 KiB window would need.
+    let secs = (n.now - t0) as f64 / 1e9;
+    eprintln!("window scaling: {} bytes in {secs} s simulated", got.len());
+    assert!(secs < 1.0, "took {secs} s");
+}
+
+#[test]
+fn half_close_keeps_other_direction() {
+    let mut n = Net::new(2, 19);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    n.s(0).shutdown(c, Shutdown::Write).unwrap();
+    n.run_for(10 * MS);
+    assert_eq!(n.s(1).recv(s, &mut [0; 4]), Ok(0));
+    assert_eq!(state(&mut n, 1, s), Some(State::CloseWait));
+    assert_eq!(
+        {
+            let t = n.now;
+            n.s(0).send(c, b"x", t)
+        },
+        Err(Error::Closed)
+    );
+    let data = pattern(100_000, 7);
+    let got = n.transfer(1, s, 0, c, &data, true, 10 * S);
+    same(&got, &data);
+}
