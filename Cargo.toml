@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "boot/efi", "xtask", "libs/abi", "libs/gfx", "libs/ui", "libs/proto", "libs/wm", "libs/term", "libs/fs", "libs/fdt", "libs/http", "libs/json", "libs/agent", "libs/net", "libs/crypto", "libs/ssh", "libs/rt", "libs/app", "user/*"]
+members = ["kernel", "boot/efi", "xtask", "libs/abi", "libs/gfx", "libs/ui", "libs/proto", "libs/wm", "libs/term", "libs/fs", "libs/fdt", "libs/http", "libs/json", "libs/agent", "libs/net", "libs/crypto", "libs/ssh", "libs/tls", "libs/rt", "libs/app", "user/*"]
 default-members = ["xtask"]
 
 [workspace.package]
@@ -22,6 +22,7 @@ vibe-agent = { path = "libs/agent" }
 vibe-net = { path = "libs/net" }
 vibe-crypto = { path = "libs/crypto" }
 vibe-ssh = { path = "libs/ssh" }
+vibe-tls = { path = "libs/tls" }
 vibe-rt = { path = "libs/rt" }
 vibe-app = { path = "libs/app" }
 

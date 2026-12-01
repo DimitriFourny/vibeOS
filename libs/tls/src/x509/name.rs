@@ -1,0 +1,529 @@
+//! Server names, subjectAltName matching and name constraints.
+//!
+//! **Host names** (RFC 6125 section 6, as webpki and the CA/Browser Forum Baseline
+//! Requirements 7.1.4.2 apply it): only the subjectAltName is used — no fallback to the
+//! subject's common name (deprecated by RFC 6125 6.4.4, removed from Chrome, Go 1.15+,
+//! webpki). A DNS server name matches a `dNSName` entry case-insensitively (ASCII; IDNs are
+//! compared in their A-label form), or a wildcard entry `*.rest` whose `*` is the whole
+//! leftmost label and stands for exactly one non-empty label, where `rest` has at least two
+//! labels (`*.com` never matches anything: without a public-suffix list, a one-label
+//! remainder is the only suffix we can tell is public). No other wildcard form matches
+//! (`f*.b.c`, `a.*.c`, `*`). An IPv4 server name matches only `iPAddress` entries of 4 bytes;
+//! a DNS entry never matches an IP and a wildcard never matches one.
+//!
+//! **Name constraints** (RFC 5280 4.2.1.10): dNSName and iPAddress subtrees, permitted and
+//! excluded, applied to the DNS and IP subjectAltName entries of every certificate below the
+//! constraining CA. A dNSName constraint `example.com` covers `example.com` and any name
+//! formed by adding labels on the left; `.example.com` (a common extension, also Go's) covers
+//! only proper subdomains; the empty constraint covers everything. A wildcard entry `*.x` is
+//! permitted only where every name it could stand for is, and is excluded if any could be.
+//! An iPAddress constraint is an address and a contiguous mask (8 bytes for IPv4, 32 for
+//! IPv6). If the permitted subtrees name a form (DNS, IP), every entry of that form must fall
+//! in one of them. A constraint of any other form (directoryName, rfc822Name, URI, otherName,
+//! ...) or with `minimum`/`maximum` fields makes the chain fail closed with
+//! [`CertError::UnsupportedNameConstraint`]: we cannot check those names, and ignoring a
+//! constraint would accept what the constraining CA was not allowed to issue (Go and webpki
+//! instead implement more forms; refusing is the smaller sound choice).
+
+use alloc::string::String;
+
+use super::CertError;
+use crate::der::{self, Reader};
+
+const DNS: u8 = der::context_primitive(2);
+const IP: u8 = der::context_primitive(7);
+
+/// The name a client expects the server to prove.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerName {
+    /// Lower-case ASCII, without a trailing dot.
+    Dns(String),
+    Ip([u8; 4]),
+}
+
+fn valid_label(l: &[u8]) -> bool {
+    !l.is_empty() && l.len() <= 63 && l.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+/// A syntactically valid DNS name (LDH labels, 1..=253 bytes, no trailing dot).
+fn valid_dns(n: &[u8]) -> bool {
+    !n.is_empty() && n.len() <= 253 && n.split(|&c| c == b'.').all(valid_label)
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.split('.');
+    for o in &mut out {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if p.len() > 1 && p.starts_with('0') {
+            return None; // leading zeros read as octal by some resolvers: refuse
+        }
+        *o = p.parse::<u8>().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+impl ServerName {
+    /// A host from a URL or the command line: a dotted IPv4 address (four decimal octets,
+    /// no leading zeros) or a DNS name (LDH labels; one trailing dot removed; upper case
+    /// folded). A name whose last label is numeric must be an IPv4 address.
+    pub fn parse(host: &str) -> Result<ServerName, CertError> {
+        let h = host.strip_suffix('.').unwrap_or(host);
+        let last_numeric = h
+            .rsplit('.')
+            .next()
+            .is_some_and(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit()));
+        if last_numeric {
+            return parse_ipv4(host)
+                .map(ServerName::Ip)
+                .ok_or(CertError::BadServerName);
+        }
+        if !valid_dns(h.as_bytes()) {
+            return Err(CertError::BadServerName);
+        }
+        Ok(ServerName::Dns(h.to_ascii_lowercase()))
+    }
+}
+
+/// Validates a GeneralNames list: well-formed TLVs; DNS entries printable ASCII without
+/// spaces; IP entries 4 or 16 bytes.
+pub fn check_general_names(names: &[u8]) -> Result<(), CertError> {
+    let mut r = Reader::new(names);
+    while !r.is_empty() {
+        let t = r.any().map_err(|_| CertError::BadEncoding)?;
+        let ok = match t.tag {
+            DNS => !t.value.is_empty() && t.value.iter().all(|&c| (0x21..0x7f).contains(&c)),
+            IP => t.value.len() == 4 || t.value.len() == 16,
+            _ => true,
+        };
+        if !ok {
+            return Err(CertError::BadEncoding);
+        }
+    }
+    Ok(())
+}
+
+/// Calls `f(tag, value)` for each DNS and IP entry of a (checked) GeneralNames list.
+fn for_each_name(
+    names: &[u8],
+    mut f: impl FnMut(u8, &[u8]) -> Result<(), CertError>,
+) -> Result<(), CertError> {
+    let mut r = Reader::new(names);
+    while !r.is_empty() {
+        let t = r.any().map_err(|_| CertError::BadEncoding)?;
+        if t.tag == DNS || t.tag == IP {
+            f(t.tag, t.value)?;
+        }
+    }
+    Ok(())
+}
+
+/// RFC 6125 matching of one dNSName entry against a DNS server name (lower case).
+fn dns_matches(entry: &[u8], host: &[u8]) -> bool {
+    if let Some(rest) = entry.strip_prefix(b"*.") {
+        if !valid_dns(rest) || !rest.contains(&b'.') {
+            return false;
+        }
+        match host.iter().position(|&c| c == b'.') {
+            Some(i) if i > 0 => host[i + 1..].eq_ignore_ascii_case(rest),
+            _ => false,
+        }
+    } else {
+        valid_dns(entry) && entry.eq_ignore_ascii_case(host)
+    }
+}
+
+/// Whether the subjectAltName list `san` covers `name`.
+pub fn san_matches(san: Option<&[u8]>, name: &ServerName) -> Result<bool, CertError> {
+    let Some(san) = san else {
+        return Ok(false);
+    };
+    let mut found = false;
+    for_each_name(san, |tag, v| {
+        found |= match (tag, name) {
+            (DNS, ServerName::Dns(h)) => dns_matches(v, h.as_bytes()),
+            (IP, ServerName::Ip(a)) => v == a,
+            _ => false,
+        };
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// `name` within the dNSName subtree `c` (RFC 5280: zero or more labels added on the left).
+/// A wildcard label in `name` is compared as a literal label.
+fn dns_within(name: &[u8], c: &[u8]) -> bool {
+    if c.is_empty() {
+        return true;
+    }
+    if let Some(sub) = c.strip_prefix(b".") {
+        return name.len() > sub.len() + 1
+            && name[name.len() - sub.len()..].eq_ignore_ascii_case(sub)
+            && name[name.len() - sub.len() - 1] == b'.';
+    }
+    if name.eq_ignore_ascii_case(c) {
+        return true;
+    }
+    name.len() > c.len()
+        && name[name.len() - c.len()..].eq_ignore_ascii_case(c)
+        && name[name.len() - c.len() - 1] == b'.'
+}
+
+/// Could the wildcard entry `*.rest` stand for a name in subtree `c`?
+fn wildcard_may_hit(rest: &[u8], c: &[u8]) -> bool {
+    // A name `x.rest` is in the subtree if `rest` (with one label added) is, or if `c` is
+    // itself `label.rest` (exactly one label more than `rest`).
+    let probe_ok = {
+        let mut probe = alloc::vec::Vec::with_capacity(rest.len() + 2);
+        probe.extend_from_slice(b"a.");
+        probe.extend_from_slice(rest);
+        dns_within(&probe, c)
+    };
+    let c = c.strip_prefix(b".").unwrap_or(c);
+    probe_ok
+        || matches!(c.iter().position(|&b| b == b'.'),
+            Some(i) if i > 0 && c[i + 1..].eq_ignore_ascii_case(rest))
+}
+
+fn ip_within(addr: &[u8], c: &[u8]) -> bool {
+    let n = addr.len();
+    c.len() == 2 * n && (0..n).all(|i| addr[i] & c[n + i] == c[i] & c[n + i])
+}
+
+fn valid_mask(m: &[u8]) -> bool {
+    let mut ended = false;
+    for &b in m {
+        if ended && b != 0 {
+            return false;
+        }
+        if b != 0xff {
+            if b.leading_ones() + b.trailing_zeros() != 8 {
+                return false;
+            }
+            ended = true;
+        }
+    }
+    true
+}
+
+/// One GeneralSubtree list (`[0]` permitted or `[1]` excluded contents): calls `f(tag, base)`
+/// for each subtree, refusing forms and fields we do not implement.
+fn subtrees(list: &[u8], mut f: impl FnMut(u8, &[u8])) -> Result<(), CertError> {
+    let mut r = Reader::new(list);
+    if r.is_empty() {
+        return Err(CertError::BadEncoding); // SIZE (1..MAX)
+    }
+    while !r.is_empty() {
+        let mut st = r.sequence().map_err(|_| CertError::BadEncoding)?;
+        let base = st.any().map_err(|_| CertError::BadEncoding)?;
+        if !st.is_empty() {
+            return Err(CertError::UnsupportedNameConstraint); // minimum / maximum
+        }
+        match base.tag {
+            DNS if base.value.iter().all(|&c| (0x21..0x7f).contains(&c)) => f(DNS, base.value),
+            IP if (base.value.len() == 8 && valid_mask(&base.value[4..]))
+                || (base.value.len() == 32 && valid_mask(&base.value[16..])) =>
+            {
+                f(IP, base.value)
+            }
+            DNS | IP => return Err(CertError::BadEncoding),
+            _ => return Err(CertError::UnsupportedNameConstraint),
+        }
+    }
+    Ok(())
+}
+
+/// Checks the subjectAltName entries `san` of a certificate below a CA whose
+/// NameConstraints contents are `nc`.
+pub fn check_name_constraints(nc: &[u8], san: Option<&[u8]>) -> Result<(), CertError> {
+    let mut r = Reader::new(nc);
+    let permitted = r
+        .optional(der::context(0))
+        .map_err(|_| CertError::BadEncoding)?;
+    let excluded = r
+        .optional(der::context(1))
+        .map_err(|_| CertError::BadEncoding)?;
+    r.finish().map_err(|_| CertError::BadEncoding)?;
+    if permitted.is_none() && excluded.is_none() {
+        return Err(CertError::BadEncoding); // RFC 5280: at least one MUST be present
+    }
+    // Validate both lists first, so an unsupported form fails even for a leaf without SANs.
+    let (mut perm_dns, mut perm_ip) = (false, false);
+    if let Some(p) = permitted {
+        subtrees(p, |t, _| {
+            perm_dns |= t == DNS;
+            perm_ip |= t == IP;
+        })?;
+    }
+    if let Some(e) = excluded {
+        subtrees(e, |_, _| {})?;
+    }
+    let Some(san) = san else {
+        return Ok(());
+    };
+    for_each_name(san, |tag, v| {
+        let wildcard = if tag == DNS {
+            v.strip_prefix(b"*.")
+        } else {
+            None
+        };
+        if let Some(e) = excluded {
+            let mut hit = false;
+            subtrees(e, |t, c| {
+                if t == tag {
+                    hit |= match (tag, wildcard) {
+                        (DNS, Some(rest)) => wildcard_may_hit(rest, c) || dns_within(v, c),
+                        (DNS, None) => dns_within(v, c),
+                        _ => ip_within(v, c),
+                    };
+                }
+            })?;
+            if hit {
+                return Err(CertError::NameConstraintViolation);
+            }
+        }
+        if let Some(p) = permitted
+            && ((tag == DNS && perm_dns) || (tag == IP && perm_ip))
+        {
+            let mut ok = false;
+            subtrees(p, |t, c| {
+                if t == tag {
+                    ok |= if tag == DNS {
+                        dns_within(v, c)
+                    } else {
+                        ip_within(v, c)
+                    };
+                }
+            })?;
+            if !ok {
+                return Err(CertError::NameConstraintViolation);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dns(s: &str) -> ServerName {
+        ServerName::parse(s).unwrap()
+    }
+
+    #[test]
+    fn server_names() {
+        assert_eq!(dns("Example.COM."), ServerName::Dns("example.com".into()));
+        assert_eq!(dns("10.0.2.2"), ServerName::Ip([10, 0, 2, 2]));
+        assert_eq!(
+            dns("xn--bcher-kva.example"),
+            ServerName::Dns("xn--bcher-kva.example".into())
+        );
+        for bad in [
+            "",
+            ".",
+            "a..b",
+            "a.b..",
+            "010.0.0.1",
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            "a_b.c",
+            "a b",
+            "*.example.com",
+            "ex\u{e9}.com",
+            "1.2.3.4.",
+            "a.123",
+        ] {
+            assert!(ServerName::parse(bad).is_err(), "{bad:?}");
+        }
+        let long = "a".repeat(64);
+        assert!(ServerName::parse(&long).is_err());
+    }
+
+    #[test]
+    fn wildcards() {
+        let m = |e: &str, h: &str| dns_matches(e.as_bytes(), h.as_bytes());
+        assert!(m("example.com", "example.com"));
+        assert!(m("EXAMPLE.com", "example.com"));
+        assert!(m("*.example.com", "www.example.com"));
+        assert!(!m("*.example.com", "example.com"));
+        assert!(!m("*.example.com", "a.b.example.com"));
+        assert!(!m("*.com", "example.com"));
+        assert!(!m("*", "example"));
+        assert!(!m("f*.example.com", "foo.example.com"));
+        assert!(!m("*o.example.com", "foo.example.com"));
+        assert!(!m("a.*.example.com", "a.b.example.com"));
+        assert!(!m("*.*.example.com", "a.b.example.com"));
+        assert!(!m("xn--*.example.com", "xn--abc.example.com"));
+        assert!(m("*.xn--bcher-kva.example", "www.xn--bcher-kva.example"));
+        assert!(!m("example.com.", "example.com"));
+        assert!(!m("*.example.com", ".example.com"));
+        assert!(!m("ex ample.com", "ex ample.com"));
+    }
+
+    #[test]
+    fn constraint_matching() {
+        assert!(dns_within(b"a.example.com", b"example.com"));
+        assert!(dns_within(b"example.com", b"example.com"));
+        assert!(!dns_within(b"badexample.com", b"example.com"));
+        assert!(!dns_within(b"example.com", b".example.com"));
+        assert!(dns_within(b"a.example.com", b".example.com"));
+        assert!(dns_within(b"anything", b""));
+        assert!(wildcard_may_hit(b"example.com", b"www.example.com"));
+        assert!(wildcard_may_hit(b"example.com", b"example.com"));
+        assert!(!wildcard_may_hit(b"example.com", b"a.b.example.com"));
+        assert!(!wildcard_may_hit(b"example.com", b"other.com"));
+        assert!(ip_within(&[10, 1, 2, 3], &[10, 0, 0, 0, 255, 0, 0, 0]));
+        assert!(!ip_within(&[11, 1, 2, 3], &[10, 0, 0, 0, 255, 0, 0, 0]));
+        assert!(valid_mask(&[255, 255, 240, 0]));
+        assert!(!valid_mask(&[255, 0, 255, 0]));
+        assert!(!valid_mask(&[255, 0b1011_0000, 0, 0]));
+    }
+
+    fn tlv(tag: u8, v: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut o = alloc::vec![tag, v.len() as u8];
+        o.extend_from_slice(v);
+        o
+    }
+
+    fn subtree(base: &[u8]) -> alloc::vec::Vec<u8> {
+        tlv(der::SEQUENCE, base)
+    }
+
+    fn nc(permitted: &[&[u8]], excluded: &[&[u8]]) -> alloc::vec::Vec<u8> {
+        let mut o = alloc::vec::Vec::new();
+        if !permitted.is_empty() {
+            o.extend(tlv(der::context(0), &permitted.concat()));
+        }
+        if !excluded.is_empty() {
+            o.extend(tlv(der::context(1), &excluded.concat()));
+        }
+        o
+    }
+
+    #[test]
+    fn name_constraints() {
+        let dns = |s: &str| tlv(DNS, s.as_bytes());
+        let ip = |b: &[u8]| tlv(IP, b);
+        let san = |parts: &[&[u8]]| parts.concat();
+        let p_test = subtree(&dns("test"));
+        let p_net = subtree(&ip(&[10, 0, 0, 0, 255, 0, 0, 0]));
+        let leaf = san(&[&dns("a.test"), &ip(&[10, 1, 2, 3])]);
+        let check = |n: &[u8], s: &[u8]| check_name_constraints(n, Some(s));
+        assert_eq!(check(&nc(&[&p_test, &p_net], &[]), &leaf), Ok(()));
+        // Permitted DNS only: IP entries are unconstrained, and vice versa.
+        assert_eq!(check(&nc(&[&p_test], &[]), &leaf), Ok(()));
+        assert_eq!(check(&nc(&[&p_net], &[]), &leaf), Ok(()));
+        assert_eq!(
+            check(&nc(&[&subtree(&dns("other"))], &[]), &leaf),
+            Err(CertError::NameConstraintViolation)
+        );
+        assert_eq!(
+            check(
+                &nc(&[&subtree(&ip(&[11, 0, 0, 0, 255, 0, 0, 0]))], &[]),
+                &leaf
+            ),
+            Err(CertError::NameConstraintViolation)
+        );
+        assert_eq!(
+            check(
+                &nc(&[], &[&subtree(&ip(&[10, 1, 0, 0, 255, 255, 0, 0]))]),
+                &leaf
+            ),
+            Err(CertError::NameConstraintViolation)
+        );
+        assert_eq!(
+            check(&nc(&[], &[&subtree(&dns(".test"))]), &leaf),
+            Err(CertError::NameConstraintViolation)
+        );
+        assert_eq!(check(&nc(&[], &[&subtree(&dns("b.test"))]), &leaf), Ok(()));
+        // An IPv6 constraint does not cover an IPv4 entry, so a permitted list with only
+        // IPv6 refuses it.
+        let v6 = subtree(&ip(&[0u8; 32]));
+        assert_eq!(
+            check(&nc(&[&v6], &[]), &leaf),
+            Err(CertError::NameConstraintViolation)
+        );
+        // No SAN at all: nothing to check (the host name check needs one anyway).
+        assert_eq!(check_name_constraints(&nc(&[&p_test], &[]), None), Ok(()));
+        // Malformed or unsupported constraints fail even without names to check.
+        assert_eq!(
+            check_name_constraints(&[], None),
+            Err(CertError::BadEncoding)
+        );
+        let with_min = tlv(
+            der::SEQUENCE,
+            &[dns("test"), tlv(der::context_primitive(0), &[0])].concat(),
+        );
+        assert_eq!(
+            check_name_constraints(&nc(&[&with_min], &[]), None),
+            Err(CertError::UnsupportedNameConstraint)
+        );
+        let email = subtree(&tlv(der::context_primitive(1), b"a@test"));
+        assert_eq!(
+            check_name_constraints(&nc(&[], &[&email]), None),
+            Err(CertError::UnsupportedNameConstraint)
+        );
+        let uri = subtree(&tlv(der::context_primitive(6), b"test"));
+        assert_eq!(
+            check_name_constraints(&nc(&[&uri], &[]), None),
+            Err(CertError::UnsupportedNameConstraint)
+        );
+        let bad_mask = subtree(&ip(&[10, 0, 0, 0, 255, 0, 255, 0]));
+        assert_eq!(
+            check_name_constraints(&nc(&[&bad_mask], &[]), None),
+            Err(CertError::BadEncoding)
+        );
+        let mut v6 = [0u8; 32];
+        v6[16] = 0xff;
+        v6[18] = 0xff;
+        assert_eq!(
+            check_name_constraints(&nc(&[&subtree(&ip(&v6))], &[]), None),
+            Err(CertError::BadEncoding)
+        );
+        let bad_len = subtree(&ip(&[10, 0, 0, 0]));
+        assert_eq!(
+            check_name_constraints(&nc(&[&bad_len], &[]), None),
+            Err(CertError::BadEncoding)
+        );
+        assert_eq!(
+            check_name_constraints(&tlv(der::context(0), &[]), None),
+            Err(CertError::BadEncoding)
+        );
+    }
+
+    #[test]
+    fn general_names() {
+        let ok = [
+            tlv(DNS, b"a.test"),
+            tlv(IP, &[1, 2, 3, 4]),
+            tlv(0x86, b"https://x"),
+        ]
+        .concat();
+        assert_eq!(check_general_names(&ok), Ok(()));
+        for bad in [
+            tlv(DNS, b""),
+            tlv(DNS, b"a test"),
+            tlv(DNS, &[0x61, 0xc3, 0xa9]),
+            tlv(IP, &[1, 2, 3]),
+            alloc::vec![0x82, 0x05, b'a'],
+        ] {
+            assert_eq!(check_general_names(&bad), Err(CertError::BadEncoding));
+        }
+        let host = ServerName::parse("a.test").unwrap();
+        assert_eq!(san_matches(Some(&ok), &host), Ok(true));
+        assert_eq!(san_matches(None, &host), Ok(false));
+        assert_eq!(
+            san_matches(Some(&ok), &ServerName::Ip([1, 2, 3, 4])),
+            Ok(true)
+        );
+        assert_eq!(
+            san_matches(Some(&ok), &ServerName::Ip([1, 2, 3, 5])),
+            Ok(false)
+        );
+    }
+}
