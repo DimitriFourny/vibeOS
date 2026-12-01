@@ -1,8 +1,8 @@
 //! The shell without a terminal: `sh -c` (pipes, redirections, statuses, variables), the
 //! process environment (working directory and variables inherited across spawn), the
 //! session library's `capture` (deadline, output bound, input), back-pressure in pipelines,
-//! scripts run by naming them (`./s.sh`, `#!`), Ctrl-C and type-ahead in a session, and leak
-//! checks over hundreds of runs.
+//! scripts run by naming them (`./s.sh`, `#!`) and their arguments (`$1`, `"$@"`,
+//! `shift`), Ctrl-C and type-ahead in a session, and leak checks over hundreds of runs.
 
 use alloc::format;
 use alloc::string::String;
@@ -46,6 +46,10 @@ pub static TESTS: &[Test] = &[
     Test {
         name: "shell::scripts_by_name",
         f: scripts_by_name,
+    },
+    Test {
+        name: "shell::positional_parameters",
+        f: positional_parameters,
     },
     Test {
         name: "shell::ctrl_c_type_ahead",
@@ -371,7 +375,7 @@ fn scripts_by_name() {
     let w = |name: &str, text: &[u8]| fs::write(&format!("{d}/{name}"), text).unwrap();
     w("hello.sh", b"#!/bin/sh\necho hello $GREET\nexit 3\n");
     w("plain.sh", b"# no #! line\necho plain $GREET\n");
-    // The interpreter gets its one argument, the script's path, then the arguments.
+    // The interpreter gets its one argument, the script's path as named, then the arguments.
     w("args.sh", b"#!/bin/tests child:shell.args\n");
     w("cat.sh", b"cat\n");
     w("inner.sh", b"echo inner\nexit 5\n");
@@ -391,7 +395,7 @@ fn scripts_by_name() {
     let c = run(&format!("GREET=you ./plain.sh; GREET=abs {d}/hello.sh"));
     check_eq!(text(&c), "plain you\nhello abs\n");
     let c = run("./args.sh a 'b c'");
-    check_eq!(text(&c), format!("{d}/args.sh\na\nb c\n"));
+    check_eq!(text(&c), "./args.sh\na\nb c\n");
     check_eq!(c.code, 0);
     // In a pipeline (any position), with redirections.
     let c = run("echo piped | ./cat.sh | ./cat.sh | cat; ./hello.sh | cat; echo $?");
@@ -427,6 +431,77 @@ fn scripts_by_name() {
     let c = run("./hello.sh | ./cat.sh > bg & ./inner.sh");
     check_eq!(text(&c), "inner\n");
     check_eq!(c.code, 5);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// `$0`, `$1`..., `$#`, `$@`, `$*` and `shift` in scripts and `sh -c`.
+fn positional_parameters() {
+    let d = scratch("params");
+    let w = |name: &str, text: &str| fs::write(&format!("{d}/{name}"), text).unwrap();
+    w("greet.sh", "#!/bin/sh\necho hello $1\n");
+    w("info.sh", "echo $0 $# [$1] [$2] [${10}]\n");
+    w("pass.sh", "tests child:shell.args \"$@\"\n");
+    w("joined.sh", "tests child:shell.args \"$*\" $1\n");
+    w("count.sh", "echo $# \"$@\"\n");
+    w(
+        "outer.sh",
+        "./greet.sh \"$2\"\n./count.sh\n./count.sh \"$@\" z\necho $1\n",
+    );
+    w(
+        "shift.sh",
+        "shift\necho $1 $#\nshift 2\necho $1 $#\nshift 5\necho $? $1\nshift x\nshift\necho $#\n",
+    );
+    let run = |line: &str| sh(&format!("cd {d}; {line}"));
+    let c = run("./greet.sh world");
+    check_eq!(text(&c), "hello world\n");
+    // `$0` is the script as named; `$10` is `$1` then `0`, `${10}` the tenth.
+    let c = run("./info.sh a 'b c'; sh info.sh x; ./info.sh 1 2 3 4 5 6 7 8 9 ten");
+    check_eq!(
+        text(&c),
+        "./info.sh 2 [a] [b c] []\ninfo.sh 1 [x] [] []\n./info.sh 10 [1] [2] [ten]\n"
+    );
+    // `sh script args` from a program.
+    let c = capture(
+        Command::new(SH)
+            .arg("info.sh")
+            .arg("a")
+            .arg("b")
+            .current_dir(&d),
+        b"",
+        4096,
+        deadline(10),
+    )
+    .unwrap();
+    check_eq!(text(&c), "info.sh 2 [a] [b] []\n");
+    // `sh -c commands name args`: `$0` is the name; without one it is `sh`.
+    let c = capture(
+        Command::new(SH)
+            .arg("-c")
+            .arg("echo $0 $1 $#")
+            .arg("x")
+            .arg("y"),
+        b"",
+        4096,
+        deadline(10),
+    )
+    .unwrap();
+    check_eq!(text(&c), "x y 1\n");
+    expect("echo $0 $# [$1] [$@] [$*]", "sh 0 [] [] []\n", 0);
+    // `"$@"`: each argument one word, as given (a space, an empty one, a `*` not matched);
+    // `"$*"` one word; an unquoted `$1` holding a space is not split.
+    let c = run("./pass.sh 'a b' '' '*' c");
+    check_eq!(text(&c), "a b\n\n*\nc\n");
+    let c = run("./joined.sh 'a b' '*' c");
+    check_eq!(text(&c), "a b * c\na b\n");
+    // A script calling scripts: arguments are passed explicitly, never inherited.
+    let c = run("./outer.sh one 'two too'");
+    check_eq!(text(&c), "hello two too\n0\n3 one two too z\none\n");
+    // `shift [n]`; past `$#` it fails and changes nothing.
+    let c = run("./shift.sh a b c d");
+    check_eq!(
+        text(&c),
+        "b 3\nd 1\nshift: 5: more than the 1 arguments\n1 d\nshift: x: not a number\n0\n"
+    );
     let _ = fs::remove_dir_all(&d);
 }
 

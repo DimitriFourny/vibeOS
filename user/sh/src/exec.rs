@@ -228,12 +228,16 @@ impl Shell {
             }
             let mut assigns = Vec::new();
             for (k, w) in &c.assigns {
-                let v = w.expand(&mut |n| self.lookup(n), self.status).text;
+                let v = w
+                    .expand(&mut |n| self.lookup(n), self.status, &self.params)
+                    .text;
                 assigns.push((k.clone(), v));
             }
             let (mut input, mut output) = (None, None);
             for r in &c.redirs {
-                let e = r.target.expand(&mut |n| self.lookup(n), self.status);
+                let e = r
+                    .target
+                    .expand(&mut |n| self.lookup(n), self.status, &self.params);
                 let names = match &e.pattern {
                     Some(p) => {
                         let m = self.glob(p);
@@ -288,11 +292,19 @@ impl Shell {
         Some(out)
     }
 
-    /// Variables, `$?` and filename patterns.
+    /// Variables, `$?`, positional parameters and filename patterns.
     pub fn expand(&mut self, words: &[syntax::Word]) -> Vec<String> {
         let mut argv = Vec::with_capacity(words.len());
+        let mut fields = Vec::new();
         for w in words {
-            let e = w.expand(&mut |n| self.lookup(n), self.status);
+            w.fields(
+                &mut |n| self.lookup(n),
+                self.status,
+                &self.params,
+                &mut fields,
+            );
+        }
+        for e in fields {
             if e.vanishes {
                 continue;
             }
@@ -392,9 +404,10 @@ impl Shell {
             let r = if st.builtin {
                 job.start("/bin/sh", &["--builtin"]).map_err(Fail::Spawn)
             } else if name.contains('/') {
-                job.launch(&env::absolute(&name))
+                job.launch(&env::absolute(&name), &name)
             } else {
-                job.launch(&format!("/bin/{name}"))
+                let path = format!("/bin/{name}");
+                job.launch(&path, &path)
             };
             match r {
                 Ok(c) => {
@@ -474,8 +487,10 @@ impl Launch<'_> {
     }
 
     /// Starts the program at `path`; a file the kernel refuses as not a program is run as
-    /// a script when it is one (see [`sh::script`]). Only that failure costs a read.
-    fn launch(&self, path: &str) -> Result<Child, Fail> {
+    /// a script when it is one (see [`sh::script`]). Only that failure costs a read. The
+    /// interpreter gets the script as it was named (`as_named`, its `$0`): a relative path
+    /// resolves the same in it, as it inherits the working directory.
+    fn launch(&self, path: &str, as_named: &str) -> Result<Child, Fail> {
         match self.start(path, &[]) {
             Err(Error::BAD_ELF) => {}
             r => return r.map_err(Fail::Spawn),
@@ -489,12 +504,12 @@ impl Launch<'_> {
         match script::classify(&head[..n]) {
             Script::Interpreter(i, arg) => {
                 let r = match arg {
-                    Some(a) => self.start(i, &[a, path]),
-                    None => self.start(i, &[path]),
+                    Some(a) => self.start(i, &[a, as_named]),
+                    None => self.start(i, &[as_named]),
                 };
                 r.map_err(|e| Fail::Interpreter(String::from(i), e))
             }
-            Script::Shell => self.start("/bin/sh", &[path]).map_err(Fail::Spawn),
+            Script::Shell => self.start("/bin/sh", &[as_named]).map_err(Fail::Spawn),
             Script::BadLine => Err(Fail::BadLine),
             Script::Binary => Err(Fail::Spawn(Error::BAD_ELF)),
         }

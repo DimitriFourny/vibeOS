@@ -20,7 +20,28 @@ fn exp(w: &Word) -> Expanded {
         "STAR" => Some(String::from("*")),
         _ => None,
     };
-    w.expand(&mut look, 3)
+    w.expand(&mut look, 3, &[])
+}
+
+/// The words `text` expands to as a command (vanishing ones dropped) with `$0` = `params[0]`
+/// and the arguments after it; `X=x`, `E=` (empty).
+fn argv(text: &str, params: &[&str]) -> Vec<String> {
+    fields(text, params).into_iter().map(|e| e.text).collect()
+}
+
+fn fields(text: &str, params: &[&str]) -> Vec<Expanded> {
+    let params: Vec<String> = params.iter().map(|p| String::from(*p)).collect();
+    let mut look = |n: &str| match n {
+        "X" => Some(String::from("x")),
+        "E" => Some(String::new()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for w in &one(text).words {
+        w.fields(&mut look, 0, &params, &mut out);
+    }
+    out.retain(|e| !e.vanishes);
+    out
 }
 
 fn one(text: &str) -> Command {
@@ -53,7 +74,7 @@ fn variables() {
     assert_eq!(
         words(&c),
         [
-            "echo", "x", "xy", "x a b", "$X", "3", "a3b", "", "", "$", "x$", "$1"
+            "echo", "x", "xy", "x a b", "$X", "3", "a3b", "", "", "$", "x$", ""
         ]
     );
     // Unquoted and empty: the word vanishes; quoted, it stays.
@@ -64,6 +85,78 @@ fn variables() {
     assert_eq!(parse("echo ${1X}"), Err(Error::BadSubstitution));
     assert_eq!(parse("echo ${}"), Err(Error::BadSubstitution));
     assert_eq!(parse("echo ${X-y}"), Err(Error::BadSubstitution));
+}
+
+#[test]
+fn positional_parameters() {
+    let p = ["./s.sh", "a", "b c", "*", "", "e", "f", "g", "h", "i", "j"];
+    // Next to text; one digit without braces (`$10` is `$1` then `0`), any number with.
+    assert_eq!(
+        argv("echo $0 $1x ${1}x $10 ${10} ${010} ${99} x$9", &p),
+        ["echo", "./s.sh", "ax", "ax", "a0", "j", "j", "xi"]
+    );
+    assert_eq!(
+        argv("echo $# \"$#\" ${1}$#", &p),
+        ["echo", "10", "10", "a10"]
+    );
+    // Single quotes and `\` keep them literal; double quotes expand.
+    assert_eq!(
+        argv("echo '$1' \\$1 \"$1\" '$@' \"\\$#\"", &p),
+        ["echo", "$1", "$1", "a", "$@", "$#"]
+    );
+    // Like a variable: one word, never split nor a pattern, gone when empty unless quoted.
+    assert_eq!(
+        argv("echo $2 $3 $4 \"$4\" ${20}", &p),
+        ["echo", "b c", "*", ""]
+    );
+    let f = fields("echo $3 $3* \"$3\"", &p);
+    assert_eq!(f[1].pattern, None);
+    assert_eq!(f[2].pattern.as_deref(), Some("\\**"));
+    assert_eq!(f[3].pattern, None);
+    // `$@`: one word per argument, as given (empty ones too), quoted or not.
+    let q = ["sh", "a", "b c", "", "*"];
+    assert_eq!(argv("x \"$@\" y", &q), ["x", "a", "b c", "", "*", "y"]);
+    assert_eq!(argv("x $@ y", &q), ["x", "a", "b c", "", "*", "y"]);
+    // Text around it joins the first and the last word.
+    assert_eq!(argv("x \"<$@>\"", &q), ["x", "<a", "b c", "", "*>"]);
+    assert_eq!(argv("x pre$@", &["sh", "a"]), ["x", "prea"]);
+    // Its values are never patterns, even next to an unquoted `*`.
+    let f = fields("x $@*", &q);
+    assert_eq!(f[1].pattern, None);
+    assert_eq!(f[4].pattern.as_deref(), Some("\\**"));
+    // `$*`: joined by spaces, one word.
+    assert_eq!(
+        argv("x $* \"$*\" [$*]", &q),
+        ["x", "a b c  *", "a b c  *", "[a b c  *]"]
+    );
+    // No arguments: `$@` and `"$@"` make no word, `"$*"` an empty one, `""$@` too.
+    let none = ["sh"];
+    assert_eq!(argv("x $@ \"$@\" $* $1 $#", &none), ["x", "0"]);
+    assert_eq!(
+        argv("x \"$*\" \"$1\" ''$@ \"\"\"$@\"", &none),
+        ["x", "", "", "", ""]
+    );
+    assert_eq!(argv("x \"a$@\"", &none), ["x", "a"]);
+    assert_eq!(argv("x $@", &[]), ["x"]);
+    // Where one word is needed, `$@` is joined like `$*`.
+    let c = one("A=$@ cat > \"$@\"");
+    let params: Vec<String> = q.iter().map(|p| String::from(*p)).collect();
+    let mut look = |_: &str| None;
+    assert_eq!(
+        c.assigns[0].1.expand(&mut look, 0, &params).text,
+        "a b c  *"
+    );
+    assert_eq!(
+        c.redirs[0].target.expand(&mut look, 0, &params).text,
+        "a b c  *"
+    );
+    // `$#` is not a comment; `${#}`, `${@}`, `${1a}` are not substitutions.
+    assert_eq!(argv("echo $#", &p), ["echo", "10"]);
+    for bad in ["echo ${#}", "echo ${@}", "echo ${1a}", "echo ${-1}"] {
+        assert_eq!(parse(bad), Err(Error::BadSubstitution), "{bad}");
+    }
+    // A huge index is just unset.
+    assert_eq!(argv("x ${99999999999999999999999} y", &p), ["x", "y"]);
 }
 
 #[test]
@@ -215,7 +308,7 @@ fn hostile_input_never_panics() {
     assert!(parse(&"\"".repeat(10_001)).is_err());
     assert!(parse(&"'".repeat(10_000)).is_ok());
     // Every byte pattern: pseudo-random soup of shell metacharacters.
-    let alphabet: Vec<char> = "ab $?{}|&;<>'\"\\#\n\t*=2é".chars().collect();
+    let alphabet: Vec<char> = "ab $?{}|&;<>'\"\\#\n\t*=21@é".chars().collect();
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     for _ in 0..20_000 {
         let mut s = String::new();
@@ -235,6 +328,13 @@ fn hostile_input_never_panics() {
                         );
                         for w in &c.words {
                             let _ = exp(w);
+                            let mut out = Vec::new();
+                            w.fields(
+                                &mut |_| None,
+                                0,
+                                &[String::from("a"), String::new()],
+                                &mut out,
+                            );
                         }
                     }
                 }

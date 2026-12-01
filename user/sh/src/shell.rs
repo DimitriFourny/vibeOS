@@ -44,6 +44,8 @@ pub struct Shell {
     pub locals: Vec<(String, String)>,
     /// `$?`.
     pub status: i32,
+    /// `$0` then the positional parameters `$1`...: this shell's own (never inherited).
+    pub params: Vec<String>,
     /// The running builtin printed an error (its status is 1).
     pub failed: bool,
     /// Ctrl-C ended the foreground job: the rest of the command line is abandoned.
@@ -99,6 +101,7 @@ pub fn main() -> i32 {
         mode,
         locals: Vec::new(),
         status: 0,
+        params: alloc::vec![String::from("sh")],
         failed: false,
         interrupted: false,
         redirected: false,
@@ -106,9 +109,10 @@ pub fn main() -> i32 {
     };
     match (mode, args.as_slice()) {
         (Mode::Stage, [_, w @ ..]) if !w.is_empty() => sh.stage(w),
-        (Mode::Script, ["-c", text, ..]) => sh.script(text),
+        // POSIX: after the commands, `$0` and then `$1`...
+        (Mode::Script, ["-c", text, rest @ ..]) => sh.script(text, rest),
         (Mode::Script, [path, ..]) if !path.starts_with('-') => match fs::read_to_string(path) {
-            Ok(text) => sh.script(&text),
+            Ok(text) => sh.script(&text, &args),
             Err(e) => {
                 out!(sh, "sh: {}: {}\n", path, files::msg(e));
                 127
@@ -116,7 +120,10 @@ pub fn main() -> i32 {
         },
         (Mode::Interactive, _) => sh.interactive(),
         _ => {
-            out!(sh, "usage: sh [-c commands | script]\n");
+            out!(
+                sh,
+                "usage: sh [-c commands [name [args]] | script [args]]\n"
+            );
             2
         }
     }
@@ -138,7 +145,11 @@ impl Shell {
         }
     }
 
-    fn script(&mut self, text: &str) -> i32 {
+    /// Runs `text` with `$0` = `params[0]` (else `sh`) and the positional parameters after it.
+    fn script(&mut self, text: &str, params: &[&str]) -> i32 {
+        if !params.is_empty() {
+            self.params = params.iter().map(|a| String::from(*a)).collect();
+        }
         match self.run_text(text) {
             Flow::Exit(code) => code,
             Flow::Next => self.status,
