@@ -38,6 +38,9 @@ libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/w
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pure library)
+libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, HMAC, HKDF, ChaCha20, Poly1305,
+                             ChaCha20-Poly1305, X25519, Ed25519, constant-time helpers, zeroization, and the
+                             ChaCha20 fast-key-erasure `Csprng` the kernel uses; vectors in libs/crypto/tests/vectors
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
                              std-like sockets and the DNS resolver (`net`), command-line plumbing (`cli`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
@@ -49,7 +52,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`) never make syscalls: OS glue feeds them events and time.
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `crypto`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -123,6 +126,11 @@ userspace).
   Whoever shows the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes,
   never for traffic) instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in
   `vibe_http::netconf`; written by Settings, applied by init): defaults (DHCP) < the file < the command line.
+- **Randomness** (`kernel/src/random.rs`): one kernel CSPRNG (`vibe_crypto::rand::Csprng`, ChaCha20 with
+  fast key erasure) seeded from virtio-rng (`drivers/entropy.rs`) on first use and reseeded at most once a
+  minute; each request expands a one-use key outside the lock. `RANDOM` (160) fills a user buffer
+  (`vibe_rt::random::fill`). It **fails closed**: no entropy source, `UNSUPPORTED`, never weak bytes. Kernel
+  code takes randomness from `random::fill`, not from the entropy driver.
 
 ## Graphics and UI
 
@@ -152,11 +160,13 @@ cargo xtask image --check    # UEFI-bootable GPT disk image target/vibeos/<profi
 cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http)
+                             # vibe-fs, vibe-net, vibe-http, vibe-crypto)
+cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen interop
 ```
 
 `cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile; `--uefi` boots
-through EDK2 from the disk image; `--gpu virtio|ramfb|none` picks the display device; `--bus pci` puts the
+through EDK2 from the disk image; `--no-rng` boots without virtio-rng (the CSPRNG must fail closed);
+`--gpu virtio|ramfb|none` picks the display device; `--bus pci` puts the
 virtio devices on PCI (`--bus mixed`: some on each bus).
 `run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
