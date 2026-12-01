@@ -896,10 +896,16 @@ impl Resolver {
         let mut last = Error::TIMED_OUT;
         for _ in 0..self.attempts.max(1) {
             for &server in &self.servers {
-                let id = (crate::sys::clock_get() as u32)
-                    .wrapping_mul(2654435761)
-                    .wrapping_add(QUERY_ID.fetch_add(1, Ordering::Relaxed))
-                    as u16;
+                // Unpredictable ids (with the kernel-chosen random source port) are what keeps an
+                // off-path attacker from spoofing answers; the clock is only the fallback of a
+                // machine without an entropy source.
+                let id = match crate::random::u64() {
+                    Ok(r) => r as u16,
+                    Err(_) => (crate::sys::clock_get() as u32)
+                        .wrapping_mul(2654435761)
+                        .wrapping_add(QUERY_ID.fetch_add(1, Ordering::Relaxed))
+                        as u16,
+                };
                 let q = dns::build_query(id, name, dns::TYPE_A).map_err(|_| Error::INVALID)?;
                 if let Err(e) = sock.send_to(&q, server) {
                     last = e;

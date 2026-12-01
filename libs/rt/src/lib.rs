@@ -21,6 +21,7 @@
 //! | [`time`] | `Instant`, `Duration`, `sleep`, wall clock (`wall_clock_ns`, `DateTime`) |
 //! | [`sysinfo`] | `system()`, `processes()`, `threads()`, `Timer`, `poweroff` |
 //! | [`io`] | `print!`, `println!`, `Stream` (byte stream over console / channel), `Read` / `Write` traits |
+//! | [`random`] | cryptographically secure random bytes from the kernel CSPRNG (`fill`, `u64`, `available`; fails closed) |
 //! | [`net`] | std-like sockets: `TcpStream`, `TcpListener`, `UdpSocket`, `PingSocket`, addresses, `ToSocketAddrs`, DNS resolver, interface info |
 //! | [`tty`] | terminal control channel: window size, Ctrl-C (`Control`, `Notice`) |
 //! | [`session`] | the terminal side: run a program on streams + control channel (`Session`, `Child`), or to completion (`capture`) |
@@ -87,6 +88,7 @@ pub mod lineedit;
 pub mod msg;
 pub mod net;
 pub mod process;
+pub mod random;
 pub mod service;
 pub mod session;
 pub mod start;

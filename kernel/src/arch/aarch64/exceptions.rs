@@ -50,10 +50,17 @@ impl TrapFrame {
     /// Builds a frame that `return_to_user` turns into a jump to `entry` at EL0 with stack `sp`
     /// and `x0 = arg`.
     pub fn new_user(entry: u64, sp: u64, arg: u64) -> Self {
+        // Data-independent timing for user code where the CPU has it (crypto in userspace
+        // relies on it for the multiply instructions); the thread keeps it across exceptions.
+        let dit = if super::cpu::dit_on() {
+            super::cpu::PSTATE_DIT
+        } else {
+            0
+        };
         let mut tf = Self {
             elr: entry,
             sp_el0: sp,
-            spsr: SPSR_EL0T,
+            spsr: SPSR_EL0T | dit,
             ..Default::default()
         };
         tf.x[0] = arg;

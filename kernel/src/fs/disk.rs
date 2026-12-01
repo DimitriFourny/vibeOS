@@ -183,7 +183,10 @@ impl DiskFs {
     /// Formats `dev` (destroying its contents).
     pub fn format(dev: &Arc<dyn block::BlockDevice>) -> Result<(), vibe_fs::Error> {
         let mut uuid = [0u8; 8];
-        crate::drivers::entropy::fill(&mut uuid);
+        // Not a secret, only unique: without an entropy source the clock alone is enough.
+        if crate::random::fill(&mut uuid).is_err() {
+            uuid = [0; 8];
+        }
         let uuid = u64::from_le_bytes(uuid) ^ time::now_ns();
         vibe_fs::format(
             &KDev(dev.clone()),

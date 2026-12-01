@@ -17,6 +17,7 @@ pub const DRIVER: Driver = Driver {
 };
 
 const CHUNK: usize = 256;
+const ZEROS: [u8; CHUNK] = [0; CHUNK];
 
 pub struct VirtioRng {
     t: Transport,
@@ -61,6 +62,8 @@ impl entropy::EntropySource for VirtioRng {
                 break;
             }
             b.read_bytes(0, &mut out[done..done + got]);
+            // The bytes are about to become a key: leave no copy in the DMA buffer.
+            b.write_bytes(0, &ZEROS[..got]);
             done += got;
         }
         done

@@ -16,8 +16,10 @@ extern crate alloc;
 mod bench;
 mod bench_sched;
 mod child;
+mod t_agent;
 mod t_basic;
 mod t_chan;
+mod t_crypto;
 mod t_data;
 mod t_desktop;
 mod t_display;
@@ -141,6 +143,8 @@ static TESTS: &[&[Test]] = &[
     t_polish::TESTS,
     t_soak::TESTS,
     t_net::TESTS,
+    t_agent::TESTS,
+    t_crypto::TESTS,
 ];
 
 fn main() -> i32 {

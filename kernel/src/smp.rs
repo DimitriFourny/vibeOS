@@ -94,6 +94,7 @@ fn start_cpu(index: usize, mpidr: u64) -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn secondary_main(index: usize) -> ! {
     let c = percpu::get(index);
+    crate::arch::cpu::enable_dit(!crate::arch::cpu::dit_on());
     mmu::set_ttbr0(mm::vm::kernel_only_ttbr0());
     irq::init_cpu();
     time::timer::init_cpu();

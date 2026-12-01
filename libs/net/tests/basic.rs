@@ -177,7 +177,7 @@ fn udp_receive_queue_is_bounded() {
 
 #[test]
 fn routing_and_errors_without_interface() {
-    let mut s = Stack::new(Config::default(), 1, 0);
+    let mut s = Stack::new(Config::default(), &common::seed(1), 0);
     let u = s.socket(Kind::Udp).unwrap();
     assert_eq!(s.send_to(u, b"x", sa(2, 7), 0), Err(Error::NetDown));
     let t = s.socket(Kind::Tcp).unwrap();
