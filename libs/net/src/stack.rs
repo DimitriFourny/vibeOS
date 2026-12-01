@@ -304,7 +304,6 @@ pub struct Stack {
     mode: AddrMode,
     dhcp: Option<dhcp::Client>,
     arp: arp::Cache,
-    ip_id: u16,
     // sockets
     slots: Vec<Slot>,
     free_slots: Vec<u16>,
@@ -345,7 +344,6 @@ impl Stack {
             mode: AddrMode::Static,
             dhcp: cfg.mac.map(dhcp::Client::new),
             arp: arp::Cache::new(),
-            ip_id: 0,
             slots: Vec::new(),
             free_slots: Vec::new(),
             live: 0,
@@ -1748,17 +1746,14 @@ impl Stack {
             Some(Proto::Tcp(t)) => t.parent,
             _ => None,
         };
-        let (state0, needs_alloc) = match self.tcb_mut(i) {
+        let (state0, needs_alloc, completes) = match self.tcb_mut(i) {
             Some(t) => (
                 t.state,
                 t.state == TcpState::SynReceived && !t.rx.is_allocated(),
+                t.completes_handshake(seg),
             ),
             None => return,
         };
-        let completes = state0 == TcpState::SynReceived
-            && seg.has(wire::tcp::ACK)
-            && !seg.has(wire::tcp::RST)
-            && !seg.has(wire::tcp::SYN);
         if completes {
             // Room in the accept queue? If not, ignore the ACK (the peer retransmits; Linux
             // does the same) rather than accepting a connection nobody can take.
@@ -1772,20 +1767,15 @@ impl Stack {
                 self.counters.tcp_listen_drops += 1;
                 return;
             }
-            if needs_alloc {
-                let ok = budget && self.tcb_mut(i).is_some_and(|t| t.alloc_buffers());
-                if !ok {
-                    self.counters.tcp_listen_drops += 1;
-                    if let Some(t) = self.tcb_mut(i) {
-                        let rst = t.abort();
-                        let (l, r) = (t.local, t.remote);
-                        if let Some(rst) = rst {
-                            self.queue_rst(l, r, rst);
-                        }
-                    }
-                    self.touched(i);
-                    return;
-                }
+            // No memory for its buffers: the same. The peer already considers the connection
+            // established (it may have queued data on it), so a reset would kill an open
+            // connection over a shortage that is usually transient (closes not processed yet);
+            // our SYN-ACK retransmissions and the peer's data retransmissions bring the ACK
+            // back, and a shortage that lasts ends in the SYN-RECEIVED timeout. Linux drops
+            // the ACK as well (`tcp_abort_on_overflow` off).
+            if needs_alloc && !(budget && self.tcb_mut(i).is_some_and(|t| t.alloc_buffers())) {
+                self.counters.tcp_listen_drops += 1;
+                return;
             }
         }
         let Some(tcb) = self.tcb_mut(i) else { return };
@@ -1851,7 +1841,7 @@ impl Stack {
         }
         let iss = self.isn(local, remote, now);
         let mss = (self.mtu_to(remote.ip.v4()).saturating_sub(40)).max(64) as u32;
-        let tcb = Tcb::accept_syn(local, remote, iss, self.cfg.tcp, mss, seg, now);
+        let tcb = Tcb::accept_syn(local, remote, iss, self.cfg.tcp, mss, seg);
         let c = match self.alloc_slot(Proto::Tcp(TcpSock {
             local,
             mode: TcpMode::Conn(alloc::boxed::Box::new(tcb)),
@@ -1945,9 +1935,13 @@ impl Stack {
         }
     }
 
+    /// The IPv4 identification of an outgoing datagram: always 0. Every datagram we send is
+    /// atomic (DF set, never fragmented), and RFC 6864 section 4.1 gives the field of an
+    /// atomic datagram no meaning and lets the source set any value. A counter shared by all
+    /// traffic (what this used to be) lets anyone who can make us send count our packets or
+    /// run an idle scan through us; a constant reveals nothing.
     fn next_ip_id(&mut self) -> u16 {
-        self.ip_id = self.ip_id.wrapping_add(1);
-        self.ip_id
+        0
     }
 
     /// Writes Ethernet + IPv4 headers in front of a transport payload at
@@ -2162,6 +2156,16 @@ impl Stack {
 
     /// Emits every segment socket `i` has for now. `Err` when the link is full.
     fn tcp_output(&mut self, i: u16, link: &mut dyn Link, now: u64) -> Result<(), ()> {
+        let before = self.tcb_mut(i).map_or(0, |t| t.stats.retransmits);
+        let r = self.tcp_emit(i, link, now);
+        if let Some(t) = self.tcb_mut(i) {
+            let n = t.stats.retransmits.wrapping_sub(before);
+            self.counters.tcp_retransmits += n;
+        }
+        r
+    }
+
+    fn tcp_emit(&mut self, i: u16, link: &mut dyn Link, now: u64) -> Result<(), ()> {
         let Some(tcb) = self.tcb_mut(i) else {
             return Ok(());
         };
@@ -2284,15 +2288,11 @@ impl Stack {
             if let Some(s) = self.sock_mut(i) {
                 s.timer = None;
             }
-            let before = self
-                .tcb_mut(i)
-                .map(|t| (t.stats.retransmits, t.stats.timeouts));
+            let before = self.tcb_mut(i).map(|t| t.stats.timeouts);
             if let Some(tcb) = self.tcb_mut(i) {
                 tcb.on_timer(now);
-                let (st, l, r) = (tcb.state, tcb.local, tcb.remote);
-                let _ = (st, l, r);
             }
-            if let (Some((_, to0)), Some(tcb)) = (before, self.tcb_mut(i)) {
+            if let (Some(to0), Some(tcb)) = (before, self.tcb_mut(i)) {
                 let to = tcb.stats.timeouts;
                 self.counters.tcp_timeouts += to - to0;
             }

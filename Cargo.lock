@@ -255,6 +255,9 @@ dependencies = [
 [[package]]
 name = "vibe-crypto"
 version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+]
 
 [[package]]
 name = "vibe-efi"

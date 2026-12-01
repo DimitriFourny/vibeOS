@@ -3,4 +3,12 @@ name = "vibe-crypto"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Test support (`vibe_crypto::testing`: reading dead stack). Only test builds enable it: this
+# crate's own tests (the dev-dependency below) and the target suite `user/tests`.
+testing = []
+
 [dependencies]
+
+[dev-dependencies]
+vibe-crypto = { path = ".", features = ["testing"] }

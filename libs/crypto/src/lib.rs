@@ -80,6 +80,7 @@ pub mod hash;
 pub mod kdf;
 pub mod mac;
 pub mod rand;
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing;
 pub mod x25519;

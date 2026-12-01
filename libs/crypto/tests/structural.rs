@@ -496,6 +496,10 @@ fn secrets_are_erased_on_drop() {
     let mut h = Sha256::new();
     h.update(&secret[..20]); // stays in the block buffer
     assert!(!contains(&bytes_after_drop(h), &secret[..8]));
+    // A MAC tag (often a key: HMAC outputs feed HKDF and TLS Finished).
+    let t = vibe_crypto::mac::HmacSha256::mac(&secret, b"m");
+    let tb: Vec<u8> = t.as_bytes().to_vec();
+    assert!(!contains(&bytes_after_drop(t), &tb[..8]));
     let z = Zeroizing::new(secret);
     assert!(bytes_after_drop(z).iter().all(|&b| b == 0));
     let mut a = [0x77u64; 9];
@@ -640,4 +644,28 @@ fn csprng_properties() {
     r.fill(&mut a);
     fresh.fill(&mut b);
     assert_eq!(a, b);
+}
+
+/// An unkeyed generator produces nothing (a forgotten `rekey` must not yield the public
+/// keystream of the zero key), not even after a reseed; `rekey` makes it a normal generator.
+#[test]
+#[should_panic(expected = "before it was keyed")]
+fn csprng_unkeyed_refuses_output() {
+    let mut r = Csprng::unkeyed();
+    assert!(!r.is_keyed());
+    r.reseed(b"entropy");
+    assert!(!r.is_keyed(), "reseed must not count as keying");
+    r.fill(&mut [0u8; 16]);
+}
+
+#[test]
+fn csprng_unkeyed_then_rekeyed() {
+    let mut r = Csprng::unkeyed();
+    r.rekey(&[3; 32]);
+    assert!(r.is_keyed());
+    let (mut a, mut b) = ([0u8; 100], [0u8; 100]);
+    r.fill(&mut a);
+    Csprng::new(&[3; 32]).fill(&mut b);
+    assert_eq!(a, b);
+    assert!(Csprng::new(&[0; 32]).is_keyed());
 }

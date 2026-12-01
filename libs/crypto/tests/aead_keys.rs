@@ -14,7 +14,7 @@ use vibe_crypto::mac::{Hmac, Poly1305, Tag16};
 #[test]
 fn tags_compare_in_constant_time_and_by_value() {
     let t = Poly1305::mac(&[7; 32], b"message");
-    let bytes = t.into_bytes();
+    let bytes: [u8; 16] = t.as_bytes().try_into().unwrap();
     assert!(t == bytes);
     assert!(t == Tag16::new(bytes));
     for i in 0..16 {
@@ -25,8 +25,10 @@ fn tags_compare_in_constant_time_and_by_value() {
     assert!(t.ct_eq(&bytes) && !t.ct_eq(&bytes[..15]));
     let h = Hmac::<Sha256>::mac(b"k", b"m");
     assert_eq!(h.len(), 32);
-    assert!(h == h.into_bytes());
-    assert!(format!("{t:?}").starts_with("Tag("));
+    assert!(h == h.clone().into_bytes());
+    // A tag may be key material: never printed.
+    assert_eq!(format!("{t:?}"), "Tag(..)");
+    assert_eq!(format!("{h:?}"), "Tag(..)");
 }
 
 fn aead() -> ChaCha20Poly1305 {

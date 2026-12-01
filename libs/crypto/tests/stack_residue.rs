@@ -99,7 +99,8 @@ fn ed25519_leaves_no_secret_on_the_stack() {
     let mut dead = vec![0u8; REGION];
     paint_stack::<REGION>(0);
     let sig = do_sign(&SEED, MSG);
-    copy_dead_stack(&mut dead);
+    // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+    unsafe { copy_dead_stack(&mut dead) };
     std::hint::black_box(sig);
     let left = found(&dead, &needles);
     assert!(left.is_empty(), "left on the stack after signing: {left:?}");
@@ -136,7 +137,8 @@ fn x25519_agree_leaves_no_secret_on_the_stack() {
     let mut dead = vec![0u8; REGION];
     paint_stack::<REGION>(0);
     let h = do_agree(&A, &pb);
-    copy_dead_stack(&mut dead);
+    // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+    unsafe { copy_dead_stack(&mut dead) };
     std::hint::black_box(h);
     let left = found(&dead, &needles);
     assert!(
@@ -155,7 +157,8 @@ fn x25519_diffie_hellman_leaves_no_key_material_on_the_stack() {
     let mut dead = vec![0u8; REGION];
     paint_stack::<REGION>(0);
     let ok = do_dh(&A, &pb);
-    copy_dead_stack(&mut dead);
+    // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+    unsafe { copy_dead_stack(&mut dead) };
     assert!(ok);
     let left = found(&dead, &needles);
     let allowed = |w: &String| cfg!(debug_assertions) && w.starts_with("shared secret at");

@@ -198,7 +198,7 @@ fn chacha20_poly1305() {
     let mut bad = buf.clone();
     bad[5] ^= 1;
     check!(
-        aead.decrypt_in_place_detached(&nonce, &aad, &mut bad, &tag.into_bytes())
+        aead.decrypt_in_place_detached(&nonce, &aad, &mut bad, &tag.clone().into_bytes())
             .is_err()
     );
     aead.decrypt_in_place_detached(&nonce, &aad, &mut buf, &tag.into_bytes())
@@ -416,12 +416,14 @@ fn stack_residue() {
     };
     paint_stack::<REGION>(0);
     let sig = sign();
-    copy_dead_stack(&mut dead);
+    // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+    unsafe { copy_dead_stack(&mut dead) };
     core::hint::black_box(sig);
     check_eq!(found(&dead), 0);
     paint_stack::<REGION>(0);
     let h = agree(&pb);
-    copy_dead_stack(&mut dead);
+    // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+    unsafe { copy_dead_stack(&mut dead) };
     core::hint::black_box(h);
     check_eq!(found(&dead), 0);
 }

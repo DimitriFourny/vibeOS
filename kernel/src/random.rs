@@ -85,9 +85,9 @@ fn maybe_reseed() -> KResult<()> {
             match b.rng.as_mut() {
                 Some(r) => r.reseed(&e),
                 None => {
-                    // Built with a zero key, then rekeyed where it lives: a generator made
-                    // from `e` and moved in would leave a copy of the seed on this stack.
-                    b.rng.insert(Csprng::new(&[0; 32])).rekey(&e);
+                    // Built unkeyed, then keyed where it lives: a generator made from `e`
+                    // and moved in would leave a copy of the seed on this stack.
+                    b.rng.insert(Csprng::unkeyed()).rekey(&e);
                     first = true;
                 }
             }
@@ -127,7 +127,7 @@ fn request_rng(rng: &mut Csprng) -> KResult<()> {
 /// Fills `out` with random bytes, or fails with `UNSUPPORTED` (no entropy source). May sleep
 /// (the first call, and reseeds, read the entropy device).
 pub fn fill(out: &mut [u8]) -> KResult<()> {
-    let mut rng = Csprng::new(&[0; 32]);
+    let mut rng = Csprng::unkeyed();
     request_rng(&mut rng)?;
     rng.fill(out);
     Ok(())
@@ -143,7 +143,7 @@ pub fn available() -> bool {
 /// for `len == 0`, so userspace can probe. `FAULT` may leave a prefix written.
 pub fn fill_user(addr: usize, len: usize) -> KResult<()> {
     check_range(addr, len)?;
-    let mut rng = Csprng::new(&[0; 32]);
+    let mut rng = Csprng::unkeyed();
     request_rng(&mut rng)?;
     let mut buf = [0u8; 1024];
     let mut done = 0;

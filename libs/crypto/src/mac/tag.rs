@@ -4,13 +4,16 @@
 //! the natural `tag == received` compiles to [`ct::eq_bytes`] instead of a short-circuiting
 //! memcmp that leaks how many leading bytes matched. Getting the raw bytes out is explicit
 //! ([`Tag::as_bytes`], [`Tag::into_bytes`]), for sending a tag or using an HMAC output as a key.
+//!
+//! An HMAC output is often a key (TLS Finished keys, HKDF internals), so a `Tag` is treated as
+//! a secret: not `Copy` (cloning is explicit), never printed by `Debug`, erased when dropped.
 
 use core::fmt;
 
 use crate::ct;
 use crate::hash::ByteArray;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Tag<A: ByteArray>(A);
 
 /// A Poly1305 / ChaCha20-Poly1305 tag.
@@ -25,8 +28,9 @@ impl<A: ByteArray> Tag<A> {
         self.0.as_ref()
     }
 
-    pub fn into_bytes(self) -> A {
-        self.0
+    /// The raw bytes; the `Tag` (now holding zeros) is erased as usual.
+    pub fn into_bytes(mut self) -> A {
+        core::mem::replace(&mut self.0, A::zeroed())
     }
 
     pub fn len(&self) -> usize {
@@ -59,12 +63,15 @@ impl<A: ByteArray> PartialEq<A> for Tag<A> {
     }
 }
 
+/// Redacted: a tag may be key material.
 impl<A: ByteArray> fmt::Debug for Tag<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Tag(")?;
-        for b in self.0.as_ref() {
-            write!(f, "{b:02x}")?;
-        }
-        f.write_str(")")
+        f.write_str("Tag(..)")
+    }
+}
+
+impl<A: ByteArray> Drop for Tag<A> {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }

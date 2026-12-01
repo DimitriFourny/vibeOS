@@ -1,19 +1,32 @@
-//! Test support (hidden from the docs): reading the dead stack, to check that secrets do not
-//! survive there (`tests/stack_residue.rs`, the target suite, the `stack_depth` unit test).
+//! Test support, compiled only with the `testing` feature (test builds): reading the dead
+//! stack, to check that secrets do not survive there (`tests/stack_residue.rs`, the target
+//! suite, the `stack_depth` unit test).
+
+/// The most [`copy_dead_stack`] will read.
+pub const DEAD_STACK_MAX: usize = 64 * 1024;
 
 /// Copies the `out.len()` bytes of stack directly below this function's own frame into `out`.
 /// Those bytes belong to frames that have returned. The read happens in assembly, so Rust
-/// never reads memory it considers uninitialized; the caller's thread must have that much
-/// stack below its current frame (test threads have megabytes).
+/// never reads memory it considers uninitialized.
+///
+/// # Safety
+/// The calling thread must have at least `out.len()` bytes of mapped stack below the caller's
+/// frame (test threads have megabytes: the host's 2 MiB test threads, vibeOS's 1 MiB main
+/// thread). Reading past the bottom of the stack faults or reads another mapping.
+///
+/// # Panics
+/// If `out.len() > DEAD_STACK_MAX`.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-pub fn copy_dead_stack(out: &mut [u8]) {
+pub unsafe fn copy_dead_stack(out: &mut [u8]) {
     let n = out.len();
+    assert!(n <= DEAD_STACK_MAX, "copy_dead_stack: {n} bytes requested");
     if n == 0 {
         return;
     }
-    // SAFETY: the loop reads the `n` bytes just below `sp` — mapped stack of this thread,
-    // below every live frame, not memory any Rust object owns — and writes them to `out`,
+    // SAFETY: the loop reads the `n` bytes just below `sp` — mapped stack of this thread by
+    // the caller's contract, below every live frame, not memory any Rust object owns — and
+    // writes them to `out`,
     // which is valid for `n` bytes. It uses no stack itself (`nostack`), so it cannot clobber
     // what it reads.
     unsafe {

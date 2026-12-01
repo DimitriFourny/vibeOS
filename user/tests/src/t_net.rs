@@ -47,6 +47,10 @@ pub static TESTS: &[Test] = &[
         f: churn_no_leak,
     },
     Test {
+        name: "net::connection_churn_on_busy_cpus",
+        f: churn_busy_cpus,
+    },
+    Test {
         name: "net::killed_process_frees_sockets",
         f: killed_process,
     },
@@ -451,30 +455,33 @@ fn wait_many_mixed() {
     drop(ch2);
 }
 
+/// `n` connections to `l` in a row: connect, accept, 100 bytes, close.
+fn churn(l: &TcpListener, n: usize) {
+    let addr = l.local_addr().unwrap();
+    for k in 0..n {
+        let mut c = TcpStream::connect(addr).unwrap();
+        let (mut s, _) = l.accept().unwrap();
+        c.write_all(&[k as u8; 100]).unwrap();
+        let mut b = [0u8; 128];
+        let mut got = 0;
+        while got < 100 {
+            got += s.read(&mut b).unwrap();
+        }
+        // Alternate who closes first (TIME-WAIT on either side).
+        if k % 2 == 0 {
+            drop(c);
+            drop(s);
+        } else {
+            drop(s);
+            drop(c);
+        }
+    }
+}
+
 fn churn_no_leak() {
     // Warm up allocations (slabs, handle tables) before the baseline.
     let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
-    let addr = l.local_addr().unwrap();
-    let round = |n: usize| {
-        for k in 0..n {
-            let mut c = TcpStream::connect(addr).unwrap();
-            let (mut s, _) = l.accept().unwrap();
-            c.write_all(&[k as u8; 100]).unwrap();
-            let mut b = [0u8; 128];
-            let mut got = 0;
-            while got < 100 {
-                got += s.read(&mut b).unwrap();
-            }
-            // Alternate who closes first (TIME-WAIT on either side).
-            if k % 2 == 0 {
-                drop(c);
-                drop(s);
-            } else {
-                drop(s);
-                drop(c);
-            }
-        }
-    };
+    let round = |n: usize| churn(&l, n);
     round(20);
     let before = socket_ids();
     let base = crate::t_soak::baseline();
@@ -494,6 +501,24 @@ fn churn_no_leak() {
         "kernel heap grew {} KiB",
         (heap1 - heap0) / 1024
     );
+}
+
+/// Connection churn while the CPUs get busy: the network thread then falls behind by
+/// milliseconds (most while the load ramps up, so the spinners start with the churn), and
+/// nothing on loopback waits for it. Closes used to wait for that thread: their buffers
+/// piled up to the stack's budget within a few hundred connections, and the listener reset
+/// connections whose client was already established (`connect` failed with CONN_RESET).
+fn churn_busy_cpus() {
+    let before = socket_ids();
+    let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
+    let n = alloc::format!("{}", 2 * crate::cpus());
+    let k = crate::child("spinners", &[&n], Vec::new(), None);
+    // Well past the budget (1/8 of RAM, at most 64 MiB: 256 connections of 2 x 128 KiB).
+    churn(&l, 2000);
+    k.kill().unwrap();
+    let _ = k.wait();
+    drop(l);
+    settle_new(&before, 3000, true, "connection churn on busy CPUs");
 }
 
 fn killed_process() {
