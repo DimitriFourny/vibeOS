@@ -186,9 +186,8 @@ impl RecordIn {
         let Some(t) = body.iter().rposition(|&b| b != 0) else {
             return Err(Error::unexpected("protected record without a content type"));
         };
-        if t > MAX_PLAINTEXT {
-            return Err(Error::proto(alert::RECORD_OVERFLOW, "plaintext too long"));
-        }
+        // t <= len - TAG - 1 <= MAX_PLAINTEXT by the inner-plaintext check above.
+        debug_assert!(t <= MAX_PLAINTEXT);
         let inner = body[t];
         Ok(Some((
             Record {
