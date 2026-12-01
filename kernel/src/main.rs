@@ -21,6 +21,7 @@ mod fs;
 mod init;
 mod irq;
 mod mm;
+mod net;
 mod object;
 mod panic;
 mod percpu;

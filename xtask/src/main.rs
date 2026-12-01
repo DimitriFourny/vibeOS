@@ -77,6 +77,10 @@ options:
                         `run` attaches target/vibeos/disk.img (256 MiB, mounted at /data)
                         by default
   --no-disk             run: boot without the default disk
+  --no-net              no network card (default: virtio-net on QEMU user networking, so
+                        the guest has 10.0.2.15 by DHCP, the host is 10.0.2.2)
+  --hostfwd RULE        run: forward a host port to the guest (QEMU syntax, repeatable),
+                        e.g. --hostfwd tcp::8080-:80
   --timeout SECS        kill QEMU after SECS (test default 60)
   --qemu-log FILE       TCG: log interrupts and guest errors to FILE
   -- ARGS...            extra raw QEMU arguments
@@ -99,6 +103,10 @@ struct Opts {
     /// Desktop boot options (`kbd=fr`, `theme=dark`, ...), appended to the command line.
     desktop: Vec<String>,
     tz_given: bool,
+    /// No virtio-net NIC.
+    no_net: bool,
+    /// `run`: QEMU `hostfwd` rules (`tcp::8080-:80`).
+    hostfwd: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -117,6 +125,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         no_disk: false,
         desktop: Vec::new(),
         tz_given: false,
+        no_net: false,
+        hostfwd: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -140,6 +150,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--qemu-log" => o.qemu_log = Some(val("--qemu-log")?),
             "--disk" => o.disk = Some(val("--disk")?),
             "--no-disk" => o.no_disk = true,
+            "--no-net" => o.no_net = true,
+            "--hostfwd" => o.hostfwd.push(val("--hostfwd")?),
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
@@ -250,6 +262,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
                     .ok()
             })
             .collect(),
+        net: (!o.no_net).then(|| o.hostfwd.clone()),
     }
 }
 

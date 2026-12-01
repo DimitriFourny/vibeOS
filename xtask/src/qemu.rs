@@ -66,6 +66,10 @@ pub struct QemuConfig {
     pub extra: Vec<String>,
     /// virtio-blk disks, in order (`vda`, `vdb`, ...).
     pub drives: Vec<Drive>,
+    /// A virtio-net NIC on QEMU user networking (SLIRP: guest 10.0.2.15/24, gateway and
+    /// host loopback 10.0.2.2, DNS proxy 10.0.2.3), with `hostfwd` rules such as
+    /// `tcp::8080-:80`. `None`: no NIC.
+    pub net: Option<Vec<String>>,
 }
 
 impl QemuConfig {
@@ -88,6 +92,19 @@ impl QemuConfig {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        if let Some(fwd) = &self.net {
+            let mut nd = String::from("user,id=n0");
+            for f in fwd {
+                nd.push_str(",hostfwd=");
+                nd.push_str(f);
+            }
+            d.extend([
+                "-netdev".into(),
+                nd,
+                "-device".into(),
+                "virtio-net-device,netdev=n0".into(),
+            ]);
+        }
         for (i, drv) in self.drives.iter().enumerate() {
             let ro = if drv.read_only { ",readonly=on" } else { "" };
             d.extend([

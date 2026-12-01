@@ -78,6 +78,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::SYS_POWEROFF => sys_poweroff(hv(a[0])?, a[1]),
         sys::FS_FIRST..=sys::FS_LAST => super::fs::call(nr, a),
         sys::DISPLAY_INFO..=sys::RESERVED_DISPLAY_INPUT_LAST => super::gfx::call(nr, a),
+        sys::NET_FIRST..=sys::NET_LAST => super::net::call(nr, a),
         _ => Err(Error::NOSYS),
     }
 }

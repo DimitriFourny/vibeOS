@@ -11,6 +11,7 @@ pub mod dma;
 pub mod gpu;
 pub mod input;
 pub mod mmio;
+pub mod net;
 pub mod queue;
 pub mod rng;
 #[cfg(feature = "selftest")]
@@ -46,7 +47,13 @@ pub struct Driver {
 }
 
 /// Every virtio driver in the kernel.
-static DRIVERS: &[Driver] = &[blk::DRIVER, gpu::DRIVER, input::DRIVER, rng::DRIVER];
+static DRIVERS: &[Driver] = &[
+    blk::DRIVER,
+    gpu::DRIVER,
+    input::DRIVER,
+    net::DRIVER,
+    rng::DRIVER,
+];
 
 pub mod device_id {
     pub const NET: u32 = 1;

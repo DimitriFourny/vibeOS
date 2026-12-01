@@ -316,8 +316,89 @@ pub mod sys {
     /// Numbers up to here are reserved for more display/input/clock calls (`NOSYS` today).
     pub const RESERVED_DISPLAY_INPUT_LAST: u64 = 127;
 
+    // ---- network (140..=159): sockets (`obj::SOCKET`) and the interface, see [`super::net`]
+    /// `socket_create(family, kind, cap_h, flags) -> socket_h`. `family`: `net::FAMILY_IPV4`;
+    /// `kind`: `net::KIND_STREAM` (TCP), `KIND_DGRAM` (UDP) or `KIND_PING` (ICMP echo: send
+    /// echo requests, receive the matching replies; no raw sockets needed for `ping`). The
+    /// handle has `BASIC | READ | WRITE`. `cap_h` and `flags` must be 0 (`INVALID`
+    /// otherwise): creating sockets is ambient today; `cap_h` is reserved for a network
+    /// capability handle that may gate it later without an ABI change. Errors: `INVALID`,
+    /// `LIMIT` (socket table full), `NO_MEMORY`.
+    pub const SOCKET_CREATE: u64 = 140;
+    /// `socket_bind(h, addr: *const SockAddr) -> 0`. Needs `WRITE`. Port 0 picks a free
+    /// ephemeral port (49152..=65535); the address must be unspecified, loopback or the
+    /// interface's. A TCP socket must be bound before `SOCKET_LISTEN`. Errors:
+    /// `ADDR_IN_USE`, `BAD_STATE` (already bound), `UNREACHABLE` (not a local address),
+    /// `INVALID`.
+    pub const SOCKET_BIND: u64 = 141;
+    /// `socket_connect(h, addr: *const SockAddr, deadline) -> 0`. Needs `WRITE`. TCP:
+    /// starts the handshake (binding an ephemeral port if needed) and **blocks** until it
+    /// completes or `deadline` passes (`0`: start it and return `SHOULD_WAIT`; then wait for
+    /// `WRITABLE` and call again to learn the outcome). Datagram sockets: sets the default
+    /// peer (only its datagrams are received). Errors: `CONN_REFUSED`, `UNREACHABLE`,
+    /// `NET_DOWN` (no interface or link down, and not a loopback address), `TIMED_OUT`
+    /// (`deadline`, or the peer never answered), `ADDR_IN_USE`, `BAD_STATE` (already
+    /// connected or listening), `CANCELED`, `INVALID`.
+    pub const SOCKET_CONNECT: u64 = 142;
+    /// `socket_listen(h, backlog) -> 0`. Needs `WRITE`. TCP, bound. `backlog` (clamped to
+    /// 1..=`net::BACKLOG_MAX`) bounds the connections awaiting `SOCKET_ACCEPT`; half-open
+    /// connections are bounded separately (the oldest is dropped under a SYN flood).
+    /// `READABLE` = a connection can be accepted. Errors: `BAD_STATE`, `ADDR_IN_USE`.
+    pub const SOCKET_LISTEN: u64 = 143;
+    /// `socket_accept(h, peer_out: *mut SockAddr, deadline) -> new_socket_h`. Needs `READ`.
+    /// **Blocks** until a connection is established (`deadline` 0: `SHOULD_WAIT` if none).
+    /// `peer_out` may be 0. Errors: `BAD_STATE` (not listening), `TIMED_OUT`, `CANCELED`,
+    /// `LIMIT` (handle table full; the connection stays queued).
+    pub const SOCKET_ACCEPT: u64 = 144;
+    /// `socket_send(h, buf, len, flags, deadline) -> n`. Needs `WRITE`. TCP: queues up to
+    /// `len` bytes, **blocking** until at least one byte fits (`deadline` 0: `SHOULD_WAIT`
+    /// instead); returns how many were queued (may be fewer than `len`). Datagram sockets:
+    /// one datagram to the connected peer. `flags` must be 0. Errors: `PEER_CLOSED` (after
+    /// `SOCKET_SHUTDOWN` or close), `CONN_RESET`, `TIMED_OUT`, `NOT_CONNECTED`, `TOO_BIG`
+    /// (datagram over the path MTU; there is no fragmentation), `CANCELED`.
+    pub const SOCKET_SEND: u64 = 145;
+    /// `socket_recv(h, buf, len, flags, deadline) -> n`. Needs `READ`. **Blocks** until
+    /// data is available (`deadline` 0: `SHOULD_WAIT` instead). TCP: up to `len` bytes, `0`
+    /// = end of stream. Datagram sockets: one datagram (excess bytes are discarded; use
+    /// `SOCKET_RECVFROM` to learn the size). `flags` must be 0. Errors: `CONN_RESET`,
+    /// `TIMED_OUT` (connection timed out, or `deadline`), `CONN_REFUSED` (ICMP port
+    /// unreachable on a connected datagram socket), `NOT_CONNECTED`, `CANCELED`.
+    pub const SOCKET_RECV: u64 = 146;
+    /// `socket_sendto(h, buf, len, addr: *const SockAddr, flags, deadline) -> n`. Datagram
+    /// sockets (binds an ephemeral port first if needed). Ping sockets: `buf` is an ICMP
+    /// echo request (type 8, code 0, then identifier, sequence and payload); the kernel sets
+    /// the identifier (the socket's "port") and the checksum. Never blocks today (a full
+    /// output queue drops the datagram, like a congested network); `deadline` is accepted
+    /// for symmetry. Errors: as `SOCKET_SEND`, `UNREACHABLE`, `NET_DOWN`, `INVALID` (TCP
+    /// socket, bad echo request).
+    pub const SOCKET_SENDTO: u64 = 147;
+    /// `socket_recvfrom(h, buf, len, info: *mut DatagramInfo, flags, deadline) -> n`.
+    /// Datagram sockets: like `SOCKET_RECV`, and fills `info` (may be 0): source, full
+    /// length, TTL, `net::DGRAM_TRUNCATED`. Ping sockets receive the whole ICMP echo reply.
+    pub const SOCKET_RECVFROM: u64 = 148;
+    /// `socket_shutdown(h, how) -> 0`. Needs `WRITE`. TCP: `net::SHUT_WRITE` sends FIN
+    /// after the queued data (the peer reads end of stream), `SHUT_READ` discards further
+    /// input, `SHUT_BOTH` both. Errors: `NOT_CONNECTED`, `INVALID`.
+    pub const SOCKET_SHUTDOWN: u64 = 149;
+    /// `socket_info(h, out: *mut SocketInfo, len) -> size`. Local and peer address, state,
+    /// queues, pending error, TCP internals. Errors: `BUFFER_TOO_SMALL`.
+    pub const SOCKET_INFO: u64 = 150;
+    /// `net_info(out: *mut NetInfo, len) -> size`. Interface state, configuration and
+    /// counters. Works without a network interface (`net::FLAG_PRESENT` clear). Errors:
+    /// `BUFFER_TOO_SMALL`.
+    pub const NET_INFO: u64 = 151;
+    /// `net_configure(resource_h, cfg: *const NetConfig, len) -> 0`. Needs a resource handle
+    /// with `MANAGE` (the root resource). `cfg.op`: `net::CONFIG_DHCP` (start DHCP),
+    /// `CONFIG_STATIC` (address/prefix, gateway, DNS from `cfg`; stops DHCP),
+    /// `CONFIG_LINK_DOWN` / `CONFIG_LINK_UP` (administratively). Errors: `ACCESS`,
+    /// `NET_DOWN` (no interface), `INVALID`.
+    pub const NET_CONFIGURE: u64 = 152;
+    /// First and last numbers of the network range (`NOSYS` for unassigned ones).
+    pub const NET_FIRST: u64 = 140;
+    pub const NET_LAST: u64 = 159;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 128;
+    pub const COUNT: u64 = 160;
 }
 
 /// Error codes. Syscalls return `-(code)`.
@@ -355,6 +436,20 @@ pub mod err {
     pub const READ_ONLY: i64 = 27;
     /// Rename between different filesystems.
     pub const CROSS_DEVICE: i64 = 28;
+    /// The peer refused the connection (TCP RST to our SYN, ICMP port unreachable).
+    pub const CONN_REFUSED: i64 = 29;
+    /// The connection was reset by the peer.
+    pub const CONN_RESET: i64 = 30;
+    /// No route to the destination (no address/gateway, neighbour unresolved, ICMP
+    /// unreachable).
+    pub const UNREACHABLE: i64 = 31;
+    /// The local address/port is in use.
+    pub const ADDR_IN_USE: i64 = 32;
+    pub const NOT_CONNECTED: i64 = 33;
+    /// No network: no interface, networking disabled (`net=off`) or link down.
+    pub const NET_DOWN: i64 = 34;
+    /// A datagram larger than the path MTU (no IP fragmentation).
+    pub const TOO_BIG: i64 = 35;
 
     /// Short name of an error code (for logs).
     pub fn name(code: i64) -> &'static str {
@@ -387,6 +482,13 @@ pub mod err {
             NO_SPACE => "NO_SPACE",
             READ_ONLY => "READ_ONLY",
             CROSS_DEVICE => "CROSS_DEVICE",
+            CONN_REFUSED => "CONN_REFUSED",
+            CONN_RESET => "CONN_RESET",
+            UNREACHABLE => "UNREACHABLE",
+            ADDR_IN_USE => "ADDR_IN_USE",
+            NOT_CONNECTED => "NOT_CONNECTED",
+            NET_DOWN => "NET_DOWN",
+            TOO_BIG => "TOO_BIG",
             _ => "?",
         }
     }
@@ -408,6 +510,8 @@ pub mod obj {
     pub const DISPLAY: u32 = 9;
     /// A queue of input events from every input device (only init receives one).
     pub const INPUT_QUEUE: u32 = 10;
+    /// A network socket (TCP, UDP or ICMP echo), see [`super::net`].
+    pub const SOCKET: u32 = 11;
 }
 
 /// Handle rights.
@@ -430,11 +534,14 @@ pub mod rights {
 
 /// Signal bits (`WaitItem::signals` / `observed`).
 pub mod signals {
-    /// Channel: a message is queued. Console, input queue: input is available.
+    /// Channel: a message is queued. Console, input queue: input is available. Socket:
+    /// data, end of stream or an error can be read; listener: a connection can be accepted.
     pub const READABLE: u32 = 1 << 0;
-    /// Channel: the peer's queue has room.
+    /// Channel: the peer's queue has room. Socket: connected and the send buffer has room
+    /// (also asserted when a connect failed: the next call reports the error).
     pub const WRITABLE: u32 = 1 << 1;
-    /// Channel: the other endpoint is closed.
+    /// Channel: the other endpoint is closed. Socket: the peer will send nothing more
+    /// (FIN received, reset, timed out, closed).
     pub const PEER_CLOSED: u32 = 1 << 2;
     /// Process / thread: it has exited.
     pub const TERMINATED: u32 = 1 << 3;
@@ -747,6 +854,212 @@ const _: () = assert!(
         && core::mem::size_of::<InputEvent>() == 24
         && core::mem::size_of::<InputDeviceInfo>() == 104
         && core::mem::size_of::<InputQueueInfo>() == 24
+);
+
+/// Network constants (`SOCKET_*`, `NET_*` syscalls).
+///
+/// # Model
+/// One Ethernet interface (virtio-net) plus loopback (127.0.0.0/8 and the interface's own
+/// address, which work even without a NIC). IPv4 only today: every address crosses the ABI
+/// as a [`SockAddr`] with a `family` field and 16 address bytes, so IPv6 needs no new calls.
+/// Configured by DHCP at boot unless the kernel command line says `ip=ADDR/PREFIX,GATEWAY[,DNS]`
+/// (static) or `net=off`. The kernel does not resolve names: `vibe_rt::net` reads the DNS
+/// servers from `NET_INFO` and resolves in userspace.
+///
+/// Sockets are ordinary handles: wait on them with `OBJECT_WAIT_MANY` together with anything
+/// else (see [`super::signals`]); every blocking call takes an absolute `deadline`
+/// (`DEADLINE_INFINITE` = forever, `0` = never block: `SHOULD_WAIT`). Closing the last
+/// handle closes the socket: a TCP connection still delivers what was queued and ends with
+/// FIN (or RST if received data was left unread) in the background; nothing outlives that,
+/// and a process dying is the same as closing all its handles.
+///
+/// Limits: `SOCKETS_MAX` sockets system-wide; per TCP connection `TCP_BUFFER` bytes of send
+/// and of receive buffer (window scaling negotiated); `DGRAM_BUFFER` bytes of queued
+/// datagrams per UDP/ping socket.
+pub mod net {
+    pub const FAMILY_IPV4: u16 = 4;
+    /// Reserved for IPv6 (`SockAddr::addr` holds 16 bytes for it).
+    pub const FAMILY_IPV6: u16 = 6;
+    pub const KIND_STREAM: u32 = 1;
+    pub const KIND_DGRAM: u32 = 2;
+    pub const KIND_PING: u32 = 3;
+    pub const SHUT_READ: u32 = 1;
+    pub const SHUT_WRITE: u32 = 2;
+    pub const SHUT_BOTH: u32 = 3;
+    pub const BACKLOG_MAX: u32 = 128;
+    pub const SOCKETS_MAX: usize = 1024;
+    pub const TCP_BUFFER: usize = 64 * 1024;
+    pub const DGRAM_BUFFER: usize = 64 * 1024;
+    /// `DatagramInfo::flags`: the datagram was larger than the buffer.
+    pub const DGRAM_TRUNCATED: u8 = 1;
+    /// `SocketInfo::state` for TCP (RFC 9293 names); datagram sockets report 0.
+    pub const TCP_CLOSED: u32 = 0;
+    pub const TCP_LISTEN: u32 = 1;
+    pub const TCP_SYN_SENT: u32 = 2;
+    pub const TCP_SYN_RECEIVED: u32 = 3;
+    pub const TCP_ESTABLISHED: u32 = 4;
+    pub const TCP_FIN_WAIT1: u32 = 5;
+    pub const TCP_FIN_WAIT2: u32 = 6;
+    pub const TCP_CLOSE_WAIT: u32 = 7;
+    pub const TCP_CLOSING: u32 = 8;
+    pub const TCP_LAST_ACK: u32 = 9;
+    pub const TCP_TIME_WAIT: u32 = 10;
+    /// `NetInfo::flags`.
+    pub const FLAG_PRESENT: u32 = 1 << 0;
+    pub const FLAG_LINK_UP: u32 = 1 << 1;
+    /// Configured by DHCP (else static or unconfigured).
+    pub const FLAG_DHCP: u32 = 1 << 2;
+    /// An address is configured.
+    pub const FLAG_CONFIGURED: u32 = 1 << 3;
+    /// Networking disabled on the command line (`net=off`).
+    pub const FLAG_DISABLED: u32 = 1 << 4;
+    /// `NetInfo::dhcp_state`.
+    pub const DHCP_OFF: u32 = 0;
+    pub const DHCP_SELECTING: u32 = 1;
+    pub const DHCP_REQUESTING: u32 = 2;
+    pub const DHCP_BOUND: u32 = 3;
+    pub const DHCP_RENEWING: u32 = 4;
+    pub const DHCP_REBINDING: u32 = 5;
+    pub const DNS_MAX: usize = 3;
+    /// `NetConfig::op`.
+    pub const CONFIG_DHCP: u32 = 1;
+    pub const CONFIG_STATIC: u32 = 2;
+    pub const CONFIG_LINK_DOWN: u32 = 3;
+    pub const CONFIG_LINK_UP: u32 = 4;
+}
+
+/// A socket address (32 bytes). IPv4: `family = net::FAMILY_IPV4`, `addr[..4]` in network
+/// byte order, the rest zero. For ping sockets `port` is the ICMP echo identifier.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SockAddr {
+    pub family: u16,
+    pub port: u16,
+    /// IPv6 flow label (reserved, 0).
+    pub flow: u32,
+    pub addr: [u8; 16],
+    /// IPv6 scope id (reserved, 0).
+    pub scope: u32,
+    pub _reserved: u32,
+}
+
+impl SockAddr {
+    pub const fn v4(a: [u8; 4], port: u16) -> Self {
+        Self {
+            family: net::FAMILY_IPV4,
+            port,
+            flow: 0,
+            addr: [a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            scope: 0,
+            _reserved: 0,
+        }
+    }
+
+    pub fn ipv4(&self) -> Option<[u8; 4]> {
+        (self.family == net::FAMILY_IPV4).then(|| [self.addr[0], self.addr[1], self.addr[2], self.addr[3]])
+    }
+}
+
+/// `SOCKET_RECVFROM` result (40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DatagramInfo {
+    pub from: SockAddr,
+    /// Full length of the datagram (more than returned if truncated).
+    pub len: u32,
+    /// IP TTL it arrived with.
+    pub ttl: u8,
+    /// `net::DGRAM_TRUNCATED`.
+    pub flags: u8,
+    pub _pad: [u8; 2],
+}
+
+/// `SOCKET_INFO` (120 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SocketInfo {
+    /// `net::KIND_*`.
+    pub kind: u32,
+    /// `net::TCP_*` (0 for datagram sockets).
+    pub state: u32,
+    pub local: SockAddr,
+    /// Family 0 if none.
+    pub peer: SockAddr,
+    /// Bytes (TCP) / bytes of datagrams queued to read; for a listener, connections ready.
+    pub recv_queued: u32,
+    /// TCP: bytes queued to send, unacknowledged ones included.
+    pub send_queued: u32,
+    /// Pending error (`err::*`, positive), 0 if none.
+    pub error: u32,
+    /// `DGRAM_TRUNCATED`-style flags (reserved, 0).
+    pub flags: u32,
+    /// TCP: segment size, congestion window (bytes), smoothed RTT and RTO (ns),
+    /// retransmitted segments.
+    pub mss: u32,
+    pub cwnd: u32,
+    pub srtt_ns: u64,
+    pub rto_ns: u64,
+    pub retransmits: u64,
+}
+
+/// `NET_INFO` (280 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetInfo {
+    /// `net::FLAG_*`.
+    pub flags: u32,
+    pub mtu: u32,
+    /// MAC address in `mac[..6]`.
+    pub mac: [u8; 8],
+    pub addr: SockAddr,
+    pub prefix: u32,
+    /// `net::DHCP_*`.
+    pub dhcp_state: u32,
+    pub gateway: SockAddr,
+    /// Unused entries have family 0.
+    pub dns: [SockAddr; net::DNS_MAX],
+    /// DHCP lease duration (s) and remaining time (ns); 0 without a lease.
+    pub lease_secs: u32,
+    pub sockets: u32,
+    pub lease_remaining_ns: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    /// Received frames dropped (malformed, not for us, queues full, fragments).
+    pub rx_dropped: u64,
+    /// Outgoing packets dropped (queues full, neighbour unresolved).
+    pub tx_dropped: u64,
+    pub tcp_connections: u32,
+    pub _reserved: u32,
+    /// Bytes of socket buffers allocated.
+    pub buffer_bytes: u64,
+    pub tcp_retransmits: u64,
+    /// Monotonic time (ns) the interface got its current address, 0 if none.
+    pub configured_ns: u64,
+}
+
+/// `NET_CONFIGURE` request (168 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetConfig {
+    /// `net::CONFIG_*`.
+    pub op: u32,
+    /// `CONFIG_STATIC`: prefix length of `addr`.
+    pub prefix: u32,
+    pub addr: SockAddr,
+    /// Family 0: no gateway.
+    pub gateway: SockAddr,
+    /// Family 0: unused.
+    pub dns: [SockAddr; net::DNS_MAX],
+}
+
+const _: () = assert!(
+    core::mem::size_of::<SockAddr>() == 32
+        && core::mem::size_of::<DatagramInfo>() == 40
+        && core::mem::size_of::<SocketInfo>() == 120
+        && core::mem::size_of::<NetInfo>() == 280
+        && core::mem::size_of::<NetConfig>() == 168
 );
 
 /// `OBJECT_INFO` / `SYS_INFO` topics.

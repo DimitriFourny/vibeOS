@@ -17,6 +17,7 @@ pub mod entropy;
 #[cfg(feature = "selftest")]
 mod gfxdemo;
 pub mod input;
+pub mod net;
 pub mod observer;
 pub mod rtc;
 pub mod virtio;

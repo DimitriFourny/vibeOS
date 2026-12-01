@@ -11,6 +11,7 @@
 mod fs;
 mod gfx;
 mod handlers;
+pub mod net;
 
 use crate::arch::TrapFrame;
 use crate::object::Error;
@@ -93,6 +94,19 @@ pub fn name(nr: u64) -> &'static str {
         sys::FILE_READ_AT => "file_read_at",
         sys::FILE_WRITE_AT => "file_write_at",
         sys::FILE_SET_TIMES => "file_set_times",
+        sys::SOCKET_CREATE => "socket_create",
+        sys::SOCKET_BIND => "socket_bind",
+        sys::SOCKET_CONNECT => "socket_connect",
+        sys::SOCKET_LISTEN => "socket_listen",
+        sys::SOCKET_ACCEPT => "socket_accept",
+        sys::SOCKET_SEND => "socket_send",
+        sys::SOCKET_RECV => "socket_recv",
+        sys::SOCKET_SENDTO => "socket_sendto",
+        sys::SOCKET_RECVFROM => "socket_recvfrom",
+        sys::SOCKET_SHUTDOWN => "socket_shutdown",
+        sys::SOCKET_INFO => "socket_info",
+        sys::NET_INFO => "net_info",
+        sys::NET_CONFIGURE => "net_configure",
         _ => "?",
     }
 }

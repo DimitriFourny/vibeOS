@@ -1,0 +1,370 @@
+//! Network subsystem: kernel glue around the pure `vibe-net` stack.
+//!
+//! * One [`Stack`] (the NIC, if any, plus loopback) behind a sleeping mutex. Socket syscalls
+//!   lock it, do their step, then let the stack transmit what became sendable and publish
+//!   readiness changes as object signals — all before unlocking ([`with`]). User memory is
+//!   never touched with the lock held: data is copied to/from kernel buffers outside it.
+//! * The `net` kernel thread does everything time- or device-driven: it drains received
+//!   frames when the NIC interrupt kicks it, runs the stack's timers when its one-shot
+//!   deadline passes (a `WaitQueue` wait with that deadline: an idle stack has no deadline,
+//!   so an idle system takes no wakeups), and finishes closes of dropped sockets.
+//! * [`socket::Socket`] is the kernel object (`obj::SOCKET`): a stack socket id plus a
+//!   `SignalState` (`READABLE` / `WRITABLE` / `PEER_CLOSED`), so sockets work with
+//!   `OBJECT_WAIT_MANY` like everything else. Blocking calls wait on those signals.
+//!
+//! Lock order: stack mutex → socket registry spinlock → signal-state spinlocks. Device
+//! access (receive, transmit) happens only with the stack mutex held; the NIC interrupt
+//! handler touches neither, it only kicks the thread.
+//!
+//! Configuration: `net=off` on the kernel command line leaves the NIC alone (loopback
+//! still works); `ip=ADDR/PREFIX,GATEWAY[,DNS]` configures statically; otherwise DHCP runs
+//! in the background (boot does not wait for it).
+
+pub mod socket;
+#[cfg(feature = "selftest")]
+mod tests;
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Weak;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use vibe_net::{Config, Ipv4Addr, Link, Readiness, SocketId, Stack};
+
+use crate::drivers::net::NetDevice;
+use crate::sync::{Mutex, Once, SpinLock, WaitQueue};
+use crate::time::{self, Instant};
+use crate::{bootargs, info, sched, warn};
+
+pub use socket::Socket;
+
+struct Inner {
+    stack: Stack,
+    events: Vec<(SocketId, Readiness)>,
+    objs: Vec<(alloc::sync::Arc<Socket>, Readiness)>,
+    /// Address last logged (to report DHCP results once).
+    shown_addr: Option<(Ipv4Addr, u8)>,
+    shown_link: bool,
+}
+
+pub struct Net {
+    inner: Mutex<Inner>,
+    dev: Option<&'static dyn NetDevice>,
+    disabled: bool,
+    sockets: SpinLock<BTreeMap<u32, Weak<Socket>>>,
+    closing: SpinLock<Vec<SocketId>>,
+    configured_at: AtomicU64,
+    /// `NET_CONFIGURE` took the link down.
+    admin_down: AtomicBool,
+}
+
+static NET: Once<Net> = Once::new();
+static KICK: AtomicBool = AtomicBool::new(false);
+static WAKE: WaitQueue = WaitQueue::new();
+/// The deadline the network thread sleeps until (`u64::MAX`: none). A step that needs an
+/// earlier one kicks the thread.
+static ARMED: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Frames handed to the stack per pass of the thread (bounded lock hold time).
+const RX_BUDGET: usize = 256;
+
+/// Wakes the network thread (IRQ-safe).
+pub fn kick() {
+    KICK.store(true, Ordering::Release);
+    WAKE.wake_all();
+}
+
+/// The subsystem, once initialised.
+pub fn get() -> Option<&'static Net> {
+    NET.get()
+}
+
+/// The stack sees the NIC through this (only with the stack mutex held).
+struct DevLink(Option<&'static dyn NetDevice>);
+
+impl Link for DevLink {
+    fn tx_buffer(&mut self) -> Option<&mut [u8]> {
+        let (p, n) = self.0?.tx_slot()?;
+        // SAFETY: `tx_slot` reserved this DMA buffer for us until `tx_commit`; we are its only
+        // user (stack mutex held), and the slice's lifetime is tied to `&mut self`, which the
+        // stack does not hold across `commit` or the next `tx_buffer`.
+        Some(unsafe { core::slice::from_raw_parts_mut(p, n) })
+    }
+
+    fn commit(&mut self, len: usize) {
+        if let Some(d) = self.0 {
+            d.tx_commit(len);
+        }
+    }
+}
+
+/// `ip=` contents: address/prefix, gateway, DNS server.
+type StaticConfig = ((Ipv4Addr, u8), Option<Ipv4Addr>, Option<Ipv4Addr>);
+
+/// Parses `ip=ADDR/PREFIX,GATEWAY[,DNS]` (GATEWAY may be empty).
+fn static_config(s: &str) -> Option<StaticConfig> {
+    let mut it = s.split(',');
+    let (a, p) = it.next()?.split_once('/')?;
+    let addr = Ipv4Addr::parse(a)?;
+    let prefix: u8 = p.parse().ok().filter(|p| (1..=32).contains(p))?;
+    let gw = match it.next() {
+        None | Some("") => None,
+        Some(g) => Some(Ipv4Addr::parse(g)?),
+    };
+    let dns = match it.next() {
+        None | Some("") => None,
+        Some(d) => Some(Ipv4Addr::parse(d)?),
+    };
+    Some(((addr, prefix), gw, dns))
+}
+
+/// Late-init stage (after the drivers): creates the stack, starts DHCP and the thread.
+/// Never waits for the network.
+pub fn init() {
+    let t0 = Instant::now();
+    let disabled = bootargs::value("net") == Some("off");
+    let dev = if disabled {
+        None
+    } else {
+        crate::drivers::net::first()
+    };
+    let ram = crate::mm::frame::managed_pages() * crate::mm::PAGE_SIZE;
+    let cfg = Config {
+        mac: dev.map(|d| vibe_net::MacAddr(d.mac())),
+        mtu: dev.map_or(1500, |d| d.mtu()),
+        max_sockets: vibe_abi::net::SOCKETS_MAX,
+        // Socket buffers may take at most 1/8 of RAM (and never more than 64 MiB).
+        buffer_budget: (ram / 8).min(64 << 20),
+        ..Config::default()
+    };
+    let mut seed = [0u8; 8];
+    crate::drivers::entropy::fill(&mut seed);
+    let seed = u64::from_le_bytes(seed) ^ time::ticks().rotate_left(29);
+    let now = time::now_ns();
+    let mut stack = Stack::new(cfg, seed, now);
+    let mut how = "loopback only";
+    if let Some(d) = dev {
+        stack.set_link(d.link_up(), now);
+        match bootargs::value("ip").map(|v| (v, static_config(v))) {
+            Some((_, Some((addr, gw, dns)))) => {
+                let dns: Vec<Ipv4Addr> = dns.into_iter().collect();
+                if stack.configure_static(Some(addr), gw, &dns).is_err() {
+                    warn!("net: invalid ip= configuration, using DHCP");
+                    stack.start_dhcp(now);
+                    how = "DHCP";
+                } else {
+                    how = "static";
+                }
+            }
+            Some((v, None)) => {
+                warn!(
+                    "net: cannot parse ip={} (ADDR/PREFIX,GATEWAY[,DNS]), using DHCP",
+                    v
+                );
+                stack.start_dhcp(now);
+                how = "DHCP";
+            }
+            None => {
+                stack.start_dhcp(now);
+                how = "DHCP";
+            }
+        }
+    }
+    let net = Net {
+        inner: Mutex::new(Inner {
+            stack,
+            events: Vec::new(),
+            objs: Vec::new(),
+            shown_addr: None,
+            shown_link: true,
+        }),
+        dev,
+        disabled,
+        sockets: SpinLock::new(BTreeMap::new()),
+        closing: SpinLock::new(Vec::new()),
+        configured_at: AtomicU64::new(0),
+        admin_down: AtomicBool::new(false),
+    };
+    if NET.set(net).is_err() {
+        return;
+    }
+    if sched::spawn("net", worker).is_err() {
+        warn!("net: cannot start the network thread");
+        return;
+    }
+    match (disabled, dev) {
+        (true, _) => info!("net: disabled (net=off), loopback only"),
+        (false, None) => info!("net: no network device, loopback only"),
+        (false, Some(d)) => info!(
+            "net: {} configured by {} ({} us)",
+            d.name(),
+            how,
+            t0.elapsed().as_micros()
+        ),
+    }
+}
+
+/// Runs `f` on the stack, then lets it make progress and publishes readiness changes.
+/// `None` before initialisation.
+pub fn with<R>(f: impl FnOnce(&mut Stack, u64) -> R) -> Option<R> {
+    let net = NET.get()?;
+    let mut g = net.inner.lock();
+    let now = time::now_ns();
+    let r = f(&mut g.stack, now);
+    net.after(&mut g, now);
+    Some(r)
+}
+
+impl Net {
+    /// Timers, loopback and transmission; signals; makes sure the thread's deadline is
+    /// early enough.
+    fn after(&self, g: &mut Inner, now: u64) {
+        let mut link = DevLink(self.dev);
+        g.stack.process(&mut link, now);
+        if let Some(d) = self.dev {
+            d.tx_flush();
+        }
+        let mut events = core::mem::take(&mut g.events);
+        g.stack.take_events(&mut events);
+        if !events.is_empty() {
+            let mut objs = core::mem::take(&mut g.objs);
+            {
+                let reg = self.sockets.lock();
+                objs.extend(
+                    events
+                        .drain(..)
+                        .filter_map(|(id, r)| Some((reg.get(&id.0)?.upgrade()?, r))),
+                );
+            }
+            // Outside the registry lock: dropping the last reference of a socket closed
+            // meanwhile takes that lock again.
+            for (s, r) in objs.drain(..) {
+                s.set_readiness(r);
+            }
+            g.objs = objs;
+        }
+        g.events = events;
+        if let Some(d) = g.stack.next_deadline()
+            && d < ARMED.load(Ordering::Acquire)
+        {
+            kick();
+        }
+    }
+
+    /// Logs configuration changes (DHCP results, link changes). Thread only.
+    fn log_changes(&self, g: &mut Inner, now: u64) {
+        let link = self.link_up();
+        if g.stack.addr() == g.shown_addr && link == g.shown_link {
+            return;
+        }
+        let i = g.stack.info();
+        if i.addr != g.shown_addr {
+            g.shown_addr = i.addr;
+            match i.addr {
+                Some((a, p)) => {
+                    self.configured_at.store(now.max(1), Ordering::Relaxed);
+                    info!(
+                        "net: {}/{} gateway {} dns {} ({}) at {} ms",
+                        a,
+                        p,
+                        OptIp(i.gateway),
+                        OptIp(i.dns[0]),
+                        if i.dhcp.is_some() { "dhcp" } else { "static" },
+                        now / 1_000_000
+                    );
+                }
+                None => {
+                    self.configured_at.store(0, Ordering::Relaxed);
+                    info!("net: address released");
+                }
+            }
+        }
+        if i.present && i.link_up != g.shown_link {
+            g.shown_link = i.link_up;
+            info!("net: link {}", if i.link_up { "up" } else { "down" });
+        }
+    }
+
+    pub fn device(&self) -> Option<&'static dyn NetDevice> {
+        self.dev
+    }
+
+    pub fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub fn set_admin_down(&self, down: bool) {
+        self.admin_down.store(down, Ordering::Release);
+        kick();
+    }
+
+    fn link_up(&self) -> bool {
+        self.dev.is_some_and(|d| d.link_up()) && !self.admin_down.load(Ordering::Acquire)
+    }
+
+    pub fn configured_at(&self) -> u64 {
+        self.configured_at.load(Ordering::Relaxed)
+    }
+
+    fn register(&self, s: &alloc::sync::Arc<Socket>) {
+        self.sockets
+            .lock()
+            .insert(s.id().0, alloc::sync::Arc::downgrade(s));
+    }
+
+    /// A socket object went away: its stack socket is closed by the thread (the drop may
+    /// happen with the stack lock held).
+    fn dropped(&self, id: SocketId) {
+        self.sockets.lock().remove(&id.0);
+        self.closing.lock().push(id);
+        kick();
+    }
+
+    /// Sockets whose objects exist.
+    pub fn open_sockets(&self) -> usize {
+        self.sockets.lock().len()
+    }
+}
+
+struct OptIp(Option<Ipv4Addr>);
+
+impl core::fmt::Display for OptIp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(a) => write!(f, "{}", a),
+            None => f.write_str("none"),
+        }
+    }
+}
+
+fn worker() {
+    let Some(net) = NET.get() else { return };
+    loop {
+        let mut more = false;
+        let deadline = {
+            let mut g = net.inner.lock();
+            let now = time::now_ns();
+            let closing = core::mem::take(&mut *net.closing.lock());
+            for id in closing {
+                g.stack.close(id, now);
+            }
+            if let Some(d) = net.dev {
+                g.stack.set_link(net.link_up(), now);
+                let stack = &mut g.stack;
+                let n = d.receive(RX_BUDGET, &mut |f| stack.ingest(f, now));
+                more = n >= RX_BUDGET;
+            }
+            net.after(&mut g, now);
+            net.log_changes(&mut g, now);
+            let d = g.stack.next_deadline();
+            ARMED.store(d.unwrap_or(u64::MAX), Ordering::Release);
+            d
+        };
+        if more {
+            continue;
+        }
+        WAKE.wait_until_deadline(
+            || KICK.swap(false, Ordering::AcqRel),
+            deadline.map(Instant::from_nanos),
+        );
+    }
+}
