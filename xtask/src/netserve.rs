@@ -17,10 +17,12 @@
 //! | `/status/CODE` | that status with a short body |
 //! | `/slow` | headers and 10 bytes of a 1000-byte body, then nothing for 30 s |
 //! | `/reset` | headers and part of the body, then a TCP reset |
+//! | `/to-https/PORT` | `302` to `https://tls.test:PORT/hello` (the TLS servers, `tlsserve`) |
 //! | `POST /echo` | the request body back |
 //!
 //! TCP echo: echoes until the client closes. UDP echo: every datagram back to its sender.
-//! DNS (UDP): `host.test` A 10.0.2.2; `alias.test` CNAME `host.test` (+ its A);
+//! DNS (UDP): `host.test`, `tls.test`, `x.wild.test` and `other.test` A 10.0.2.2;
+//! `alias.test` CNAME `host.test` (+ its A);
 //! `chain.test` CNAME `alias.test` (no A: the resolver must query again); `nx.test` and
 //! anything else NXDOMAIN.
 
@@ -165,10 +167,15 @@ fn dns_answer(q: &[u8]) -> Option<Vec<u8>> {
         target: t.into(),
     };
     let recs: Vec<Record> = match (name.as_str(), qtype) {
-        ("host.test", dns::TYPE_A) => vec![a("host.test")],
+        (n @ ("host.test" | "tls.test" | "x.wild.test" | "other.test"), dns::TYPE_A) => {
+            vec![a(n)]
+        }
         ("alias.test", dns::TYPE_A) => vec![cname("alias.test", "host.test"), a("host.test")],
         ("chain.test", dns::TYPE_A) => vec![cname("chain.test", "alias.test")],
-        ("host.test" | "alias.test" | "chain.test", _) => vec![],
+        (
+            "host.test" | "alias.test" | "chain.test" | "tls.test" | "x.wild.test" | "other.test",
+            _,
+        ) => vec![],
         _ => return dns::build_response(q, &[], true),
     };
     dns::build_response(q, &recs, false)
@@ -280,6 +287,15 @@ fn serve_http(mut c: TcpStream, big: &[u8]) -> std::io::Result<()> {
             c.write_all(b"0\r\nX-Trailer: done\r\n\r\n")?;
         }
         (_, "/loop") => respond(&mut c, "302 Found", "Location: /loop\r\n", b"")?,
+        (_, p) if p.starts_with("/to-https/") => {
+            let port: u16 = p["/to-https/".len()..].parse().unwrap_or(443);
+            respond(
+                &mut c,
+                "302 Found",
+                &format!("Location: https://tls.test:{port}/hello\r\n"),
+                b"moved",
+            )?;
+        }
         (_, p) if p.starts_with("/redirect/") => {
             let n: u32 = p["/redirect/".len()..].parse().unwrap_or(0);
             let to = if n == 0 {

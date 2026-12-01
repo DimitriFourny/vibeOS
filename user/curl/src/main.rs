@@ -1,4 +1,4 @@
-//! curl: transfer a URL (HTTP/1.1 over `vibe_http`; no TLS yet).
+//! curl: transfer a URL (HTTP/1.1 over `vibe_http`; `https://` over TLS 1.3, `vibe_rt::tls`).
 //!
 //! `curl [options] URL` writes the body to standard output. Options: `-o FILE` (write to
 //! FILE), `-O` (to the URL's file name), `-L` (follow redirects), `-I` (HEAD, show headers),
@@ -8,10 +8,16 @@
 //! Relative output paths are taken from the working directory (the shell's; `/data` by
 //! default).
 //!
-//! Exit codes follow curl: 1 unsupported protocol (`https://`: there is no TLS), 2 bad
-//! usage, 3 malformed URL, 6 could not resolve the host, 7 could not connect, 8 weird
-//! server reply, 18 partial transfer, 22 HTTP error with `-f`, 23 write error, 28 timeout,
-//! 47 too many redirects, 56 receive failure.
+//! HTTPS: TLS 1.3 only, the certificate checked against the system trust store
+//! (`/etc/ssl/roots.bin` + `/data/etc/ssl/certs/*.pem`) and the URL's host; there is no
+//! switch to skip the check.
+//!
+//! Exit codes follow curl: 1 unsupported protocol, 2 bad usage, 3 malformed URL, 6 could not
+//! resolve the host, 7 could not connect, 8 weird server reply, 18 partial transfer, 22 HTTP
+//! error with `-f`, 23 write error, 28 timeout, 35 TLS handshake failed (the server does not
+//! speak TLS 1.3, no entropy source, no clock, protocol error), 47 too many redirects, 56
+//! receive failure (also a TLS connection closed without close_notify), 60 the server's
+//! certificate was refused (not trusted, host name mismatch, expired, ...).
 
 #![no_std]
 #![no_main]
@@ -24,11 +30,12 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use vibe_http::http::{self, Error as HErr, Options, Request, Trace};
-use vibe_http::url::{Scheme, Url};
+use vibe_http::url::Url;
 use vibe_rt::cli::Io;
 use vibe_rt::fs::File;
-use vibe_rt::net::{self, HttpConnector, HttpNetError};
+use vibe_rt::net::{self, HttpNetError};
 use vibe_rt::time::{Duration, Instant};
+use vibe_rt::tls::{self, HttpsConnector, Problem};
 use vibe_rt::{Error, process};
 
 vibe_rt::entry!(main);
@@ -128,8 +135,29 @@ fn parse(args: &[&str]) -> Result<Opts, String> {
 fn failure(e: &HErr<HttpNetError>, host: &str) -> (i32, String) {
     use alloc::format;
     match e {
-        HErr::TlsUnsupported => (1, String::from("https is not supported yet (no TLS)")),
         HErr::Url(u) => (3, format!("URL rejected: {u}")),
+        HErr::Io(HttpNetError::TlsUnsupported) => (1, String::from("Protocol not supported")),
+        HErr::Io(HttpNetError::NoEntropy) => (
+            35,
+            String::from("TLS connect error: no entropy source (cannot make keys)"),
+        ),
+        HErr::Io(HttpNetError::NoTime) => (
+            35,
+            String::from("TLS connect error: no wall clock (cannot check certificates)"),
+        ),
+        HErr::Io(HttpNetError::Tls(t)) => match tls::problem(t) {
+            Problem::HostMismatch => (
+                60,
+                format!("SSL: the certificate does not match the host name '{host}'"),
+            ),
+            Problem::Untrusted
+            | Problem::Expired
+            | Problem::NotYetValid
+            | Problem::BadCertificate => (60, format!("SSL certificate problem: {t}")),
+            Problem::NoTls13 => (35, format!("TLS connect error: {t}")),
+            Problem::Truncated => (56, format!("Recv failure: {t}")),
+            _ => (35, format!("TLS error: {t}")),
+        },
         HErr::Io(HttpNetError::Resolve(_)) => (6, format!("Could not resolve host: {host}")),
         HErr::Io(HttpNetError::Connect(Error::TIMED_OUT)) => {
             (28, format!("Connection to {host} timed out"))
@@ -182,9 +210,6 @@ fn main() -> i32 {
         }
         Err(e) => fail!(3, "URL rejected: {e}"),
     };
-    if url.scheme == Scheme::Https {
-        fail!(1, "https is not supported yet (no TLS)");
-    }
     let output = if o.remote_name {
         match url.file_name() {
             Some(n) => Some(String::from(n)),
@@ -206,7 +231,7 @@ fn main() -> i32 {
         req.method = m.clone();
     }
     let deadline = o.max_time.map(Instant::after);
-    let mut conn = HttpConnector::new(deadline);
+    let mut conn = HttpsConnector::new(deadline);
     let opts = Options {
         follow_redirects: o.follow,
         ..Options::default()
@@ -250,6 +275,22 @@ fn main() -> i32 {
         };
         http::fetch(&mut conn, req, &opts, &o.agent, &mut trace)
     };
+    if verbose
+        && let Ok(r) = &result
+        && let Some(t) = r.conn().tls()
+    {
+        let suite = t.cipher_suite().map_or("?", |s| s.name());
+        let (kind, bits) = t.server_key().unwrap_or(("?", 0));
+        log.insert(
+            1.min(log.len()),
+            alloc::format!(
+                "* TLS 1.3 connection using {suite}, server key {kind} ({bits} bits), ALPN {}",
+                t.alpn_protocol()
+                    .map_or(String::from("none"), |p| String::from_utf8_lossy(p)
+                        .into_owned())
+            ),
+        );
+    }
     for l in &log {
         let _ = writeln!(io.out, "{l}");
     }

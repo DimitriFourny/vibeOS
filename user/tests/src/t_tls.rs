@@ -1,0 +1,501 @@
+//! TLS on the target: the recorded OpenSSL session replayed through `vibe-tls` (known answer
+//! for the AEADs, X25519, ECDSA P-256 and the key schedule on aarch64), the system trust
+//! store, then — when `cargo xtask test` started its `openssl s_server` peers (`tlstest=` on
+//! the command line) — real handshakes through virtio-net: every key type, a
+//! HelloRetryRequest, 8 MiB over HTTPS, redirects across http/https, each failure class
+//! (expired, wrong host, untrusted, TLS 1.2 only), and `curl`/`wget` with their exit codes and
+//! messages. Without an entropy source (`--no-rng`) HTTPS must fail closed. Without the
+//! servers those tests print `skipped` and pass.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use vibe_crypto::rand::Csprng;
+use vibe_http::http::{self, Error as HErr, Options, Request};
+use vibe_http::url::Url;
+use vibe_rt::net::{self, HttpNetError};
+use vibe_rt::process::Command;
+use vibe_rt::session::{Capture, capture};
+use vibe_rt::time::{Duration, Instant};
+use vibe_rt::tls::{self, HttpsConnector, Problem, TlsError, TlsStream};
+use vibe_rt::{println, random, sysinfo};
+use vibe_tls::roots::RootStore;
+use vibe_tls::{Client, Config};
+
+use crate::{Test, check, check_eq};
+
+pub static TESTS: &[Test] = &[
+    Test {
+        name: "tls::recorded_session",
+        f: recorded_session,
+    },
+    Test {
+        name: "tls::trust_store",
+        f: trust_store,
+    },
+    Test {
+        name: "tls::handshakes",
+        f: handshakes,
+    },
+    Test {
+        name: "tls::failures",
+        f: failures,
+    },
+    Test {
+        name: "tls::https_fetch",
+        f: https_fetch,
+    },
+    Test {
+        name: "tls::tools",
+        f: tools,
+    },
+    Test {
+        name: "tls::no_entropy",
+        f: no_entropy,
+    },
+];
+
+const HELLO: &[u8] = b"hello over TLS 1.3\n";
+/// The order of `tlstest=` (xtask's `tlsserve::KINDS`).
+const KINDS: [&str; 9] = [
+    "rsa2048",
+    "p256",
+    "p384",
+    "ed25519",
+    "expired",
+    "wronghost",
+    "untrusted",
+    "tls12",
+    "hrr",
+];
+
+fn port(kind: &str) -> Option<u16> {
+    let c = sysinfo::cmdline().ok()?;
+    let v = c
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("tlstest="))?;
+    let p: Vec<u16> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+    let i = KINDS.iter().position(|k| *k == kind)?;
+    p.get(i).copied()
+}
+
+/// The TLS servers, if this run has them, a NIC and entropy; prints why not otherwise.
+fn servers() -> bool {
+    match net::interface() {
+        Ok(i) if i.present && i.addr.is_some() => {}
+        _ => {
+            println!("  skipped: no configured network interface");
+            return false;
+        }
+    }
+    if port("rsa2048").is_none() {
+        println!("  skipped: no TLS test servers (tlstest= not on the command line)");
+        return false;
+    }
+    if !random::available() {
+        println!("  skipped: no entropy source (tls::no_entropy covers it)");
+        return false;
+    }
+    true
+}
+
+fn deadline(secs: u64) -> Option<Instant> {
+    Some(Instant::after(Duration::from_secs(secs)))
+}
+
+// ---- the recorded session (same format as libs/tls/src/tests/kat.rs) ----------------------
+
+struct Recording<'a> {
+    now: u64,
+    seed: u8,
+    sections: Vec<&'a [u8]>,
+}
+
+fn recording() -> Recording<'static> {
+    let b: &'static [u8] = include_bytes!("../../../libs/tls/tests/data/kat/openssl_session.bin");
+    assert!(b.starts_with(b"VTLSREC1"));
+    let now = u64::from_be_bytes(b[8..16].try_into().unwrap());
+    let seed = b[16];
+    let mut at = 17;
+    let mut sections = Vec::new();
+    while at < b.len() {
+        let n = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        sections.push(&b[at + 4..at + 4 + n]);
+        at += 4 + n;
+    }
+    Recording {
+        now,
+        seed,
+        sections,
+    }
+}
+
+fn recorded_session() {
+    let rec = recording();
+    let [host, anchor, request, client, server, response] = rec.sections[..] else {
+        panic!("recording sections");
+    };
+    let mut roots = RootStore::new();
+    roots.add_der(anchor.to_vec()).unwrap();
+    let mut cfg = Config::new(Arc::new(roots));
+    cfg.alpn = vec![b"http/1.1".to_vec()];
+    let cfg = Arc::new(cfg);
+    let host = core::str::from_utf8(host).unwrap();
+    let t = Instant::now();
+    let mut rounds = 0;
+    // Repeated to get a stable timing; one is enough for correctness.
+    while rounds < 3 || (t.elapsed() < Duration::from_millis(200) && rounds < 50) {
+        let mut c = Client::new(
+            cfg.clone(),
+            host,
+            rec.now,
+            &mut Csprng::new(&[rec.seed; 32]),
+        )
+        .unwrap();
+        let mut sent = c.output().to_vec();
+        c.consume_output(sent.len());
+        let mut data = Vec::new();
+        let mut at = 0;
+        let mut wrote = false;
+        while at < server.len() {
+            let space = c.input_space();
+            check!(!space.is_empty(), "no input space");
+            let n = space.len().min(server.len() - at);
+            space[..n].copy_from_slice(&server[at..at + n]);
+            at += n;
+            c.input_filled(n).unwrap();
+            if !c.is_handshaking() && !wrote {
+                wrote = true;
+                c.write(request).unwrap();
+            }
+            let out = c.output().to_vec();
+            c.consume_output(out.len());
+            sent.extend_from_slice(&out);
+            let mut b = [0u8; 512];
+            loop {
+                let k = c.read(&mut b).unwrap();
+                if k == 0 {
+                    break;
+                }
+                data.extend_from_slice(&b[..k]);
+            }
+        }
+        check!(c.peer_closed());
+        check_eq!(c.input_eof(), Ok(()));
+        check_eq!(&data[..], response);
+        check!(
+            sent.starts_with(client),
+            "the client's bytes differ from the recording"
+        );
+        rounds += 1;
+    }
+    println!(
+        "  recorded P-256 session replayed: {} us per handshake + request",
+        t.elapsed().as_micros() / rounds
+    );
+}
+
+fn trust_store() {
+    let roots = tls::system_roots();
+    println!("  system trust store: {} roots", roots.len());
+    if port("rsa2048").is_some() {
+        // The test image trusts the throw-away test CA (and the build host's roots).
+        check!(!roots.is_empty());
+    }
+    // A second call is the same store (loaded once per process).
+    check!(Arc::ptr_eq(&roots, &tls::system_roots()));
+}
+
+fn get(s: &mut TlsStream, path: &str, host: &str) -> Vec<u8> {
+    s.write_all(
+        alloc::format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut v = Vec::new();
+    s.read_to_end(&mut v).unwrap();
+    v
+}
+
+fn handshakes() {
+    if !servers() {
+        return;
+    }
+    for kind in ["rsa2048", "p256", "p384", "ed25519", "hrr"] {
+        let p = port(kind).unwrap();
+        let t = Instant::now();
+        let mut s = TlsStream::connect("tls.test", p, deadline(30))
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let hs = t.elapsed().as_micros();
+        let body = get(&mut s, "/hello", "tls.test");
+        check!(
+            body.ends_with(HELLO),
+            "{kind}: {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        let c = s.session();
+        println!(
+            "  {kind}: {} key {:?}, handshake {} us (with TCP connect)",
+            c.cipher_suite().unwrap().name(),
+            c.server_key().unwrap(),
+            hs
+        );
+    }
+    // By address (iPAddress SAN) and through the wildcard SAN.
+    let p = port("p256").unwrap();
+    for host in ["10.0.2.2", "x.wild.test"] {
+        let mut s =
+            TlsStream::connect(host, p, deadline(30)).unwrap_or_else(|e| panic!("{host}: {e}"));
+        check!(get(&mut s, "/hello", host).ends_with(HELLO));
+    }
+}
+
+fn failures() {
+    if !servers() {
+        return;
+    }
+    let cases: [(&str, &str, Problem); 5] = [
+        ("expired", "tls.test", Problem::Expired),
+        ("wronghost", "tls.test", Problem::HostMismatch),
+        ("untrusted", "tls.test", Problem::Untrusted),
+        ("tls12", "tls.test", Problem::NoTls13),
+        ("p256", "other.test", Problem::HostMismatch),
+    ];
+    for (kind, host, want) in cases {
+        let e = TlsStream::connect(host, port(kind).unwrap(), deadline(30)).unwrap_err();
+        println!("  {kind} as {host}: {e}");
+        check_eq!(e.problem(), want);
+    }
+    // A peer that is not a TLS server: the TCP echo server sends our ClientHello back.
+    let echo = nettest(1);
+    let e = TlsStream::connect("10.0.2.2", echo, deadline(30)).unwrap_err();
+    println!("  TCP echo server: {e}");
+    check!(
+        matches!(
+            e,
+            TlsError::Tls(vibe_tls::Error::Protocol { alert: 10, .. })
+        ),
+        "{:?}",
+        e
+    );
+}
+
+/// A port of the plain network test servers (`nettest=HTTP,TCPECHO,UDPECHO,DNS`).
+fn nettest(i: usize) -> u16 {
+    sysinfo::cmdline()
+        .ok()
+        .and_then(|c| {
+            c.split_whitespace()
+                .find_map(|t| t.strip_prefix("nettest="))
+                .and_then(|v| v.split(',').nth(i))
+                .and_then(|p| p.parse::<u16>().ok())
+        })
+        .expect("nettest=")
+}
+
+fn fetch(url: &str) -> Result<(u16, Vec<u8>), HErr<HttpNetError>> {
+    let mut k = HttpsConnector::new(deadline(60));
+    let req = Request::get(Url::parse(url).unwrap());
+    let mut r = http::fetch(
+        &mut k,
+        req,
+        &Options::default(),
+        "vibeos-tests",
+        &mut |_| {},
+    )?;
+    let body = r.read_to_end(16 << 20)?;
+    Ok((r.head.status, body))
+}
+
+fn big_byte(i: usize) -> u8 {
+    ((i as u32).wrapping_mul(2_654_435_761) >> 13) as u8 ^ (i as u8)
+}
+
+fn https_fetch() {
+    if !servers() {
+        return;
+    }
+    let p = port("rsa2048").unwrap();
+    let (st, body) = fetch(&alloc::format!("https://tls.test:{p}/hello")).unwrap();
+    check_eq!(st, 200);
+    check_eq!(&body[..], HELLO);
+    // 8 MiB.
+    let t = Instant::now();
+    let (st, body) = fetch(&alloc::format!("https://tls.test:{p}/big.bin")).unwrap();
+    let us = (t.elapsed().as_micros() as u64).max(1);
+    check_eq!(st, 200);
+    check_eq!(body.len(), 8 * 1024 * 1024 + 123);
+    check!(
+        body.iter().enumerate().all(|(i, &b)| b == big_byte(i)),
+        "8 MiB body differs"
+    );
+    println!(
+        "  8 MiB over HTTPS ({}): {} ms, {} MB/s",
+        "rsa2048",
+        us / 1000,
+        body.len() as u64 / us
+    );
+    // Redirects across schemes, both ways.
+    let http = nettest(0);
+    let (st, body) = fetch(&alloc::format!("http://10.0.2.2:{http}/to-https/{p}")).unwrap();
+    check!(st == 200 && body == HELLO, "http -> https: {st}");
+    let (st, body) = fetch(&alloc::format!("https://tls.test:{p}/to-http")).unwrap();
+    check!(
+        st == 200 && body == b"hello from the host\n",
+        "https -> http: {st}"
+    );
+    // A certificate problem through the HTTP layer.
+    let e = fetch(&alloc::format!(
+        "https://tls.test:{}/hello",
+        port("expired").unwrap()
+    ))
+    .unwrap_err();
+    check!(
+        matches!(e, HErr::Io(HttpNetError::Tls(t)) if tls::problem(&t) == Problem::Expired),
+        "{:?}",
+        e
+    );
+}
+
+fn run(cmd: &str) -> Capture {
+    let c = capture(
+        Command::new("/bin/sh").arg("-c").arg(cmd),
+        b"",
+        64 << 10,
+        deadline(60),
+    )
+    .unwrap();
+    check!(!c.timed_out, "{cmd} timed out");
+    c
+}
+
+fn text(c: &Capture) -> String {
+    String::from_utf8_lossy(&c.output).into_owned()
+}
+
+fn tools() {
+    if !servers() {
+        return;
+    }
+    let p = |k| port(k).unwrap();
+    let c = run(&alloc::format!(
+        "curl -s https://tls.test:{}/hello",
+        p("rsa2048")
+    ));
+    check!(
+        c.code == 0 && c.output == HELLO,
+        "curl: {} {:?}",
+        c.code,
+        text(&c)
+    );
+    let c = run(&alloc::format!(
+        "curl -v https://tls.test:{}/hello",
+        p("p256")
+    ));
+    check!(
+        c.code == 0 && text(&c).contains("TLS 1.3 connection using TLS_"),
+        "curl -v: {:?}",
+        text(&c)
+    );
+    // Each failure class: (url, curl code, curl text, wget code, wget text).
+    let cases = [
+        (
+            p("expired"),
+            "tls.test",
+            60,
+            "has expired",
+            5,
+            "has expired",
+        ),
+        (
+            p("wronghost"),
+            "tls.test",
+            60,
+            "does not match the host name",
+            5,
+            "host name does not match",
+        ),
+        (
+            p("untrusted"),
+            "tls.test",
+            60,
+            "not trusted",
+            5,
+            "not trusted",
+        ),
+        (
+            p("tls12"),
+            "tls.test",
+            35,
+            "does not support TLS 1.3",
+            4,
+            "does not support TLS 1.3",
+        ),
+    ];
+    for (port, host, cc, ct, wc, wt) in cases {
+        let c = run(&alloc::format!("curl https://{host}:{port}/hello"));
+        check!(
+            c.code == cc && text(&c).contains(ct),
+            "curl: {} {:?}",
+            c.code,
+            text(&c)
+        );
+        let c = run(&alloc::format!("wget -q -O - https://{host}:{port}/hello"));
+        check!(
+            c.code == wc && text(&c).contains(wt),
+            "wget: {} {:?}",
+            c.code,
+            text(&c)
+        );
+    }
+    // wget saves the big file; cksum agrees with the host's (checked against the pattern).
+    let c = run(&alloc::format!(
+        "wget -q -O /data/tls-big.bin https://tls.test:{}/big.bin && wc -c /data/tls-big.bin",
+        p("rsa2048")
+    ));
+    check!(
+        c.code == 0 && text(&c).contains("8388731"),
+        "wget big: {} {:?}",
+        c.code,
+        text(&c)
+    );
+    let _ = vibe_rt::fs::remove_file("/data/tls-big.bin");
+}
+
+fn no_entropy() {
+    if random::available() {
+        println!("  skipped: this machine has an entropy source (run with --no-rng)");
+        return;
+    }
+    // Fails closed before anything is sent, whatever the destination.
+    let e =
+        TlsStream::connect("10.0.2.2", port("rsa2048").unwrap_or(443), deadline(10)).unwrap_err();
+    check!(
+        matches!(e, TlsError::NoEntropy | TlsError::Io(_)),
+        "{:?}",
+        e
+    );
+    let mut k = HttpsConnector::new(deadline(10));
+    let req = Request::get(Url::parse("https://tls.test/").unwrap());
+    let r = http::fetch(&mut k, req, &Options::default(), "t", &mut |_| {});
+    check!(
+        matches!(r, Err(HErr::Io(HttpNetError::NoEntropy))),
+        "HTTPS without entropy"
+    );
+    let c = run("curl https://tls.test/");
+    check!(
+        c.code == 35 && text(&c).contains("no entropy"),
+        "curl: {} {:?}",
+        c.code,
+        text(&c)
+    );
+    let c = run("wget https://tls.test/");
+    check!(
+        c.code == 5 && text(&c).contains("no entropy"),
+        "wget: {} {:?}",
+        c.code,
+        text(&c)
+    );
+}

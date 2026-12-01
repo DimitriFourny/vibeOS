@@ -221,6 +221,7 @@ dependencies = [
  "vibe-rt",
  "vibe-ssh",
  "vibe-term",
+ "vibe-tls",
 ]
 
 [[package]]
@@ -315,6 +316,7 @@ dependencies = [
  "vibe-abi",
  "vibe-crypto",
  "vibe-http",
+ "vibe-tls",
 ]
 
 [[package]]
@@ -388,4 +390,5 @@ dependencies = [
  "vibe-http",
  "vibe-json",
  "vibe-ssh",
+ "vibe-tls",
 ]

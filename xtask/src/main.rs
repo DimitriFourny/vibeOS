@@ -26,6 +26,7 @@ mod qmp;
 mod relay;
 mod screenshot;
 mod ssh;
+mod tlsserve;
 mod uefi;
 mod userland;
 
@@ -119,6 +120,8 @@ options:
   --no-net              no network card (default: virtio-net on QEMU user networking, so
                         the guest has 10.0.2.15 by DHCP, the host is 10.0.2.2)
   --no-rng              no virtio-rng entropy device: the kernel CSPRNG must fail closed
+  --ca-bundle FILE      build: the PEM CA bundle the image's trust store (/etc/ssl/roots.bin)
+                        is made from (default: the host's, e.g. /etc/ssl/cert.pem)
                         (`test` adds `norng` to the command line so the suite expects it)
   --hostfwd RULE        run: forward a host port to the guest (QEMU syntax, repeatable),
                         e.g. --hostfwd tcp::8080-:80
@@ -226,6 +229,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--uefi" => o.uefi = true,
             "--no-net" => o.no_net = true,
             "--no-rng" => o.no_rng = true,
+            "--ca-bundle" => {
+                let v = val("--ca-bundle")?;
+                if !Path::new(&v).is_file() {
+                    return Err(format!("--ca-bundle {v}: no such file"));
+                }
+                let _ = tlsserve::CA_BUNDLE.set(v);
+            }
             "--bus" => {
                 let v = val("--bus")?;
                 o.bus =
@@ -619,6 +629,11 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     } else {
         Some(fakemodel::FakeModel::start()?)
     };
+    // TLS peers (openssl s_server on the host loopback), when OpenSSL 3+ is there.
+    let tls_servers = match &servers {
+        Some(s) => tlsserve::TlsServers::start(&root(), s.http)?,
+        None => None,
+    };
     let mut append = String::from("test utest data=vdc");
     if o.no_rng {
         append.push_str(" norng");
@@ -626,6 +641,10 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     if let Some(s) = &servers {
         append.push(' ');
         append.push_str(&s.cmdline());
+    }
+    if let Some(t) = &tls_servers {
+        append.push(' ');
+        append.push_str(&t.cmdline());
     }
     if let Some(m) = &model {
         append.push(' ');

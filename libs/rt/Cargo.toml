@@ -10,3 +10,4 @@ bench = false
 vibe-abi = { workspace = true }
 vibe-http = { workspace = true }
 vibe-crypto = { workspace = true }
+vibe-tls = { workspace = true }

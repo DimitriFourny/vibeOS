@@ -22,6 +22,7 @@
 //! | [`sysinfo`] | `system()`, `processes()`, `threads()`, `Timer`, `poweroff` |
 //! | [`io`] | `print!`, `println!`, `Stream` (byte stream over console / channel), `Read` / `Write` traits |
 //! | [`random`] | cryptographically secure random bytes from the kernel CSPRNG (`fill`, `u64`, `available`; fails closed) |
+//! | [`tls`] | TLS 1.3 client streams over TCP (`TlsStream`), the system trust store, `HttpsConnector` for `vibe_http` |
 //! | [`net`] | std-like sockets: `TcpStream`, `TcpListener`, `UdpSocket`, `PingSocket`, addresses, `ToSocketAddrs`, DNS resolver, interface info |
 //! | [`tty`] | terminal control channel: window size, Ctrl-C (`Control`, `Notice`) |
 //! | [`session`] | the terminal side: run a program on streams + control channel (`Session`, `Child`), or to completion (`capture`) |
@@ -97,6 +98,7 @@ pub mod sys;
 pub mod sysinfo;
 pub mod thread;
 pub mod time;
+pub mod tls;
 pub mod tty;
 pub mod vmo;
 

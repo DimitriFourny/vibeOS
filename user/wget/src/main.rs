@@ -1,4 +1,5 @@
-//! wget: download a URL to a file (HTTP/1.1 over `vibe_http`; no TLS yet).
+//! wget: download a URL to a file (HTTP/1.1 over `vibe_http`; `https://` over TLS 1.3,
+//! `vibe_rt::tls`, the certificate checked against the system trust store and the host).
 //!
 //! `wget [-q] [-O FILE] [-T SECS] URL` saves to the URL's file name (`index.html` for a
 //! directory), or FILE (`-O -`: standard output), following redirects. On a terminal a
@@ -6,8 +7,9 @@
 //! working directory (the shell's; `/data` by default).
 //!
 //! Exit codes follow wget: 1 generic error, 2 bad usage, 3 file I/O error, 4 network failure
-//! (resolve, connect, timeout, reset, truncated), 5 `https://` (there is no TLS), 7 protocol
-//! error, 8 the server answered with an error status.
+//! (resolve, connect, timeout, reset, truncated, TLS handshake failure), 5 TLS verification
+//! failure (certificate not trusted, host name mismatch, expired, ...; no entropy source or
+//! clock), 7 protocol error, 8 the server answered with an error status.
 
 #![no_std]
 #![no_main]
@@ -20,12 +22,13 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use vibe_http::http::{self, Error as HErr, Options, Request};
-use vibe_http::url::{Scheme, Url};
+use vibe_http::url::Url;
 use vibe_rt::cli::Io;
 use vibe_rt::fs::File;
-use vibe_rt::net::{self, HttpConnector, HttpNetError};
+use vibe_rt::net::{self, HttpNetError};
 use vibe_rt::process;
 use vibe_rt::time::{Duration, Instant};
+use vibe_rt::tls::{self, HttpsConnector, Problem};
 
 vibe_rt::entry!(main);
 
@@ -55,8 +58,28 @@ impl core::fmt::Display for Size {
 fn describe(e: &HErr<HttpNetError>, host: &str) -> (i32, String) {
     use alloc::format;
     match e {
-        HErr::TlsUnsupported => (5, String::from("https is not supported yet (no TLS)")),
         HErr::Url(u) => (1, format!("{u}")),
+        HErr::Io(HttpNetError::TlsUnsupported) => (1, String::from("unsupported scheme")),
+        HErr::Io(HttpNetError::NoEntropy) => (
+            5,
+            String::from("cannot use TLS: no entropy source (cannot make keys)"),
+        ),
+        HErr::Io(HttpNetError::NoTime) => (
+            5,
+            String::from("cannot use TLS: no wall clock (cannot check certificates)"),
+        ),
+        HErr::Io(HttpNetError::Tls(t)) => match tls::problem(t) {
+            Problem::HostMismatch => (
+                5,
+                format!("cannot verify {host}'s certificate: the host name does not match"),
+            ),
+            Problem::Untrusted
+            | Problem::Expired
+            | Problem::NotYetValid
+            | Problem::BadCertificate => (5, format!("cannot verify {host}'s certificate: {t}")),
+            Problem::NoTls13 => (4, format!("TLS handshake with {host} failed: {t}")),
+            _ => (4, format!("TLS error: {t}")),
+        },
         HErr::Io(HttpNetError::Resolve(_)) => {
             (4, format!("unable to resolve host address '{host}'"))
         }
@@ -130,10 +153,7 @@ fn main() -> i32 {
         Ok(u) => u,
         Err(e) => fail!(1, "{url_s}: {e}"),
     };
-    if url.scheme == Scheme::Https {
-        fail!(5, "https is not supported yet (no TLS)");
-    }
-    let mut conn = HttpConnector::new(None);
+    let mut conn = HttpsConnector::new(None);
     if let Some(t) = timeout {
         conn.connect_timeout = t;
     }

@@ -191,6 +191,15 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         eprintln!("xtask: user programs: {}", sizes.join(", "));
     }
     collect_assets(&root.join("assets"), "", &mut files)?;
+    if let Some(roots) = crate::tlsserve::image_roots(root)? {
+        files.push(("etc/ssl/roots.bin".into(), roots));
+    }
+    if crate::selftest() {
+        // The TLS test servers' names, so that no test query leaves for the host's DNS.
+        if let Some((_, hosts)) = files.iter_mut().find(|(n, _)| n == "etc/hosts") {
+            hosts.extend_from_slice(crate::tlsserve::TEST_HOSTS.as_bytes());
+        }
+    }
     let img = pack(&files);
     let out = image_path(root, release);
     std::fs::create_dir_all(out.parent().expect("dir")).map_err(|e| e.to_string())?;

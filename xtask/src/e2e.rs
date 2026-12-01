@@ -365,6 +365,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         }
         // The network phase: a data disk and the host servers (alive until the phase ends).
         let mut _servers = None;
+        let mut _tls = None;
         let mut append = String::from(flag);
         if name == "net" {
             if common.no_net {
@@ -376,6 +377,17 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             let _ = crate::e2e_net::PORTS.set((sv.http, sv.tcp_echo, sv.udp_echo, sv.dns));
             append.push(' ');
             append.push_str(&sv.cmdline());
+            // TLS peers (skipped, with a message, without OpenSSL 3+).
+            if let Some(t) = crate::tlsserve::TlsServers::start(&crate::root(), sv.http)? {
+                let _ = crate::e2e_net::TLS_PORTS.set((
+                    t.port("rsa2048"),
+                    t.port("expired"),
+                    t.port("untrusted"),
+                ));
+                append.push(' ');
+                append.push_str(&t.cmdline());
+                _tls = Some(t);
+            }
             _servers = Some(sv);
         }
         // The agent phase: the fake model behind the relay, which serves DeepSeek only (as

@@ -10,7 +10,10 @@
 //!   and size the host computes for the same bytes;
 //! * an endless `ping` is interrupted with Ctrl-C: the summary is printed, the prompt is back;
 //! * `nc` to the host's TCP and UDP echo servers: typed lines come back; Ctrl-D ends TCP;
-//! * `curl` and `wget` of an `https://` URL fail at once with the no-TLS message;
+//! * HTTPS against the `openssl s_server` peers (`tlsserve`; skipped without OpenSSL 3+):
+//!   `curl https://tls.test:PORT/hello` prints the page, `wget` of the 8 MiB file over HTTPS
+//!   gives the host's checksum, an expired and an untrusted certificate are refused with
+//!   their messages;
 //! * the log holds no panic.
 //!
 //! Screenshots: `target/e2e/net-*.png`.
@@ -25,6 +28,8 @@ use crate::screenshot::Session;
 
 /// Ports of the servers started for this phase (set by `e2e::main` before the boot).
 pub static PORTS: OnceLock<(u16, u16, u16, u16)> = OnceLock::new();
+/// Ports of the TLS servers: (good RSA, expired, untrusted), when they run.
+pub static TLS_PORTS: OnceLock<(u16, u16, u16)> = OnceLock::new();
 
 const DISK_MIB: u64 = 48;
 
@@ -260,21 +265,63 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     );
     shot(s, "net-05-nc", out)?;
 
-    // 8. https fails at once, clearly.
-    let rows = run_cmd(s, "curl https://example.com/", 10, |rows| {
-        has(rows, "curl:")
-    })?;
-    r.check(
-        has(&rows, "curl: (1) https is not supported yet (no TLS)"),
-        || format!("curl https: {rows:?}"),
-    );
-    let rows = run_cmd(s, "wget https://example.com/x", 10, |rows| {
-        has(rows, "wget:")
-    })?;
-    r.check(
-        has(&rows, "wget: https is not supported yet (no TLS)"),
-        || format!("wget https: {rows:?}"),
-    );
+    // 8. HTTPS.
+    match TLS_PORTS.get() {
+        None => eprintln!("xtask: e2e net: HTTPS skipped (no TLS test servers)"),
+        Some(&(good, expired, untrusted)) => {
+            let rows = run_cmd(
+                s,
+                &format!("curl https://tls.test:{good}/hello"),
+                20,
+                |rows| has(rows, "hello over TLS 1.3") || has(rows, "curl:"),
+            )?;
+            r.check(has(&rows, "hello over TLS 1.3"), || {
+                format!("curl https: {rows:?}")
+            });
+            let rows = run_cmd(
+                s,
+                &format!("curl https://tls.test:{expired}/hello"),
+                20,
+                |rows| has(rows, "curl:"),
+            )?;
+            r.check(
+                has(
+                    &rows,
+                    "curl: (60) SSL certificate problem: certificate has expired",
+                ),
+                || format!("curl expired: {rows:?}"),
+            );
+            let rows = run_cmd(
+                s,
+                &format!("wget https://tls.test:{untrusted}/hello"),
+                20,
+                |rows| has(rows, "wget:"),
+            )?;
+            r.check(
+                has(&rows, "cannot verify tls.test's certificate") && has(&rows, "not trusted"),
+                || format!("wget untrusted: {rows:?}"),
+            );
+            let rows = run_cmd(
+                s,
+                &format!(
+                    "wget -O tls-big.bin https://tls.test:{good}/big.bin && cksum tls-big.bin"
+                ),
+                90,
+                |rows| {
+                    has(rows, "wget:")
+                        || rows.iter().any(|l| {
+                            l.ends_with(" tls-big.bin")
+                                && l.starts_with(|c: char| c.is_ascii_digit())
+                        })
+                },
+            )?;
+            let crc = netserve::posix_cksum(&netserve::big_body());
+            r.check(
+                has(&rows, &format!("{crc} {} tls-big.bin", netserve::BIG_LEN)),
+                || format!("wget https big: {rows:?}"),
+            );
+        }
+    }
     shot(s, "net-06-https", out)?;
 
     // 9. Clean log.

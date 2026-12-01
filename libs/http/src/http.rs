@@ -40,8 +40,6 @@ pub enum Error<E> {
     /// Connecting, reading or writing failed.
     Io(E),
     Url(UrlError),
-    /// `https://`: there is no TLS implementation.
-    TlsUnsupported,
     /// The server's response breaks the protocol.
     BadResponse(&'static str),
     HeadTooLarge,
@@ -58,7 +56,6 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
         match self {
             Error::Io(e) => write!(f, "{e:?}"),
             Error::Url(e) => write!(f, "{e}"),
-            Error::TlsUnsupported => f.write_str("https is not supported yet (no TLS)"),
             Error::BadResponse(w) => write!(f, "invalid HTTP response: {w}"),
             Error::HeadTooLarge => f.write_str("response headers too large"),
             Error::Truncated => f.write_str("connection closed before the end of the body"),
@@ -501,6 +498,11 @@ impl<C: Conn> Response<C> {
     pub fn into_conn(self) -> C {
         self.conn
     }
+
+    /// The connection the response is read from (e.g. to report its TLS parameters).
+    pub fn conn(&self) -> &C {
+        &self.conn
+    }
 }
 
 /// What [`fetch`] reports along the way (for `curl -v`).
@@ -537,9 +539,7 @@ pub fn fetch<K: Connector>(
 ) -> Result<Response<K::Conn>, Error<K::Error>> {
     let mut seen: Vec<String> = Vec::new();
     loop {
-        if req.url.scheme == Scheme::Https {
-            return Err(Error::TlsUnsupported);
-        }
+        // The connector handles both schemes (or refuses https itself).
         trace(Trace::Connecting(&req.url));
         let mut conn = k.connect(&req.url).map_err(Error::Io)?;
         let bytes = req
@@ -599,8 +599,10 @@ pub fn fetch<K: Connector>(
             req.headers
                 .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
         }
-        // Credentials-like headers do not follow to another host.
-        if next.host != req.url.host {
+        // Credentials-like headers do not follow to another host, nor from https to http.
+        if next.host != req.url.host
+            || (req.url.scheme == Scheme::Https && next.scheme != Scheme::Https)
+        {
             req.headers.retain(|(n, _)| {
                 !n.eq_ignore_ascii_case("authorization") && !n.eq_ignore_ascii_case("cookie")
             });

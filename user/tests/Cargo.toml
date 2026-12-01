@@ -17,3 +17,4 @@ vibe-term = { workspace = true }
 vibe-http = { workspace = true }
 vibe-crypto = { workspace = true, features = ["testing"] }
 vibe-ssh = { workspace = true, features = ["client"] }
+vibe-tls = { workspace = true }

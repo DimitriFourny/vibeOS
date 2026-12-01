@@ -147,15 +147,16 @@ fn redirects_relative_absolute_loops_and_limits() {
         get(&mut s, "http://h/n0").unwrap_err(),
         Error::TooManyRedirects
     );
-    // Redirect to https is refused clearly.
+    // Redirects cross schemes: the connector is asked for the https URL.
     s.pages.insert(
         "http://h/tls".into(),
         page("HTTP/1.1 301 M\r\nLocation: https://h/\r\n\r\n"),
     );
-    assert_eq!(
-        get(&mut s, "http://h/tls").unwrap_err(),
-        Error::TlsUnsupported
+    s.pages.insert(
+        "https://h/".into(),
+        page("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure"),
     );
+    assert_eq!(get(&mut s, "http://h/tls").unwrap(), (200, b"secure".to_vec()));
     // Without following, the 3xx comes back.
     let req = Request::get(Url::parse("http://h/r1").unwrap());
     let o = Options {

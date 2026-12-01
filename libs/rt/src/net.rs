@@ -976,6 +976,15 @@ pub enum HttpNetError {
     Connect(Error),
     /// Reading or writing the connection failed.
     Io(Error),
+    /// `https://` through a connector without TLS ([`HttpConnector`]; use
+    /// `vibe_rt::tls::HttpsConnector`).
+    TlsUnsupported,
+    /// The TLS handshake or connection failed (certificate, protocol, truncation).
+    Tls(vibe_tls::Error),
+    /// HTTPS without an entropy source (fails closed, nothing sent).
+    NoEntropy,
+    /// HTTPS without a wall clock (fails closed, nothing sent).
+    NoTime,
 }
 
 /// A TCP connection as a `vibe_http::http::Conn`.
@@ -996,8 +1005,10 @@ impl vibe_http::http::Conn for HttpConn {
     }
 }
 
-/// Opens HTTP connections: resolves, connects (within `connect_timeout` and `deadline`) and
-/// applies `deadline` to every read and write.
+/// Opens plain HTTP connections: resolves, connects (within `connect_timeout` and `deadline`)
+/// and applies `deadline` to every read and write. `https://` URLs are refused
+/// ([`HttpNetError::TlsUnsupported`]): `vibe_rt::tls::HttpsConnector` handles both (and links
+/// the TLS code, which programs that only speak plain HTTP do not pay for).
 pub struct HttpConnector {
     pub deadline: Option<Instant>,
     pub connect_timeout: Duration,
@@ -1024,6 +1035,9 @@ impl vibe_http::http::Connector for HttpConnector {
         &mut self,
         url: &vibe_http::url::Url,
     ) -> core::result::Result<HttpConn, HttpNetError> {
+        if url.scheme == vibe_http::url::Scheme::Https {
+            return Err(HttpNetError::TlsUnsupported);
+        }
         let addrs = self
             .resolver
             .resolve(&url.host)
