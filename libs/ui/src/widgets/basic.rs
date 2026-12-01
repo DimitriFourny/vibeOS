@@ -120,7 +120,7 @@ pub(crate) struct Progress {
 
 impl Progress {
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect) {
-        let h = r.h.min(6);
+        let h = r.h.min(p.t.px(6));
         let track = Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h);
         let rad = h as f32 * 0.5;
         let bg = if p.t.dark { p.t.colors.control } else { p.t.colors.control_pressed };
@@ -136,6 +136,7 @@ impl Progress {
 
 pub(crate) struct IconView {
     pub icon: Icon,
+    /// Logical size.
     pub size: i32,
     pub tone: Tone,
 }
@@ -143,6 +144,6 @@ pub(crate) struct IconView {
 impl IconView {
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect) {
         let c = self.tone.color(p.t);
-        p.icon(self.icon, r, self.size, c);
+        p.icon(self.icon, r, p.t.px(self.size), c);
     }
 }

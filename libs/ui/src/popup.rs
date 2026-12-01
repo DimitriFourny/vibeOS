@@ -86,6 +86,10 @@ pub(crate) struct Popup {
     pub rect: Rect,
     pub hovered: Option<usize>,
     row_h: i32,
+    /// `PAD`, `SEP_H` and `POPUP_OVERDRAW` at the theme's scale.
+    pad: i32,
+    sep_h: i32,
+    overdraw: i32,
 }
 
 impl Popup {
@@ -93,29 +97,33 @@ impl Popup {
     /// at least as wide) or a point-sized rect (context menu: opens at the point).
     pub fn new(t: &Theme, owner: u32, entries: Vec<MenuEntry>, checked: Option<usize>, anchor: Rect, win: Size) -> Popup {
         let row_h = t.row_height;
+        let (pad, sep_h) = (t.px(PAD), t.px(SEP_H));
+        let px = |v: i32| t.px(v);
         let has_icons = entries.iter().any(|e| e.icon.is_some()) || checked.is_some();
-        let lead = if has_icons { 12 + t.icon_size + 9 } else { 14 };
+        let lead = if has_icons { px(12) + t.icon_size + px(9) } else { px(14) };
         let mut w = 0;
         for e in &entries {
-            let mut ew = lead + ceil(TextRole::Body.measure(t, &e.text)) as i32 + 18;
+            let mut ew = lead + ceil(TextRole::Body.measure(t, &e.text)) as i32 + px(18);
             if let Some(s) = &e.shortcut {
-                ew += 28 + ceil(TextRole::Small.measure(t, s)) as i32;
+                ew += px(28) + ceil(TextRole::Small.measure(t, s)) as i32;
             }
             w = w.max(ew);
         }
-        w = w.max(anchor.w).max(140);
-        let h: i32 = entries.iter().map(|e| if e.separator { SEP_H } else { row_h }).sum::<i32>() + 2 * PAD;
-        let (mut x, mut y) = if anchor.w > 1 { (anchor.x, anchor.bottom() + 4) } else { (anchor.x, anchor.y + 2) };
-        if y + h > win.h - 4 {
+        w = w.max(anchor.w).max(px(140));
+        let h: i32 = entries.iter().map(|e| if e.separator { sep_h } else { row_h }).sum::<i32>() + 2 * pad;
+        let (m, g) = (px(4), px(2));
+        let (mut x, mut y) = if anchor.w > 1 { (anchor.x, anchor.bottom() + m) } else { (anchor.x, anchor.y + g) };
+        if y + h > win.h - m {
             // Flip above the anchor when it does not fit below.
-            let above = if anchor.w > 1 { anchor.y - 4 - h } else { anchor.y - h };
-            y = if above >= 4 { above } else { (win.h - 4 - h).max(4) };
+            let above = if anchor.w > 1 { anchor.y - m - h } else { anchor.y - h };
+            y = if above >= m { above } else { (win.h - m - h).max(m) };
         }
-        if x + w > win.w - 4 {
+        if x + w > win.w - m {
             x = if anchor.w > 1 { anchor.right() - w } else { anchor.x - w };
-            x = x.max(4).min((win.w - 4 - w).max(4));
+            x = x.max(m).min((win.w - m - w).max(m));
         }
-        let mut p = Popup { owner, entries, checked, rect: Rect::new(x, y, w, h), hovered: None, row_h };
+        let overdraw = px(POPUP_OVERDRAW);
+        let mut p = Popup { owner, entries, checked, rect: Rect::new(x, y, w, h), hovered: None, row_h, pad, sep_h, overdraw };
         if let Some(c) = checked {
             p.hovered = Some(c);
         }
@@ -123,16 +131,17 @@ impl Popup {
     }
 
     pub fn paint_bounds(&self) -> Rect {
-        self.rect.outset(POPUP_OVERDRAW)
+        self.rect.outset(self.overdraw)
     }
 
     pub fn item_rect(&self, k: usize) -> Rect {
-        let mut y = self.rect.y + PAD;
+        let pad = self.pad;
+        let mut y = self.rect.y + pad;
         for e in &self.entries[..k] {
-            y += if e.separator { SEP_H } else { self.row_h };
+            y += if e.separator { self.sep_h } else { self.row_h };
         }
-        let h = if self.entries[k].separator { SEP_H } else { self.row_h };
-        Rect::new(self.rect.x + PAD, y, self.rect.w - 2 * PAD, h)
+        let h = if self.entries[k].separator { self.sep_h } else { self.row_h };
+        Rect::new(self.rect.x + pad, y, self.rect.w - 2 * pad, h)
     }
 
     pub fn item_at(&self, p: Point) -> Option<usize> {
@@ -166,21 +175,23 @@ impl Popup {
         let t = p.t;
         let c = t.colors;
         let r = self.rect;
-        let rad = t.radius_large - 2.0;
-        let shadow = p.shadows.get(rad, SHADOW_BLUR);
-        p.c.draw_shadow(shadow, r.translate(0, 6), c.shadow);
+        let px = |v: i32| t.px(v);
+        let rad = t.radius_large - t.pxf(2.0);
+        let shadow = p.shadows.get(rad, px(SHADOW_BLUR));
+        p.c.draw_shadow(shadow, r.translate(0, px(6)), c.shadow);
         let border = if t.dark { c.border_strong.fade(160) } else { c.border };
         p.panel(r, rad, c.surface, border);
         let has_icons = self.entries.iter().any(|e| e.icon.is_some()) || self.checked.is_some();
         for (k, e) in self.entries.iter().enumerate() {
             let ir = self.item_rect(k);
             if e.separator {
-                p.c.fill_rect(Rect::new(ir.x + 6, ir.y + ir.h / 2, ir.w - 12, 1), c.border);
+                let l = t.line();
+                p.c.fill_rect(Rect::new(ir.x + px(6), ir.y + (ir.h - l + 1) / 2, ir.w - px(12), l), c.border);
                 continue;
             }
             let hov = self.hovered == Some(k);
             if hov {
-                p.c.fill_rounded_rect(ir, t.radius - 1.0, if e.danger { c.danger.fade(36) } else { c.accent_soft });
+                p.c.fill_rounded_rect(ir, t.radius - t.pxf(1.0), if e.danger { c.danger.fade(36) } else { c.accent_soft });
             }
             let col = if !e.enabled {
                 c.text_disabled
@@ -189,21 +200,21 @@ impl Popup {
             } else {
                 c.text
             };
-            let mut x = ir.x + 9;
+            let mut x = ir.x + px(9);
             if has_icons {
                 let icon = if self.checked == Some(k) { Some(Icon::Check) } else { e.icon };
                 if let Some(i) = icon {
                     let ic = if self.checked == Some(k) { c.accent } else if e.enabled && !e.danger { c.text_dim } else { col };
                     p.icon(i, Rect::new(x, ir.y, t.icon_size, ir.h), t.icon_size, ic);
                 }
-                x += t.icon_size + 9;
+                x += t.icon_size + px(9);
             }
             let b = TextRole::Body.baseline_in(t, ir.y, ir.h);
-            p.text_elided(TextRole::Body, x, b, &e.text, ir.right() - x - 8, col);
+            p.text_elided(TextRole::Body, x, b, &e.text, ir.right() - x - px(8), col);
             if let Some(s) = &e.shortcut {
                 let w = ceil(TextRole::Small.measure(t, s)) as i32;
                 let b = TextRole::Small.baseline_in(t, ir.y, ir.h);
-                p.text(TextRole::Small, ir.right() - 10 - w, b, s, c.text_dim);
+                p.text(TextRole::Small, ir.right() - px(10) - w, b, s, c.text_dim);
             }
         }
     }
@@ -213,33 +224,38 @@ impl Popup {
 pub(crate) struct Tooltip {
     pub text: String,
     pub rect: Rect,
+    /// `TIP_BLUR` and the text inset at the theme's scale.
+    blur: i32,
+    inset: i32,
 }
 
 impl Tooltip {
     pub fn new(t: &Theme, text: &str, anchor: Rect, win: Size) -> Tooltip {
-        let w = ceil(TextRole::Small.measure(t, text)) as i32 + 20;
-        let h = TextRole::Small.line_height(t) + 10;
+        let px = |v: i32| t.px(v);
+        let w = ceil(TextRole::Small.measure(t, text)) as i32 + px(20);
+        let h = TextRole::Small.line_height(t) + px(10);
         let mut x = anchor.x + (anchor.w - w) / 2;
-        let mut y = anchor.bottom() + 6;
-        if y + h > win.h - 2 {
-            y = anchor.y - 6 - h;
+        let mut y = anchor.bottom() + px(6);
+        if y + h > win.h - px(2) {
+            y = anchor.y - px(6) - h;
         }
-        x = x.min(win.w - 4 - w).max(4);
-        y = y.max(2);
-        Tooltip { text: String::from(text), rect: Rect::new(x, y, w, h) }
+        x = x.min(win.w - px(4) - w).max(px(4));
+        y = y.max(px(2));
+        Tooltip { text: String::from(text), rect: Rect::new(x, y, w, h), blur: px(TIP_BLUR), inset: px(10) }
     }
 
     pub fn paint_bounds(&self) -> Rect {
-        // Shadow: offset 2 px down, blurred 6 px.
-        self.rect.outset(TIP_BLUR + 3)
+        // Shadow: offset 2 units down, blurred 6 units.
+        self.rect.outset(self.blur + self.blur / 2)
     }
 
     pub fn paint(&self, p: &mut Painter<'_, '_>) {
         let c = p.t.colors;
-        let sh = p.shadows.get(5.0, TIP_BLUR);
-        p.c.draw_shadow(sh, self.rect.translate(0, 2), Color::rgba(0, 0, 0, 40));
-        p.c.fill_rounded_rect(self.rect, 5.0, c.tooltip);
+        let r5 = p.t.pxf(5.0);
+        let sh = p.shadows.get(r5, self.blur);
+        p.c.draw_shadow(sh, self.rect.translate(0, p.t.px(2)), Color::rgba(0, 0, 0, 40));
+        p.c.fill_rounded_rect(self.rect, r5, c.tooltip);
         let b = TextRole::Small.baseline_in(p.t, self.rect.y, self.rect.h);
-        p.text(TextRole::Small, self.rect.x + 10, b, &self.text, c.on_tooltip);
+        p.text(TextRole::Small, self.rect.x + self.inset, b, &self.text, c.on_tooltip);
     }
 }

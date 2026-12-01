@@ -58,7 +58,7 @@ pub enum Justify {
     SpaceBetween,
 }
 
-/// Padding around a container's content, in pixels.
+/// Padding around a container's content, in logical units (see [`Scale`](crate::Scale)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Insets {
     /// Left.
@@ -93,9 +93,14 @@ impl Insets {
     pub(crate) fn shrink(&self, r: Rect) -> Rect {
         Rect::new(r.x + self.left, r.y + self.top, (r.w - self.h()).max(0), (r.h - self.v()).max(0))
     }
+    /// The same insets in physical pixels at `s`.
+    pub fn scaled(&self, s: crate::Scale) -> Insets {
+        Insets { left: s.px(self.left), top: s.px(self.top), right: s.px(self.right), bottom: s.px(self.bottom) }
+    }
 }
 
 /// Per-widget layout properties, set through the builder methods (`width`, `flex`, ...).
+/// Sizes are logical units; layout works on [`LayoutProps::scaled`] copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayoutProps {
     pub width: Option<i32>,
@@ -115,6 +120,21 @@ impl Default for LayoutProps {
 }
 
 impl LayoutProps {
+    /// The same properties with sizes in physical pixels at `s`.
+    #[inline]
+    pub fn scaled(&self, s: crate::Scale) -> LayoutProps {
+        if s.is_one() {
+            return *self;
+        }
+        LayoutProps {
+            width: self.width.map(|v| s.px(v)),
+            height: self.height.map(|v| s.px(v)),
+            min: Size::new(s.px(self.min.w), s.px(self.min.h)),
+            max: Size::new(s.px(self.max.w), s.px(self.max.h)),
+            ..*self
+        }
+    }
+
     /// Applies fixed/min/max to an intrinsic size.
     pub fn constrain(&self, s: Size) -> Size {
         let w = self.width.unwrap_or(s.w).max(self.min.w).min(self.max.w).max(0);
@@ -220,11 +240,17 @@ impl Node {
         }
     }
 
-    /// What this node itself may paint: its rect plus room for focus rings.
-    pub fn paint_rect(&self) -> Rect {
-        self.rect.outset(OVERDRAW).intersect(&self.clip)
+    /// What this node itself may paint: its rect plus `overdraw` pixels of room for focus
+    /// rings (see [`overdraw`]).
+    pub fn paint_rect(&self, overdraw: i32) -> Rect {
+        self.rect.outset(overdraw).intersect(&self.clip)
     }
 }
 
-/// Pixels a widget may paint outside its rect (focus rings).
+/// Pixels a widget may paint outside its rect at 100 % (focus rings).
 pub(crate) const OVERDRAW: i32 = 3;
+
+/// [`OVERDRAW`] at the theme's scale.
+pub(crate) fn overdraw(t: &crate::Theme) -> i32 {
+    t.px(OVERDRAW)
+}

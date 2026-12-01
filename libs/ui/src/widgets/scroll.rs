@@ -6,7 +6,7 @@ use super::{Panel, WCx, WEvent};
 use crate::event::MouseButton;
 use crate::paint::Painter;
 
-/// Width of the scrollbar's hit area at the right edge of a scrolling widget.
+/// Width of the scrollbar's hit area at the right edge of a scrolling widget (logical).
 pub(crate) const BAR_W: i32 = 12;
 
 /// Vertical scroll state plus an overlay scrollbar (thin thumb at the right edge).
@@ -17,6 +17,8 @@ pub(crate) struct ScrollBar {
     pub viewport: i32,
     grab: Option<i32>,
     hot: bool,
+    /// The UI scale its geometry is drawn at (kept up to date by the owner's layout).
+    pub scale: crate::Scale,
 }
 
 impl ScrollBar {
@@ -51,16 +53,17 @@ impl ScrollBar {
         self.set_offset(o)
     }
 
-    pub fn track(r: Rect) -> Rect {
-        Rect::new(r.right() - BAR_W, r.y + 3, BAR_W, (r.h - 6).max(0))
+    pub fn track(&self, r: Rect) -> Rect {
+        let (w, m) = (self.scale.px(BAR_W), self.scale.px(3));
+        Rect::new(r.right() - w, r.y + m, w, (r.h - 2 * m).max(0))
     }
 
     pub fn thumb(&self, r: Rect) -> Option<Rect> {
         if self.content <= self.viewport || self.viewport <= 0 {
             return None;
         }
-        let tr = Self::track(r);
-        let th = ((tr.h as i64 * self.viewport as i64 / self.content as i64) as i32).clamp(28.min(tr.h), tr.h);
+        let tr = self.track(r);
+        let th = ((tr.h as i64 * self.viewport as i64 / self.content as i64) as i32).clamp(self.scale.px(28).min(tr.h), tr.h);
         let range = tr.h - th;
         let ty = tr.y + (range as i64 * self.offset as i64 / self.max_offset().max(1) as i64) as i32;
         Some(Rect::new(tr.x, ty, tr.w, th))
@@ -68,13 +71,13 @@ impl ScrollBar {
 
     /// True if `p` is on an active scrollbar (so the bar, not the content, gets the click).
     pub fn claims(&self, r: Rect, p: Point) -> bool {
-        self.thumb(r).is_some() && Self::track(r).contains(p)
+        self.thumb(r).is_some() && self.track(r).contains(p)
     }
 
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect) {
         let Some(th) = self.thumb(r) else { return };
-        let w = if self.hot || self.grab.is_some() { 8 } else { 6 };
-        let tr = Rect::new(th.right() - w - 3, th.y, w, th.h);
+        let w = self.scale.px(if self.hot || self.grab.is_some() { 8 } else { 6 });
+        let tr = Rect::new(th.right() - w - self.scale.px(3), th.y, w, th.h);
         let mut col = p.t.colors.scrollbar;
         if self.grab.is_some() {
             col = col.lerp(p.t.colors.text_dim, 120);
@@ -85,7 +88,7 @@ impl ScrollBar {
     /// Pointer press; true if it hit the bar (a drag starts).
     pub fn down(&mut self, r: Rect, pos: Point) -> bool {
         let Some(th) = self.thumb(r) else { return false };
-        if !Self::track(r).contains(pos) {
+        if !self.track(r).contains(pos) {
             return false;
         }
         if th.contains(pos) {
@@ -100,7 +103,7 @@ impl ScrollBar {
     /// Drag in progress: true if the offset changed.
     pub fn drag(&mut self, r: Rect, pos: Point) -> bool {
         let (Some(g), Some(th)) = (self.grab, self.thumb(r)) else { return false };
-        let tr = Self::track(r);
+        let tr = self.track(r);
         let range = (tr.h - th.h).max(1);
         let ty = (pos.y - g - tr.y).clamp(0, range);
         self.set_offset((ty as i64 * self.max_offset() as i64 / range as i64) as i32)
@@ -124,7 +127,7 @@ impl ScrollBar {
         match *e {
             WEvent::Down { pos, button: MouseButton::Left, .. } => {
                 if self.down(r, pos) {
-                    cx.damage(Self::track(r));
+                    cx.damage(self.track(r));
                     return Some(true);
                 }
                 None
@@ -132,18 +135,18 @@ impl ScrollBar {
             WEvent::Move { pos, captured: true } if self.grab.is_some() => Some(self.drag(r, pos)),
             WEvent::Move { pos, .. } => {
                 if self.hover(r, Some(pos)) {
-                    cx.damage(Self::track(r));
+                    cx.damage(self.track(r));
                 }
                 None
             }
             WEvent::Up { .. } if self.grab.is_some() => {
                 self.release();
-                cx.damage(Self::track(r));
+                cx.damage(self.track(r));
                 Some(false)
             }
             WEvent::Leave => {
                 if self.hover(r, None) {
-                    cx.damage(Self::track(r));
+                    cx.damage(self.track(r));
                 }
                 None
             }

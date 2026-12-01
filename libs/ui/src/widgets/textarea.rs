@@ -118,6 +118,13 @@ struct Metrics {
     digit: f32,
     /// Advance of every glyph if the font is monospaced (`0.0` otherwise).
     mono: f32,
+    /// Lengths at the theme's scale: scrollbar width, scrollbar room, caret width, gutter
+    /// padding, frame inset.
+    bar_w: i32,
+    room: i32,
+    caret_w: i32,
+    gutter_pad: i32,
+    inset: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +159,7 @@ struct HBar {
     viewport: i32,
     grab: Option<i32>,
     hot: bool,
+    scale: crate::Scale,
 }
 
 impl HBar {
@@ -179,22 +187,23 @@ impl HBar {
         }
         self.set_offset(o)
     }
-    fn track(r: Rect, left: i32) -> Rect {
-        Rect::new(left + 3, r.bottom() - BAR_W, (r.right() - BAR_W - left - 6).max(0), BAR_W)
+    fn track(&self, r: Rect, left: i32) -> Rect {
+        let (w, m) = (self.scale.px(BAR_W), self.scale.px(3));
+        Rect::new(left + m, r.bottom() - w, (r.right() - w - left - 2 * m).max(0), w)
     }
     fn thumb(&self, r: Rect, left: i32) -> Option<Rect> {
         if self.content <= self.viewport || self.viewport <= 0 {
             return None;
         }
-        let tr = Self::track(r, left);
-        let tw = ((tr.w as i64 * self.viewport as i64 / self.content as i64) as i32).clamp(28.min(tr.w), tr.w);
+        let tr = self.track(r, left);
+        let tw = ((tr.w as i64 * self.viewport as i64 / self.content as i64) as i32).clamp(self.scale.px(28).min(tr.w), tr.w);
         let tx = tr.x + ((tr.w - tw) as i64 * self.offset as i64 / self.max_offset().max(1) as i64) as i32;
         Some(Rect::new(tx, tr.y, tw, tr.h))
     }
     fn paint(&self, p: &mut Painter<'_, '_>, r: Rect, left: i32) {
         let Some(th) = self.thumb(r, left) else { return };
-        let h = if self.hot || self.grab.is_some() { 8 } else { 6 };
-        let tr = Rect::new(th.x, th.bottom() - h - 3, th.w, h);
+        let h = self.scale.px(if self.hot || self.grab.is_some() { 8 } else { 6 });
+        let tr = Rect::new(th.x, th.bottom() - h - self.scale.px(3), th.w, h);
         let mut col = p.t.colors.scrollbar;
         if self.grab.is_some() {
             col = col.lerp(p.t.colors.text_dim, 120);
@@ -203,7 +212,7 @@ impl HBar {
     }
     fn drag(&mut self, r: Rect, left: i32, x: i32) -> bool {
         let (Some(g), Some(th)) = (self.grab, self.thumb(r, left)) else { return false };
-        let tr = Self::track(r, left);
+        let tr = self.track(r, left);
         let range = (tr.w - th.w).max(1);
         let tx = (x - g - tr.x).clamp(0, range);
         self.set_offset((tx as i64 * self.max_offset() as i64 / range as i64) as i32)
@@ -294,7 +303,7 @@ impl TextArea {
 
     fn font(&self, t: &Theme) -> (&'static Font<'static>, f32) {
         let (f, s) = self.role.font(t);
-        (f, self.opts.font_size.unwrap_or(s))
+        (f, self.opts.font_size.map_or(s, |v| t.pxf(v)))
     }
 
     fn style(&self, t: &Theme, c: Color) -> TextStyle<'static> {
@@ -310,7 +319,7 @@ impl TextArea {
 
     pub fn measure(&self, t: &Theme) -> Size {
         let (px, py) = if self.opts.plain { (8, 4) } else { (PAD_X, PAD_Y) };
-        Size::new(320 + 2 * px - 2 * PAD_X, 6 * self.line_height(t) + 2 * py)
+        Size::new(t.px(320 + 2 * px - 2 * PAD_X), 6 * self.line_height(t) + 2 * t.px(py))
     }
 
     fn metrics(&self, t: &Theme, lines: usize) -> Metrics {
@@ -319,17 +328,23 @@ impl TextArea {
         let lh = self.line_height(t);
         let st = TextStyle::new(f, s, Color::BLACK);
         let digit = measure(&st, "0");
-        let gutter = if self.opts.line_numbers { ceil(digits(lines).max(3) as f32 * digit) as i32 + 2 * GUTTER_PAD } else { 0 };
+        let gutter_pad = t.px(GUTTER_PAD);
+        let gutter = if self.opts.line_numbers { ceil(digits(lines).max(3) as f32 * digit) as i32 + 2 * gutter_pad } else { 0 };
         let (wi, wm) = (measure(&st, "i"), measure(&st, "M"));
         let (pad_x, pad_y) = if self.opts.plain { (8, 4) } else { (PAD_X, PAD_Y) };
         Metrics {
             lh,
             base: iround((lh as f32 - (lm.ascent + lm.descent)) * 0.5 + lm.ascent),
             gutter,
-            pad_x,
-            pad_y,
+            pad_x: t.px(pad_x),
+            pad_y: t.px(pad_y),
             digit,
             mono: if wi == wm { wm } else { 0.0 },
+            bar_w: t.px(BAR_W),
+            room: t.px(SCROLL_ROOM),
+            caret_w: t.px(2),
+            gutter_pad,
+            inset: t.px(2),
         }
     }
 
@@ -344,7 +359,7 @@ impl TextArea {
     }
 
     fn text_w(&self) -> i32 {
-        (self.rect.w - self.m.gutter - 2 * self.m.pad_x - SCROLL_ROOM).max(1)
+        (self.rect.w - self.m.gutter - 2 * self.m.pad_x - self.m.room).max(1)
     }
 
     fn top(&self) -> i32 {
@@ -423,16 +438,25 @@ impl TextArea {
     }
 
     fn update_bars(&mut self) {
-        let hroom = if self.opts.wrap { 0 } else { BAR_W };
+        let hroom = if self.opts.wrap { 0 } else { self.m.bar_w };
         self.bar.set_sizes(self.rows.len() as i32 * self.m.lh + 2 * self.m.pad_y + hroom, self.rect.h);
         if self.opts.wrap {
             self.hbar.set_sizes(0, 0);
         } else {
-            self.hbar.set_sizes(self.content_w + 2 * self.m.pad_x + 16, self.rect.w - self.m.gutter - SCROLL_ROOM);
+            let slack = self.bar.scale.px(16);
+            self.hbar.set_sizes(self.content_w + 2 * self.m.pad_x + slack, self.rect.w - self.m.gutter - self.m.room);
         }
     }
 
+    /// Scales the scroll offsets after a UI scale change (`k` maps old to new pixels).
+    pub fn rescale_offsets(&mut self, k: impl Fn(i32) -> i32) {
+        self.bar.offset = k(self.bar.offset);
+        self.hbar.offset = k(self.hbar.offset);
+    }
+
     pub fn arranged(&mut self, t: &Theme, r: Rect) {
+        self.bar.scale = t.scale;
+        self.hbar.scale = t.scale;
         let size_changed = r.size() != self.rect.size();
         self.rect = r;
         if !self.valid || self.rows.is_empty() {
@@ -568,7 +592,7 @@ impl TextArea {
         let lh = self.m.lh;
         let caret = self.buf.caret();
         let k = self.row_of(caret) as i32;
-        let hroom = if self.opts.wrap { 0 } else { BAR_W };
+        let hroom = if self.opts.wrap { 0 } else { self.m.bar_w };
         self.bar.reveal(k * lh, (k + 1) * lh + 2 * self.m.pad_y + hroom);
         if !self.opts.wrap {
             let x = iround(self.x_in_row(t, k as usize, caret));
@@ -588,11 +612,12 @@ impl TextArea {
         let caret = self.buf.caret();
         let k = self.row_of(caret);
         let x = self.text_x() - self.hbar.offset + iround(self.x_in_row(t, k, caret));
-        Some(Rect::new(x, self.row_y(k), 2, self.m.lh).intersect(&self.text_clip(self.rect)))
+        Some(Rect::new(x, self.row_y(k), self.m.caret_w, self.m.lh).intersect(&self.text_clip(self.rect)))
     }
 
     fn text_clip(&self, r: Rect) -> Rect {
-        let inner = if self.opts.plain { r } else { r.inset(2, 2) };
+        let i = self.m.inset;
+        let inner = if self.opts.plain { r } else { r.inset(i, i) };
         Rect::new(r.x + self.m.gutter, inner.y, (r.right() - self.m.gutter - r.x).max(0), inner.h).intersect(&inner)
     }
 
@@ -602,21 +627,23 @@ impl TextArea {
         if self.opts.plain {
             p.c.fill_rect(r, if s.enabled { c.input } else { c.bg });
         } else if active {
+            let i = p.t.px(2);
             p.c.fill_rounded_rect(r, p.t.radius, c.accent);
-            p.c.fill_rounded_rect(r.inset(2, 2), p.t.radius - 1.5, c.input);
+            p.c.fill_rounded_rect(r.inset(i, i), p.t.radius - p.t.pxf(1.5), c.input);
         } else {
             let border = if s.enabled { hover_mix(c.border_strong, c.text_dim, s.hover) } else { c.border };
             p.panel(r, p.t.radius, if s.enabled { c.input } else { c.bg }, border);
         }
         let saved = p.c.clip();
-        let inner = if self.opts.plain { r } else { r.inset(2, 2) };
-        p.c.intersect_clip(inner);
         let m = self.m;
+        let inner = if self.opts.plain { r } else { r.inset(m.inset, m.inset) };
+        p.c.intersect_clip(inner);
         let lh = m.lh.max(1);
         let gx = r.x + m.gutter;
+        let l = p.t.line();
         if m.gutter > 0 {
-            p.c.fill_rect(Rect::new(r.x, r.y, m.gutter - 1, r.h), c.bg);
-            p.c.fill_rect(Rect::new(gx - 1, r.y, 1, r.h), c.border);
+            p.c.fill_rect(Rect::new(r.x, r.y, m.gutter - l, r.h), c.bg);
+            p.c.fill_rect(Rect::new(gx - l, r.y, l, r.h), c.border);
         }
         let clip = p.c.clip();
         let tclip = self.text_clip(r).intersect(&clip);
@@ -657,8 +684,8 @@ impl TextArea {
                 let num = fmt_u32(row.line + 1, &mut buf);
                 let nst = if row.line == caret_line { &num_cur } else { &num_st };
                 let w = measure(nst, num);
-                p.c.set_clip(Rect::new(r.x, clip.y, m.gutter - 1, clip.h).intersect(&clip));
-                draw_text(p.c, p.glyphs, nst, Point::new(gx - GUTTER_PAD - ceil(w) as i32, base), num);
+                p.c.set_clip(Rect::new(r.x, clip.y, m.gutter - l, clip.h).intersect(&clip));
+                draw_text(p.c, p.glyphs, nst, Point::new(gx - m.gutter_pad - ceil(w) as i32, base), num);
             }
             prev_line = row.line as i64;
             p.c.set_clip(tclip);
@@ -673,7 +700,7 @@ impl TextArea {
                 let (a, b) = self.hl[j];
                 let (a, b) = (a.max(row.start) as usize, b.min(row.end) as usize);
                 if a < b || (a == b && self.hl[j].1 > row.end) {
-                    let (x0, x1) = (floor(xa(a)) as i32, ceil(xa(b)) as i32 + if self.hl[j].1 > row.end { 5 } else { 0 });
+                    let (x0, x1) = (floor(xa(a)) as i32, ceil(xa(b)) as i32 + if self.hl[j].1 > row.end { p.t.px(5) } else { 0 });
                     let fill = if Some(j) == self.hl_cur { hl_cur } else { hl_all };
                     p.c.fill_rect(Rect::new(tx + x0, y, x1 - x0, lh), fill);
                 }
@@ -691,13 +718,14 @@ impl TextArea {
                 let x0 = floor(xa(a.min(row.end as usize))) as i32;
                 let mut x1 = ceil(xa(e.max(a).min(row.end as usize))) as i32;
                 if cont {
-                    x1 += 5;
+                    x1 += p.t.px(5);
                 }
                 p.c.fill_rect(Rect::new(tx + x0, y, x1 - x0, lh), sel_fill);
             }
             if !self.opts.wrap && line.len() > LONG_LINE {
                 let sx = self.hbar.offset as f32;
-                let (a, ax, b) = visible_span(&st, line, sx - 32.0, sx + r.w as f32 + 32.0);
+                let slack = p.t.pxf(32.0);
+                let (a, ax, b) = visible_span(&st, line, sx - slack, sx + r.w as f32 + slack);
                 draw_text_at(p.c, p.glyphs, &st, (gx + m.pad_x) as f32 - sx + ax, base, &line[a..b]);
             } else {
                 draw_text(p.c, p.glyphs, &st, Point::new(tx, base), line);
@@ -706,7 +734,7 @@ impl TextArea {
         p.c.set_clip(tclip);
         if active && blink_on(self.blink_start, p.now) {
             let x = iround(self.x_in_row(p.t, caret_row, caret));
-            p.c.fill_rect(Rect::new(tx + x, top + caret_row as i32 * lh, 2, lh), c.accent);
+            p.c.fill_rect(Rect::new(tx + x, top + caret_row as i32 * lh, m.caret_w, lh), c.accent);
         }
         p.c.set_clip(clip);
         self.bar.paint(p, r);
@@ -774,10 +802,10 @@ impl TextArea {
             rows(cx, s1.line_row, s1.line_row);
         }
         if s0.rows != s1.rows || dirty.is_some_and(|d| d.2) {
-            cx.damage(ScrollBar::track(r));
+            cx.damage(self.bar.track(r));
         }
         if s0.content_w != s1.content_w {
-            cx.damage(HBar::track(r, r.x + self.m.gutter));
+            cx.damage(self.hbar.track(r, r.x + self.m.gutter));
         }
     }
 
@@ -981,7 +1009,8 @@ impl TextArea {
     pub fn tick(&mut self, t: &Theme) {
         let Some(p) = self.autoscroll else { return };
         let r = self.rect;
-        let step = |d: i32| (d / 2).clamp(4, 80);
+        let (lo, hi) = (t.px(4), t.px(80));
+        let step = |d: i32| (d / 2).clamp(lo, hi);
         if p.y < r.y {
             self.bar.set_offset(self.bar.offset - step(r.y - p.y));
         } else if p.y >= r.bottom() {
@@ -1024,7 +1053,7 @@ impl TextArea {
                 return used;
             }
             WEvent::Down { pos, button: MouseButton::Left, .. }
-                if self.hbar.thumb(cx.rect, gx).is_some() && HBar::track(cx.rect, gx).contains(pos) =>
+                if self.hbar.thumb(cx.rect, gx).is_some() && self.hbar.track(cx.rect, gx).contains(pos) =>
             {
                 let th = self.hbar.thumb(cx.rect, gx).unwrap_or(Rect::EMPTY);
                 if th.contains(pos) {
@@ -1033,7 +1062,7 @@ impl TextArea {
                     self.hbar.grab = Some(th.w / 2);
                     self.hbar.drag(cx.rect, gx, pos.x);
                 }
-                cx.damage(HBar::track(cx.rect, gx));
+                cx.damage(self.hbar.track(cx.rect, gx));
                 return true;
             }
             WEvent::Move { pos, captured: true } if self.hbar.grab.is_some() => {
@@ -1042,7 +1071,7 @@ impl TextArea {
             }
             WEvent::Up { .. } if self.hbar.grab.is_some() => {
                 self.hbar.grab = None;
-                cx.damage(HBar::track(cx.rect, gx));
+                cx.damage(self.hbar.track(cx.rect, gx));
                 return true;
             }
             _ => {}
@@ -1051,10 +1080,10 @@ impl TextArea {
             return true;
         }
         if let WEvent::Move { pos, captured: false } = *e {
-            let hot = self.hbar.thumb(cx.rect, gx).is_some() && HBar::track(cx.rect, gx).contains(pos);
+            let hot = self.hbar.thumb(cx.rect, gx).is_some() && self.hbar.track(cx.rect, gx).contains(pos);
             if hot != self.hbar.hot {
                 self.hbar.hot = hot;
-                cx.damage(HBar::track(cx.rect, gx));
+                cx.damage(self.hbar.track(cx.rect, gx));
             }
         }
         let t = cx.t;
@@ -1146,7 +1175,7 @@ impl TextArea {
             WEvent::Leave => {
                 if self.hbar.hot {
                     self.hbar.hot = false;
-                    cx.damage(HBar::track(cx.rect, gx));
+                    cx.damage(self.hbar.track(cx.rect, gx));
                 }
                 false
             }

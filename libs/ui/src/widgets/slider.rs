@@ -6,6 +6,7 @@ use super::{Action, State, WCx, WEvent};
 use crate::event::{Key, MouseButton};
 use crate::math::{iround, round};
 use crate::paint::Painter;
+use crate::theme::Theme;
 
 pub(crate) struct Slider {
     pub value: f32,
@@ -27,8 +28,9 @@ impl Slider {
         ((self.value - self.min) / self.span()).clamp(0.0, 1.0)
     }
 
-    fn track(r: Rect) -> (f32, f32) {
-        (r.x as f32 + KNOB_R + 1.0, r.right() as f32 - KNOB_R - 1.0)
+    fn track(t: &Theme, r: Rect) -> (f32, f32) {
+        let k = t.pxf(KNOB_R + 1.0);
+        (r.x as f32 + k, r.right() as f32 - k)
     }
 
     pub fn clamp_value(&self, v: f32) -> f32 {
@@ -50,36 +52,39 @@ impl Slider {
     }
 
     fn set_from_x(&mut self, x: i32, cx: &mut WCx<'_>) {
-        let (a, b) = Self::track(cx.rect);
+        let (a, b) = Self::track(cx.t, cx.rect);
         let f = ((x as f32 - a) / (b - a).max(1.0)).clamp(0.0, 1.0);
         self.set(self.min + f * self.span(), cx);
     }
 
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect, s: State) {
         let c = p.t.colors;
-        let (a, b) = Self::track(r);
+        let (a, b) = Self::track(p.t, r);
+        let f = |v: f32| p.t.pxf(v);
+        let (two, kr) = (p.t.px(2), f(KNOB_R));
         let cy = r.y + r.h / 2;
         let kx = a + (b - a) * self.frac();
-        let tr = Rect::new(r.x + 2, cy - 2, r.w - 4, 4);
+        let tr = Rect::new(r.x + two, cy - two, r.w - 2 * two, 2 * two);
         let bg = if p.t.dark { c.control_hover } else { c.control_pressed };
-        p.c.fill_rounded_rect(tr, 2.0, bg);
+        p.c.fill_rounded_rect(tr, two as f32, bg);
         let fill = if s.enabled { c.accent } else { c.text_disabled };
         let fw = iround(kx) - tr.x;
         if fw > 0 {
-            p.c.fill_rounded_rect(Rect::new(tr.x, tr.y, fw, tr.h), 2.0, fill);
+            p.c.fill_rounded_rect(Rect::new(tr.x, tr.y, fw, tr.h), two as f32, fill);
         }
         let ky = cy as f32;
         // Knob: soft shadow, accent rim, light centre that grows a halo on hover.
         if s.hover > 0 && s.enabled {
-            p.c.fill_circle(kx, ky, KNOB_R + 4.0, c.accent.fade(s.hover / 6));
+            p.c.fill_circle(kx, ky, f(KNOB_R + 4.0), c.accent.fade(s.hover / 6));
         }
-        p.c.fill_circle(kx, ky + 0.7, KNOB_R + 0.6, Color::rgba(0, 0, 0, if p.t.dark { 70 } else { 34 }));
-        p.c.fill_circle(kx, ky, KNOB_R, fill);
+        p.c.fill_circle(kx, ky + f(0.7), f(KNOB_R + 0.6), Color::rgba(0, 0, 0, if p.t.dark { 70 } else { 34 }));
+        p.c.fill_circle(kx, ky, kr, fill);
         let inner = if p.t.dark { Color::hex(0xF2F6F6) } else { Color::WHITE };
-        p.c.fill_circle(kx, ky, if s.pressed { KNOB_R - 3.4 } else { KNOB_R - 2.2 }, inner);
+        p.c.fill_circle(kx, ky, if s.pressed { f(KNOB_R - 3.4) } else { f(KNOB_R - 2.2) }, inner);
         if s.focused && s.ring {
-            let k = Rect::new(iround(kx - KNOB_R), iround(ky - KNOB_R), 2 * KNOB_R as i32, 2 * KNOB_R as i32);
-            p.focus_ring(k, KNOB_R);
+            let d = 2 * kr as i32;
+            let k = Rect::new(iround(kx - kr), iround(ky - kr), d, d);
+            p.focus_ring(k, kr);
         }
     }
 

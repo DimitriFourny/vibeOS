@@ -140,8 +140,18 @@ impl Panel {
         Panel { axis, spacing: 0, padding: Insets::default(), justify: crate::node::Justify::Start, align, style: PanelStyle::None }
     }
 
+    /// Spacing and padding in pixels at `s`.
+    #[inline]
+    pub fn scaled(&self, s: crate::Scale) -> Panel {
+        if s.is_one() {
+            return *self;
+        }
+        Panel { spacing: s.px(self.spacing), padding: self.padding.scaled(s), ..*self }
+    }
+
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect) {
         let c = &p.t.colors;
+        let l = p.t.line();
         match self.style {
             PanelStyle::None => {}
             PanelStyle::Window => p.c.fill_rect(r, c.bg),
@@ -152,15 +162,15 @@ impl Panel {
             }
             PanelStyle::Toolbar => {
                 p.c.fill_rect(r, c.chrome);
-                p.c.fill_rect(Rect::new(r.x, r.bottom() - 1, r.w, 1), c.border);
+                p.c.fill_rect(Rect::new(r.x, r.bottom() - l, r.w, l), c.border);
             }
             PanelStyle::StatusBar => {
                 p.c.fill_rect(r, c.chrome);
-                p.c.fill_rect(Rect::new(r.x, r.y, r.w, 1), c.border);
+                p.c.fill_rect(Rect::new(r.x, r.y, r.w, l), c.border);
             }
             PanelStyle::Sidebar => {
                 p.c.fill_rect(r, c.chrome);
-                p.c.fill_rect(Rect::new(r.right() - 1, r.y, 1, r.h), c.border);
+                p.c.fill_rect(Rect::new(r.right() - l, r.y, l, r.h), c.border);
             }
         }
     }
@@ -406,17 +416,17 @@ impl Kind {
             Kind::Button(b) => b.measure(t),
             Kind::Check(c) => c.measure(t),
             Kind::Radio(r) => r.measure(t),
-            Kind::Slider(_) => Size::new(160, 24),
-            Kind::Progress(_) => Size::new(160, 6),
+            Kind::Slider(_) => Size::new(t.px(160), t.px(24)),
+            Kind::Progress(_) => Size::new(t.px(160), t.px(6)),
             Kind::TextField(f) => f.measure(t),
             Kind::TextArea(a) => a.measure(t),
             Kind::List(l) => l.measure(t),
-            Kind::Separator => Size::new(1, 1),
+            Kind::Separator => Size::new(t.line(), t.line()),
             Kind::Spacer => Size::new(0, 0),
             Kind::Segmented(s) => s.measure(t),
             Kind::Dropdown(d) => d.measure(t),
-            Kind::Canvas(_) => Size::new(64, 64),
-            Kind::Icon(i) => Size::new(i.size, i.size),
+            Kind::Canvas(_) => Size::new(t.px(64), t.px(64)),
+            Kind::Icon(i) => Size::new(t.px(i.size), t.px(i.size)),
         }
     }
 
@@ -451,11 +461,11 @@ impl Kind {
             Kind::TextArea(x) => x.paint(p, r, s),
             Kind::List(x) => x.paint(p, r, s),
             Kind::Separator => {
-                let c = p.t.colors.border;
+                let (c, l) = (p.t.colors.border, p.t.line());
                 if r.w >= r.h {
-                    p.c.fill_rect(Rect::new(r.x, r.y + r.h / 2, r.w, 1), c);
+                    p.c.fill_rect(Rect::new(r.x, r.y + (r.h - l + 1) / 2, r.w, l), c);
                 } else {
-                    p.c.fill_rect(Rect::new(r.x + r.w / 2, r.y, 1, r.h), c);
+                    p.c.fill_rect(Rect::new(r.x + (r.w - l + 1) / 2, r.y, l, r.h), c);
                 }
             }
             Kind::Spacer => {}

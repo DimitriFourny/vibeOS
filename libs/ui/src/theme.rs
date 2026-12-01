@@ -89,12 +89,101 @@ pub struct Palette {
     pub on_tooltip: Color,
 }
 
+/// The UI scale: an integer percentage, one of [`Scale::STEPS`] (100 = the reference
+/// size). Sizes an app gives the toolkit (builder widths, paddings, icon sizes, window sizes)
+/// are *logical* units; the toolkit turns them into physical pixels with [`Scale::px`], so
+/// layout, damage and painting stay in integer pixels and nothing is ever resampled.
+///
+/// Rounding rule: [`Scale::px`] rounds half away from zero and never turns a non-zero length
+/// into 0. Hairlines (borders, separators, focus-ring gaps) are `px(1)`: 1 px below 150 %,
+/// 2 px from 150 % — the same rule as every other length, so a 1-unit line and a 1-unit gap
+/// always match. At 200 % every length is exactly doubled; at 100 % everything is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Scale(u16);
+
+impl Scale {
+    /// 100 %.
+    pub const ONE: Scale = Scale(100);
+    /// The supported percentages.
+    pub const STEPS: [u16; 5] = [100, 125, 150, 175, 200];
+
+    /// `percent` if it is one of [`Scale::STEPS`].
+    pub const fn new(percent: u16) -> Option<Scale> {
+        match percent {
+            100 | 125 | 150 | 175 | 200 => Some(Scale(percent)),
+            _ => None,
+        }
+    }
+
+    /// The percentage.
+    pub const fn percent(self) -> u16 {
+        self.0
+    }
+
+    /// True at 100 %.
+    pub const fn is_one(self) -> bool {
+        self.0 == 100
+    }
+
+    /// Logical units to physical pixels (see the type docs for the rounding rule). Huge
+    /// values (unbounded sentinels such as `i32::MAX`) are returned unchanged.
+    #[inline]
+    pub const fn px(self, v: i32) -> i32 {
+        if self.0 == 100 || v >= i32::MAX / 4 || v <= i32::MIN / 4 {
+            return v;
+        }
+        let p = self.0 as i64;
+        let a = (v as i64).abs() * p;
+        let mut r = ((a + 50) / 100) as i32;
+        if r == 0 && v != 0 {
+            r = 1;
+        }
+        if v < 0 { -r } else { r }
+    }
+
+    /// [`Scale::px`] for fractional lengths (radii, stroke widths, font sizes).
+    #[inline]
+    pub fn pxf(self, v: f32) -> f32 {
+        if self.0 == 100 { v } else { v * self.0 as f32 / 100.0 }
+    }
+
+    /// Physical pixels back to logical units (rounded).
+    #[inline]
+    pub const fn logical(self, v: i32) -> i32 {
+        if self.0 == 100 || v >= i32::MAX / 4 || v <= i32::MIN / 4 {
+            return v;
+        }
+        let p = self.0 as i64;
+        let a = (v as i64).abs() * 100;
+        let r = ((a + p / 2) / p) as i32;
+        if v < 0 { -r } else { r }
+    }
+
+    /// Width of hairlines: `px(1)`.
+    #[inline]
+    pub const fn line(self) -> i32 {
+        self.px(1)
+    }
+}
+
+impl Default for Scale {
+    fn default() -> Self {
+        Scale::ONE
+    }
+}
+
 /// Visual parameters of the toolkit. Build one with [`Theme::light`] or [`Theme::dark`] and
 /// tweak fields freely; apply changes with [`Ui::set_theme`](crate::Ui::set_theme).
+///
+/// The metric fields are physical pixels at [`Theme::scale`]: [`Theme::light`] /
+/// [`Theme::dark`] give the 100 % look and [`Theme::scaled`] derives every metric (font sizes
+/// included) for another scale.
 #[derive(Clone, Copy)]
 pub struct Theme {
     /// True for dark themes (used e.g. to pick shadow strength).
     pub dark: bool,
+    /// The UI scale the metrics below are computed for.
+    pub scale: Scale,
     /// Colours.
     pub colors: Palette,
     /// Fonts.
@@ -134,6 +223,7 @@ impl Theme {
     fn metrics(dark: bool, colors: Palette, fonts: Fonts) -> Theme {
         Theme {
             dark,
+            scale: Scale::ONE,
             colors,
             fonts,
             font_size: 14.0,
@@ -149,6 +239,45 @@ impl Theme {
             control_padding: 14,
             icon_size: 16,
         }
+    }
+
+    /// This theme at `scale`: every metric is recomputed from the preset's 100 % values
+    /// (colours and fonts are kept; set custom metrics after scaling).
+    pub fn scaled(self, scale: Scale) -> Theme {
+        let mut t = Theme::metrics(self.dark, self.colors, self.fonts);
+        t.scale = scale;
+        let (p, f) = (|v: i32| scale.px(v), |v: f32| scale.pxf(v));
+        t.font_size = f(t.font_size);
+        t.small_size = f(t.small_size);
+        t.heading_size = f(t.heading_size);
+        t.title_size = f(t.title_size);
+        t.mono_size = f(t.mono_size);
+        t.radius = f(t.radius);
+        t.radius_large = f(t.radius_large);
+        t.control_height = p(t.control_height);
+        t.row_height = p(t.row_height);
+        t.spacing = p(t.spacing);
+        t.control_padding = p(t.control_padding);
+        t.icon_size = p(t.icon_size);
+        t
+    }
+
+    /// Logical units to physical pixels at this theme's scale ([`Scale::px`]).
+    #[inline]
+    pub fn px(&self, v: i32) -> i32 {
+        self.scale.px(v)
+    }
+
+    /// Fractional logical lengths to pixels ([`Scale::pxf`]).
+    #[inline]
+    pub fn pxf(&self, v: f32) -> f32 {
+        self.scale.pxf(v)
+    }
+
+    /// Hairline width in pixels ([`Scale::line`]).
+    #[inline]
+    pub fn line(&self) -> i32 {
+        self.scale.line()
     }
 
     /// The light preset.
