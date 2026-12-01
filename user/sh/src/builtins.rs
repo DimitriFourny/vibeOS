@@ -88,7 +88,7 @@ const HELP: &[(&str, &str, &str)] = &[
 const NOTES: &[(&str, &str)] = &[
     (
         "Syntax",
-        "\"a b\", 'a b' and \\ quote; $NAME ${NAME} $?",
+        "\"a b\", 'a b' and \\ quote; $NAME ${NAME} $?; * and ? match files",
     ),
     ("", "a | b, a; b, a && b, a || b, > f, >> f, < f, # comment"),
     (

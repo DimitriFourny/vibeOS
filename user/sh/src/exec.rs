@@ -11,6 +11,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use sh::glob;
 use sh::syntax::{self, AndOr, Connector, Pipeline, RedirKind};
 use vibe_rt::abi::{EXIT_KILLED, rights};
 use vibe_rt::channel::Channel;
@@ -232,9 +233,13 @@ impl Shell {
             let (mut input, mut output) = (None, None);
             for r in &c.redirs {
                 let e = r.target.expand(&mut |n| self.lookup(n), self.status);
-                let names = match e.vanishes {
-                    true => Vec::new(),
-                    false => alloc::vec![e.text],
+                let names = match &e.pattern {
+                    Some(p) => {
+                        let m = self.glob(p);
+                        if m.is_empty() { alloc::vec![e.text] } else { m }
+                    }
+                    None if e.vanishes => Vec::new(),
+                    None => alloc::vec![e.text],
                 };
                 let [name] = names.as_slice() else {
                     out!(self, "sh: ambiguous redirection\n");
@@ -282,7 +287,7 @@ impl Shell {
         Some(out)
     }
 
-    /// Variables and `$?`.
+    /// Variables, `$?` and filename patterns.
     pub fn expand(&mut self, words: &[syntax::Word]) -> Vec<String> {
         let mut argv = Vec::with_capacity(words.len());
         for w in words {
@@ -290,9 +295,27 @@ impl Shell {
             if e.vanishes {
                 continue;
             }
-            argv.push(e.text);
+            match &e.pattern {
+                Some(p) => {
+                    let m = self.glob(p);
+                    if m.is_empty() {
+                        argv.push(e.text);
+                    } else {
+                        argv.extend(m);
+                    }
+                }
+                None => argv.push(e.text),
+            }
         }
         argv
+    }
+
+    fn glob(&self, pattern: &str) -> Vec<String> {
+        let cwd = env::current_dir();
+        glob::expand(pattern, &cwd, &mut |dir| {
+            let rd = fs::read_dir(dir).ok()?;
+            Some(rd.flatten().map(|e| (e.name.clone(), e.is_dir())).collect())
+        })
     }
 
     /// The input of a program the shell starts in the foreground with no `<`.

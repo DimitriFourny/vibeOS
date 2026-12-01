@@ -24,7 +24,7 @@
 //! `"..."`, `'...'`, `\` quoting; `$NAME`, `${NAME}`, `$?`; `NAME=value` (shell variable, or
 //! for one command: `NAME=value cmd`); `export`, `unset`; `a | b | c` (builtins too);
 //! `> file`, `>> file`, `< file` on any command; `;`, `&&`, `||`, `&`, newlines; `#`
-//! comments. Statuses: a program's exit code;
+//! comments; `*` and `?` filename patterns ([`sh::glob`]). Statuses: a program's exit code;
 //! `127` command not found, `126` cannot execute, `130` interrupted by Ctrl-C, `128+n` for
 //! a program killed (`n` = 9) or crashed (11); builtins give 0, or 1 after an error. Each
 //! program has **one output stream**: errors and output go to the same place (`2>` is

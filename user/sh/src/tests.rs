@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use std::format;
 
+use crate::glob;
 use crate::syntax::*;
 
 /// The words of a parsed command, expanded with `X=x`, `E=` (empty), `SP="a b"`, `$?` = 3.
@@ -264,4 +265,70 @@ fn glob_patterns_in_words() {
         exp(&one("\"$STAR\"?").words[0]).pattern,
         Some("\\*?".into())
     );
+}
+
+#[test]
+fn glob_matching() {
+    let m = glob::matches;
+    assert!(m("*", "abc"));
+    assert!(m("*.rs", "main.rs"));
+    assert!(!m("*.rs", "main.rsx"));
+    assert!(m("a?c", "abc"));
+    assert!(!m("a?c", "ac"));
+    assert!(m("*a*b*c*", "xxaxxbxxcxx"));
+    assert!(!m("*a*b*c*", "xxaxxcxxbxx"));
+    assert!(m("a\\*", "a*"));
+    assert!(!m("a\\*", "ab"));
+    assert!(m("**", ""));
+    assert!(m("", ""));
+    assert!(!m("", "a"));
+    assert!(m("é?", "éé"));
+    // Hidden files need an explicit dot.
+    assert!(!m("*", ".hidden"));
+    assert!(!m("?hidden", ".hidden"));
+    assert!(m(".*", ".hidden"));
+    assert!(m("\\.h*", ".hidden"));
+    assert!(glob::matches_name("*", ".hidden"));
+    assert!(glob::matches_name("*.rs", ".h.rs"));
+    // A dangling escape matches nothing, never panics.
+    assert!(!m("a\\", "a"));
+    // Pathological patterns stay fast.
+    let long = "a".repeat(5000);
+    assert!(!m(&"*a".repeat(50).replace("a", "b"), &long));
+    assert!(glob::has_wildcards("a*"));
+    assert!(!glob::has_wildcards("a\\*"));
+    assert_eq!(glob::unescape("a\\*\\\\b"), "a*\\b");
+}
+
+/// A fake tree: /data/{a.rs, b.rs, .h.rs, sub/{c.rs, d.txt}, src/{e.rs}}.
+fn fake(dir: &str) -> Option<Vec<(String, bool)>> {
+    let e = |n: &str, d: bool| (String::from(n), d);
+    Some(match dir {
+        "/data" => alloc::vec![
+            e("b.rs", false),
+            e("a.rs", false),
+            e(".h.rs", false),
+            e("sub", true),
+            e("src", true)
+        ],
+        "/data/sub" => alloc::vec![e("d.txt", false), e("c.rs", false)],
+        "/data/src" => alloc::vec![e("e.rs", false)],
+        _ => return None,
+    })
+}
+
+#[test]
+fn glob_expansion() {
+    let x = |p: &str| glob::expand(p, "/data", &mut fake);
+    assert_eq!(x("*.rs"), ["a.rs", "b.rs"]);
+    assert_eq!(x("/data/*.rs"), ["/data/a.rs", "/data/b.rs"]);
+    assert_eq!(x("*/*.rs"), ["src/e.rs", "sub/c.rs"]);
+    assert_eq!(x("s*/"), ["src/", "sub/"]);
+    assert_eq!(x("*/d.txt"), ["sub/d.txt"]);
+    assert_eq!(x("*/missing"), Vec::<String>::new());
+    assert_eq!(x("sub/*"), ["sub/c.rs", "sub/d.txt"]);
+    assert_eq!(x("./s?b/../*.rs"), ["./sub/../a.rs", "./sub/../b.rs"]);
+    assert_eq!(x(".*"), [".h.rs"]);
+    assert_eq!(x("nope/*"), Vec::<String>::new());
+    assert_eq!(x("*.none"), Vec::<String>::new());
 }

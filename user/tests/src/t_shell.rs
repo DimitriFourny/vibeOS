@@ -74,6 +74,10 @@ pub static TESTS: &[Test] = &[
         name: "shell::no_leaks",
         f: no_leaks,
     },
+    Test {
+        name: "shell::globs",
+        f: globs,
+    },
 ];
 
 /// `tests child:shell.<mode>`.
@@ -694,5 +698,25 @@ fn no_leaks() {
         now
     );
     vibe_rt::println!("shell: 200 command lines in {} ms", t.elapsed().as_millis());
+    let _ = fs::remove_dir_all(&d);
+}
+
+fn globs() {
+    let d = scratch("glob");
+    let pre = format!("cd {d}; touch b.rs a.rs c.txt .h.rs; mkdir -p sub; touch sub/d.rs; ");
+    expect(&format!("{pre}echo *.rs"), "a.rs b.rs\n", 0);
+    expect(&format!("{pre}echo ?.txt */*.rs"), "c.txt sub/d.rs\n", 0);
+    expect(&format!("{pre}echo .*.rs"), ".h.rs\n", 0);
+    expect(&format!("{pre}echo {d}/s*/"), &format!("{d}/sub/\n"), 0);
+    // Quoted, escaped or matching nothing: the word as written.
+    expect(
+        &format!("{pre}echo '*.rs' \\*.rs *.none"),
+        "*.rs *.rs *.none\n",
+        0,
+    );
+    // A pattern in a redirection must name one file.
+    let c = sh(&format!("{pre}echo x > *.rs"));
+    check!(text(&c).contains("ambiguous"), "{:?}", text(&c));
+    expect(&format!("{pre}echo x > *.txt; cat c.txt"), "x\n", 0);
     let _ = fs::remove_dir_all(&d);
 }
