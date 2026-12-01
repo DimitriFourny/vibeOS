@@ -7,7 +7,7 @@
 //! ```
 //!
 //! Options: `--yes` (approve write/edit/run without asking), `--continue` (resume the
-//! latest session), `--workspace DIR` (default `/data`), `--provider anthropic|deepseek`,
+//! latest session), `--workspace DIR` (default: the working directory), `--provider anthropic|deepseek`,
 //! `--model M`, `--endpoint URL`, `--max-tokens N`.
 //!
 //! The model is reached through the relay on the host (plain HTTP, the relay holds the API
@@ -321,15 +321,12 @@ fn main() -> i32 {
     ));
     loop {
         ui.out.line_break();
-        if ui.color {
-            ui.out.esc("\x1b[1;32m");
-            ui.out.str(">");
-            ui.out.esc("\x1b[0m");
-            ui.out.str(" ");
+        let prompt = if ui.color {
+            "\x1b[1;32m>\x1b[0m "
         } else {
-            ui.out.str("> ");
-        }
-        let line = match cx.input.read_line(&mut ui.out) {
+            "> "
+        };
+        let line = match cx.input.read_line(&mut ui.out, prompt) {
             Line::Text(t) => t,
             Line::Interrupted => continue,
             Line::Eof => break,

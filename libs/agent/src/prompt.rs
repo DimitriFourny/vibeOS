@@ -22,9 +22,12 @@ pub fn system(workspace: &str, programs: &str, agents_md: Option<&str>) -> Strin
          system image.\n\n",
     );
     s.push_str(
-        "The run tool starts one program from /bin with its arguments and returns its output \
-         and exit status. There is no shell for it yet: no pipes, redirections, globs or \
-         builtins (use list and read instead of ls and cat). Programs in /bin: ",
+        "The run tool runs a command line with /bin/sh -c in the workspace directory. The shell \
+         has pipes, `;`, `&&`, `||`, `>`, `>>`, `<`, `$VAR` and `*`/`?` patterns, and builtins \
+         such as ls, cat, cd, cp, mv, rm, mkdir, echo; it has no if/for/while, no command \
+         substitution, no here-documents and no `2>` (errors share the output). Text tools: \
+         grep (fixed strings, -i -n -v -r -l), head, tail, wc, find (-name, -type), env. \
+         Programs in /bin: ",
     );
     s.push_str(programs);
     s.push_str(

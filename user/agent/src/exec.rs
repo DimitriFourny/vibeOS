@@ -1,10 +1,13 @@
-//! Running a command for the `run` tool: the one place that starts processes.
+//! Running a command line for the `run` tool: the one place that starts processes.
 //!
-//! Today it spawns `/bin/<program>` with its arguments directly (there is no `sh -c` yet),
-//! gives it an empty input and a channel as its output, and collects that output bounded
-//! (the first and the last bytes are kept, the middle is counted), until the program exits,
-//! the deadline passes or the user presses Ctrl-C (the program is then killed). When the
-//! shell can run a line non-interactively this function switches to `/bin/sh -c LINE`.
+//! The line goes to `/bin/sh -c` in the workspace directory, in a `vibe_rt::session` with a
+//! control channel (so the shell catches Ctrl-C and stops its job, then exits 130) and
+//! `TERM=dumb` (plain text). The input is closed at once; the output (one stream: errors
+//! included) is kept bounded (first and last bytes, the middle counted) until the shell
+//! exits, the deadline passes, or the user presses Ctrl-C. On a timeout or Ctrl-C the shell
+//! gets an interrupt, then is killed if it has not exited within a grace period. Like
+//! `vibe_rt::session::capture`, it does not wait for background processes (`&`) the line
+//! started.
 
 use alloc::format;
 use alloc::string::String;
@@ -12,15 +15,19 @@ use alloc::vec::Vec;
 
 use vibe_rt::Error;
 use vibe_rt::abi::{WaitItem, signals};
-use vibe_rt::channel::Channel;
 use vibe_rt::handle::wait_item;
 use vibe_rt::process::Command;
-use vibe_rt::time::Instant;
+use vibe_rt::session::{READ_BUDGET, Session};
+use vibe_rt::time::{Duration, Instant};
+use vibe_rt::tty::{Control, WinSize};
 
 use crate::term::{In, Wake};
 
+/// How long a shell gets to stop after an interrupt before it is killed.
+const GRACE: Duration = Duration::from_secs(2);
+
 pub struct Captured {
-    /// Exit status (`None`: killed by us).
+    /// Exit status (`None`: it had to be killed).
     pub status: Option<i64>,
     /// Output (head and tail when it was too long).
     pub output: Vec<u8>,
@@ -30,86 +37,35 @@ pub struct Captured {
     pub interrupted: bool,
 }
 
-/// Splits a command line into words: spaces separate, `"..."` and `'...'` group, `\` escapes
-/// the next character.
-pub fn split_words(line: &str) -> Result<Vec<String>, &'static str> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some('"'), '\\') | (None, '\\') => {
-                cur.push(chars.next().ok_or("trailing backslash")?);
-                in_word = true;
-            }
-            (Some(_), c) => cur.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                in_word = true;
-            }
-            (None, c) if c.is_whitespace() => {
-                if in_word {
-                    words.push(core::mem::take(&mut cur));
-                    in_word = false;
-                }
-            }
-            (None, c) => {
-                cur.push(c);
-                in_word = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("unterminated quote");
-    }
-    if in_word {
-        words.push(cur);
-    }
-    Ok(words)
-}
-
-/// The program a command's first word names: `/bin/<name>`, or an absolute path.
-pub fn program_path(word: &str) -> Result<String, String> {
-    if word.starts_with('/') {
-        return Ok(String::from(word));
-    }
-    if word.contains('/') || word.is_empty() {
-        return Err(format!(
-            "'{word}': give a program name from /bin or an absolute path"
-        ));
-    }
-    Ok(format!("/bin/{word}"))
-}
-
-/// Runs `words` (program + arguments) to completion within `deadline`, keeping at most
+/// Runs `line` with `/bin/sh -c` in `cwd` until it exits or `deadline`, keeping at most
 /// `max` bytes of output.
 pub fn capture(
-    words: &[String],
+    line: &str,
+    cwd: &str,
     deadline: Instant,
     max: usize,
     input: &mut In,
 ) -> Result<Captured, String> {
-    let path = program_path(&words[0])?;
-    let (out_r, out_w) = Channel::create().map_err(|e| format!("channel: {e}"))?;
-    // An input whose writer is gone: the program reads end-of-file at once.
-    let (in_r, in_w) = Channel::create().map_err(|e| format!("channel: {e}"))?;
-    drop(in_w);
-    let p = Command::new(&path)
-        .args(words[1..].iter().map(String::as_str))
-        .handle(in_r.into_handle())
-        .handle(out_w.into_handle())
-        .spawn()
-        .map_err(|e| match e {
-            Error::NOT_FOUND => format!("{}: command not found (no {path})", words[0]),
-            e => format!("{}: cannot start: {e}", words[0]),
-        })?;
+    let cmd = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(line)
+        .current_dir(cwd)
+        .env("TERM", "dumb");
+    let size = WinSize {
+        cols: 120,
+        rows: 40,
+        width_px: 0,
+        height_px: 0,
+    };
+    let mut s = Session::spawn(cmd, Some(size)).map_err(|e| match e {
+        Error::INVALID => String::from(
+            "the command line is too long (arguments and environment share 4 KiB): write a script with the write tool and run `sh script`",
+        ),
+        Error::NOT_FOUND => String::from("/bin/sh is missing"),
+        e => format!("cannot start /bin/sh: {e}"),
+    })?;
+    s.close_input();
     let mut keep = Keep::new(max);
-    let mut buf = Vec::new();
-    let mut hs = Vec::new();
-    let mut closed = false;
     let mut c = Captured {
         status: None,
         output: Vec::new(),
@@ -118,54 +74,72 @@ pub fn capture(
         interrupted: false,
     };
     loop {
-        // Drain what is there.
-        loop {
-            match out_r.read(&mut buf, &mut hs) {
-                Ok(()) => keep.push(&buf),
-                Err(Error::SHOULD_WAIT) => break,
-                Err(_) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
-        if let Ok(Some(code)) = p.try_wait()
-            && closed
-        {
+        s.read_output(READ_BUDGET, |b| keep.push(b));
+        s.read_control();
+        if let Some(code) = s.try_status() {
+            // Exited: what it wrote is queued already (a background job may keep the
+            // stream open: not waited for).
+            s.read_output(usize::MAX, |b| keep.push(b));
             c.status = Some(code);
             break;
         }
-        // Output closed and the process gone, or wait for either (plus Ctrl-C).
-        let mut items: [WaitItem; 2] = [wait_item(&p, signals::TERMINATED), WaitItem::default()];
+        let mut items: [WaitItem; 3] = [WaitItem::default(); 3];
+        items[0] = wait_item(s.process(), signals::TERMINATED);
         let mut n = 1;
-        if !closed {
-            items[1] = wait_item(&out_r, signals::READABLE | signals::PEER_CLOSED);
-            n = 2;
+        if !s.output_closed() {
+            items[n] = wait_item(s.output(), signals::READABLE | signals::PEER_CLOSED);
+            n += 1;
+        }
+        if let Some(ctl) = s.control().filter(|_| !s.control_closed()) {
+            items[n] = wait_item(ctl, Control::SIGNALS);
+            n += 1;
         }
         match input.wait(&items[..n], Some(deadline)) {
-            Wake::Interrupt => {
+            Wake::Ready => {}
+            Wake::Interrupt | Wake::Hangup => {
                 c.interrupted = true;
+                c.status = stop(&mut s, &mut keep);
                 break;
             }
             Wake::Timeout => {
                 c.timed_out = true;
+                c.status = stop(&mut s, &mut keep);
                 break;
             }
-            Wake::Ready | Wake::Hangup => {}
-        }
-    }
-    if c.status.is_none() {
-        let _ = p.kill();
-        let _ = p.wait();
-        // Whatever it wrote before it died.
-        while out_r.read(&mut buf, &mut hs).is_ok() {
-            keep.push(&buf);
         }
     }
     let (output, omitted) = keep.finish();
     c.output = output;
     c.omitted = omitted;
     Ok(c)
+}
+
+/// Interrupt, a grace period, then kill. Returns the exit status if it stopped by itself.
+fn stop(s: &mut Session, keep: &mut Keep) -> Option<i64> {
+    s.interrupt();
+    let end = Instant::after(GRACE);
+    loop {
+        s.read_output(READ_BUDGET, |b| keep.push(b));
+        if let Some(code) = s.try_status() {
+            s.read_output(usize::MAX, |b| keep.push(b));
+            return Some(code);
+        }
+        let mut items = [
+            wait_item(s.process(), signals::TERMINATED),
+            WaitItem::default(),
+        ];
+        let mut n = 1;
+        if !s.output_closed() {
+            items[1] = wait_item(s.output(), signals::READABLE | signals::PEER_CLOSED);
+            n = 2;
+        }
+        if vibe_rt::handle::wait_many(&mut items[..n], Some(end)).is_err() {
+            s.kill();
+            let _ = s.wait();
+            s.read_output(usize::MAX, |b| keep.push(b));
+            return None;
+        }
+    }
 }
 
 /// The first `max * 2 / 3` bytes and the last `max / 3`; the rest is counted.

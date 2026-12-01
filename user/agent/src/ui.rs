@@ -145,7 +145,14 @@ impl Ui {
 
     /// `  -> 12 lines` / `  -> error: ...`
     pub fn tool_result(&mut self, content: &str, is_error: bool) {
-        let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        // The first line, or the tool's closing note (`[exit status 1]`, `[lines 1-2000 of
+        // 5000; ...]`), which says more.
+        let last = content.lines().next_back().unwrap_or("");
+        let first = if last.starts_with('[') && last.ends_with(']') {
+            last
+        } else {
+            content.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+        };
         let n = content.lines().count();
         let more = if n > 1 {
             format!(" (+{} lines)", n - 1)

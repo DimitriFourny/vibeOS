@@ -448,19 +448,19 @@ impl Walk {
 
 static RUN: ToolSpec = ToolSpec {
     name: "run",
-    description: "Run one program from /bin with arguments, e.g. \"curl http://10.0.2.2:8080/\". No shell: no pipes, redirections, globs or builtins. Returns the exit status and the output (the first and last 32 KiB at most). Ctrl-C or the timeout ends it.",
+    description: "Run a command line with /bin/sh -c in the workspace directory, e.g. \"grep -rn TODO src | head -n 20\". The shell has pipes, ; && ||, > >> < redirections, $VAR and * ? patterns; no if/for/while, no $(...), no here-documents, no 2> (errors share the output). Returns the output (the first and last 32 KiB at most) and the exit status. Ctrl-C or the timeout stops it.",
     params: &[
         Param {
             name: "command",
             kind: Kind::String,
             required: true,
-            description: "program name and arguments (quote arguments with spaces)",
+            description: "the command line",
         },
         Param {
             name: "timeout",
             kind: Kind::Integer,
             required: false,
-            description: "seconds before the program is stopped (default 30, at most 600)",
+            description: "seconds before it is stopped (default 30, at most 600)",
         },
     ],
     permission: Permission::Ask,
@@ -476,15 +476,14 @@ impl Tool<Ctx> for Run {
         format!("run {}", str_arg(v, "command"))
     }
     fn run(&mut self, v: &Value, cx: &mut Ctx) -> ToolOutput {
-        let words = match exec::split_words(str_arg(v, "command")) {
-            Ok(w) if !w.is_empty() => w,
-            Ok(_) => return ToolOutput::err("empty command"),
-            Err(e) => return ToolOutput::err(format!("cannot parse the command: {e}")),
-        };
+        let line = str_arg(v, "command");
+        if line.trim().is_empty() {
+            return ToolOutput::err("empty command");
+        }
         let secs =
             int_arg(v, "timeout").map_or(RUN_DEFAULT_S, |s| s.clamp(1, RUN_MAX_S as i64) as u64);
         let deadline = Instant::after(Duration::from_secs(secs));
-        match exec::capture(&words, deadline, RUN_OUT_MAX, &mut cx.input) {
+        match exec::capture(line, &cx.ws.root, deadline, RUN_OUT_MAX, &mut cx.input) {
             Err(e) => ToolOutput::err(e),
             Ok(c) => {
                 let mut s = String::from_utf8_lossy(&c.output).into_owned();
@@ -495,6 +494,7 @@ impl Tool<Ctx> for Run {
                     (_, true, _) => (format!("[stopped after the {secs} s timeout]"), true),
                     (_, _, true) => (String::from("[interrupted by the user (Ctrl-C)]"), true),
                     (Some(0), ..) => (String::from("[exit status 0]"), false),
+                    (Some(127), ..) => (String::from("[exit status 127: command not found]"), true),
                     (Some(n), ..) => (format!("[exit status {n}]"), true),
                     (None, ..) => (String::from("[killed]"), true),
                 };

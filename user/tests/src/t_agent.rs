@@ -247,10 +247,18 @@ fn tool_round_trip() {
             r#"call edit {"path":"out/out.txt","old_text":"copied","new_text":"edited"} ;; "#,
             r#"call list {} ;; "#,
             r#"call search {"pattern":"needle"} ;; "#,
+            r#"echo + call run {"command":"echo one two three | wc -w && pwd && cat in.txt > copy.txt && cat copy.txt"} ;; "#,
             r#"echo + say Done."#
         );
         let (code, out) = print(port, p, "fake", &ws, script, &["--yes"]);
         check_eq!(code, 0);
+        // The shell ran in the workspace: a pipeline, &&, a redirection.
+        check!(
+            out.contains(&format!("3\n{ws}\nhello\n[exit status 0]Done.")),
+            "{}: shell: {:?}",
+            p,
+            out
+        );
         let got = fs::read_to_string(&format!("{ws}/out/out.txt")).unwrap_or_default();
         check_eq!(got.as_str(), "edited: hello\nsecond line\n");
         for want in [
@@ -259,7 +267,8 @@ fn tool_round_trip() {
             "* edit out/out.txt (-1 +1 lines)\n  -> edited out/out.txt (26 -> 26 bytes)\n",
             "* list .\n  -> in.txt  5 (+2 lines)\n",
             "* search 'needle' in .\n  -> sub/deeper/notes.txt:2: needle here\n",
-            "result: sub/deeper/notes.txt:2: needle here\nDone.",
+            "result: sub/deeper/notes.txt:2: needle here\n",
+            "* run echo one two three | wc -w && pwd && cat in.txt > copy.txt && cat copy.txt\n",
         ] {
             check!(out.contains(want), "{}: missing {:?} in {:?}", p, want, out);
         }

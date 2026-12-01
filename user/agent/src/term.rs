@@ -15,6 +15,7 @@ use vibe_rt::Error;
 use vibe_rt::abi::{WaitItem, obj, signals};
 use vibe_rt::handle::{wait_item, wait_many};
 use vibe_rt::io::Stream;
+use vibe_rt::lineedit::{Editor, Event, NoComplete};
 use vibe_rt::process;
 use vibe_rt::time::Instant;
 use vibe_rt::tty::{Control, Notice};
@@ -36,6 +37,11 @@ impl Out {
         if self.buf.len() >= 8192 {
             self.flush();
         }
+    }
+
+    /// Bytes from the line editor (it tracks the cursor itself).
+    pub fn raw(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
     }
 
     /// An escape sequence (colours): written without moving the cursor.
@@ -94,10 +100,12 @@ pub struct In {
     ctl: Option<Control>,
     pending: Vec<u8>,
     eof: bool,
-    /// Inside an escape sequence (arrow keys...): skip it.
+    /// Inside an escape sequence (while reading an answer key): skip it.
     esc: u8,
-    /// The previous line ended with CR (a following LF belongs to it).
-    after_cr: bool,
+    /// The prompt's line editor (the shell's), with its history.
+    editor: Editor,
+    /// Terminal width from the last WINSIZE.
+    cols: usize,
 }
 
 pub enum Line {
@@ -120,7 +128,8 @@ pub fn open() -> (In, Out) {
             pending: Vec::new(),
             eof: false,
             esc: 0,
-            after_cr: false,
+            editor: Editor::new(80),
+            cols: 80,
         },
         Out {
             s: out,
@@ -200,6 +209,7 @@ impl In {
             loop {
                 match c.try_recv() {
                     Ok(Some(Notice::Interrupt)) => return Some(Wake::Interrupt),
+                    Ok(Some(Notice::WinSize(w))) => self.cols = (w.cols as usize).max(2),
                     Ok(Some(_)) => {}
                     Ok(None) => return None,
                     Err(_) => {
@@ -270,91 +280,49 @@ impl In {
         }
     }
 
-    /// Reads a line, echoing it: printable text, Backspace, Ctrl-U (erase the line), Enter;
-    /// Ctrl-D on an empty line is the end; arrow keys and other escape sequences are
-    /// ignored (the shell's full line editor will replace this when it is shared).
-    pub fn read_line(&mut self, out: &mut Out) -> Line {
-        let mut line: Vec<u8> = Vec::new();
+    /// Reads a line with the shell's line editor (`vibe_rt::lineedit`: editing keys,
+    /// history; Ctrl-C abandons the line, Ctrl-D on an empty line is the end).
+    pub fn read_line(&mut self, out: &mut Out, prompt: &str) -> Line {
+        let mut buf = Vec::new();
+        self.editor.set_cols(self.cols, &mut buf);
+        self.editor.start(prompt, &mut buf);
         loop {
+            if !self.pending.is_empty() {
+                let (ev, used) = self
+                    .editor
+                    .feed_bytes(&self.pending, &mut buf, &mut NoComplete);
+                self.pending.drain(..used);
+                out.raw(&buf);
+                buf.clear();
+                match ev {
+                    Event::Line(l) => {
+                        out.at_line_start = true;
+                        return Line::Text(l);
+                    }
+                    Event::Interrupt => {
+                        out.at_line_start = true;
+                        return Line::Interrupted;
+                    }
+                    Event::Eof => return Line::Eof,
+                    Event::Pending => {}
+                }
+            }
+            out.raw(&buf);
+            buf.clear();
             out.flush();
+            let cols = self.cols;
             match self.more() {
                 Some(Wake::Interrupt) => {
-                    out.str("^C\n");
+                    self.editor.interrupt(&mut buf);
+                    out.raw(&buf);
+                    out.at_line_start = true;
                     return Line::Interrupted;
                 }
-                Some(_) => {
-                    if !line.is_empty() {
-                        out.str("\n");
-                        return Line::Text(String::from_utf8_lossy(&line).into_owned());
-                    }
-                    return Line::Eof;
-                }
+                Some(_) => return Line::Eof,
                 None => {}
             }
-            let bytes = core::mem::take(&mut self.pending);
-            for (i, &b) in bytes.iter().enumerate() {
-                let used = i + 1;
-                if self.esc > 0 {
-                    // ESC [ params final, or ESC O x, or ESC x.
-                    match (self.esc, b) {
-                        (1, b'[') => self.esc = 2,
-                        (1, b'O') => self.esc = 3,
-                        (2, 0x40..=0x7e) | (1, _) | (3, _) => self.esc = 0,
-                        _ => {}
-                    }
-                    continue;
-                }
-                if self.after_cr {
-                    self.after_cr = false;
-                    if b == b'\n' {
-                        continue;
-                    }
-                }
-                match b {
-                    b'\r' | b'\n' => {
-                        self.after_cr = b == b'\r';
-                        out.str("\n");
-                        self.pending.extend_from_slice(&bytes[used..]);
-                        return Line::Text(String::from_utf8_lossy(&line).into_owned());
-                    }
-                    0x7f | 0x08 => {
-                        // Remove one UTF-8 character.
-                        while let Some(c) = line.pop() {
-                            if c & 0xc0 != 0x80 {
-                                break;
-                            }
-                        }
-                        out.str("\x08 \x08");
-                    }
-                    0x15 => {
-                        let chars = String::from_utf8_lossy(&line).chars().count();
-                        for _ in 0..chars {
-                            out.str("\x08 \x08");
-                        }
-                        line.clear();
-                    }
-                    0x04 if line.is_empty() => {
-                        self.pending.extend_from_slice(&bytes[used..]);
-                        return Line::Eof;
-                    }
-                    0x1b => self.esc = 1,
-                    b'\t' => {
-                        line.push(b' ');
-                        out.str(" ");
-                    }
-                    0..=0x1f => {}
-                    _ => {
-                        line.push(b);
-                        if let Ok(s) = core::str::from_utf8(core::slice::from_ref(&b)) {
-                            out.str(s);
-                        } else {
-                            // Part of a UTF-8 sequence: echo it once complete.
-                            if let Some(c) = complete_char(&line) {
-                                out.str(c);
-                            }
-                        }
-                    }
-                }
+            if self.cols != cols {
+                self.editor.set_cols(self.cols, &mut buf);
             }
         }
     }
@@ -387,10 +355,4 @@ impl In {
             }
         }
     }
-}
-
-/// The last character of `line` if its UTF-8 sequence just completed.
-fn complete_char(line: &[u8]) -> Option<&str> {
-    let start = line.iter().rposition(|&c| c & 0xc0 != 0x80)?;
-    core::str::from_utf8(&line[start..]).ok()
 }
