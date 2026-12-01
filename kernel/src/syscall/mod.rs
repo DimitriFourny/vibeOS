@@ -107,6 +107,7 @@ pub fn name(nr: u64) -> &'static str {
         sys::SOCKET_INFO => "socket_info",
         sys::NET_INFO => "net_info",
         sys::NET_CONFIGURE => "net_configure",
+        sys::NET_SOCKETS => "net_sockets",
         sys::NET_WATCH => "net_watch",
         _ => "?",
     }

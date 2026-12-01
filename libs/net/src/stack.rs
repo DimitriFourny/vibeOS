@@ -134,6 +134,29 @@ pub struct SocketInfo {
     pub retransmits: u64,
 }
 
+/// One socket as [`Stack::sockets`] lists it.
+#[derive(Clone, Copy, Debug)]
+pub struct SocketSummary {
+    pub id: SocketId,
+    pub kind: Kind,
+    pub tcp_state: Option<TcpState>,
+    pub local: SocketAddr,
+    pub remote: Option<SocketAddr>,
+    /// The application holds it (false: an orphan finishing its close, or a connection
+    /// still waiting in a listener's queue).
+    pub open: bool,
+    /// Established by a listener but not accepted yet.
+    pub unaccepted: bool,
+    pub recv_queued: usize,
+    pub send_queued: usize,
+    /// Socket buffers allocated to it.
+    pub buffer_bytes: usize,
+    /// Stack time it was created.
+    pub created: u64,
+    /// Its next timer.
+    pub deadline: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
     pub rx_frames: u64,
@@ -234,6 +257,8 @@ struct Socket {
     dirty: bool,
     buf_bytes: usize,
     last_ready: Readiness,
+    /// Stack time it was created (diagnostics).
+    created: u64,
 }
 
 struct Slot {
@@ -303,11 +328,12 @@ pub struct Stack {
     loopq: VecDeque<Vec<u8>>,
     pub counters: Counters,
     scratch: Vec<Ipv4Addr>,
+    /// Latest time any call told us (stamps sockets made by calls that take no `now`).
+    clock: u64,
 }
 
 impl Stack {
     pub fn new(cfg: Config, seed: u64, now: u64) -> Stack {
-        let _ = now;
         Stack {
             cfg,
             rng: Rng::new(seed),
@@ -339,6 +365,7 @@ impl Stack {
             loopq: VecDeque::new(),
             counters: Counters::default(),
             scratch: Vec::new(),
+            clock: now,
         }
     }
 
@@ -480,6 +507,7 @@ impl Stack {
             dirty: false,
             buf_bytes: 0,
             last_ready: Readiness::default(),
+            created: self.clock,
         };
         let idx = match self.free_slots.pop() {
             Some(i) => i,
@@ -942,6 +970,7 @@ impl Stack {
     }
 
     pub fn connect(&mut self, id: SocketId, remote: SocketAddr, now: u64) -> Result<(), Error> {
+        self.clock = self.clock.max(now);
         let i = self.lookup(id)?;
         let dst = remote.ip.v4();
         match self.proto(i) {
@@ -1293,6 +1322,55 @@ impl Stack {
         }
     }
 
+    /// Every socket the stack holds, including orphans finishing their close and accepted-
+    /// queue children nobody took yet (diagnostics, system monitors).
+    pub fn sockets(&self, out: &mut Vec<SocketSummary>) {
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(s) = &slot.sock else { continue };
+            let mut e = SocketSummary {
+                id: SocketId::new(i, slot.generation),
+                kind: Kind::Tcp,
+                tcp_state: None,
+                local: SocketAddr::UNSPECIFIED,
+                remote: None,
+                open: s.open,
+                unaccepted: false,
+                recv_queued: 0,
+                send_queued: 0,
+                buffer_bytes: s.buf_bytes,
+                created: s.created,
+                deadline: s.timer,
+            };
+            match &s.proto {
+                Proto::Tcp(t) => {
+                    e.local = t.local;
+                    e.unaccepted = t.parent.is_some();
+                    match &t.mode {
+                        TcpMode::Idle => e.tcp_state = Some(TcpState::Closed),
+                        TcpMode::Listen(l) => {
+                            e.tcp_state = Some(TcpState::Listen);
+                            e.recv_queued = l.accept_q.len();
+                        }
+                        TcpMode::Conn(tcb) => {
+                            e.tcp_state = Some(tcb.state);
+                            e.local = tcb.local;
+                            e.remote = Some(tcb.remote);
+                            e.recv_queued = tcb.recv_queued();
+                            e.send_queued = tcb.send_queued();
+                        }
+                    }
+                }
+                Proto::Dgram(k, d) => {
+                    e.kind = *k;
+                    e.local = d.local;
+                    e.remote = d.remote;
+                    e.recv_queued = d.rx_bytes;
+                }
+            }
+            out.push(e);
+        }
+    }
+
     pub fn socket_info(&self, id: SocketId) -> Result<SocketInfo, Error> {
         let i = self.lookup(id)?;
         let mut si = SocketInfo::default();
@@ -1340,6 +1418,7 @@ impl Stack {
 
     /// Handles one received Ethernet frame.
     pub fn ingest(&mut self, frame: &[u8], now: u64) {
+        self.clock = self.clock.max(now);
         self.counters.rx_frames += 1;
         self.counters.rx_bytes += frame.len() as u64;
         let Some(mac) = self.cfg.mac else {
@@ -2187,6 +2266,7 @@ impl Stack {
 
     /// Delivers looped-back packets and runs expired timers.
     pub fn poll(&mut self, now: u64) {
+        self.clock = self.clock.max(now);
         let mut n = 0;
         while n < MAX_LOOP {
             let Some(p) = self.loopq.pop_front() else {

@@ -37,7 +37,11 @@ fn handshake_and_both_directions() {
     // The close costs a handful of segments, never a stream of them.
     n.keep_log = true;
     n.run_for(10 * S);
-    let after = n.log.iter().filter(|(_, _, f)| parse_tcp(f).is_some()).count();
+    let after = n
+        .log
+        .iter()
+        .filter(|(_, _, f)| parse_tcp(f).is_some())
+        .count();
     assert!(after <= 4, "{after} segments after both sides closed");
     assert_eq!(n.s(0).socket_count(), 0);
     assert_eq!(n.s(1).socket_count(), 1); // the listener
@@ -626,10 +630,142 @@ fn active_close_with_idle_peer_is_quiet() {
     }
     // The peer neither reads the FIN nor closes: FIN + ACK, then silence.
     n.run_for(20 * S);
-    let segs = n.log.iter().filter(|(_, _, f)| parse_tcp(f).is_some()).count();
+    let segs = n
+        .log
+        .iter()
+        .filter(|(_, _, f)| parse_tcp(f).is_some())
+        .count();
     assert!(segs <= 3, "{segs} segments while the peer idles");
     assert_eq!(state(&mut n, 1, s), Some(State::CloseWait));
     // FIN-WAIT-2 of an orphan gives up after 30 s.
     n.run_for(20 * S);
     assert_eq!(n.s(0).socket_count(), 0);
+}
+
+/// What the QEMU soak found: a client that gave up on a stalled response (closed its
+/// socket) sat in FIN-WAIT-2 for the 30 s orphan timeout with 128 KiB of buffers. An orphan
+/// keeps no receive buffer, and its send buffer only until the FIN is acknowledged.
+#[test]
+fn orphan_holds_no_buffers_once_its_fin_is_acked() {
+    let mut n = Net::new(2, 21);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    // The server sent part of a response the client read; then it stalls.
+    let now = n.now;
+    n.s(1).send(s, b"0123456789", now).unwrap();
+    n.run_for(10 * MS);
+    let mut b = [0u8; 16];
+    assert_eq!(n.s(0).recv(c, &mut b), Ok(10));
+    assert_eq!(n.s(0).buffer_bytes(), 128 * 1024);
+    {
+        let t = n.now;
+        n.s(0).close(c, t);
+    }
+    n.run_for(10 * MS);
+    let all = sockets(&mut n, 0);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].tcp_state, Some(State::FinWait2));
+    assert!(!all[0].open);
+    assert_eq!(
+        all[0].buffer_bytes, 0,
+        "orphan in FIN-WAIT-2 still holds buffers"
+    );
+    assert_eq!(n.s(0).buffer_bytes(), 0);
+    // The stalled server finally closes: TIME-WAIT, then nothing.
+    {
+        let t = n.now;
+        n.s(1).close(s, t);
+    }
+    n.run_for(10 * MS);
+    assert_eq!(sockets(&mut n, 0)[0].tcp_state, Some(State::TimeWait));
+    n.run_for(3 * S);
+    assert_eq!(n.s(0).socket_count(), 0);
+}
+
+#[test]
+fn orphan_with_unsent_data_keeps_its_send_buffer_until_acked() {
+    let mut n = Net::with(2, 22, |_, c| c.tcp.rx_buf = 8 * 1024);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let data = pattern(60_000, 3);
+    let now = n.now;
+    assert_eq!(n.s(0).send(c, &data, now), Ok(60_000));
+    n.s(0).close(c, now);
+    n.run_for(10 * MS);
+    // The peer's window holds it back: the send buffer is needed, the receive one is not.
+    assert_eq!(n.s(0).buffer_bytes(), 64 * 1024);
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    assert!(n.run_until(30 * S, |n| {
+        loop {
+            match n.s(1).recv(s, &mut buf) {
+                Ok(0) => return true,
+                Ok(k) => got.extend_from_slice(&buf[..k]),
+                Err(_) => return false,
+            }
+        }
+    }));
+    same(&got, &data);
+    n.run_for(10 * MS); // the ACK of the FIN
+    assert_eq!(n.s(0).buffer_bytes(), 0);
+}
+
+#[test]
+fn data_sent_to_an_orphan_resets() {
+    let mut n = Net::new(2, 23);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    {
+        let t = n.now;
+        n.s(0).close(c, t);
+    }
+    n.run_for(10 * MS);
+    assert_eq!(state(&mut n, 1, s), Some(State::CloseWait));
+    // The server answers anyway: the orphan resets instead of buffering it.
+    let now = n.now;
+    n.s(1).send(s, b"too late", now).unwrap();
+    n.run_for(10 * MS);
+    assert_eq!(n.s(0).socket_count(), 0);
+    // (It read the FIN before: end of stream, then the reset on its next send.)
+    assert_eq!(n.s(1).recv(s, &mut [0; 4]), Ok(0));
+    let t = n.now;
+    assert_eq!(n.s(1).send(s, b"x", t), Err(Error::Reset));
+    assert!(n.s(0).info().counters.tcp_resets_sent >= 1);
+}
+
+#[test]
+fn fin_is_accepted_with_a_full_receive_buffer() {
+    let mut n = Net::with(2, 24, |_, c| c.tcp.rx_buf = 4096);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let now = n.now;
+    // Fill the server's window exactly, then close: the FIN arrives at a zero window.
+    assert_eq!(n.s(0).send(c, &[7u8; 4096], now), Ok(4096));
+    n.run_for(100 * MS);
+    assert_eq!(n.s(1).socket_info(s).unwrap().recv_queued, 4096);
+    n.s(0).shutdown(c, Shutdown::Write).unwrap();
+    n.run_for(100 * MS);
+    assert_eq!(n.s(1).socket_info(s).unwrap().recv_queued, 4096);
+    assert_eq!(state(&mut n, 1, s), Some(State::CloseWait));
+    assert_eq!(state(&mut n, 0, c), Some(State::FinWait2));
+}
+
+fn sockets(n: &mut Net, h: usize) -> Vec<SocketSummary> {
+    let mut v = Vec::new();
+    n.s(h).sockets(&mut v);
+    v
+}
+
+#[test]
+fn orphan_facing_a_closed_window_is_bounded() {
+    let mut n = Net::with(2, 25, |_, c| c.tcp.rx_buf = 4096);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    let now = n.now;
+    // The server never reads: its window stays shut; the client closes with data queued.
+    assert_eq!(n.s(0).send(c, &[1u8; 20_000], now), Ok(20_000));
+    n.run_for(100 * MS);
+    n.s(0).close(c, now);
+    n.run_for(30 * S);
+    assert_eq!(n.s(0).socket_count(), 1, "probing for a while is fine");
+    // ...but not for ever: 10 backed-off probes (capped at 60 s each), then it is freed.
+    n.run_for(600 * S);
+    assert_eq!(n.s(0).socket_count(), 0);
+    assert_eq!(n.s(0).buffer_bytes(), 0);
+    let _ = s;
 }

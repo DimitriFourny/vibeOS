@@ -84,7 +84,8 @@ pub struct Net {
     inner: Mutex<Inner>,
     dev: Option<&'static dyn NetDevice>,
     disabled: bool,
-    sockets: SpinLock<BTreeMap<u32, Weak<Socket>>>,
+    /// Socket objects by stack id, with their creating process.
+    sockets: SpinLock<BTreeMap<u32, (Weak<Socket>, u64)>>,
     closing: SpinLock<Vec<SocketId>>,
     configured_at: AtomicU64,
     /// `NET_CONFIGURE` took the link down.
@@ -272,7 +273,7 @@ impl Net {
                 objs.extend(
                     events
                         .drain(..)
-                        .filter_map(|(id, r)| Some((reg.get(&id.0)?.upgrade()?, r))),
+                        .filter_map(|(id, r)| Some((reg.get(&id.0)?.0.upgrade()?, r))),
                 );
             }
             // Outside the registry lock: dropping the last reference of a socket closed
@@ -376,7 +377,7 @@ impl Net {
     fn register(&self, s: &alloc::sync::Arc<Socket>) {
         self.sockets
             .lock()
-            .insert(s.id().0, alloc::sync::Arc::downgrade(s));
+            .insert(s.id().0, (alloc::sync::Arc::downgrade(s), s.pid()));
     }
 
     /// A socket object went away: its stack socket is closed by the thread (the drop may
@@ -385,6 +386,16 @@ impl Net {
         self.sockets.lock().remove(&id.0);
         self.closing.lock().push(id);
         kick();
+    }
+
+    /// The creating process of each socket object (by stack id).
+    pub fn owners(&self) -> BTreeMap<u32, u64> {
+        // (No upgrade under the lock: dropping a last reference would take it again.)
+        self.sockets
+            .lock()
+            .iter()
+            .map(|(&id, (_, pid))| (id, *pid))
+            .collect()
     }
 
     /// Sockets whose objects exist.

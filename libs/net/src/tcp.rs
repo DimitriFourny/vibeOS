@@ -457,6 +457,12 @@ impl Tcb {
         if self.state == State::FinWait2 {
             self.close_at = None; // armed when FIN-WAIT-2 is reached
         }
+        // Nobody will read any more: the receive buffer goes now (it is empty, or we would
+        // have reset), and data that still arrives resets the connection (see `input_sync`).
+        // An orphan only keeps its send buffer, until the FIN is acknowledged.
+        self.rd_shut = true;
+        self.rx.free_storage();
+        self.asm.clear();
         None
     }
 
@@ -559,6 +565,14 @@ impl Tcb {
             self.ack_now = true;
         }
         if self.persist_at.is_some_and(|d| now >= d) {
+            if self.orphan && self.persist_backoff >= self.p.data_retries {
+                // A peer that keeps its window shut must not pin an orphan's send buffer
+                // for ever (an application could otherwise leak buffers by closing such
+                // connections; Linux bounds orphans the same way).
+                self.error = Some(Error::TimedOut);
+                self.enter_closed();
+                return;
+            }
             self.persist_backoff = (self.persist_backoff + 1).min(16);
             self.probe_now = true;
             self.persist_at = Some(now + self.backed_off(self.rto, self.persist_backoff));
@@ -703,8 +717,19 @@ impl Tcb {
         None
     }
 
+    /// The receive window we offer. An orphan freed its buffer but keeps offering the
+    /// whole of it: data that arrives is answered with RST at once (a zero window would
+    /// instead have the peer probe it until the orphan times out).
+    fn rcv_window(&self) -> usize {
+        if self.orphan && !self.rx.is_allocated() {
+            self.rx.capacity()
+        } else {
+            self.window_avail()
+        }
+    }
+
     fn acceptable(&self, seg: &Segment) -> bool {
-        let wnd = self.window_avail() as u32;
+        let wnd = self.rcv_window() as u32;
         let len = seg.seq_len();
         let in_wnd = |s: u32| seq_le(self.rcv_nxt, s) && seq_lt(s, self.rcv_nxt.wrapping_add(wnd));
         match (len, wnd) {
@@ -812,6 +837,16 @@ impl Tcb {
             }
             _ => {}
         }
+        if self.orphan
+            && matches!(self.state, State::FinWait1 | State::FinWait2)
+            && !seg.payload.is_empty()
+            && seq_gt(seg.seq.wrapping_add(seg.payload.len() as u32), self.rcv_nxt)
+        {
+            // New data for a connection nobody will read (RFC 9293 3.10.7.4 leaves this
+            // open; like Linux we reset): keeping it would mean holding buffers, or a
+            // zero window the peer would probe for ever.
+            return self.abort();
+        }
         if matches!(
             self.state,
             State::Established | State::FinWait1 | State::FinWait2
@@ -873,6 +908,10 @@ impl Tcb {
         self.snd_una = ack;
         if seq_lt(self.snd_nxt, self.snd_una) {
             self.snd_nxt = self.snd_una;
+        }
+        if self.fin_acked {
+            // Everything we will ever send was acknowledged: the send buffer is done.
+            self.tx.free_storage();
         }
         if let Some((s, t)) = self.rtt_seq
             && seq_ge(ack, s)
@@ -938,17 +977,18 @@ impl Tcb {
             }
             seq = self.rcv_nxt;
         }
-        // Trim to the window.
+        // Trim to the window. A FIN alone at `rcv_nxt` needs no room (a full or freed
+        // receive buffer must not keep the peer from closing).
         let room = self.window_avail();
         let off = seq.wrapping_sub(self.rcv_nxt) as usize;
-        if off >= room {
+        if off >= room && !(off == 0 && data.is_empty() && fin) {
             if !data.is_empty() || fin {
                 self.ack_now = true;
             }
             return;
         }
-        if data.len() > room - off {
-            data = &data[..room - off];
+        if data.len() > room.saturating_sub(off) {
+            data = &data[..room.saturating_sub(off)];
             fin = false;
         }
         if self.fin_received || self.rd_shut {
@@ -1026,7 +1066,7 @@ impl Tcb {
     }
 
     fn advertised_window(&self) -> u16 {
-        (self.window_avail() >> self.rcv_wscale).min(0xffff) as u16
+        (self.rcv_window() >> self.rcv_wscale).min(0xffff) as u16
     }
 
     // ---------------------------------------------------------------------------------------

@@ -397,13 +397,18 @@ pub mod sys {
     /// `CONFIG_LINK_DOWN` / `CONFIG_LINK_UP` (administratively). Errors: `ACCESS`,
     /// `NET_DOWN` (no interface), `INVALID`.
     pub const NET_CONFIGURE: u64 = 152;
+    /// `net_sockets(out: *mut NetSocket, cap) -> total`. Every socket the stack holds —
+    /// including connections finishing their close after their last handle went (orphans,
+    /// `net::SOCK_ORPHAN`) and connections waiting in a listener's queue — for monitors and
+    /// leak diagnostics. Fills up to `cap` records and returns how many exist.
+    pub const NET_SOCKETS: u64 = 153;
     /// `net_watch() -> watch_h`. A net watch (`obj::NET_WATCH`, rights `BASIC | READ`): its
     /// `SIGNALED` is asserted whenever the interface's link or configuration changes (link up
     /// or down, address or prefix, gateway, DNS servers, DHCP started or stopped — not the
     /// counters, nor DHCP renewals that keep the same lease) and stays asserted until
     /// `NET_INFO` is called with it. `NetInfo::generation` counts those changes. Waiting on a
     /// watch costs nothing while the network is quiet. Errors: `LIMIT`, `NO_MEMORY`.
-    pub const NET_WATCH: u64 = 153;
+    pub const NET_WATCH: u64 = 154;
     /// First and last numbers of the network range (`NOSYS` for unassigned ones).
     pub const NET_FIRST: u64 = 140;
     pub const NET_LAST: u64 = 159;
@@ -955,6 +960,10 @@ pub mod net {
     pub const CONFIG_STATIC: u32 = 2;
     pub const CONFIG_LINK_DOWN: u32 = 3;
     pub const CONFIG_LINK_UP: u32 = 4;
+    /// `NetSocket::flags`: no handle refers to it any more (closing in the background).
+    pub const SOCK_ORPHAN: u32 = 1 << 0;
+    /// `NetSocket::flags`: established by a listener, not accepted yet.
+    pub const SOCK_UNACCEPTED: u32 = 1 << 1;
 }
 
 /// A socket address (32 bytes). IPv4: `family = net::FAMILY_IPV4`, `addr[..4]` in network
@@ -1070,6 +1079,32 @@ pub struct NetInfo {
     pub configured_ns: u64,
 }
 
+/// `NET_SOCKETS` record (112 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetSocket {
+    /// Stack socket id (stable while it lives).
+    pub id: u32,
+    /// `net::KIND_*`.
+    pub kind: u32,
+    /// `net::TCP_*` (0 for datagram sockets).
+    pub state: u32,
+    /// `net::SOCK_*`.
+    pub flags: u32,
+    pub local: SockAddr,
+    /// Family 0 if none.
+    pub peer: SockAddr,
+    pub recv_queued: u32,
+    pub send_queued: u32,
+    /// Socket buffer bytes allocated to it.
+    pub buffer_bytes: u32,
+    /// Process that created it (0: the kernel, or unknown).
+    pub pid: u32,
+    /// Time since it was created and until its next timer (0: none), ns.
+    pub age_ns: u64,
+    pub timer_ns: u64,
+}
+
 /// `NET_CONFIGURE` request (168 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1091,6 +1126,7 @@ const _: () = assert!(
         && core::mem::size_of::<SocketInfo>() == 120
         && core::mem::size_of::<NetInfo>() == 280
         && core::mem::size_of::<NetConfig>() == 168
+        && core::mem::size_of::<NetSocket>() == 112
 );
 
 /// `OBJECT_INFO` / `SYS_INFO` topics.
