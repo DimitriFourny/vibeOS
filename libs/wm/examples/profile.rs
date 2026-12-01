@@ -468,7 +468,9 @@ fn main() {
         // Boot path: engine setup and the first (full) frame.
         let mut setup = Vec::new();
         let mut first = Vec::new();
+        let (mut setup_i, mut first_i) = (Vec::new(), Vec::new());
         for _ in 0..o.rounds.min(5) {
+            let (i0, _) = counters();
             let t = Instant::now();
             let mut e = vibe_wm::Engine::new(
                 Config {
@@ -480,10 +482,15 @@ fn main() {
                 fonts(),
             );
             setup.push(t.elapsed().as_secs_f64() * 1e6);
+            let (i1, _) = counters();
+            setup_i.push(i1.saturating_sub(i0) as f64);
             let mut fb = vibe_gfx::Surface::new(w, h);
+            let (i0, _) = counters();
             let t = Instant::now();
             e.render(0, &mut fb.canvas());
             first.push(t.elapsed().as_secs_f64() * 1e6);
+            let (i1, _) = counters();
+            first_i.push(i1.saturating_sub(i0) as f64);
         }
         let (smin, smax) = (
             setup.iter().cloned().fold(f64::MAX, f64::min),
@@ -495,17 +502,19 @@ fn main() {
         );
         let sc = format!("{w}x{h}@{scale}");
         println!(
-            "{:<12} {:>9} {:>6} {:>10} {:>9.0} {:>4.0}-{:<4.0}",
+            "{:<12} {:>9} {:>6} {:>10} {:>9.0} {:>4.0}-{:<4.0} {:>8} {:>9.1}",
             "engine-new",
             sc,
             1,
             "-",
             median(&mut setup),
             smin,
-            smax
+            smax,
+            "",
+            median(&mut setup_i) / 1e3
         );
         println!(
-            "{:<12} {:>9} {:>6} {:>10} {:>9.0} {:>4.0}-{:<4.0} {:>8.2}",
+            "{:<12} {:>9} {:>6} {:>10} {:>9.0} {:>4.0}-{:<4.0} {:>8.2} {:>9.1}",
             "first-frame",
             sc,
             1,
@@ -513,7 +522,8 @@ fn main() {
             median(&mut first),
             fmin,
             fmax,
-            median(&mut first) * 1e3 / (w * h) as f64
+            median(&mut first) * 1e3 / (w * h) as f64,
+            median(&mut first_i) / 1e3
         );
         for &(name, f) in SCENARIOS {
             let names: Vec<&String> = filter

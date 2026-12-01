@@ -272,6 +272,17 @@ fn wobble(t: f32) -> f32 {
     a + (b - a) * s
 }
 
+/// Opaque `p` with `inc` (0 or 1 per colour channel) added, saturating at 255. Branch-free:
+/// a channel at 255 (exact zero-byte test on `p ^ 0xFFFFFF`) drops its increment, the others
+/// cannot carry.
+#[inline(always)]
+fn dither_px(p: u32, inc: u32) -> u32 {
+    let t = p & 0x00FF_FFFF;
+    let x = t ^ 0x00FF_FFFF;
+    let full = !(((x & 0x007F_7F7F) + 0x007F_7F7F) | x | 0x007F_7F7F) & 0x0080_8080;
+    0xFF00_0000 | (t + (inc & !(full >> 7)))
+}
+
 /// Renders the "Lagoon" wallpaper: a calm vertical gradient, soft light glows and layered
 /// translucent swells, dithered against banding. Deterministic for a given size and theme.
 pub(crate) fn wallpaper(size: Size, dark: bool) -> Surface<'static> {
@@ -313,11 +324,15 @@ pub(crate) fn wallpaper(size: Size, dark: bool) -> Surface<'static> {
     for (y, row) in s.pixels_mut().chunks_mut(stride.max(1)).enumerate() {
         // Per column of the 4×4 pattern: what each channel gains, (d + 4) / 8 for d = -8..7
         // (0 or 1), saturating at 255.
-        let k: [u8; 4] = core::array::from_fn(|i| ((BAYER[(y & 3) * 4 + i] - 8 + 4) / 8) as u8);
-        for (x, p) in row.iter_mut().enumerate() {
-            let a = k[x & 3];
-            let [b, g, r, _] = p.to_le_bytes();
-            *p = u32::from_le_bytes([b.saturating_add(a), g.saturating_add(a), r.saturating_add(a), 0xFF]);
+        let inc: [u32; 4] = core::array::from_fn(|i| ((BAYER[(y & 3) * 4 + i] - 8 + 4) / 8) as u32 * 0x01_0101);
+        let (chunks, rest) = row.as_chunks_mut::<4>();
+        for c in chunks {
+            for (p, &i) in c.iter_mut().zip(&inc) {
+                *p = dither_px(*p, i);
+            }
+        }
+        for (p, &i) in rest.iter_mut().zip(&inc) {
+            *p = dither_px(*p, i);
         }
     }
     s
@@ -340,6 +355,19 @@ mod tests {
         }
         assert_eq!(subtract(a, Rect::new(500, 0, 1, 1), &mut out), 1);
         assert_eq!(subtract(a, a, &mut out), 0);
+    }
+
+    #[test]
+    fn dither_px_is_a_saturating_add() {
+        for v in [0u32, 1, 2, 127, 128, 254, 255] {
+            for a in [0u8, 1] {
+                for (r, g, b, al) in [(v, 255 - v, v / 2, 0), (255, v, 255, 255), (v, v, v, 7)] {
+                    let p = al << 24 | r << 16 | g << 8 | b;
+                    let want = u32::from_le_bytes([(b as u8).saturating_add(a), (g as u8).saturating_add(a), (r as u8).saturating_add(a), 0xFF]);
+                    assert_eq!(dither_px(p, a as u32 * 0x01_0101), want, "{p:08x} +{a}");
+                }
+            }
+        }
     }
 
     #[test]

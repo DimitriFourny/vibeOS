@@ -516,6 +516,32 @@ fn accumulate_inner(acc: &mut [f32], stride: usize, w: f32, a: PointF, b: PointF
     }
 }
 
+/// Turns one row of accumulated area deltas into 8-bit coverage (running sum, non-zero rule).
+/// Only edge columns hold non-zero deltas: runs of 8 zero deltas leave the sum unchanged
+/// (adding ±0 never changes the coverage), so they get the current coverage without the
+/// serial chain of float additions, which made large shapes cost a few cycles per pixel.
+fn coverage_row(src: &[f32], cov: &mut [u8]) {
+    let to_u8 = |sum: f32| (sum.abs().min(1.0) * 255.0 + 0.5) as u8;
+    let mut sum = 0.0f32;
+    let n = src.len().min(cov.len());
+    let (sc, sr) = src[..n].as_chunks::<8>();
+    let (cc, cr) = cov[..n].as_chunks_mut::<8>();
+    for (s, c) in sc.iter().zip(cc.iter_mut()) {
+        if s.iter().all(|&v| v == 0.0) {
+            *c = [to_u8(sum); 8];
+            continue;
+        }
+        for (c, &v) in c.iter_mut().zip(s) {
+            sum += v;
+            *c = to_u8(sum);
+        }
+    }
+    for (c, &v) in cr.iter_mut().zip(sr) {
+        sum += v;
+        *c = to_u8(sum);
+    }
+}
+
 /// Reusable scratch state for filling and stroking paths. Keep one around (per thread/app) to
 /// avoid allocations; buffers grow to the largest job seen and are reused.
 #[derive(Default)]
@@ -574,11 +600,7 @@ impl Rasterizer {
             }
             for row in 0..bh as usize {
                 let src = &acc[row * stride..row * stride + w];
-                let mut sum = 0.0f32;
-                for (c, &v) in self.cov.iter_mut().zip(src) {
-                    sum += v;
-                    *c = (sum.abs().min(1.0) * 255.0 + 0.5) as u8;
-                }
+                coverage_row(src, &mut self.cov);
                 sink(by + row as i32, &self.cov);
             }
             by += bh;
@@ -694,6 +716,40 @@ mod tests {
         match r.fill_to_mask(path, xf) {
             Some((m, _)) => m.data().iter().map(|&v| v as f64 / 255.0).sum(),
             None => 0.0,
+        }
+    }
+
+    /// The zero-run shortcut gives exactly the plain running sum.
+    #[test]
+    fn coverage_row_matches_running_sum() {
+        let mut seed = 0x51ED_2701u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n.max(1)
+        };
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 33, 100, 257] {
+            for _ in 0..200 {
+                let src: alloc::vec::Vec<f32> = (0..len)
+                    .map(|_| match rnd(6) {
+                        0 => (rnd(2001) as f32 - 1000.0) / 997.0,
+                        1 => -0.0,
+                        _ => 0.0,
+                    })
+                    .collect();
+                let mut fast = alloc::vec![0u8; len];
+                coverage_row(&src, &mut fast);
+                let mut sum = 0.0f32;
+                let slow: alloc::vec::Vec<u8> = src
+                    .iter()
+                    .map(|&v| {
+                        sum += v;
+                        (sum.abs().min(1.0) * 255.0 + 0.5) as u8
+                    })
+                    .collect();
+                assert_eq!(fast, slow);
+            }
         }
     }
 
