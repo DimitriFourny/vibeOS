@@ -2,8 +2,9 @@
 //! spirit): the glue accepts what the kernel queued (a few per loop turn) and asks [`admit`].
 //!
 //! **Policy: eviction by progress.** Every connection is in a [`Progress`] class:
-//! connected (no identification line yet), key exchange (identification received, keys not
-//! in place), authenticating (keys in place), authenticated. When the unauthenticated slots
+//! connected (no identification line yet), key exchange (identification received, the
+//! client has not yet proved it holds the new keys), authenticating (a packet from the client
+//! passed its tag check under the new keys: it did a real X25519), authenticated. When the unauthenticated slots
 //! (or all slots) are full, the victim is chosen at random (from the CSPRNG: nobody can
 //! predict or target a given connection) within the lowest class present among the
 //! unauthenticated connections, and only the first two classes are evictable: a `Connected`
@@ -12,19 +13,20 @@
 //! newcomer is refused. Whenever a victim exists the newcomer is admitted (and has its own
 //! deadlines, [`crate::Limits`]).
 //!
-//! **What it means.** Silent and banner-only connections (no CPU cost to an attacker) can
-//! only displace each other and connections that have not finished their key exchange. A real
-//! client is exposed only during its key exchange (tens of milliseconds; longer under TCG),
-//! and only if a newcomer arrives in that window while no `Connected` connection exists. Once
-//! its keys are in place, nothing a newcomer does evicts it, however slow the login
-//! (passphrase prompt, agent confirmation, security-key touch).
+//! **What it means.** Silent, banner-only and canned key-exchange connections (replayed
+//! bytes, NEWKEYS included: no cryptography by the attacker) can only displace each other and
+//! connections that have not proved their keys yet. A real client is exposed only during its
+//! key exchange (tens of milliseconds; longer under TCG), and only if a newcomer arrives in
+//! that window while no `Connected` connection exists. Once its first packet under the new
+//! keys has verified, nothing a newcomer does evicts it, however slow the login (passphrase
+//! prompt, agent confirmation, security-key touch).
 //!
-//! **What it does not.** An attacker that completes key exchanges (real CPU work on both
-//! sides per attempt: X25519, an Ed25519 signature) and then sits in authentication holds
-//! the slots until the login grace ends, and newcomers are refused meanwhile: 3 completed key
-//! exchanges per 30 s fill them, as with stock OpenSSH's `MaxStartups`. Against that only
-//! network controls help (a port reachable only from where the owner is: `cargo xtask run
-//! --ssh` forwards from 127.0.0.1 only).
+//! **What it does not.** An attacker that completes key exchanges — one real X25519 per
+//! connection on its side (and an X25519 and an Ed25519 signature on ours) — and then sits in
+//! authentication holds the slots until the login grace ends, and newcomers are refused
+//! meanwhile: 3 such key exchanges per 30 s fill them, as with stock OpenSSH's
+//! `MaxStartups`. Against that only network controls help (a port reachable only from where
+//! the owner is: `cargo xtask run --ssh` forwards from 127.0.0.1 only).
 
 use vibe_crypto::rand::CryptoRng;
 
@@ -33,9 +35,10 @@ use vibe_crypto::rand::CryptoRng;
 pub enum Progress {
     /// Accepted; no identification line yet. A newcomer is here.
     Connected,
-    /// Identification received; the first key exchange is not finished.
+    /// Identification received; no packet protected by the new keys yet (NEWKEYS itself is
+    /// in the clear and proves nothing).
     KeyExchange,
-    /// Keys in place; not authenticated.
+    /// The client's first packet under the new keys passed its tag check; not authenticated.
     Authenticating,
     Authenticated,
 }
@@ -229,9 +232,9 @@ mod tests {
         }
     }
 
-    /// Banner-only holders: an attacker opens 3 connections every 10 s that send an
-    /// identification line and nothing more (each lasts until its 10 s key-exchange
-    /// deadline). An owner arriving at a random moment evicts one of them and logs in: it is
+    /// Banner-only (or canned key exchange: see `tests::review::canned_key_exchange_stays_
+    /// evictable`, both are `KeyExchange`) holders: an attacker opens 3 connections every 10 s
+    /// that never prove they hold keys (each lasts until its 10 s key-exchange deadline). An owner arriving at a random moment evicts one of them and logs in: it is
     /// exposed only if a renewal lands inside its 50 ms key exchange.
     fn banner_holders(seed: u64, owner_needs: u64) -> bool {
         let mut rng = TestRng(seed);

@@ -226,8 +226,12 @@ pub struct Server<R: CryptoRng> {
     our_kexinit: Vec<u8>,
     their_kexinit: Vec<u8>,
     session_id: Option<[u8; 32]>,
-    /// The first exchange finished (the client's first NEWKEYS arrived).
+    /// The first exchange finished (the client's first NEWKEYS arrived). NEWKEYS travels in
+    /// the clear: this proves nothing about the client.
     initial_done: bool,
+    /// A packet from the client passed its tag check under the first exchange's keys (in
+    /// practice its SERVICE_REQUEST): it holds the shared secret, so it did an X25519.
+    keys_proven: bool,
     ext_info: bool,
     service: bool,
     user: String,
@@ -273,6 +277,7 @@ impl<R: CryptoRng> Server<R> {
             their_kexinit: Vec::new(),
             session_id: None,
             initial_done: false,
+            keys_proven: false,
             ext_info: false,
             service: false,
             user: String::new(),
@@ -344,7 +349,7 @@ impl<R: CryptoRng> Server<R> {
         use crate::admit::Progress;
         if self.authenticated {
             Progress::Authenticated
-        } else if self.initial_done {
+        } else if self.keys_proven {
             Progress::Authenticating
         } else if self.v_c.is_some() {
             Progress::KeyExchange
@@ -376,7 +381,7 @@ impl<R: CryptoRng> Server<R> {
         if !self.authenticated {
             let phase = if self.v_c.is_none() {
                 l.version_timeout_ms
-            } else if !self.initial_done {
+            } else if !self.keys_proven {
                 l.initial_kex_timeout_ms
             } else {
                 l.login_grace_ms
@@ -492,6 +497,10 @@ impl<R: CryptoRng> Server<R> {
             let Some(range) = self.rx.next_packet()? else {
                 return Ok(None);
             };
+            // `next_packet` released it only after its tag verified under the new keys.
+            if self.initial_done && self.rx.encrypted() {
+                self.keys_proven = true;
+            }
             // The payload is lent out of the receive buffer while handlers mutate the rest
             // of the server (the buffer's contents are not touched until the next packet).
             self.rx_ms = now;
@@ -513,7 +522,9 @@ impl<R: CryptoRng> Server<R> {
             if self.v_c.is_none() && age >= l.version_timeout_ms {
                 return Err(Error::Timeout("no identification line in time"));
             }
-            if !self.initial_done && age >= l.initial_kex_timeout_ms {
+            // Until the client proved it holds the keys (not just sent NEWKEYS, which canned
+            // bytes can do), the key exchange deadline applies.
+            if !self.keys_proven && age >= l.initial_kex_timeout_ms {
                 return Err(Error::Timeout("key exchange not completed in time"));
             }
             if age >= l.login_grace_ms {

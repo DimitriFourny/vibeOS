@@ -126,12 +126,15 @@ fn silent_peers_end_at_each_phase_deadline() {
     p.now = l.initial_kex_timeout_ms;
     p.poll_server();
     assert!(matches!(p.err, Some(Error::Timeout(_))));
-    // Key exchange done, no authentication: the login grace.
+    // Key exchange done: still its deadline until the client's first packet under the new
+    // keys; then the login grace.
     let mut p = Pair::new(l);
+    assert!(p.pump());
+    assert_eq!(p.s.deadline(), Some(l.initial_kex_timeout_ms));
+    p.c.service_request(b"ssh-userauth").unwrap();
     assert!(p.pump());
     assert_eq!(p.s.deadline(), Some(l.login_grace_ms));
     // A trickle of auth failures does not extend it either.
-    p.c.service_request(b"ssh-userauth").unwrap();
     for t in [5_000, 15_000, 25_000] {
         p.now = t;
         p.c.userauth_method("vibe", "none", &[]).unwrap();
@@ -360,4 +363,57 @@ fn slow_reader_is_not_taken_for_dead() {
         p.s.output().len() > crate::server::OUTPUT_LIMIT,
         "input stayed paused"
     );
+}
+
+/// The same canned bytes for every connection (version line, KEXINIT, KEX_ECDH_INIT with an
+/// arbitrary point, NEWKEYS; no X25519 by the client): the reviewer's third proof of concept.
+fn canned() -> Vec<u8> {
+    let mut tx = Sender::new();
+    tx.raw(b"SSH-2.0-x\r\n");
+    tx.send(&[&crate::kex::client_kexinit(&[0; 16])]).unwrap();
+    let mut init = vec![KEX_ECDH_INIT];
+    put_string(&mut init, &[0x42; 32]);
+    tx.send(&[&init]).unwrap();
+    tx.send(&[&[NEWKEYS]]).unwrap();
+    tx.pending().to_vec()
+}
+
+/// Canned bytes do not reach the never-evicted class: they stay in key exchange (evictable,
+/// so a newcomer gets in) and end at the key exchange deadline, not the login grace. A real
+/// client reaches `Authenticating` with its first encrypted packet.
+#[test]
+fn canned_key_exchange_stays_evictable() {
+    use crate::admit::{Admit, Progress, Slot, admit};
+    let bytes = canned();
+    let mut slots = Vec::new();
+    let mut held = Vec::new();
+    for seed in 0..3 {
+        let mut p = Pair::with_seeds(Limits::default(), seed + 10, 99);
+        assert!(p.feed_server(&bytes), "{:?}", p.err);
+        assert_eq!(p.s.progress(), Progress::KeyExchange);
+        slots.push(Slot {
+            progress: p.s.progress(),
+        });
+        held.push(p);
+    }
+    assert!(matches!(
+        admit(&slots, 6, 3, &mut TestRng(5)),
+        Admit::Evict(_)
+    ));
+    // The key exchange deadline (10 s), not the login grace (30 s), ends them.
+    let l = Limits::default();
+    for p in &mut held {
+        assert_eq!(p.s.deadline(), Some(l.initial_kex_timeout_ms));
+        p.now = l.initial_kex_timeout_ms;
+        p.poll_server();
+        assert!(matches!(p.err, Some(Error::Timeout(_))), "{:?}", p.err);
+    }
+    // A real client: NEWKEYS alone is not enough, its first encrypted packet is.
+    let mut p = Pair::new(Limits::default());
+    assert!(p.pump());
+    assert_eq!(p.s.progress(), Progress::KeyExchange);
+    p.c.service_request(b"ssh-userauth").unwrap();
+    assert!(p.pump());
+    assert_eq!(p.s.progress(), Progress::Authenticating);
+    assert_eq!(p.s.deadline(), Some(l.login_grace_ms));
 }

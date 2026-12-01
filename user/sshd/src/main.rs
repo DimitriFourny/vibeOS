@@ -129,31 +129,66 @@ fn read_capped(path: &str, max: usize) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// The keys allowed in, read for each new connection (bounded; skipped lines reported).
-fn authorized_keys(verbose: bool) -> AuthorizedKeys {
+/// Problems with `authorized_keys`, each reported at most once per [`KEY_PROBLEM_INTERVAL`]
+/// (the file is read at every connection's first key offer: a flood of attempts must not
+/// repeat the same line). Never key material: which problem, and a line number.
+#[derive(Default)]
+struct KeyProblems {
+    reported: Vec<(alloc::string::String, Instant)>,
+}
+
+const KEY_PROBLEM_INTERVAL: vibe_rt::time::Duration = vibe_rt::time::Duration::from_secs(60);
+/// Refused lines reported per read (the rest summed up in one line).
+const KEY_PROBLEM_LINES: usize = 5;
+
+impl KeyProblems {
+    fn report(&mut self, msg: alloc::string::String) {
+        self.reported
+            .retain(|(_, t)| t.elapsed() < KEY_PROBLEM_INTERVAL);
+        if self.reported.iter().any(|(m, _)| *m == msg) || self.reported.len() >= 32 {
+            return;
+        }
+        println!("sshd: {}", msg);
+        self.reported.push((msg, Instant::now()));
+    }
+}
+
+/// The keys allowed in: read when a connection first offers a key (bounded; problems
+/// reported through `problems`, outside the rate limit of unauthenticated connections: the
+/// owner needs to know why every login fails).
+fn authorized_keys(problems: &mut KeyProblems) -> AuthorizedKeys {
+    use alloc::format;
     let text = match read_capped(AUTHORIZED_KEYS, AUTHORIZED_KEYS_MAX) {
         Some(t) => t,
         None => {
-            if verbose && fs::exists(AUTHORIZED_KEYS) {
-                println!(
-                    "sshd: {} unreadable or larger than 64 KiB: ignored",
+            if fs::exists(AUTHORIZED_KEYS) {
+                problems.report(format!(
+                    "{} unreadable or larger than 64 KiB: no key accepted",
                     AUTHORIZED_KEYS
-                );
+                ));
             }
             Vec::new()
         }
     };
     let (keys, skipped) = AuthorizedKeys::parse(&alloc::string::String::from_utf8_lossy(&text));
-    if verbose {
-        for (line, why) in skipped {
-            println!("sshd: {} line {}: ignored ({})", AUTHORIZED_KEYS, line, why);
-        }
-        if keys.is_empty() {
-            println!(
-                "sshd: no authorized keys in {}: nobody can log in",
-                AUTHORIZED_KEYS
-            );
-        }
+    for (line, why) in skipped.iter().take(KEY_PROBLEM_LINES) {
+        problems.report(format!(
+            "{} line {}: ignored ({})",
+            AUTHORIZED_KEYS, line, why
+        ));
+    }
+    if skipped.len() > KEY_PROBLEM_LINES {
+        problems.report(format!(
+            "{}: {} more lines ignored",
+            AUTHORIZED_KEYS,
+            skipped.len() - KEY_PROBLEM_LINES
+        ));
+    }
+    if keys.is_empty() {
+        problems.report(format!(
+            "no authorized keys in {}: nobody can log in",
+            AUTHORIZED_KEYS
+        ));
     }
     keys
 }
@@ -191,7 +226,8 @@ fn main() -> i32 {
             return EXIT_REFUSED;
         }
     };
-    authorized_keys(true);
+    let problems = Rc::new(core::cell::RefCell::new(KeyProblems::default()));
+    authorized_keys(&mut problems.borrow_mut());
     println!(
         "sshd: listening on port {}, host key {}",
         cfg.port,
@@ -232,9 +268,12 @@ fn main() -> i32 {
                     }
                     // `authorized_keys` is read when this connection first tries a key.
                     let sc = Config {
-                        authorized_keys: KeySource::Load(alloc::boxed::Box::new(|| {
-                            authorized_keys(false)
-                        })),
+                        authorized_keys: KeySource::Load({
+                            let problems = problems.clone();
+                            alloc::boxed::Box::new(move || {
+                                authorized_keys(&mut problems.borrow_mut())
+                            })
+                        }),
                         limits,
                     };
                     let srv = Server::new(host.clone(), sc, OsRng, conn::now_ms());
