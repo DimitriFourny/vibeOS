@@ -835,3 +835,24 @@ ktest!(
         assert_eq!(t.ack_interrupt(), 0, "taken");
     }
 );
+
+ktest!(
+    fn display_virtio_gpu_wins_over_firmware_framebuffer() {
+        // Under UEFI the device tree may carry a GOP `simple-framebuffer` while a virtio-gpu
+        // (either bus) is present: the kernel drives the GPU itself (it resets the device, so
+        // a firmware framebuffer tied to it would be dead) and the firmware one goes unused.
+        if super::gpu::device().is_none() || !display::wanted("virtio") {
+            kprint!("  no virtio-gpu, skipped\n");
+            return;
+        }
+        let fw = crate::dtb::get()
+            .find_compatible("simple-framebuffer")
+            .next()
+            .is_some();
+        assert_eq!(display::get().map(|d| d.name()), Some("virtio-gpu"));
+        kprint!(
+            "  firmware framebuffer {}\n",
+            if fw { "present, not used" } else { "absent" }
+        );
+    }
+);
