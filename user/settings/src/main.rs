@@ -37,7 +37,7 @@ vibe_rt::entry!(main);
 pub const SECTIONS: [(&str, Icon); 7] = [
     ("Appearance", Icon::Sun),
     ("Display", Icon::Grid),
-    ("Network", Icon::Wifi),
+    ("Network", Icon::Network),
     ("Keyboard", Icon::Edit),
     ("Date & time", Icon::Clock),
     ("Storage", Icon::Folder),

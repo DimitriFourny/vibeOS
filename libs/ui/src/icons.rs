@@ -74,6 +74,7 @@ pub enum Icon {
     Eye,
     Calculator,
     Note,
+    Network,
 }
 
 impl Icon {
@@ -129,6 +130,7 @@ impl Icon {
         Icon::Eye,
         Icon::Calculator,
         Icon::Note,
+        Icon::Network,
     ];
 
     /// Stable lower-case names (kebab-case of the variant), parallel to [`Icon::ALL`]: used
@@ -184,6 +186,7 @@ impl Icon {
         "eye",
         "calculator",
         "note",
+        "network",
     ];
 
     /// The icon's stable name, e.g. `"file-text"` for [`Icon::FileText`].
@@ -666,6 +669,16 @@ pub fn icon_ops(icon: Icon, ops: &mut Vec<IconOp>) {
             let mut l = polyline(&[(8.5, 8.0), (15.5, 8.0)]);
             l.move_to(8.5, 11.5).line_to(13.0, 11.5);
             stroke(ops, l);
+        }
+        Network => {
+            // A wired network: one node linked to two.
+            let mut n = p();
+            n.rounded_rect(8.5, 3.5, 7.0, 5.5, 1.2);
+            n.rounded_rect(3.0, 15.0, 7.0, 5.5, 1.2);
+            n.rounded_rect(14.0, 15.0, 7.0, 5.5, 1.2);
+            n.move_to(12.0, 9.0).line_to(12.0, 12.0);
+            n.move_to(6.5, 15.0).line_to(6.5, 12.0).line_to(17.5, 12.0).line_to(17.5, 15.0);
+            stroke(ops, n);
         }
     }
 }

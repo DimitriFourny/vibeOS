@@ -123,7 +123,7 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut NetIds) -> WidgetId {
                     .spacing(14)
                     .align_items(Align::Center)
                     .children(|b| {
-                        // vibe_ui has no wired-network icon: drawn here (`draw_glyph`).
+                        // A canvas rather than an icon widget: its colour follows the state.
                         b.canvas(Color::TRANSPARENT)
                             .width(32)
                             .height(32)
@@ -283,7 +283,7 @@ impl NetPage {
         }
     }
 
-    /// The status icon: a node linked to two, in the accent colour while connected.
+    /// The status icon, in the accent colour while connected.
     pub fn draw_glyph(&mut self, ui: &mut Ui<Msg>) {
         let on = self
             .iface
@@ -298,24 +298,9 @@ impl NetPage {
             };
             let size = d.size();
             d.canvas.clear(Color::TRANSPARENT);
-            let mut path = vibe_gfx::Path::new();
-            path.rounded_rect(8.5, 3.5, 7.0, 5.5, 1.2);
-            path.rounded_rect(3.0, 15.0, 7.0, 5.5, 1.2);
-            path.rounded_rect(14.0, 15.0, 7.0, 5.5, 1.2);
-            path.move_to(12.0, 9.0).line_to(12.0, 12.0);
-            path.move_to(6.5, 15.0)
-                .line_to(6.5, 12.0)
-                .line_to(17.5, 12.0)
-                .line_to(17.5, 15.0);
-            // The icon set's 24-unit grid and stroke width.
-            let k = size.w.min(size.h) as f32 / 24.0;
-            vibe_gfx::Rasterizer::new().stroke_path(
-                &mut d.canvas,
-                &path,
-                &vibe_gfx::Transform::scale(k, k),
-                1.75 * k,
-                color,
-            );
+            let r = vibe_gfx::Rect::new(0, 0, size.w, size.h);
+            d.icons
+                .draw_centered(&mut d.canvas, Icon::Network, r, size.w.min(size.h), color);
         });
     }
 

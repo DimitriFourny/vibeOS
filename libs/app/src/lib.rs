@@ -88,7 +88,7 @@
 //! Every crate under `user/` is built and installed as `/bin/<name>`; files under `assets/`
 //! are packed into the system image at the same path. Icon names for `apps.conf` are
 //! [`vibe_ui::Icon::name`] (`folder`, `file`, `file-text`, `image`, `terminal`, `settings`,
-//! `search`, `info`, `warning`, `cpu`, `memory`, `clock`, `power`, `wifi`, `volume`, `grid`,
+//! `search`, `info`, `warning`, `cpu`, `memory`, `clock`, `power`, `wifi`, `network`, `volume`, `grid`,
 //! `edit`, `copy`, `star`, `sun`, `moon`, `download`, `upload`, `lock`, `user`, `eye`,
 //! `calculator`, `note`, `home`, `trash`, `refresh`, `play`, ...).
 //!
