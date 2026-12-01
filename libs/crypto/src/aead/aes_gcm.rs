@@ -22,8 +22,12 @@
 //! in the frames it passes through (the security review counted two or three in dead stack),
 //! which this crate cannot erase. GHASH keeps `H` in the key only; each message has its own
 //! small accumulator (`Y`), erased when done. Per-record work (counter blocks, keystream,
-//! the bitsliced state, `Y`) is erased explicitly; spills of the per-record frames are not
-//! scrubbed (`tests/stack_residue.rs` finds no key material after sealing and opening).
+//! the bitsliced state, `Y`) is erased explicitly, and every seal and open scrubs its dead
+//! stack afterwards ([`zeroize::scrub_record_stack`](crate::zeroize::scrub_record_stack)):
+//! the compiler spills round-key words and `H` into those frames as it sees fit (the release
+//! build of `aarch64-unknown-none` stages the last round key's words 4..7 on the stack in
+//! `encrypt_words`), so explicit erasure of named temporaries alone cannot cover them
+//! (`tests/stack_residue.rs` on the host, `t_crypto` on the target, both profiles).
 //!
 //! Decryption computes the tag over the ciphertext and compares it in constant time
 //! ([`Tag16`]) **before** decrypting: a bad tag releases no plaintext (the buffer keeps the
@@ -49,7 +53,7 @@ pub const MAX_PLAINTEXT_LEN: u64 = (1u64 << 36) - 32;
 pub const MAX_AAD_LEN: u64 = (1u64 << 61) - 1;
 
 /// The key-dependent part shared by both key sizes.
-struct Gcm {
+pub(crate) struct Gcm {
     /// Unkeyed (its round count is 0) until `set_key`: an unkeyed AEAD refuses every
     /// operation. (No separate flag: the struct stays free of padding bytes.)
     aes: AesKey,
@@ -115,13 +119,37 @@ impl Gcm {
         t
     }
 
+    /// Seals, then scrubs the dead stack of the work: the bitsliced AES and GHASH spill key
+    /// material (round-key words, `H`) into their frames, and the compiler decides which
+    /// (`zeroize::scrub_record_stack`).
     fn seal(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16> {
+        let r = self.seal_work(nonce, aad, buf);
+        crate::zeroize::scrub_record_stack();
+        r
+    }
+
+    #[inline(never)]
+    pub(crate) fn seal_work(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16> {
         self.check(aad.len() as u64, buf.len() as u64)?;
         self.aes.ctr32_xor(nonce, 2, buf);
         Ok(self.tag(nonce, aad, buf))
     }
 
+    /// Opens, then scrubs the dead stack of the work (see [`seal`](Self::seal)).
     fn open(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> Result<()> {
+        let r = self.open_work(nonce, aad, buf, tag);
+        crate::zeroize::scrub_record_stack();
+        r
+    }
+
+    #[inline(never)]
+    pub(crate) fn open_work(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<()> {
         self.check(aad.len() as u64, buf.len() as u64)?;
         if self.tag(nonce, aad, buf) != *tag {
             return Err(Error::AuthenticationFailed);
@@ -170,7 +198,7 @@ macro_rules! gcm_type {
     ($name:ident, $klen:literal, $doc:literal) => {
         #[doc = $doc]
         /// Not `Copy`, not printable; the AES round keys and `H` are erased on drop.
-        pub struct $name(Gcm);
+        pub struct $name(pub(crate) Gcm);
 
         impl $name {
             pub const KEY_LEN: usize = $klen;

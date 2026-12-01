@@ -10,6 +10,8 @@
 mod fuzz;
 mod kat;
 mod paths;
+#[cfg(target_arch = "aarch64")]
+mod residue;
 mod rfc8448;
 
 use alloc::sync::Arc;

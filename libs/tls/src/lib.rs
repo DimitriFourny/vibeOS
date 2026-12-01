@@ -110,6 +110,9 @@ pub mod pem;
 mod record;
 pub mod roots;
 pub mod suite;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 pub mod x509;
 
 #[cfg(test)]

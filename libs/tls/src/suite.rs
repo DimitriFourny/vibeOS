@@ -65,7 +65,7 @@ impl CipherSuite {
         }
     }
 
-    fn key_len(self) -> usize {
+    pub(crate) fn key_len(self) -> usize {
         match self {
             CipherSuite::Aes128GcmSha256 => 16,
             _ => 32,
@@ -306,14 +306,12 @@ pub(crate) fn next_traffic_secret(alg: HashAlg, cur: &Secret) -> Secret {
     s
 }
 
-/// The record key and IV of a traffic secret (section 7.3).
-fn traffic_key(suite: CipherSuite, secret: &Secret) -> ([u8; 32], [u8; 12]) {
-    let mut key = [0u8; 32];
-    let mut iv = [0u8; 12];
+/// The record key and IV of a traffic secret (section 7.3), written into the caller's
+/// buffers (a returned value would leave copies in the frames it is moved through).
+fn traffic_key(suite: CipherSuite, secret: &Secret, key: &mut [u8; 32], iv: &mut [u8; 12]) {
     let alg = suite.hash();
     expand_label(alg, secret, b"key", b"", &mut key[..suite.key_len()]);
-    expand_label(alg, secret, b"iv", b"", &mut iv);
-    (key, iv)
+    expand_label(alg, secret, b"iv", b"", iv);
 }
 
 /// One direction's record protection (sending). The AEAD state (for AES, about 1 KiB of
@@ -333,8 +331,18 @@ pub(crate) enum Opener {
 }
 
 impl Sealer {
+    /// The record protection of `secret`, keyed in place on the heap; the dead stack of the
+    /// derivation (HKDF/HMAC frames hold the key bytes) is scrubbed afterwards.
     pub fn new(suite: CipherSuite, secret: &Secret) -> Sealer {
-        let (mut key, mut iv) = traffic_key(suite, secret);
+        let k = Self::derive(suite, secret);
+        vibe_crypto::zeroize::scrub_stack();
+        k
+    }
+
+    #[inline(never)]
+    fn derive(suite: CipherSuite, secret: &Secret) -> Sealer {
+        let (mut key, mut iv) = ([0u8; 32], [0u8; 12]);
+        traffic_key(suite, secret, &mut key, &mut iv);
         let s = match suite {
             CipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut k = Box::new(SealingKey::new(ChaCha20Poly1305::unkeyed(), &iv));
@@ -380,8 +388,18 @@ impl Sealer {
 }
 
 impl Opener {
+    /// The record protection of `secret`, keyed in place on the heap; the dead stack of the
+    /// derivation (HKDF/HMAC frames hold the key bytes) is scrubbed afterwards.
     pub fn new(suite: CipherSuite, secret: &Secret) -> Opener {
-        let (mut key, mut iv) = traffic_key(suite, secret);
+        let k = Self::derive(suite, secret);
+        vibe_crypto::zeroize::scrub_stack();
+        k
+    }
+
+    #[inline(never)]
+    fn derive(suite: CipherSuite, secret: &Secret) -> Opener {
+        let (mut key, mut iv) = ([0u8; 32], [0u8; 12]);
+        traffic_key(suite, secret, &mut key, &mut iv);
         let o = match suite {
             CipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut k = Box::new(OpeningKey::new(ChaCha20Poly1305::unkeyed(), &iv));

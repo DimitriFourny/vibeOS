@@ -63,6 +63,10 @@ pub static TESTS: &[Test] = &[
         f: stack_residue,
     },
     Test {
+        name: "crypto::erasure_layers",
+        f: erasure_layers,
+    },
+    Test {
         name: "crypto::dit",
         f: dit,
     },
@@ -649,8 +653,61 @@ fn stack_residue() {
         // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
         unsafe { copy_dead_stack(&mut dead) };
         core::hint::black_box(r);
+        for (i, n) in aes.iter().enumerate() {
+            for (at, w) in dead.windows(n.len()).enumerate() {
+                if w == &n[..] {
+                    println!("  needle {i} found {} bytes below the frame", REGION - at);
+                }
+            }
+        }
         check_eq!(aes_found(&dead), 0);
     }
+}
+
+/// The erasure layers the residue checks cannot tell apart (each hides the others' removal),
+/// counted through the `testing` probes on the target's own code generation: the AES key
+/// schedule's temporaries and the GCM tag's pre-image are zero after their erasure, AES-GCM
+/// keying scrubs its dead stack, and every seal and open of both AEADs scrubs its own (the
+/// host's `libs/crypto/tests/erasure_layers.rs`, same counts). The suite runs one test at a
+/// time, so the process-wide counters move only for this one.
+fn erasure_layers() {
+    use core::sync::atomic::Ordering::Relaxed;
+    use vibe_crypto::testing::{ERASURES_CHECKED, ERASURES_MISSED, STACK_SCRUBS};
+    let (checked, scrubs, missed) = (
+        ERASURES_CHECKED.load(Relaxed),
+        STACK_SCRUBS.load(Relaxed),
+        ERASURES_MISSED.load(Relaxed),
+    );
+    let counts = || {
+        (
+            ERASURES_CHECKED.load(Relaxed) - checked,
+            STACK_SCRUBS.load(Relaxed) - scrubs,
+        )
+    };
+    let mut buf = [0x55u8; 100];
+    let mut s = alloc::boxed::Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &[7; 12]));
+    s.set_key(&[0x3c; 16]).unwrap();
+    // Keying: three schedule temporaries, one scrub.
+    check_eq!(counts(), (3, 1));
+    s.seal_in_place(b"aad", &mut buf).unwrap();
+    // Sealing: the tag's pre-image, one record scrub.
+    check_eq!(counts(), (4, 2));
+    let mut o = alloc::boxed::Box::new(OpeningKey::new(Aes256Gcm::unkeyed(), &[7; 12]));
+    o.set_key(&[0x3c; 32]).unwrap();
+    check_eq!(counts(), (7, 3));
+    // A wrong tag: the tag is still computed and the stack still scrubbed.
+    check!(o.open_in_place(b"aad", &mut buf, &[0; 16]).is_err());
+    check_eq!(counts(), (8, 4));
+    let mut c = alloc::boxed::Box::new(SealingKey::new(ChaCha20Poly1305::unkeyed(), &[7; 12]));
+    c.set_key(&[0x3c; 32]).unwrap();
+    let t = c.seal_in_place(b"", &mut buf).unwrap();
+    check_eq!(counts(), (8, 5));
+    let mut d = alloc::boxed::Box::new(OpeningKey::new(ChaCha20Poly1305::unkeyed(), &[7; 12]));
+    d.set_key(&[0x3c; 32]).unwrap();
+    let tb: [u8; 16] = t.as_bytes().try_into().unwrap();
+    d.open_in_place(b"", &mut buf, &tb).unwrap();
+    check_eq!(counts(), (8, 6));
+    check_eq!(ERASURES_MISSED.load(Relaxed) - missed, 0);
 }
 
 /// `tests child:dit`: 0 if PSTATE.DIT is set in this (user) thread, 1 if clear. Without

@@ -32,6 +32,10 @@ pub static TESTS: &[Test] = &[
         f: recorded_session,
     },
     Test {
+        name: "tls::record_key_residue",
+        f: record_key_residue,
+    },
+    Test {
         name: "tls::trust_store",
         f: trust_store,
     },
@@ -245,6 +249,64 @@ fn recorded_session() {
             "  recorded {what} session replayed: {} us per handshake + exchange",
             t.elapsed().as_micros() / rounds
         );
+    }
+}
+
+/// No record key, AES key-schedule word or GHASH `H` in dead stack after the record keys are
+/// made, and after a seal and an open, for the three suites, on the target's own code
+/// generation (`vibe_tls::testing`; the host test is `libs/tls/src/tests/residue.rs`). The
+/// scrub count is checked too: each layer hides another's removal from the residue check alone
+/// (`libs/tls/tests/erasure_layers.rs` on the host).
+fn record_key_residue() {
+    use core::sync::atomic::Ordering::Relaxed;
+    use vibe_crypto::testing::{STACK_SCRUBS, copy_dead_stack, paint_stack};
+    use vibe_tls::testing::{make_record_keys, record_key_needles, seal_and_open_record};
+    const REGION: usize = 64 * 1024;
+    let mut dead = vec![0u8; REGION];
+    for (suite, n) in [
+        (vibe_tls::CipherSuite::Aes128GcmSha256, 32),
+        (vibe_tls::CipherSuite::Aes256GcmSha384, 48),
+        (vibe_tls::CipherSuite::ChaCha20Poly1305Sha256, 32),
+    ] {
+        let secret: Vec<u8> = (0..n)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let needles = record_key_needles(suite, &secret);
+        // Per key: the derivation's scrub, plus AES-GCM keying's own.
+        let keys = if suite == vibe_tls::CipherSuite::ChaCha20Poly1305Sha256 {
+            2
+        } else {
+            4
+        };
+        for (what, f, scrubs) in [
+            (
+                "make",
+                make_record_keys as fn(vibe_tls::CipherSuite, &[u8]) -> bool,
+                keys,
+            ),
+            // One record scrub each for the seal and the open.
+            ("seal and open", seal_and_open_record, keys + 2),
+        ] {
+            let before = STACK_SCRUBS.load(Relaxed);
+            paint_stack::<REGION>(0);
+            let ok = f(suite, &secret);
+            // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+            unsafe { copy_dead_stack(&mut dead) };
+            check!(core::hint::black_box(ok), "{:?} {}", suite, what);
+            check_eq!(STACK_SCRUBS.load(Relaxed) - before, scrubs);
+            for (i, nd) in needles.iter().enumerate() {
+                for (at, w) in dead.windows(nd.len()).enumerate() {
+                    check!(
+                        w != &nd[..],
+                        "{:?} {}: needle {} found {} bytes below the frame",
+                        suite,
+                        what,
+                        i,
+                        REGION - at
+                    );
+                }
+            }
+        }
     }
 }
 

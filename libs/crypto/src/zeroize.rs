@@ -25,7 +25,9 @@
 //!   `H` only in the key (each message has its own erased accumulator). `tests/stack_residue.rs`
 //!   and `t_crypto` find neither the key, nor round-key words of a middle and of the last
 //!   round, nor `H` in dead stack after keying alone and after sealing and opening records
-//!   (dev and release).
+//!   (dev and release). Every AEAD seal and open (AES-GCM and ChaCha20-Poly1305) scrubs the
+//!   dead stack of its work with [`scrub_record_stack`]: the release build of the target spills
+//!   last-round-key words (bitsliced AES) and the ChaCha20 key there.
 //!
 //! **Not guaranteed:**
 //! * Copies a *caller* makes, including the bytes a move of a returned secret value leaves in
@@ -34,10 +36,11 @@
 //!   leaves one to three copies of its round keys and `H` in dead stack — the security review's
 //!   measurement, kept as a test; unoptimized builds move more). Keep long-lived keys in one
 //!   place (key AEADs in place, above); prefer `agree`.
-//! * Stack residue of the other operations (HMAC, HKDF, Poly1305, ChaCha20, the per-record AES
-//!   and GHASH work, the CSPRNG): they erase their own states and buffers (counter blocks,
+//! * Stack residue of the other operations (HMAC, HKDF, Poly1305 and ChaCha20 used directly,
+//!   AES used directly, the CSPRNG): they erase their own states and buffers (counter blocks,
 //!   keystream, the bitsliced state, `Y`), but compiler spills in their frames are not
-//!   scrubbed (none of the AES key material shows up there in the residue tests).
+//!   scrubbed; callers that need it scrub after them (vibe-tls does after deriving record
+//!   keys).
 //! * Callee-saved registers and stack beyond `STACK_SCRUB_BYTES` (a computation deeper than
 //!   that fails the `stack_depth` unit test); memory the OS copied (swap, core dumps — vibeOS
 //!   has neither today); the kernel, which uses only the CSPRNG and erases its keys and
@@ -113,6 +116,25 @@ pub const STACK_SCRUB_BYTES: usize = 8 * 1024;
 #[inline(never)]
 pub fn scrub_stack() {
     let mut buf = [0u64; STACK_SCRUB_BYTES / 8];
+    buf.zeroize();
+    clear_scratch_registers();
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::note_scrub();
+}
+
+/// Stack bytes below its caller that [`scrub_record_stack`] overwrites: the depth of one
+/// AEAD seal or open (under 1 KiB on the aarch64 host in both profiles, measured by the
+/// `stack_depth` unit test, which fails past two thirds of this; the residue the release guest
+/// build left was 1.3 KiB below the test's frame, test frames included).
+pub const RECORD_SCRUB_BYTES: usize = 4 * 1024;
+
+/// [`scrub_stack`] for the per-record paths of the AEADs: a smaller region, since it runs for
+/// every record sealed or opened. The bitsliced AES spills round-key words to its frame (the
+/// release build of the target stages the last round key on the stack to XOR it with NEON
+/// loads) and ChaCha20's state holds its key, so those frames must not stay behind.
+#[inline(never)]
+pub fn scrub_record_stack() {
+    let mut buf = [0u64; RECORD_SCRUB_BYTES / 8];
     buf.zeroize();
     clear_scratch_registers();
     #[cfg(any(test, feature = "testing"))]
@@ -202,7 +224,7 @@ impl<T: Zeroize> Drop for Zeroizing<T> {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     extern crate std;
-    use super::STACK_SCRUB_BYTES;
+    use super::{RECORD_SCRUB_BYTES, STACK_SCRUB_BYTES};
     use crate::testing::{copy_dead_stack, paint_stack};
 
     const REGION: usize = 64 * 1024;
@@ -255,5 +277,52 @@ mod tests {
         // And the scrub itself overwrites what it claims.
         let d = depth(super::scrub_stack);
         assert!(d >= STACK_SCRUB_BYTES, "scrub reached {d}");
+        // The per-record AEAD work fits the record scrub with the same margin.
+        let mut g = crate::aead::Aes256Gcm::unkeyed();
+        g.set_key(&[9; 32]);
+        let mut c = crate::aead::ChaCha20Poly1305::unkeyed();
+        c.set_key(&[9; 32]);
+        let records = [
+            (
+                "aes-256-gcm seal (16 KiB)",
+                depth(|| {
+                    let mut b = std::vec![1u8; 16 * 1024];
+                    let _ = core::hint::black_box(g.0.seal_work(&[1; 12], b"aad", &mut b));
+                }),
+            ),
+            (
+                "aes-256-gcm open (16 KiB)",
+                depth(|| {
+                    let mut b = std::vec![1u8; 16 * 1024];
+                    let _ =
+                        core::hint::black_box(g.0.open_work(&[1; 12], b"aad", &mut b, &[0; 16]));
+                }),
+            ),
+            (
+                "chacha20-poly1305 seal (16 KiB)",
+                depth(|| {
+                    let mut b = std::vec![1u8; 16 * 1024];
+                    let _ = core::hint::black_box(c.seal_work(&[1; 12], b"aad", &mut b));
+                }),
+            ),
+            (
+                "chacha20-poly1305 open (16 KiB)",
+                depth(|| {
+                    let mut b = std::vec![1u8; 16 * 1024];
+                    let _ = core::hint::black_box(c.open_work(&[1; 12], b"aad", &mut b, &[0; 16]));
+                }),
+            ),
+        ];
+        for (what, d) in records {
+            std::eprintln!("{what}: {d} bytes of stack (record scrub covers {RECORD_SCRUB_BYTES})");
+            assert!(d > 256, "{what}: measurement failed ({d})");
+            assert!(
+                d * 3 <= super::RECORD_SCRUB_BYTES * 2,
+                "{what} uses {d} bytes: raise RECORD_SCRUB_BYTES"
+            );
+        }
+        // (The measure starts a little above the scrub's own frame: allow its bookkeeping.)
+        let d = depth(super::scrub_record_stack);
+        assert!(d + 64 >= RECORD_SCRUB_BYTES, "record scrub reached {d}");
     }
 }

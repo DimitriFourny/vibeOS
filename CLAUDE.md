@@ -320,6 +320,8 @@ beta server-side refusal fallback, off by default) or, when unset, from the rela
 
 - Read this file and the code you depend on before writing. Do not re-architect outside your brief;
   if the brief conflicts with reality, say so in your report instead of improvising a redesign.
-- Test in QEMU yourself (always with a timeout so a hung guest cannot hang you) under **both HVF and TCG**.
+- Test in QEMU yourself (always with a timeout so a hung guest cannot hang you) under **both HVF and TCG**,
+  in the dev and the release profile (`cargo xtask test` and `cargo xtask test --release`): optimized code
+  is laid out differently (spills, inlining, timing), and some tests see only that build's behaviour.
 - Finish with a short report: what works (and how you verified it), what does not, public APIs others
   will build on, and anything surprising you learned about QEMU/the platform.

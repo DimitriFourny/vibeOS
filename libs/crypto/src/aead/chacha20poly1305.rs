@@ -9,6 +9,10 @@
 //!
 //! Nonces must never repeat under one key; protocols use a counter (TLS 1.3 XORs the record
 //! sequence number into a per-connection IV).
+//!
+//! Every seal and open scrubs the dead stack of its work (`zeroize::scrub_record_stack`): the
+//! ChaCha20 state holds the key words and the optimizer spills it, and the release build of
+//! the target left a copy of the raw key in those frames (`t_tls`'s record-key residue test).
 
 use crate::cipher::chacha20::ChaCha20;
 use crate::error::{Error, Result};
@@ -85,12 +89,20 @@ impl ChaCha20Poly1305 {
     }
 
     /// Encrypts `buf` in place and returns the tag.
+    /// Encrypts in place, then scrubs the dead stack of the work (module docs).
     pub fn encrypt_in_place_detached(
         &self,
         nonce: &[u8; 12],
         aad: &[u8],
         buf: &mut [u8],
     ) -> Result<Tag16> {
+        let r = self.seal_work(nonce, aad, buf);
+        crate::zeroize::scrub_record_stack();
+        r
+    }
+
+    #[inline(never)]
+    pub(crate) fn seal_work(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16> {
         self.check_len(buf.len())?;
         ChaCha20::new(&self.key, nonce, 1).apply_keystream(buf)?;
         Ok(self.mac(nonce, aad, buf))
@@ -99,6 +111,19 @@ impl ChaCha20Poly1305 {
     /// Authenticates `buf` against `tag`, then decrypts it in place. On failure `buf` still
     /// holds the (unauthenticated) ciphertext and no plaintext was produced.
     pub fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; 16],
+    ) -> Result<()> {
+        let r = self.open_work(nonce, aad, buf, tag);
+        crate::zeroize::scrub_record_stack();
+        r
+    }
+
+    #[inline(never)]
+    pub(crate) fn open_work(
         &self,
         nonce: &[u8; 12],
         aad: &[u8],

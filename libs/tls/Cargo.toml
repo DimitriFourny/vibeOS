@@ -4,14 +4,16 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# Test-only knobs (`Config::probe_hello_retry`). Enabled by this crate's own tests (the
+# Test-only knobs (`Config::probe_hello_retry`, the record-key residue helpers in `testing`,
+# and vibe-crypto's own `testing`: residue needles, scrub counters). Enabled by this crate's own tests (the
 # dev-dependency below) and by the target suite `user/tests`; cargo's feature unification then
 # gives it to every binary of the *test* image that links vibe-tls (curl, wget): the field
 # exists there but nothing sets it. Production images (`cargo xtask build/run`) do not have it.
-testing = []
+testing = ["vibe-crypto/testing"]
 
 [dependencies]
 vibe-crypto = { workspace = true }
 
 [dev-dependencies]
 vibe-tls = { path = ".", features = ["testing"] }
+vibe-crypto = { workspace = true, features = ["testing"] }
