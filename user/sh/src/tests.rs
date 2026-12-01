@@ -1,0 +1,267 @@
+//! Host tests: `cargo test -p sh`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use std::format;
+
+use crate::syntax::*;
+
+/// The words of a parsed command, expanded with `X=x`, `E=` (empty), `SP="a b"`, `$?` = 3.
+fn words(c: &Command) -> Vec<String> {
+    c.words.iter().map(|w| exp(w).text).collect()
+}
+
+fn exp(w: &Word) -> Expanded {
+    let mut look = |n: &str| match n {
+        "X" => Some(String::from("x")),
+        "E" => Some(String::new()),
+        "SP" => Some(String::from("a b")),
+        "STAR" => Some(String::from("*")),
+        _ => None,
+    };
+    w.expand(&mut look, 3)
+}
+
+fn one(text: &str) -> Command {
+    let l = parse(text).unwrap();
+    assert_eq!(l.len(), 1, "{text}");
+    assert!(l[0].rest.is_empty());
+    assert_eq!(l[0].first.commands.len(), 1);
+    l[0].first.commands[0].clone()
+}
+
+#[test]
+fn words_and_quotes() {
+    let c = one(r#"echo  a "b c" 'd "e"' f\ g "h\"i" '' x"y"z \$X"#);
+    assert_eq!(
+        words(&c),
+        [
+            "echo", "a", "b c", "d \"e\"", "f g", "h\"i", "", "xyz", "$X"
+        ]
+    );
+    assert_eq!(c.words[0].plain(), Some("echo"));
+    assert_eq!(c.words[2].plain(), None);
+    // A trailing backslash vanishes but makes a word.
+    assert_eq!(words(&one("echo a\\")), ["echo", "a"]);
+    assert_eq!(words(&one("echo \\")), ["echo", ""]);
+}
+
+#[test]
+fn variables() {
+    let c = one("echo $X ${X}y \"$X $SP\" '$X' $? a$?b $E $UNSET $ x$ $1");
+    assert_eq!(
+        words(&c),
+        [
+            "echo", "x", "xy", "x a b", "$X", "3", "a3b", "", "", "$", "x$", "$1"
+        ]
+    );
+    // Unquoted and empty: the word vanishes; quoted, it stays.
+    assert!(exp(&c.words[7]).vanishes);
+    assert!(exp(&c.words[8]).vanishes);
+    assert!(!exp(&one("echo \"$E\"").words[1]).vanishes);
+    assert_eq!(parse("echo ${X"), Err(Error::BadSubstitution));
+    assert_eq!(parse("echo ${1X}"), Err(Error::BadSubstitution));
+    assert_eq!(parse("echo ${}"), Err(Error::BadSubstitution));
+    assert_eq!(parse("echo ${X-y}"), Err(Error::BadSubstitution));
+}
+
+#[test]
+fn assignments() {
+    let c = one("A=1 B=\"x y\" C= D=$X cmd E=2");
+    let a: Vec<(String, String)> = c
+        .assigns
+        .iter()
+        .map(|(n, w)| (n.clone(), exp(w).text))
+        .collect();
+    assert_eq!(
+        a,
+        [
+            ("A".into(), "1".into()),
+            ("B".into(), "x y".into()),
+            ("C".into(), "".into()),
+            ("D".into(), "x".into())
+        ]
+    );
+    assert_eq!(words(&c), ["cmd", "E=2"]);
+    // Not names: plain words.
+    assert_eq!(words(&one("1A=2 x")), ["1A=2", "x"]);
+    assert_eq!(words(&one("'A'=2")), ["A=2"]);
+    assert_eq!(one("=x").words.len(), 1);
+    let c = one("X=1");
+    assert!(c.words.is_empty());
+    assert_eq!(c.assigns.len(), 1);
+}
+
+#[test]
+fn operators() {
+    let l = parse("a | b | c && d || e; f & g\nh").unwrap();
+    assert_eq!(l.len(), 4);
+    assert_eq!(l[0].first.commands.len(), 3);
+    assert_eq!(l[0].rest.len(), 2);
+    assert_eq!(l[0].rest[0].0, Connector::And);
+    assert_eq!(l[0].rest[1].0, Connector::Or);
+    assert!(!l[0].background);
+    assert!(l[1].background);
+    assert_eq!(words(&l[1].first.commands[0]), ["f"]);
+    assert_eq!(words(&l[3].first.commands[0]), ["h"]);
+    // Glued operators.
+    let l = parse("a|b&&c||d;e&").unwrap();
+    assert_eq!(l.len(), 2);
+    assert!(l[1].background);
+    // Quoted operators are text.
+    assert_eq!(
+        words(&one("echo '|' \"&&\" \\; \\>")),
+        ["echo", "|", "&&", ";", ">"]
+    );
+    // Newline after && and ||, blank lines, trailing ;.
+    assert_eq!(parse("a &&\n\n b\n\n\nc;").unwrap().len(), 2);
+    assert_eq!(parse("").unwrap().len(), 0);
+    assert_eq!(parse(" \n\t\n").unwrap().len(), 0);
+}
+
+#[test]
+fn redirections() {
+    let c = one("cat <in >out x >>log");
+    assert_eq!(words(&c), ["cat", "x"]);
+    let r: Vec<(RedirKind, String)> = c
+        .redirs
+        .iter()
+        .map(|r| (r.kind, exp(&r.target).text))
+        .collect();
+    assert_eq!(
+        r,
+        [
+            (RedirKind::In, "in".into()),
+            (RedirKind::Out, "out".into()),
+            (RedirKind::Append, "log".into())
+        ]
+    );
+    // Redirection only.
+    let c = one("> f");
+    assert!(c.words.is_empty());
+    assert_eq!(c.redirs.len(), 1);
+    assert_eq!(parse("echo >"), Err(Error::NoTarget(">")));
+    assert_eq!(parse("echo > | x"), Err(Error::NoTarget(">")));
+    assert_eq!(parse("cat <"), Err(Error::NoTarget("<")));
+    // One output stream: `2>` is refused, not misread.
+    assert_eq!(parse("cmd 2>err"), Err(Error::NumberedRedirection));
+    assert_eq!(parse("cmd 2>>err"), Err(Error::NumberedRedirection));
+    assert_eq!(parse("cmd 0<in"), Err(Error::NumberedRedirection));
+    // ... but a quoted or spaced 2 is an argument.
+    assert_eq!(words(&one("echo 2 >f")), ["echo", "2"]);
+    assert_eq!(words(&one("echo '2'>f")), ["echo", "2"]);
+}
+
+#[test]
+fn comments() {
+    assert_eq!(words(&one("echo a # b c")), ["echo", "a"]);
+    assert_eq!(
+        words(&one("echo a#b '#c' \\#d")),
+        ["echo", "a#b", "#c", "#d"]
+    );
+    let l = parse("# only a comment\necho x # more\n#").unwrap();
+    assert_eq!(l.len(), 1);
+}
+
+#[test]
+fn syntax_errors() {
+    for (t, e) in [
+        ("| a", Error::Missing("|")),
+        ("a |", Error::Missing("|")),
+        ("a | | b", Error::Missing("|")),
+        ("a &&", Error::Missing("&&")),
+        ("a || ;", Error::Missing("||")),
+        ("&& a", Error::Missing("&&")),
+        (";", Error::Missing(";")),
+        ("a ;; b", Error::Missing(";")),
+        ("&", Error::Missing("&")),
+        ("a & & b", Error::Missing("&")),
+        ("echo 'x", Error::UnterminatedQuote),
+        ("echo \"x", Error::UnterminatedQuote),
+        ("echo \"x\\", Error::UnterminatedQuote),
+    ] {
+        assert_eq!(parse(t), Err(e), "{t:?}");
+        // Every error has a message.
+        assert!(!format!("{e}").is_empty());
+    }
+}
+
+#[test]
+fn hostile_input_never_panics() {
+    // Huge lines.
+    let big = "x".repeat(TEXT_MAX);
+    assert_eq!(words(&one(&big))[0].len(), TEXT_MAX);
+    assert_eq!(parse(&format!("{big}y")), Err(Error::TooLong));
+    let many = "a ".repeat(100_000);
+    assert_eq!(one(&many).words.len(), 100_000);
+    // Deep pipelines: refused past the limit, fine up to it.
+    let deep = |n: usize| {
+        let mut s = String::from("a");
+        for _ in 1..n {
+            s.push_str(" | a");
+        }
+        s
+    };
+    assert_eq!(
+        parse(&deep(PIPELINE_MAX)).unwrap()[0].first.commands.len(),
+        PIPELINE_MAX
+    );
+    assert_eq!(parse(&deep(PIPELINE_MAX + 1)), Err(Error::PipelineTooLong));
+    assert!(parse(&"|".repeat(100_000)).is_err());
+    assert!(parse(&"a && ".repeat(50_000)).is_err());
+    assert_eq!(parse(&"a;".repeat(50_000)).unwrap().len(), 50_000);
+    assert!(parse(&"${".repeat(10_000)).is_err());
+    assert!(parse(&"\"".repeat(10_001)).is_err());
+    assert!(parse(&"'".repeat(10_000)).is_ok());
+    // Every byte pattern: pseudo-random soup of shell metacharacters.
+    let alphabet: Vec<char> = "ab $?{}|&;<>'\"\\#\n\t*=2é".chars().collect();
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..20_000 {
+        let mut s = String::new();
+        for _ in 0..(x % 40) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            s.push(alphabet[(x % alphabet.len() as u64) as usize]);
+        }
+        if let Ok(l) = parse(&s) {
+            for a in &l {
+                for p in core::iter::once(&a.first).chain(a.rest.iter().map(|r| &r.1)) {
+                    assert!(!p.commands.is_empty() && p.commands.len() <= PIPELINE_MAX);
+                    for c in &p.commands {
+                        assert!(
+                            !c.words.is_empty() || !c.assigns.is_empty() || !c.redirs.is_empty()
+                        );
+                        for w in &c.words {
+                            let _ = exp(w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn glob_patterns_in_words() {
+    let c = one("ls *.rs 'a*' \"?\" \\* $STAR x?y");
+    let p: Vec<Option<String>> = c.words.iter().map(|w| exp(w).pattern).collect();
+    assert_eq!(
+        p,
+        [
+            None,
+            Some("*.rs".into()),
+            None,
+            None,
+            None,
+            None,
+            Some("x?y".into())
+        ]
+    );
+    // Quoted metacharacters in a pattern are escaped.
+    assert_eq!(exp(&one("a'*'*").words[0]).pattern, Some("a\\**".into()));
+    assert_eq!(
+        exp(&one("\"$STAR\"?").words[0]).pattern,
+        Some("\\*?".into())
+    );
+}

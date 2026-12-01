@@ -1,58 +1,18 @@
 //! File commands: `ls [-l]`, `cat`, `cd`, `pwd`, `mkdir [-p]`, `rm [-r] [-f]`, `rmdir`,
-//! `mv`, `cp [-r]`, `touch`, `write`, `echo ... > file` / `>> file`, `df`, `stat`, `sync`.
-//! Relative paths resolve against the shell's working directory.
+//! `mv`, `cp [-r]`, `touch`, `write`, `echo`, `df`, `stat`, `sync`. Relative paths resolve
+//! against the working directory (`vibe_rt::env`, which children inherit).
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use vibe_rt::Error;
-use vibe_rt::fs::{self, File, OpenOptions, path};
+use vibe_rt::fs::{self, File, path};
+use vibe_rt::lineedit::{visible_width, write_columns};
 use vibe_rt::time::DateTime;
+use vibe_rt::{Error, env};
 
 use crate::Shell;
-use vibe_rt::lineedit::{visible_width, write_columns};
-
-/// Splits a command line into words: whitespace separated, `"..."` and `'...'` group,
-/// `\` escapes the next character outside single quotes.
-pub fn split_words(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut have = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some('"'), '\\') | (None, '\\') => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-                have = true;
-            }
-            (Some(_), c) => cur.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                have = true;
-            }
-            (None, c) if c.is_whitespace() => {
-                if have {
-                    out.push(core::mem::take(&mut cur));
-                    have = false;
-                }
-            }
-            (None, c) => {
-                cur.push(c);
-                have = true;
-            }
-        }
-    }
-    if have {
-        out.push(cur);
-    }
-    out
-}
 
 /// Separates `-x` flags (single letters, combinable: `-rf`) from operands.
 fn flags<'a>(args: &'a [&'a str]) -> (Vec<char>, Vec<&'a str>) {
@@ -126,7 +86,7 @@ fn human(bytes: u64) -> String {
 
 impl Shell {
     pub fn abs(&self, p: &str) -> String {
-        path::resolve(&self.cwd, p)
+        env::absolute(p).into_owned()
     }
 
     /// Runs a file command; `false` if `cmd` is not one.
@@ -134,14 +94,14 @@ impl Shell {
         match cmd {
             "ls" => self.ls(args),
             "cat" => self.cat_cmd(args),
-            "cd" => self.cd(args.first().copied().unwrap_or(crate::home())),
-            "pwd" => out!(self, "{}\n", self.cwd),
+            "cd" => self.cd(args.first().copied().unwrap_or(crate::shell::home())),
+            "pwd" => out!(self, "{}\n", env::current_dir()),
             "mkdir" => self.mkdir(args),
             "rm" => self.rm(args),
             "rmdir" => {
                 for a in args {
                     if let Err(e) = fs::remove_dir(&self.abs(a)) {
-                        out!(self, "rmdir: {}: {}\n", a, msg(e));
+                        err!(self, "rmdir: {}: {}\n", a, msg(e));
                     }
                 }
             }
@@ -154,17 +114,17 @@ impl Shell {
                     text.push('\n');
                     let p = self.abs(f);
                     if let Err(e) = fs::write(&p, text) {
-                        out!(self, "write: {}: {}\n", f, msg(e));
+                        err!(self, "write: {}: {}\n", f, msg(e));
                     }
                 }
-                None => out!(self, "usage: write <file> <text...>\n"),
+                None => err!(self, "usage: write <file> <text...>\n"),
             },
             "echo" => self.echo(args),
             "df" => self.df(args),
             "stat" => self.stat(args),
             "sync" => {
                 if let Err(e) = fs::sync() {
-                    out!(self, "sync: {}\n", msg(e));
+                    err!(self, "sync: {}\n", msg(e));
                 }
             }
             _ => return false,
@@ -173,11 +133,10 @@ impl Shell {
     }
 
     fn cd(&mut self, p: &str) {
-        let a = self.abs(p);
-        match fs::metadata(&a) {
-            Ok(m) if m.is_dir() => self.cwd = a,
-            Ok(_) => out!(self, "cd: {}: not a directory\n", p),
-            Err(e) => out!(self, "cd: {}: {}\n", p, msg(e)),
+        match env::set_current_dir(p) {
+            Ok(()) => {}
+            Err(Error::NOT_DIR) => err!(self, "cd: {}: not a directory\n", p),
+            Err(e) => err!(self, "cd: {}: {}\n", p, msg(e)),
         }
     }
 
@@ -191,7 +150,7 @@ impl Shell {
             let m = match fs::metadata(&p) {
                 Ok(m) => m,
                 Err(e) => {
-                    out!(self, "ls: {}: {}\n", t, msg(e));
+                    err!(self, "ls: {}: {}\n", t, msg(e));
                     continue;
                 }
             };
@@ -210,7 +169,7 @@ impl Shell {
             let mut ents: Vec<fs::DirEntry> = match fs::read_dir(&p) {
                 Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
                 Err(e) => {
-                    out!(self, "ls: {}: {}\n", t, msg(e));
+                    err!(self, "ls: {}: {}\n", t, msg(e));
                     continue;
                 }
             };
@@ -264,23 +223,23 @@ impl Shell {
         );
     }
 
-    /// `cat files... [> out | >> out]`: streams in 64 KiB chunks.
+    /// `cat [files...]`: streams in 64 KiB chunks; without files, copies its input (`<` or
+    /// a pipe) to its output.
     fn cat_cmd(&mut self, args: &[&str]) {
-        let (args, redirect) = match self.redirect(args) {
-            Ok(x) => x,
-            Err(()) => return,
-        };
+        if args.is_empty() {
+            return self.cat_input();
+        }
         for a in args {
             let p = self.abs(a);
             let f = match File::open(&p) {
                 Ok(f) => f,
                 Err(e) => {
-                    out!(self, "cat: {}: {}\n", a, msg(e));
+                    err!(self, "cat: {}: {}\n", a, msg(e));
                     continue;
                 }
             };
             if f.metadata().is_ok_and(|m| m.is_dir()) {
-                out!(self, "cat: {}: is a directory\n", a);
+                err!(self, "cat: {}: is a directory\n", a);
                 continue;
             }
             let mut buf = vec![0u8; 64 * 1024];
@@ -288,17 +247,17 @@ impl Shell {
                 match f.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let r = match &redirect {
-                            Some(o) => o.write_all(&buf[..n]),
-                            None => self.out.write(&buf[..n]),
-                        };
-                        if let Err(e) = r {
-                            out!(self, "cat: {}\n", msg(e));
+                        if let Err(e) = self.out.write(&buf[..n]) {
+                            // The reader is gone (or the disk is full): stop.
+                            self.failed = true;
+                            if e != Error::PEER_CLOSED {
+                                err!(self, "cat: {}\n", msg(e));
+                            }
                             return;
                         }
                     }
                     Err(e) => {
-                        out!(self, "cat: {}: {}\n", a, msg(e));
+                        err!(self, "cat: {}: {}\n", a, msg(e));
                         break;
                     }
                 }
@@ -306,58 +265,44 @@ impl Shell {
         }
     }
 
-    /// Splits off a trailing `> file` / `>> file` and opens it.
-    fn redirect<'a>(&mut self, args: &'a [&'a str]) -> Result<(&'a [&'a str], Option<File>), ()> {
-        let n = args.len();
-        if n >= 2 && (args[n - 2] == ">" || args[n - 2] == ">>") {
-            let p = self.abs(args[n - 1]);
-            let mut o = OpenOptions::new();
-            if args[n - 2] == ">" {
-                o.write(true).create(true).truncate(true);
-            } else {
-                o.append(true).create(true);
+    fn cat_input(&mut self) {
+        let mut input = match self.builtin_in.take() {
+            Some(s) => s,
+            // A script's or a pipeline stage's input is its own (an interactive shell's is
+            // the person typing commands).
+            None if self.mode != crate::shell::Mode::Interactive => {
+                match self.input.handle().duplicate(vibe_rt::abi::rights::SAME) {
+                    Ok(h) => match vibe_rt::io::Stream::new(h) {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                }
             }
-            return match o.open(&p) {
-                Ok(f) => Ok((&args[..n - 2], Some(f))),
-                Err(e) => {
-                    out!(self, "{}: {}\n", args[n - 1], msg(e));
-                    Err(())
-                }
-            };
-        }
-        // `>file` / `>>file` glued to the name.
-        if let Some(last) = args.last()
-            && let Some(rest) = last.strip_prefix('>')
-        {
-            let (append, name) = match rest.strip_prefix('>') {
-                Some(r) => (true, r),
-                None => (false, rest),
-            };
-            if !name.is_empty() {
-                let p = self.abs(name);
-                let mut o = OpenOptions::new();
-                if append {
-                    o.append(true).create(true);
-                } else {
-                    o.write(true).create(true).truncate(true);
-                }
-                return match o.open(&p) {
-                    Ok(f) => Ok((&args[..n - 1], Some(f))),
-                    Err(e) => {
-                        out!(self, "{}: {}\n", name, msg(e));
-                        Err(())
+            None => return err!(self, "usage: cat <file>... (or input from < or a pipe)\n"),
+        };
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // Passed on as it comes (the input may be a person typing).
+                    if self.out.write(&buf[..n]).and_then(|_| self.out.flush()).is_err() {
+                        self.failed = true;
+                        break;
                     }
-                };
+                }
+                Err(e) => {
+                    err!(self, "cat: {}\n", msg(e));
+                    break;
+                }
             }
         }
-        Ok((args, None))
     }
 
-    /// `echo [-n] [-e] words... [> f | >> f]`.
+    /// `echo [-n] [-e] words...`.
     fn echo(&mut self, args: &[&str]) {
-        let Ok((mut words, redirect)) = self.redirect(args) else {
-            return;
-        };
+        let mut words = args;
         let (mut nl, mut esc) = (true, false);
         while let Some(f) = words
             .first()
@@ -374,22 +319,15 @@ impl Shell {
         if nl {
             text.push('\n');
         }
-        match redirect {
-            Some(f) => {
-                if let Err(e) = f.write_all(text.as_bytes()) {
-                    out!(self, "echo: {}\n", msg(e));
-                }
-            }
-            None => {
-                let _ = self.out.write(text.as_bytes());
-            }
+        if self.out.write(text.as_bytes()).is_err() {
+            self.failed = true;
         }
     }
 
     fn mkdir(&mut self, args: &[&str]) {
         let (f, ops) = flags(args);
         if ops.is_empty() {
-            return out!(self, "usage: mkdir [-p] <dir>...\n");
+            return err!(self, "usage: mkdir [-p] <dir>...\n");
         }
         for a in ops {
             let p = self.abs(a);
@@ -399,7 +337,7 @@ impl Shell {
                 fs::create_dir(&p)
             };
             if let Err(e) = r {
-                out!(self, "mkdir: {}: {}\n", a, msg(e));
+                err!(self, "mkdir: {}: {}\n", a, msg(e));
             }
         }
     }
@@ -407,7 +345,7 @@ impl Shell {
     fn rm(&mut self, args: &[&str]) {
         let (f, ops) = flags(args);
         if ops.is_empty() {
-            return out!(self, "usage: rm [-r] [-f] <path>...\n");
+            return err!(self, "usage: rm [-r] [-f] <path>...\n");
         }
         let (rec, force) = (f.contains(&'r') || f.contains(&'R'), f.contains(&'f'));
         for a in ops {
@@ -421,8 +359,8 @@ impl Shell {
             match r {
                 Ok(()) => {}
                 Err(Error::NOT_FOUND) if force => {}
-                Err(Error::IS_DIR) => out!(self, "rm: {}: is a directory (use -r)\n", a),
-                Err(e) => out!(self, "rm: {}: {}\n", a, msg(e)),
+                Err(Error::IS_DIR) => err!(self, "rm: {}: is a directory (use -r)\n", a),
+                Err(e) => err!(self, "rm: {}: {}\n", a, msg(e)),
             }
         }
     }
@@ -439,7 +377,7 @@ impl Shell {
     fn mv(&mut self, args: &[&str]) {
         let (_, ops) = flags(args);
         let Some((dst, srcs)) = ops.split_last().filter(|(_, s)| !s.is_empty()) else {
-            return out!(self, "usage: mv <src>... <dst>\n");
+            return err!(self, "usage: mv <src>... <dst>\n");
         };
         for s in srcs {
             let (from, to) = (self.abs(s), self.target(s, dst));
@@ -449,10 +387,10 @@ impl Shell {
                     // Different filesystems: copy, then delete the source.
                     match copy_tree(&from, &to).and_then(|_| fs::remove_dir_all(&from)) {
                         Ok(()) => {}
-                        Err(e) => out!(self, "mv: {}: {}\n", s, msg(e)),
+                        Err(e) => err!(self, "mv: {}: {}\n", s, msg(e)),
                     }
                 }
-                Err(e) => out!(self, "mv: {}: {}\n", s, msg(e)),
+                Err(e) => err!(self, "mv: {}: {}\n", s, msg(e)),
             }
         }
     }
@@ -460,7 +398,7 @@ impl Shell {
     fn cp(&mut self, args: &[&str]) {
         let (f, ops) = flags(args);
         let Some((dst, srcs)) = ops.split_last().filter(|(_, s)| !s.is_empty()) else {
-            return out!(self, "usage: cp [-r] <src>... <dst>\n");
+            return err!(self, "usage: cp [-r] <src>... <dst>\n");
         };
         let rec = f.contains(&'r') || f.contains(&'R');
         for s in srcs {
@@ -472,8 +410,8 @@ impl Shell {
             };
             match r {
                 Ok(()) => {}
-                Err(Error::IS_DIR) => out!(self, "cp: {}: is a directory (use -r)\n", s),
-                Err(e) => out!(self, "cp: {}: {}\n", s, msg(e)),
+                Err(Error::IS_DIR) => err!(self, "cp: {}: is a directory (use -r)\n", s),
+                Err(e) => err!(self, "cp: {}: {}\n", s, msg(e)),
             }
         }
     }
@@ -487,7 +425,7 @@ impl Shell {
                 .open(&p)
                 .and_then(|f| f.touch());
             if let Err(e) = r {
-                out!(self, "touch: {}: {}\n", a, msg(e));
+                err!(self, "touch: {}: {}\n", a, msg(e));
             }
         }
     }
@@ -531,7 +469,7 @@ impl Shell {
                         flags
                     );
                 }
-                Err(e) => out!(self, "df: {}: {}\n", p, msg(e)),
+                Err(e) => err!(self, "df: {}: {}\n", p, msg(e)),
             }
         }
     }
@@ -556,7 +494,7 @@ impl Shell {
                     time_str(m.crtime).trim_end(),
                     m.fs_id
                 ),
-                Err(e) => out!(self, "stat: {}: {}\n", a, msg(e)),
+                Err(e) => err!(self, "stat: {}: {}\n", a, msg(e)),
             }
         }
     }
