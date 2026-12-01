@@ -155,7 +155,8 @@ impl Report {
 }
 
 /// Finds the moving square; checks the track holds exactly one clean square. Returns its x.
-fn check_track(img: &Image, r: &mut Report, tag: &str) -> Option<u32> {
+/// Failures are recorded in `r` without being printed (see [`check_track_stable`]).
+fn check_track_quiet(img: &Image, r: &mut Report, tag: &str) -> Option<u32> {
     let (w, h) = (img.w, img.h);
     let (t0, y0) = (h / 2, h / 2 + 8);
     let mut cols = Vec::new();
@@ -165,9 +166,12 @@ fn check_track(img: &Image, r: &mut Report, tag: &str) -> Option<u32> {
         }
     }
     let ok = cols.len() == SQ as usize && cols.windows(2).all(|p| p[1] == p[0] + 1);
-    r.check(ok, || {
-        format!("{tag}: expected one {SQ}-px square in the track, found square pixels at {cols:?}")
-    });
+    r.checks += 1;
+    if !ok {
+        r.failures.push(format!(
+            "{tag}: expected one {SQ}-px square in the track, found square pixels at {cols:?}"
+        ));
+    }
     let sx = *cols.first()?;
     let mut bad = 0;
     let mut first = None;
@@ -181,10 +185,45 @@ fn check_track(img: &Image, r: &mut Report, tag: &str) -> Option<u32> {
             }
         }
     }
-    r.check(bad == 0, || {
-        format!("{tag}: {bad} wrong pixels in the animation track (first {first:x?}: got/want)")
-    });
+    r.checks += 1;
+    if bad != 0 {
+        r.failures.push(format!(
+            "{tag}: {bad} wrong pixels in the animation track (first {first:x?}: got/want)"
+        ));
+    }
     Some(sx)
+}
+
+/// [`check_track_quiet`] on `img`, with a second and third look on displays the host scans out
+/// directly (ramfb, a firmware framebuffer: the kernel logs "no hardware cursor"). There is no
+/// present on those, so `screendump` reads the framebuffer while the demo may be half way
+/// through moving the square (erased, not yet redrawn): one torn sample is not a trail. A
+/// real trail fails all three. Displays with a present (virtio-gpu) get exactly one look.
+fn check_track_stable(
+    s: &mut Session,
+    out: &Path,
+    img: &Image,
+    r: &mut Report,
+    tag: &str,
+) -> Result<Option<u32>, String> {
+    let direct = s.find_serial("no hardware cursor").is_some();
+    let mut t = Report::default();
+    let mut x = check_track_quiet(img, &mut t, tag);
+    for _ in 0..2 {
+        if t.failures.is_empty() || !direct {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let again = shot(s, &format!("{tag}-again"), out)?;
+        t = Report::default();
+        x = check_track_quiet(&again, &mut t, tag);
+    }
+    r.checks += t.checks;
+    for m in t.failures {
+        eprintln!("e2e: FAIL {m}");
+        r.failures.push(m);
+    }
+    Ok(x)
 }
 
 /// Every pixel outside the track equals the static card (except `skip` areas).
@@ -425,11 +464,11 @@ fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         format!("screendump is {}x{}, display {w}x{h}", img.w, img.h)
     });
     check_card(&img, &mut r, "card", &|_, _| false);
-    let x1 = check_track(&img, &mut r, "card");
+    let x1 = check_track_stable(s, out, &img, &mut r, "card")?;
     // 2. Animation moves, without trails.
     std::thread::sleep(Duration::from_millis(250));
     let img = shot(s, "anim", out)?;
-    let x2 = check_track(&img, &mut r, "anim");
+    let x2 = check_track_stable(s, out, &img, &mut r, "anim")?;
     r.check(x1.is_some() && x2.is_some() && x1 != x2, || {
         format!("square did not move: {x1:?} -> {x2:?}")
     });
@@ -542,6 +581,6 @@ fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     r.check(bad == 0, || {
         format!("last key code \"06F\" not drawn correctly ({bad} pixels)")
     });
-    check_track(&img, &mut r, "input");
+    check_track_stable(s, out, &img, &mut r, "input")?;
     Ok(r)
 }
