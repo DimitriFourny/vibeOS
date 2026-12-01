@@ -21,7 +21,7 @@ use vibe_rt::tty::{Control, Notice, WinSize};
 use vibe_rt::{Error, Result};
 
 use crate::Shell;
-use crate::lineedit::{Complete, Editor, Event};
+use vibe_rt::lineedit::{Complete, Editor, Event};
 
 pub struct Term {
     /// Control channel from the terminal (terminal mode).

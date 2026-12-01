@@ -24,6 +24,7 @@
 //! | [`net`] | std-like sockets: `TcpStream`, `TcpListener`, `UdpSocket`, `PingSocket`, addresses, `ToSocketAddrs`, DNS resolver, interface info |
 //! | [`tty`] | terminal control channel: window size, Ctrl-C (`Control`, `Notice`) |
 //! | [`env`] | working directory and environment variables, inherited by children (`current_dir`, `var`, ...) |
+//! | [`lineedit`] | line editor state machine (keys in, edited line and terminal output out; history, completion) |
 //! | [`cli`] | command-line programs: standard streams, buffered output, catching Ctrl-C |
 //! | [`sys`] | raw syscalls |
 //!
@@ -81,6 +82,7 @@ pub mod handle;
 pub mod heap;
 pub mod input;
 pub mod io;
+pub mod lineedit;
 pub mod msg;
 pub mod net;
 pub mod process;

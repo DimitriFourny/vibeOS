@@ -12,7 +12,7 @@ use vibe_rt::fs::{self, File, OpenOptions, path};
 use vibe_rt::time::DateTime;
 
 use crate::Shell;
-use crate::lineedit::{visible_width, write_columns};
+use vibe_rt::lineedit::{visible_width, write_columns};
 
 /// Splits a command line into words: whitespace separated, `"..."` and `'...'` group,
 /// `\` escapes the next character outside single quotes.

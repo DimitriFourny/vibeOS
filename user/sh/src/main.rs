@@ -31,7 +31,6 @@ macro_rules! out {
 
 mod builtins;
 mod files;
-mod lineedit;
 mod out;
 mod term;
 
