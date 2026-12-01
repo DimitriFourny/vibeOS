@@ -175,16 +175,21 @@ impl<'a> Scan<'a> {
             if !self.valid {
                 return; // keep mode already failed: the assign pass redoes everything
             }
+            // Config accesses are VM exits (several us each under HVF): none are repeated.
             let a0 = Address { bus, dev, func: 0 };
-            if self.present(a0).is_none() {
+            let Some(id) = self.present(a0) else {
                 continue;
-            }
+            };
+            let hdr = self.cfg.read8(a0, c::HEADER_TYPE);
+            self.add(a0, id, hdr, parent);
             // Only function 0's multi-function bit counts.
-            let multi = self.cfg.read8(a0, c::HEADER_TYPE) & 0x80 != 0;
-            for func in 0..if multi { 8 } else { 1 } {
-                let a = Address { bus, dev, func };
-                if let Some(id) = self.present(a) {
-                    self.add(a, id, parent);
+            if hdr & 0x80 != 0 {
+                for func in 1..8 {
+                    let a = Address { bus, dev, func };
+                    if let Some(id) = self.present(a) {
+                        let hdr = self.cfg.read8(a, c::HEADER_TYPE);
+                        self.add(a, id, hdr, parent);
+                    }
                 }
             }
         }
@@ -208,9 +213,9 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn add(&mut self, a: Address, id: u32, parent: Option<usize>) {
+    fn add(&mut self, a: Address, id: u32, hdr: u8, parent: Option<usize>) {
         let cr = self.cfg.read32(a, c::CLASS_REV);
-        let header = self.cfg.read8(a, c::HEADER_TYPE) & 0x7f;
+        let header = hdr & 0x7f;
         let sub = if header == 0 {
             self.cfg.read32(a, c::SUBSYSTEM)
         } else {
@@ -242,11 +247,10 @@ impl<'a> Scan<'a> {
             _ => 0,
         };
         let cmd = self.cfg.read16(a, c::COMMAND);
-        self.cfg.write16(
-            a,
-            c::COMMAND,
-            cmd & !(c::CMD_IO | c::CMD_MEM | c::CMD_BUS_MASTER),
-        );
+        let decode = c::CMD_IO | c::CMD_MEM | c::CMD_BUS_MASTER;
+        if cmd & decode != 0 {
+            self.cfg.write16(a, c::COMMAND, cmd & !decode);
+        }
         let mut idx = 0;
         while idx < n && (self.assign || self.valid) {
             let slot = idx;
@@ -274,7 +278,9 @@ impl<'a> Scan<'a> {
         let orig = self.cfg.read32(a, off);
         self.cfg.write32(a, off, u32::MAX);
         let m = self.cfg.read32(a, off);
-        self.cfg.write32(a, off, orig);
+        if m != orig {
+            self.cfg.write32(a, off, orig);
+        }
         let (kind, prefetch, mask, pci) = if orig & 1 != 0 {
             (BarKind::Io, false, (m & !3) as u64, (orig & !3) as u64)
         } else {

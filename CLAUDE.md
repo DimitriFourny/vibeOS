@@ -72,6 +72,10 @@ only on context switch between user threads.
 - Devices: PL011 UART (serial console / log), GIC (v2 and/or v3, whatever HVF + TCG require), ARM generic
   timer, PSCI (power off, reset, secondary CPUs), virtio-mmio transport with virtio-gpu, virtio-input
   (keyboard + tablet), virtio-blk, virtio-rng, virtio-net, PL031 RTC. Later: virtio-sound.
+- PCI (`kernel/src/drivers/pci/`): generic ECAM host bridges from the device tree, bus scan, BARs (the
+  firmware's assignment kept when complete, else assigned by the kernel), INTx through `interrupt-map`
+  (shared, level) and MSI-X through a GICv2m frame (HVF; TCG with `--gic 2`; not the GICv3 ITS). Every
+  virtio device works on either transport (`virtio/transport.rs`: virtio-mmio or modern virtio-pci).
 - Displays (`kernel/src/drivers/display.rs`): virtio-gpu, else a firmware `simple-framebuffer` node, else
   QEMU `ramfb` (through `fw_cfg`), else headless; `display=virtio|simplefb|ramfb|none` forces one. The
   plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
@@ -146,7 +150,8 @@ cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe
 ```
 
 `cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile; `--uefi` boots
-through EDK2 from the disk image; `--gpu virtio|ramfb|none` picks the display device.
+through EDK2 from the disk image; `--gpu virtio|ramfb|none` picks the display device; `--bus pci` puts the
+virtio devices on PCI (`--bus mixed`: some on each bus).
 `run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
 Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless

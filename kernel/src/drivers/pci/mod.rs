@@ -29,11 +29,12 @@ mod tests;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::console::Level;
 use crate::dtb::{self, IrqSpec};
 use crate::mm::{self, mmio::MmioRegion};
 use crate::sync::Once;
 use crate::time::Instant;
-use crate::{debug, info, warn};
+use crate::{debug, log, warn};
 
 use config::{CapIter, ConfigAccess, cap};
 use host::Host;
@@ -266,6 +267,11 @@ impl PciDevice {
         Ok(first)
     }
 
+    pub fn msix_enabled(&self) -> bool {
+        self.find_capability(cap::MSIX)
+            .is_some_and(|c| self.read16(c + 2) & (1 << 15) != 0)
+    }
+
     /// Back to INTx (after a failed MSI-X setup). The SPIs stay allocated.
     pub fn disable_msix(&self) {
         if let Some(c) = self.find_capability(cap::MSIX) {
@@ -328,7 +334,11 @@ pub fn init() {
         for (k, pin) in pins.into_iter().enumerate() {
             devs[base + k].intx = route_intx(&devs, base + k, pin, &h.intx);
         }
-        info!(
+        // A bus with nothing but its host bridge (the default virtio-mmio set-up) is not
+        // worth a boot log line: each one costs a few hundred us of UART exits.
+        let busy = devs[base..].iter().any(|d| d.class.0 >> 8 != 0x0600);
+        log!(
+            if busy { Level::Info } else { Level::Debug },
             "pci: {} function(s) on buses {}..{} of {}, resources {}, MSI: {}",
             devs.len() - base,
             first,
@@ -357,12 +367,14 @@ pub fn init() {
 /// One line per function, once the bus drivers have claimed theirs.
 pub fn log_devices() {
     for d in devices() {
+        // (Arguments are only evaluated when debug output is on.)
         debug!(
-            "pci {} {:04x}:{:04x} class {:06x} intx {} {}",
+            "pci {} {:04x}:{:04x} class {:06x} {} {} {}",
             d.address,
             d.ids.vendor,
             d.ids.device,
             d.class.0,
+            if d.msix_enabled() { "msi-x" } else { "intx" },
             d.intx.map_or(0, |s| s.intid),
             d.claimed_by().unwrap_or("-")
         );
