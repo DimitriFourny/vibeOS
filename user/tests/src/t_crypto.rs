@@ -10,8 +10,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use vibe_crypto::aead::ChaCha20Poly1305;
-use vibe_crypto::cipher::{ChaCha20, ChaCha20Legacy};
+use vibe_crypto::aead::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305, OpeningKey, SealingKey};
+use vibe_crypto::cipher::{Aes128, Aes256, ChaCha20, ChaCha20Legacy};
 use vibe_crypto::ed25519::{Signature, SigningKey, VerifyingKey};
 use vibe_crypto::hash::{Hash, Sha256, Sha384, Sha512};
 use vibe_crypto::kdf::HkdfSha256;
@@ -37,6 +37,10 @@ pub static TESTS: &[Test] = &[
     Test {
         name: "crypto::chacha20_poly1305",
         f: chacha20_poly1305,
+    },
+    Test {
+        name: "crypto::aes_gcm",
+        f: aes_gcm,
     },
     Test {
         name: "crypto::x25519",
@@ -73,6 +77,10 @@ pub static TESTS: &[Test] = &[
     Test {
         name: "crypto::random_threads",
         f: random_threads,
+    },
+    Test {
+        name: "crypto::ecdsa_rsa",
+        f: ecdsa_rsa,
     },
     Test {
         name: "bench::crypto",
@@ -206,6 +214,79 @@ fn chacha20_poly1305() {
     check_eq!(&buf[..], &pt[..]);
 }
 
+fn aes_gcm() {
+    // FIPS 197 C.1 and C.3.
+    let mut b = hex_n::<16>("00112233445566778899aabbccddeeff");
+    Aes128::new(&hex_n("000102030405060708090a0b0c0d0e0f")).encrypt_block(&mut b);
+    check_eq!(b.to_vec(), hex("69c4e0d86a7b0430d8cdb78070b4c55a"));
+    let mut b = hex_n::<16>("00112233445566778899aabbccddeeff");
+    Aes256::new(&hex_n(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    ))
+    .encrypt_block(&mut b);
+    check_eq!(b.to_vec(), hex("8ea2b7ca516745bfeafc49904b496089"));
+    // The GCM specification, test case 4 (AES-128) and 16 (AES-256): 60 bytes, 20 of AAD.
+    let k = hex_n::<16>("feffe9928665731c6d6a8f9467308308");
+    let iv = hex_n::<12>("cafebabefacedbaddecaf888");
+    let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    let pt = hex(
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+    );
+    let g = Aes128Gcm::new(&k);
+    let mut buf = pt.clone();
+    let tag = g.encrypt_in_place_detached(&iv, &aad, &mut buf).unwrap();
+    check_eq!(
+        buf,
+        hex(
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+        )
+    );
+    check_eq!(
+        tag.as_bytes().to_vec(),
+        hex("5bc94fbc3221a5db94fae95ae7121a47")
+    );
+    let mut bad = buf.clone();
+    bad[59] ^= 0x80;
+    check!(
+        g.decrypt_in_place_detached(&iv, &aad, &mut bad, &tag.clone().into_bytes())
+            .is_err()
+    );
+    g.decrypt_in_place_detached(&iv, &aad, &mut buf, &tag.into_bytes())
+        .unwrap();
+    check_eq!(buf, pt);
+    let mut k256 = [0u8; 32];
+    k256[..16].copy_from_slice(&k);
+    k256[16..].copy_from_slice(&k);
+    let mut buf = pt.clone();
+    let tag = Aes256Gcm::new(&k256)
+        .encrypt_in_place_detached(&iv, &aad, &mut buf)
+        .unwrap();
+    check_eq!(
+        buf,
+        hex(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+        )
+    );
+    check_eq!(
+        tag.as_bytes().to_vec(),
+        hex("76fc6ece0f4e1768cddf8853bb2d551b")
+    );
+    // TLS 1.3 record keys: three records out and back in, then a forged one kills the key.
+    let iv = [7u8; 12];
+    let mut s = SealingKey::new(Aes128Gcm::new(&k), &iv);
+    let mut o = OpeningKey::new(Aes128Gcm::new(&k), &iv);
+    for n in 0..3usize {
+        let mut r = vec![n as u8; 100 + n];
+        let t = s.seal_in_place(b"hdr", &mut r).unwrap().into_bytes();
+        o.open_in_place(b"hdr", &mut r, &t).unwrap();
+        check!(r.iter().all(|&x| x == n as u8));
+    }
+    let mut r = vec![0u8; 10];
+    check!(o.open_in_place(b"hdr", &mut r, &[0; 16]).is_err());
+    let t = s.seal_in_place(b"hdr", &mut r).unwrap().into_bytes();
+    check!(o.open_in_place(b"hdr", &mut r, &t).is_err());
+}
+
 fn x25519_kat() {
     // RFC 7748 section 5.2, first vector, and one ladder iteration.
     check_eq!(
@@ -292,6 +373,93 @@ fn csprng() {
         out.to_vec(),
         hex("da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586")
     );
+}
+
+/// ECDSA (RFC 6979 A.2.5 / A.2.6 known answers) and RSA-2048 (an OpenSSL-signed PKCS#1 v1.5
+/// and PSS signature of the empty message, from `libs/crypto/tests/vectors/oracle/pk.txt`)
+/// verification on the target, plus one rejection each.
+fn ecdsa_rsa() {
+    use vibe_crypto::ecdsa::{p256, p384};
+    use vibe_crypto::rsa::{PublicKey, RsaHash};
+
+    let mut pk = vec![4u8];
+    pk.extend(hex(
+        "60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6\
+         7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299",
+    ));
+    let k = p256::VerifyingKey::from_sec1_bytes(&pk).unwrap();
+    let sig = p256::Signature::from_scalars(
+        &hex_n("EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716"),
+        &hex_n("F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8"),
+    )
+    .unwrap();
+    check!(k.verify_sha256_vartime(b"sample", &sig).is_ok());
+    check!(k.verify_sha256_vartime(b"samplf", &sig).is_err());
+
+    let mut pk = vec![4u8];
+    pk.extend(hex(
+        "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64\
+         DEF8F0EA9055866064A254515480BC138015D9B72D7D57244EA8EF9AC0C62189\
+         6708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720",
+    ));
+    let k = p384::VerifyingKey::from_sec1_bytes(&pk).unwrap();
+    let sig = p384::Signature::from_scalars(
+        &hex_n(
+            "94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C\
+             81A648152E44ACF96E36DD1E80FABE46",
+        ),
+        &hex_n(
+            "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94F\
+             A329C145786E679E7B82C71A38628AC8",
+        ),
+    )
+    .unwrap();
+    check!(k.verify_sha384_vartime(b"sample", &sig).is_ok());
+    check!(k.verify_sha384_vartime(b"test", &sig).is_err());
+
+    let n = hex(
+        "c779565af2d4f7a591fd9d5799eab984f5a095cb2867db5b0afd41136c442493e86e1961073fa5bb\
+         f5501ee9a3e72d93d2b35e5f0122a438e1001798a653670dc7760dc4d571fe769d24d8bf73d2d147\
+         8044fd90567f86d34521b9bf99f08cd067a650cacb7df29d7862d8777c90d301d55189c0611f78c5\
+         3cb4b38e80ac1b7d0c9b800e8bccd89b39deba55dd699cc4d16d735dbe502ad7c3f7b203b53d8653\
+         5f8efea562154c4aafd4881de771a030f2b751947ea9218778e4445bae8a2bc562d8fa5435fe59c2\
+         23aa0c9f95cf480df0582cfd6f13dd0c3d22ecff9df3f02457a5523fca13812252ce365383fedb9d\
+         50c03a8ad55adbedbf7c58f4ef46f9f9",
+    );
+    let key = PublicKey::from_components(&n, &[1, 0, 1]).unwrap();
+    check_eq!(key.bits(), 2048);
+    let d = Sha256::digest(b"");
+    let mut s = hex(
+        "9cda5dda8337777a50f06c63056efd9eb88a35ec7e89776b6b2b2eafc9608e6d7ec4fca131378c14\
+         00f29d982a84361ef3cb363be8d86f04b29e4c3acfad2967057e14b515680a20040920a7a27eb9e1\
+         9e584582f47129dcc3a44200b4bdf5878ff3a57f130210952a780e3a549e44223882880e1860a9b4\
+         5fdcd76e7f880410cb74c628e8dbc695ffa71f76c9d2b65f89b028e393a71d1390696fb617ea7b18\
+         ee11fca4eaabdcc0c8dbbaf60f7c5eacfeafa2f2748746d223009ed0bec7bc4f4f26edefb32d1478\
+         a3226f00349e8fdbcb3f44d88fb88550c7045a14de726c39a0a06484d604c5fc05af389ed795d4c8\
+         c48aace916b5dd8d8a2c8724818cd09b",
+    );
+    check!(key.verify_pkcs1v15_vartime(RsaHash::Sha256, &d, &s).is_ok());
+    s[100] ^= 1;
+    check!(
+        key.verify_pkcs1v15_vartime(RsaHash::Sha256, &d, &s)
+            .is_err()
+    );
+    let mut s = hex(
+        "3d3b5686264b4e4486e9dbd1cc711bc2a087e73b6d54f901e5d3595a1b0543d7f598204a8b360a9e\
+         1a022f36f252cf86617367d7f27136256388c71c4fc8aa07064587ac2155b95477209462c83b46aa\
+         26681578f6d961e93b51a583319566c6de217ce761ec09db998873c44d7bdd8a5da99eca72d88be9\
+         2780feb14fb8f61da786a9d38cbdc6b976e794f4fc0e45b1cdf49141242f2f3dff757b6c7cf841c2\
+         7b379142590c455f11e86cd1fa0f54c8dc1ec44fb82232b2c47384bd506cb4881b3da95c602c8085\
+         2e519fb9e452f8566e1aeed14d5e7066740efc8b9a49264d175ddaf438360107858bbd11a16ac94a\
+         b583160da94205e4edd6982d42f29904",
+    );
+    check!(key.verify_pss_vartime(RsaHash::Sha256, &d, &s).is_ok());
+    check!(
+        key.verify_pkcs1v15_vartime(RsaHash::Sha256, &d, &s)
+            .is_err()
+    );
+    s[0] ^= 1;
+    check!(key.verify_pss_vartime(RsaHash::Sha256, &d, &s).is_err());
 }
 
 /// `norng` on the command line: this machine has no entropy source (`--no-rng`).
@@ -599,6 +767,16 @@ fn bench() {
         mbs(rate(60, || {
             core::hint::black_box(
                 aead.encrypt_in_place_detached(&[0; 12], b"", &mut buf)
+                    .unwrap(),
+            );
+        }))
+    );
+    let g = Aes128Gcm::new(&[1; 16]);
+    println!(
+        "bench crypto aes-128-gcm: {} MB/s",
+        mbs(rate(60, || {
+            core::hint::black_box(
+                g.encrypt_in_place_detached(&[0; 12], b"", &mut buf)
                     .unwrap(),
             );
         }))

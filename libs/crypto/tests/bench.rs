@@ -7,7 +7,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use vibe_crypto::aead::ChaCha20Poly1305;
+use vibe_crypto::aead::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
 use vibe_crypto::cipher::ChaCha20;
 use vibe_crypto::ed25519::SigningKey;
 use vibe_crypto::hash::{Hash, Sha256, Sha512};
@@ -74,6 +74,32 @@ fn throughput() {
                     .unwrap(),
             );
         }))
+    );
+    let g128 = Aes128Gcm::new(&[1; 16]);
+    println!(
+        "bench aes-128-gcm: {:.0} MB/s",
+        mbs(rate(d, || {
+            black_box(
+                g128.encrypt_in_place_detached(&[0; 12], b"", black_box(&mut b))
+                    .unwrap(),
+            );
+        }))
+    );
+    let g256 = Aes256Gcm::new(&[1; 32]);
+    println!(
+        "bench aes-256-gcm: {:.0} MB/s",
+        mbs(rate(d, || {
+            black_box(
+                g256.encrypt_in_place_detached(&[0; 12], b"", black_box(&mut b))
+                    .unwrap(),
+            );
+        }))
+    );
+    println!(
+        "bench aes-128 key schedule + H: {:.0} keys/s",
+        rate(d, || {
+            black_box(Aes128Gcm::new(black_box(&[7; 16])));
+        })
     );
     let mut r = Csprng::new(&[3; 32]);
     println!(

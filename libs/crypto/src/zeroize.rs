@@ -23,7 +23,8 @@
 //! * Copies a *caller* makes, including the bytes a move of a returned secret value leaves in
 //!   the frames it passes through (`SigningKey::from_seed`, `diffie_hellman` return values;
 //!   unoptimized builds move more). Keep long-lived keys in one place; prefer `agree`.
-//! * Stack residue of the other operations (HMAC, HKDF, Poly1305, ChaCha20, the CSPRNG): they
+//! * Stack residue of the other operations (HMAC, HKDF, Poly1305, ChaCha20, AES, GHASH, the
+//!   CSPRNG): they
 //!   erase their own states and buffers, but compiler spills in their frames are not scrubbed.
 //! * Callee-saved registers and stack beyond `STACK_SCRUB_BYTES` (a computation deeper than
 //!   that fails the `stack_depth` unit test); memory the OS copied (swap, core dumps — vibeOS

@@ -1,0 +1,236 @@
+//! GHASH (NIST SP 800-38D section 6.4), the universal hash of GCM, in constant time.
+//!
+//! Construction: BearSSL's `ghash_ctmul64` (Thomas Pornin; `src/hash/ghash_ctmul64.c`),
+//! translated line by line. A carry-less 64x64 multiplication is done with ordinary integer
+//! multiplications whose operands have "holes": each operand is split into four masks keeping
+//! every fourth bit, so the carries of the 16 partial products land in the holes and are
+//! masked away (`bmul64`). The 128x128 product uses Karatsuba (three multiplications for the
+//! low halves, three for the bit-reversed operands, which give the high halves), then the
+//! reduction modulo x^128 + x^7 + x^2 + x + 1 in GCM's reflected bit order is shifts and XORs.
+//!
+//! Constant time: no table, no branch on data; the only data-dependent instructions are the
+//! 64-bit multiplications. On aarch64, `MUL`/`MADD` (and `UMULH`, unused here) are on Arm's
+//! list of data-independent-timing instructions (FEAT_DIT, which vibeOS enables where it
+//! exists), and Apple and Cortex cores have no early-terminating multiplier. The release
+//! aarch64 code of `Ghash::update` was inspected: its only conditional branches are the loop
+//! over 16-byte blocks and the partial-block length (public), and it does no loads at
+//! computed indices.
+//!
+//! Only GCM uses it, hence crate-private.
+
+use crate::zeroize::Zeroize;
+
+/// BearSSL `bmul64`: the low 64 bits of the carry-less product of `x` and `y`.
+#[inline(always)]
+fn bmul64(x: u64, y: u64) -> u64 {
+    const M0: u64 = 0x1111_1111_1111_1111;
+    const M1: u64 = 0x2222_2222_2222_2222;
+    const M2: u64 = 0x4444_4444_4444_4444;
+    const M3: u64 = 0x8888_8888_8888_8888;
+    let (x0, x1, x2, x3) = (x & M0, x & M1, x & M2, x & M3);
+    let (y0, y1, y2, y3) = (y & M0, y & M1, y & M2, y & M3);
+    let m = u64::wrapping_mul;
+    let z0 = m(x0, y0) ^ m(x1, y3) ^ m(x2, y2) ^ m(x3, y1);
+    let z1 = m(x0, y1) ^ m(x1, y0) ^ m(x2, y3) ^ m(x3, y2);
+    let z2 = m(x0, y2) ^ m(x1, y1) ^ m(x2, y0) ^ m(x3, y3);
+    let z3 = m(x0, y3) ^ m(x1, y2) ^ m(x2, y1) ^ m(x3, y0);
+    (z0 & M0) | (z1 & M1) | (z2 & M2) | (z3 & M3)
+}
+
+#[inline(always)]
+fn rev64(x: u64) -> u64 {
+    x.reverse_bits()
+}
+
+/// A GHASH key `H` (with the values the multiplication reuses) and the running state `Y`.
+pub(crate) struct Ghash {
+    h0: u64,
+    h1: u64,
+    h2: u64,
+    h0r: u64,
+    h1r: u64,
+    h2r: u64,
+    /// `Y` as BearSSL keeps it: `y1` = first 8 bytes (big-endian), `y0` = last 8.
+    y0: u64,
+    y1: u64,
+}
+
+impl Ghash {
+    pub(crate) fn new(h: &[u8; 16]) -> Ghash {
+        let h1 = u64::from_be_bytes(h[..8].try_into().unwrap());
+        let h0 = u64::from_be_bytes(h[8..].try_into().unwrap());
+        let (h0r, h1r) = (rev64(h0), rev64(h1));
+        Ghash {
+            h0,
+            h1,
+            h2: h0 ^ h1,
+            h0r,
+            h1r,
+            h2r: h0r ^ h1r,
+            y0: 0,
+            y1: 0,
+        }
+    }
+
+    /// A copy with `Y = 0` (one key, many messages).
+    pub(crate) fn start(&self) -> Ghash {
+        Ghash {
+            y0: 0,
+            y1: 0,
+            ..*self
+        }
+    }
+
+    /// `Y = (Y ^ X) * H` for each 16-byte block `X` of `data`; a final partial block is padded
+    /// with zeros (GCM's padding of the AAD and the ciphertext).
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        let (blocks, rest) = data.as_chunks::<16>();
+        for b in blocks {
+            self.block(b);
+        }
+        if !rest.is_empty() {
+            let mut tmp = [0u8; 16];
+            tmp[..rest.len()].copy_from_slice(rest);
+            self.block(&tmp);
+            tmp.zeroize();
+        }
+    }
+
+    #[inline(always)]
+    fn block(&mut self, src: &[u8; 16]) {
+        let y1 = self.y1 ^ u64::from_be_bytes(src[..8].try_into().unwrap());
+        let y0 = self.y0 ^ u64::from_be_bytes(src[8..].try_into().unwrap());
+        let y0r = rev64(y0);
+        let y1r = rev64(y1);
+        let y2 = y0 ^ y1;
+        let y2r = y0r ^ y1r;
+
+        let z0 = bmul64(y0, self.h0);
+        let z1 = bmul64(y1, self.h1);
+        let mut z2 = bmul64(y2, self.h2);
+        let mut z0h = bmul64(y0r, self.h0r);
+        let mut z1h = bmul64(y1r, self.h1r);
+        let mut z2h = bmul64(y2r, self.h2r);
+        z2 ^= z0 ^ z1;
+        z2h ^= z0h ^ z1h;
+        z0h = rev64(z0h) >> 1;
+        z1h = rev64(z1h) >> 1;
+        z2h = rev64(z2h) >> 1;
+
+        let mut v0 = z0;
+        let mut v1 = z0h ^ z2;
+        let mut v2 = z1 ^ z2h;
+        let mut v3 = z1h;
+
+        v3 = (v3 << 1) | (v2 >> 63);
+        v2 = (v2 << 1) | (v1 >> 63);
+        v1 = (v1 << 1) | (v0 >> 63);
+        v0 <<= 1;
+
+        v2 ^= v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7);
+        v1 ^= (v0 << 63) ^ (v0 << 62) ^ (v0 << 57);
+        v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7);
+        v2 ^= (v1 << 63) ^ (v1 << 62) ^ (v1 << 57);
+
+        self.y0 = v2;
+        self.y1 = v3;
+    }
+
+    /// `Y` as 16 bytes; the state is erased when `self` drops.
+    pub(crate) fn finalize(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&self.y1.to_be_bytes());
+        out[8..].copy_from_slice(&self.y0.to_be_bytes());
+        out
+    }
+}
+
+impl Drop for Ghash {
+    fn drop(&mut self) {
+        self.h0.zeroize();
+        self.h1.zeroize();
+        self.h2.zeroize();
+        self.h0r.zeroize();
+        self.h1r.zeroize();
+        self.h2r.zeroize();
+        self.y0.zeroize();
+        self.y1.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    /// NIST SP 800-38D Algorithm 1, bit by bit: slow, obviously the specification.
+    fn gf_mul_reference(x: u128, y: u128) -> u128 {
+        const R: u128 = 0xe1 << 120;
+        let mut z = 0u128;
+        let mut v = y;
+        for i in 0..128 {
+            if (x >> (127 - i)) & 1 == 1 {
+                z ^= v;
+            }
+            v = if v & 1 == 1 { (v >> 1) ^ R } else { v >> 1 };
+        }
+        z
+    }
+
+    fn rng(s: &mut u64) -> u64 {
+        *s = s.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn bmul64_is_carryless() {
+        let mut s = 1;
+        for _ in 0..2000 {
+            let (x, y) = (rng(&mut s), rng(&mut s));
+            let mut want = 0u64;
+            for i in 0..64 {
+                if (y >> i) & 1 == 1 {
+                    want ^= x << i;
+                }
+            }
+            assert_eq!(bmul64(x, y), want);
+        }
+        assert_eq!(bmul64(u64::MAX, u64::MAX), 0x5555_5555_5555_5555);
+    }
+
+    /// GHASH over random multi-block messages equals the specification's iteration.
+    #[test]
+    fn matches_the_specification() {
+        let mut s = 7;
+        let edge = [0u128, 1, 1 << 127, u128::MAX, 0xe1 << 120];
+        for case in 0..600 {
+            let h = if case < edge.len() * edge.len() {
+                edge[case % edge.len()]
+            } else {
+                ((rng(&mut s) as u128) << 64) | rng(&mut s) as u128
+            };
+            let n = (rng(&mut s) % 70) as usize;
+            let mut data = std::vec![0u8; n];
+            for b in data.iter_mut() {
+                *b = rng(&mut s) as u8;
+            }
+            if case < edge.len() * edge.len() {
+                let x = edge[case / edge.len()].to_be_bytes();
+                data = x.to_vec();
+            }
+            let mut g = Ghash::new(&h.to_be_bytes()).start();
+            g.update(&data);
+            let got = u128::from_be_bytes(g.finalize());
+            let mut y = 0u128;
+            for c in data.chunks(16) {
+                let mut b = [0u8; 16];
+                b[..c.len()].copy_from_slice(c);
+                y = gf_mul_reference(y ^ u128::from_be_bytes(b), h);
+            }
+            assert_eq!(got, y, "case {case} len {n}");
+        }
+    }
+}

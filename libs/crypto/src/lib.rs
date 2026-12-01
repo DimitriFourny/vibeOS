@@ -13,8 +13,13 @@
 //! | [`cipher::chacha20`] | ChaCha20, IETF (32-bit counter) and original (64-bit counter) layouts | RFC 8439, Bernstein |
 //! | [`mac::poly1305`] | Poly1305 | RFC 8439; radix 2^44 "donna-64" limbs |
 //! | [`aead::chacha20poly1305`] | ChaCha20-Poly1305 AEAD | RFC 8439 section 2.8 |
+//! | [`cipher::aes`] | AES-128/256 encryption, bitsliced, constant time | FIPS 197; BearSSL `aes_ct64` (Boyar–Peralta S-box) |
+//! | [`aead::aes_gcm`] | AES-128-GCM, AES-256-GCM (96-bit nonces); GHASH without tables | SP 800-38D; BearSSL `ghash_ctmul64` |
 //! | [`x25519`] | X25519 key exchange, all-zero output rejected | RFC 7748 Montgomery ladder |
 //! | [`ed25519`] | Ed25519 keys, signing, strict verification | RFC 8032; HWCD extended coordinates |
+//! | [`ecdsa`] | ECDSA **verification** over P-256 and P-384 (variable time, public data) | FIPS 186-5 6.4.2; Renes–Costello–Batina 2016 complete formulas |
+//! | [`rsa`] | RSA **verification**: PKCS#1 v1.5 (expected encoding compared) and PSS (variable time, public data) | RFC 8017 8.1.2, 8.2.2, 9.1.2, 9.2 |
+//! | `bigint` (private) | fixed-size Montgomery arithmetic for public values (RSA up to 8192 bits, P-256/P-384 fields) | CIOS (Koç–Acar–Kaliski 1996); BearSSL i31/i62 structure |
 //! | [`curve25519`] | field (radix 2^51), scalars mod L (Montgomery, radix 2^52), Edwards points | donna-c64 / ref10 / dalek representations |
 //! | [`rand`] | `Csprng`: ChaCha20 fast-key-erasure generator, fed entropy | Bernstein 2017, arc4random |
 //! | [`ct`] | constant-time equality, select, swap | `subtle` / BearSSL masking + barrier |
@@ -28,7 +33,7 @@
 //!
 //!   The generated aarch64 code of the secret paths (swap, table select, equality, field and
 //!   scalar arithmetic and reductions, the X25519 ladder, the fixed-window multiplication,
-//!   Poly1305, ChaCha20) was inspected in both profiles userspace ships:
+//!   Poly1305, ChaCha20, the bitsliced AES and its key schedule, GHASH) was inspected in both profiles userspace ships:
 //!   * **release** (opt-level 3): branches only on lengths and loop counters. (This inspection
 //!     caught LLVM turning an un-barriered borrow mask in the scalar reduction into a branch;
 //!     every secret mask now goes through [`ct::Choice`].)
@@ -56,11 +61,10 @@
 //! * **Errors are values** ([`Error`]), deliberately uninformative about *why* a MAC or
 //!   signature failed.
 //!
-//! ## Round 2 (planned slots, not implemented)
-//! `cipher::aes` + `aead::aes_gcm` (TLS 1.3 AES-GCM), `p256` beside `curve25519` (ECDHE and
-//! ECDSA verification), a `bigint` module for RSA signature verification (`rsa`), and X.509
-//! parsing in its own crate on top of this one. The [`hash::Hash`] trait, the AEAD API shape
-//! and the [`ct`] helpers are what they will reuse.
+//! ## Not here
+//! X.509 and TLS 1.3 live in `vibe-tls` on top of this crate. P-256/P-384 ECDHE (a
+//! constant-time scalar multiplication) is not planned: the [`ecdsa`] arithmetic is
+//! verify-only and variable time.
 //!
 //! ## Testing
 //! `cargo test -p vibe-crypto` runs the official vectors (RFCs, NIST CAVP, Wycheproof, the
@@ -71,15 +75,23 @@
 #![no_std]
 
 pub mod aead;
+#[cfg(not(any(test, feature = "testing")))]
+pub(crate) mod bigint;
+/// Exposed only to the test builds (differential tests of the Montgomery arithmetic).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod bigint;
 pub mod cipher;
 pub mod ct;
 pub mod curve25519;
+pub mod ecdsa;
 pub mod ed25519;
 pub mod error;
 pub mod hash;
 pub mod kdf;
 pub mod mac;
 pub mod rand;
+pub mod rsa;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing;

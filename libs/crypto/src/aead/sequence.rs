@@ -9,12 +9,13 @@
 //! records — every protocol here treats a forged record as fatal, and continuing would let an
 //! attacker probe.
 
+use crate::aead::aes_gcm::{Aes128Gcm, Aes256Gcm};
 use crate::aead::chacha20poly1305::ChaCha20Poly1305;
 use crate::error::{Error, Result};
 use crate::mac::tag::Tag16;
 use crate::zeroize::Zeroize;
 
-/// An AEAD with a 96-bit nonce and a 128-bit tag (round 2 adds AES-GCM).
+/// An AEAD with a 96-bit nonce and a 128-bit tag: ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM.
 pub trait Aead {
     fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> Result<Tag16>;
     fn open_in_place(
@@ -41,6 +42,33 @@ impl Aead for ChaCha20Poly1305 {
         self.decrypt_in_place_detached(nonce, aad, buf, tag)
     }
 }
+
+macro_rules! aead_impl {
+    ($($t:ty),*) => {$(
+        impl Aead for $t {
+            fn seal_in_place(
+                &self,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+            ) -> Result<Tag16> {
+                self.encrypt_in_place_detached(nonce, aad, buf)
+            }
+
+            fn open_in_place(
+                &self,
+                nonce: &[u8; 12],
+                aad: &[u8],
+                buf: &mut [u8],
+                tag: &[u8; 16],
+            ) -> Result<()> {
+                self.decrypt_in_place_detached(nonce, aad, buf, tag)
+            }
+        }
+    )*};
+}
+
+aead_impl!(Aes128Gcm, Aes256Gcm);
 
 fn nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
     let mut n = *iv;
