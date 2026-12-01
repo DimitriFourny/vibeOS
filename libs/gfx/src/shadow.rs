@@ -175,6 +175,20 @@ impl Canvas<'_> {
             if o < c64 { o as usize } else if o >= len - c64 { n - (len - o) as usize } else { c as usize }
         };
         let stretch_x = mask.fit_w.is_none();
+        // Mask span `[a, b)` (absolute columns, `m` its coverage), minus the occluder on rows it
+        // spans: a window's corner tiles reach `radius + blur` px under the window itself.
+        let blend = |cv: &mut Self, y: i32, a: i32, b: i32, m: &[u8]| {
+            if y >= hole.y && y < hole.bottom() && hole.x < b && hole.right() > a {
+                if a < hole.x {
+                    blend_mask_span(cv.row_mut(y, a, hole.x), &m[..(hole.x - a) as usize], color.0);
+                }
+                if hole.right() < b {
+                    blend_mask_span(cv.row_mut(y, hole.right(), b), &m[(hole.right() - a) as usize..], color.0);
+                }
+            } else {
+                blend_mask_span(cv.row_mut(y, a, b), m, color.0);
+            }
+        };
         // Column segments in absolute x: [left corner][solid middle][right corner].
         let (lx0, lx1) = (out.x, out.x.saturating_add(c));
         let (rx0, rx1) = (out.right().saturating_sub(c), out.right());
@@ -184,15 +198,13 @@ impl Canvas<'_> {
             let mrow = &data[my * nx..my * nx + nx];
             if !stretch_x {
                 let (a, b) = (vis.x, vis.right());
-                let m = &mrow[(a - out.x) as usize..(b - out.x) as usize];
-                blend_mask_span(self.row_mut(y, a, b), m, color.0);
+                blend(self, y, a, b, &mrow[(a - out.x) as usize..(b - out.x) as usize]);
                 continue;
             }
             // Left corner columns.
             let (a, b) = (lx0.max(vis.x), lx1.min(vis.right()));
             if a < b {
-                let m = &mrow[(a - out.x) as usize..(b - out.x) as usize];
-                blend_mask_span(self.row_mut(y, a, b), m, color.0);
+                blend(self, y, a, b, &mrow[(a - out.x) as usize..(b - out.x) as usize]);
             }
             let (a, b) = (lx1.max(vis.x), rx0.min(vis.right()));
             if a < b {
@@ -211,8 +223,7 @@ impl Canvas<'_> {
             let (a, b) = (rx0.max(vis.x), rx1.min(vis.right()));
             if a < b {
                 let off = nx - (out.right() - a) as usize;
-                let m = &mrow[off..off + (b - a) as usize];
-                blend_mask_span(self.row_mut(y, a, b), m, color.0);
+                blend(self, y, a, b, &mrow[off..off + (b - a) as usize]);
             }
         }
     }
