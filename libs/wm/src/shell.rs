@@ -13,7 +13,7 @@ use vibe_gfx::{
     draw_text, draw_text_elided, measure, BlitMode, Canvas, Color, Filter, GlyphCache, Point, Rect, Size, Surface,
     TextStyle,
 };
-use vibe_ui::{Icon, IconCache};
+use vibe_ui::{Icon, IconCache, Scale};
 
 use crate::keymap::Layout;
 use crate::look::{Look, PANEL_H, PANEL_MARGIN};
@@ -53,8 +53,9 @@ impl<const N: usize> Write for Buf<N> {
     }
 }
 
+/// A UI-font style; `size` is logical (scaled here).
 fn style(look: &Look, size: f32, color: Color) -> TextStyle<'static> {
-    TextStyle::new(look.ui.fonts.ui, size, color)
+    TextStyle::new(look.ui.fonts.ui, look.pxf(size), color)
 }
 
 /// Baseline that vertically centres a line of `st` in a box of height `h` starting at `y`.
@@ -168,73 +169,83 @@ pub(crate) struct Panel {
     pub tasks: Vec<(u32, Rect)>,
     pub hover: Option<PanelHit>,
     pub pressed: Option<PanelHit>,
+    /// The UI scale its geometry is computed for.
+    pub s: Scale,
 }
 
 const P_BTN: i32 = 38;
 
 impl Panel {
-    pub fn new(screen: Size) -> Panel {
-        let mut p = Panel { rect: Rect::EMPTY, cache: Surface::new(0, 0), dirty: true, tasks: Vec::new(), hover: None, pressed: None };
-        p.place(screen);
+    pub fn new(screen: Size, s: Scale) -> Panel {
+        let mut p = Panel { rect: Rect::EMPTY, cache: Surface::new(0, 0), dirty: true, tasks: Vec::new(), hover: None, pressed: None, s };
+        p.place(screen, s);
         p
     }
 
-    pub fn place(&mut self, screen: Size) {
-        self.rect = Rect::new(PANEL_MARGIN, screen.h - PANEL_MARGIN - PANEL_H, screen.w - 2 * PANEL_MARGIN, PANEL_H);
+    pub fn place(&mut self, screen: Size, s: Scale) {
+        self.s = s;
+        let (m, h) = (s.px(PANEL_MARGIN), s.px(PANEL_H));
+        self.rect = Rect::new(m, screen.h - m - h, screen.w - 2 * m, h);
         self.dirty = true;
     }
 
+    fn px(&self, v: i32) -> i32 {
+        self.s.px(v)
+    }
+
     fn y0(&self) -> i32 {
-        (PANEL_H - P_BTN) / 2
+        (self.px(PANEL_H) - self.px(P_BTN)) / 2
     }
 
     pub fn launcher_btn(&self) -> Rect {
-        Rect::new(6, self.y0(), P_BTN + 4, P_BTN)
+        Rect::new(self.px(6), self.y0(), self.px(P_BTN + 4), self.px(P_BTN))
     }
     pub fn power_btn(&self) -> Rect {
-        Rect::new(self.rect.w - 6 - P_BTN, self.y0(), P_BTN, P_BTN)
+        let b = self.px(P_BTN);
+        Rect::new(self.rect.w - self.px(6) - b, self.y0(), b, b)
     }
     pub fn clock_rect(&self) -> Rect {
         let p = self.power_btn();
-        Rect::new(p.x - 4 - 84, self.y0(), 84, P_BTN)
+        Rect::new(p.x - self.px(4 + 84), self.y0(), self.px(84), self.px(P_BTN))
     }
     pub fn layout_rect(&self) -> Rect {
         let c = self.clock_rect();
-        Rect::new(c.x - 4 - 40, self.y0(), 40, P_BTN)
+        Rect::new(c.x - self.px(4 + 40), self.y0(), self.px(40), self.px(P_BTN))
     }
     pub fn status_rect(&self) -> Rect {
         let l = self.layout_rect();
-        Rect::new(l.x - 4 - 64, self.y0(), 64, P_BTN)
+        Rect::new(l.x - self.px(4 + 64), self.y0(), self.px(64), self.px(P_BTN))
     }
 
     /// Lays out taskbar buttons: `items` are (window id, preferred width) in taskbar order.
     /// Buttons keep their preferred width when they fit, else share the room equally.
     pub fn layout_tasks(&mut self, items: &[(u32, i32)]) {
         self.tasks.clear();
-        let x0 = self.launcher_btn().right() + 10;
-        let x1 = self.status_rect().x - 12;
+        let x0 = self.launcher_btn().right() + self.px(10);
+        let x1 = self.status_rect().x - self.px(12);
         let n = items.len() as i32;
         if n == 0 {
             return;
         }
-        let room = x1 - x0 - (n - 1) * 4;
+        let gap = self.px(4);
+        let room = x1 - x0 - (n - 1) * gap;
         let total: i32 = items.iter().map(|(_, w)| *w).sum();
-        let fair = (room / n).max(44);
+        let fair = (room / n).max(self.px(44));
         let mut x = x0;
         for &(id, pref) in items {
             let w = if total <= room { pref } else { pref.min(fair) };
             if x + w > x1 {
                 break; // no room: the switcher still lists every window
             }
-            self.tasks.push((id, Rect::new(x, self.y0(), w, P_BTN)));
-            x += w + 4;
+            self.tasks.push((id, Rect::new(x, self.y0(), w, self.px(P_BTN))));
+            x += w + gap;
         }
     }
 
     /// Preferred width of a taskbar button showing `title`.
     pub fn task_width(look: &Look, title: &str) -> i32 {
         let st = style(look, 13.5, look.ui.colors.text);
-        (10 + 18 + 8 + measure(&st, title) as i32 + 14).clamp(44, 220)
+        (look.px(10 + 18 + 8) + measure(&st, title) as i32 + look.px(14)).clamp(look.px(44), look.px(220))
     }
 
     /// Screen rect of a task button.
@@ -301,71 +312,76 @@ pub(crate) fn render_panel(p: &mut Panel, st: &PanelState<'_>, look: &Look, g: &
             None
         }
     };
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let l = look.line;
     // Launcher button.
     if let Some(bg) = bg_for(PanelHit::Launcher, st.launcher_open) {
-        c.fill_rounded_rect(lb, 11.0, bg);
+        c.fill_rounded_rect(lb, pxf(11.0), bg);
     }
-    icons.draw_centered(&mut c, Icon::Grid, lb, 20, colors.accent);
+    icons.draw_centered(&mut c, Icon::Grid, lb, px(20), colors.accent);
     // Separator between launcher and tasks.
-    c.fill_rect(Rect::new(lb.right() + 5, 14, 1, PANEL_H - 28), look.border);
+    c.fill_rect(Rect::new(lb.right() + px(5), px(14), l, px(PANEL_H - 28)), look.border);
     // Taskbar.
     for (id, r) in &tasks {
         let Some(w) = st.wins.iter().find(|w| w.id == *id) else { continue };
         let active = st.focus == Some(*id) && !w.minimized;
         if let Some(bg) = bg_for(PanelHit::Task(*id), active) {
-            c.fill_rounded_rect(*r, 10.0, bg);
+            c.fill_rounded_rect(*r, pxf(10.0), bg);
         }
         let dim = w.minimized;
         let ic = if active { colors.accent } else if dim { colors.text_disabled } else { colors.text_dim };
         let tc = if dim { colors.text_dim } else { colors.text };
-        let icon_r = Rect::new(r.x + 10, r.y, 18, r.h);
-        icons.draw_centered(&mut c, w.icon, icon_r, 18, ic);
-        if r.w > 64 {
+        let icon_r = Rect::new(r.x + px(10), r.y, px(18), r.h);
+        icons.draw_centered(&mut c, w.icon, icon_r, px(18), ic);
+        if r.w > px(64) {
             let s = style(look, 13.5, tc);
-            let x = icon_r.right() + 8;
-            draw_text_elided(&mut c, g, &s, Point::new(x, baseline(&s, r.y, r.h)), &w.title, (r.right() - 10 - x) as f32);
+            let x = icon_r.right() + px(8);
+            draw_text_elided(&mut c, g, &s, Point::new(x, baseline(&s, r.y, r.h)), &w.title, (r.right() - px(10) - x) as f32);
         }
         // Running indicator: a short bar, accent and wider when active.
-        let (iw, col) = if active { (16, colors.accent) } else { (6, colors.border_strong) };
-        c.fill_rounded_rect(Rect::new(r.x + (r.w - iw) / 2, r.bottom() + 1, iw, 3), 1.5, col);
+        let (iw, col) = if active { (px(16), colors.accent) } else { (px(6), colors.border_strong) };
+        let ih = px(3);
+        c.fill_rounded_rect(Rect::new(r.x + (r.w - iw) / 2, r.bottom() + l, iw, ih), ih as f32 * 0.5, col);
     }
     // Status meters: CPU and memory as two slim vertical gauges.
     if let Some(bg) = bg_for(PanelHit::Status, false) {
-        c.fill_rounded_rect(sr, 10.0, bg);
+        c.fill_rounded_rect(sr, pxf(10.0), bg);
     }
     let mem = (st.status.mem_used.min(st.status.mem_total).saturating_mul(100)).checked_div(st.status.mem_total).unwrap_or(0) as i32;
     for (k, (icon, v)) in [(Icon::Cpu, st.status.cpu.min(100) as i32), (Icon::Memory, mem)].iter().enumerate() {
-        let x = sr.x + 6 + k as i32 * 30;
-        icons.draw_centered(&mut c, *icon, Rect::new(x, sr.y, 16, sr.h), 16, colors.text_dim);
-        let track = Rect::new(x + 19, sr.y + 9, 5, sr.h - 18);
-        c.fill_rounded_rect(track, 2.5, look.btn_press);
-        let h = (track.h * v / 100).clamp(if *v > 0 { 2 } else { 0 }, track.h);
+        let x = sr.x + px(6) + k as i32 * px(30);
+        icons.draw_centered(&mut c, *icon, Rect::new(x, sr.y, px(16), sr.h), px(16), colors.text_dim);
+        let (tw, m) = (px(5), px(9));
+        let track = Rect::new(x + px(19), sr.y + m, tw, sr.h - 2 * m);
+        c.fill_rounded_rect(track, tw as f32 * 0.5, look.btn_press);
+        let h = (track.h * v / 100).clamp(if *v > 0 { px(2) } else { 0 }, track.h);
         let col = if *v >= 90 { colors.danger } else if *v >= 70 { colors.warning } else { colors.accent };
-        c.fill_rounded_rect(Rect::new(track.x, track.bottom() - h, track.w, h), 2.5, col);
+        c.fill_rounded_rect(Rect::new(track.x, track.bottom() - h, track.w, h), tw as f32 * 0.5, col);
     }
     // Keyboard layout chip.
     if let Some(bg) = bg_for(PanelHit::Layout, false) {
-        c.fill_rounded_rect(lr, 10.0, bg);
+        c.fill_rounded_rect(lr, pxf(10.0), bg);
     }
-    let chip = Rect::new(lr.x + 5, lr.y + 9, lr.w - 10, lr.h - 18);
-    c.stroke_rounded_rect(chip, 5.0, 1.0, colors.border_strong);
+    let (cx5, cy9) = (px(5), px(9));
+    let chip = Rect::new(lr.x + cx5, lr.y + cy9, lr.w - 2 * cx5, lr.h - 2 * cy9);
+    c.stroke_rounded_rect(chip, pxf(5.0), l as f32, colors.border_strong);
     text_centered(&mut c, g, &style(look, 11.5, colors.text_dim), chip, st.layout.short_name());
     // Clock.
     if let Some(bg) = bg_for(PanelHit::Clock, false) {
-        c.fill_rounded_rect(cr, 10.0, bg);
+        c.fill_rounded_rect(cr, pxf(10.0), bg);
     }
     let (l1, l2) = st.clock.lines();
     let s1 = style(look, 14.5, colors.text);
     let s2 = style(look, 11.0, colors.text_dim);
-    let top = Rect::new(cr.x, cr.y + 2, cr.w, 19);
-    let bot = Rect::new(cr.x, cr.y + 19, cr.w, 16);
+    let top = Rect::new(cr.x, cr.y + px(2), cr.w, px(19));
+    let bot = Rect::new(cr.x, cr.y + px(19), cr.w, px(16));
     text_centered(&mut c, g, &s1, top, l1.as_str());
     text_centered(&mut c, g, &s2, bot, l2.as_str());
     // Power / quick settings.
     if let Some(bg) = bg_for(PanelHit::Power, st.menu_open) {
-        c.fill_rounded_rect(pw, 11.0, bg);
+        c.fill_rounded_rect(pw, pxf(11.0), bg);
     }
-    icons.draw_centered(&mut c, Icon::Power, pw, 18, colors.text_dim);
+    icons.draw_centered(&mut c, Icon::Power, pw, px(18), colors.text_dim);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -389,6 +405,8 @@ pub(crate) struct Launcher {
     pub hover: Option<LauncherHit>,
     pub cache: Surface<'static>,
     pub dirty: bool,
+    /// The UI scale its geometry is computed for.
+    pub s: Scale,
 }
 
 const L_W: i32 = 572;
@@ -412,16 +430,26 @@ impl Launcher {
             hover: None,
             cache: Surface::new(0, 0),
             dirty: true,
+            s: Scale::ONE,
         }
     }
 
-    pub fn size() -> Size {
-        Size::new(L_W, L_GRID_Y + L_ROWS * L_TILE.h + 12 + L_FOOT)
+    fn px(&self, v: i32) -> i32 {
+        self.s.px(v)
     }
 
-    pub fn place(&mut self, panel: Rect) {
-        let s = Launcher::size();
-        self.rect = Rect::new(panel.x, panel.y - 10 - s.h, s.w, s.h);
+    pub fn size(&self) -> Size {
+        let px = |v: i32| self.px(v);
+        Size::new(px(L_W), px(L_GRID_Y) + L_ROWS * px(L_TILE.h) + px(12 + L_FOOT))
+    }
+
+    pub fn place(&mut self, panel: Rect, s: Scale) {
+        if s != self.s {
+            self.s = s;
+            self.dirty = true;
+        }
+        let size = self.size();
+        self.rect = Rect::new(panel.x, panel.y - self.px(10) - size.h, size.w, size.h);
     }
 
     pub fn filter(&mut self, apps: &[AppEntry]) {
@@ -440,13 +468,15 @@ impl Launcher {
     fn tile(&self, k: usize) -> Rect {
         let col = k as i32 % L_COLS;
         let row = k as i32 / L_COLS;
-        let x0 = (L_W - L_COLS * L_TILE.w) / 2;
-        Rect::new(x0 + col * L_TILE.w, L_GRID_Y + row * L_TILE.h, L_TILE.w, L_TILE.h)
+        let (tw, th) = (self.px(L_TILE.w), self.px(L_TILE.h));
+        let x0 = (self.px(L_W) - L_COLS * tw) / 2;
+        Rect::new(x0 + col * tw, self.px(L_GRID_Y) + row * th, tw, th)
     }
 
     fn power_btn(&self) -> Rect {
         let h = self.rect.h;
-        Rect::new(L_W - L_PAD - 36 + 6, h - L_FOOT + (L_FOOT - 36) / 2, 36, 36)
+        let (b, foot) = (self.px(36), self.px(L_FOOT));
+        Rect::new(self.px(L_W - L_PAD - 36 + 6), h - foot + (foot - b) / 2, b, b)
     }
 
     pub fn hit(&self, p: Point) -> Option<LauncherHit> {
@@ -457,8 +487,9 @@ impl Launcher {
         if self.power_btn().contains(l) {
             return Some(LauncherHit::Power);
         }
+        let i = self.px(4);
         for k in 0..self.matches.len() {
-            if self.tile(k).inset(4, 4).contains(l) {
+            if self.tile(k).inset(i, i).contains(l) {
                 return Some(LauncherHit::App(k));
             }
         }
@@ -503,70 +534,78 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
     let (hover, sel, matches) = (l.hover, l.sel, l.matches.clone());
     let mut c = l.cache.canvas();
     c.clear(Color::TRANSPARENT);
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let lw = look.line;
     let full = Rect::new(0, 0, size.w, size.h);
-    c.fill_rounded_rect(full, 18.0, look.popup_bg);
-    c.stroke_rounded_rect(full, 18.0, 1.0, look.popup_border);
+    c.fill_rounded_rect(full, pxf(18.0), look.popup_bg);
+    c.stroke_rounded_rect(full, pxf(18.0), lw as f32, look.popup_border);
     // Search field.
-    let field = Rect::new(L_PAD, 24, size.w - 2 * L_PAD, 44);
+    let field = Rect::new(px(L_PAD), px(24), size.w - 2 * px(L_PAD), px(44));
     let field_bg = if look.dark { Color::hex(0x141A1B) } else { Color::hex(0xEEF2F2) };
-    c.fill_rounded_rect(field, 12.0, field_bg);
-    c.stroke_rounded_rect(field, 12.0, 2.0, colors.accent);
-    icons.draw_centered(&mut c, Icon::Search, Rect::new(field.x + 12, field.y, 20, field.h), 18, colors.text_dim);
-    let tx = field.x + 44;
+    c.fill_rounded_rect(field, pxf(12.0), field_bg);
+    c.stroke_rounded_rect(field, pxf(12.0), px(2) as f32, colors.accent);
+    icons.draw_centered(&mut c, Icon::Search, Rect::new(field.x + px(12), field.y, px(20), field.h), px(18), colors.text_dim);
+    let tx = field.x + px(44);
     let s = style(look, 15.0, colors.text);
     let by = baseline(&s, field.y, field.h);
     let w = if l.query.is_empty() {
-        draw_text(&mut c, g, &style(look, 15.0, colors.text_dim), Point::new(tx + 4, by), "Search apps");
+        draw_text(&mut c, g, &style(look, 15.0, colors.text_dim), Point::new(tx + px(4), by), "Search apps");
         0.0
     } else {
-        draw_text_elided(&mut c, g, &s, Point::new(tx, by), &l.query, (field.right() - 20 - tx) as f32)
+        draw_text_elided(&mut c, g, &s, Point::new(tx, by), &l.query, (field.right() - px(20) - tx) as f32)
     };
     // Caret (static: no blinking, so an open launcher costs nothing while idle).
-    c.fill_rect(Rect::new(tx + w as i32 + 1, field.y + 12, 2, field.h - 24), colors.accent);
+    let m12 = px(12);
+    c.fill_rect(Rect::new(tx + w as i32 + lw, field.y + m12, px(2), field.h - 2 * m12), colors.accent);
     // Section caption.
     let cap = style(look, 12.0, colors.text_dim);
     let caption = if l.query.is_empty() { "Applications" } else { "Results" };
-    draw_text(&mut c, g, &cap, Point::new(L_PAD + 2, 98), caption);
+    draw_text(&mut c, g, &cap, Point::new(px(L_PAD + 2), px(98)), caption);
     // Grid.
     if matches.is_empty() {
-        let r = Rect::new(0, L_GRID_Y, size.w, L_ROWS * L_TILE.h);
+        let r = Rect::new(0, px(L_GRID_Y), size.w, L_ROWS * px(L_TILE.h));
         let mut msg: Buf<96> = Buf::new();
         let _ = write!(msg, "No app matches \u{201C}{}\u{201D}", l.query);
         text_centered(&mut c, g, &style(look, 14.0, colors.text_dim), r, msg.as_str());
     }
     for (k, (&app, t)) in matches.iter().zip(&tiles).enumerate() {
         let Some(a) = apps.get(app) else { continue };
-        let cell = t.inset(4, 4);
+        let i4 = px(4);
+        let cell = t.inset(i4, i4);
         if k == sel {
-            c.fill_rounded_rect(cell, 14.0, colors.accent_soft.fade(if look.dark { 200 } else { 255 }));
-            c.stroke_rounded_rect(cell, 14.0, 1.5, colors.accent.fade(150));
+            c.fill_rounded_rect(cell, pxf(14.0), colors.accent_soft.fade(if look.dark { 200 } else { 255 }));
+            c.stroke_rounded_rect(cell, pxf(14.0), pxf(1.5), colors.accent.fade(150));
         } else if hover == Some(LauncherHit::App(k)) {
-            c.fill_rounded_rect(cell, 14.0, look.btn_hover);
+            c.fill_rounded_rect(cell, pxf(14.0), look.btn_hover);
         }
         let (bg, fg) = tint(app, look.dark);
-        let badge = Rect::new(cell.x + (cell.w - 52) / 2, cell.y + 10, 52, 52);
-        c.fill_rounded_rect(badge, 15.0, bg);
-        icons.draw_centered(&mut c, a.icon, badge, 26, fg);
-        let name = Rect::new(cell.x + 4, badge.bottom() + 6, cell.w - 8, 20);
+        let bs = px(52);
+        let badge = Rect::new(cell.x + (cell.w - bs) / 2, cell.y + px(10), bs, bs);
+        c.fill_rounded_rect(badge, pxf(15.0), bg);
+        icons.draw_centered(&mut c, a.icon, badge, px(26), fg);
+        let name = Rect::new(cell.x + i4, badge.bottom() + px(6), cell.w - 2 * i4, px(20));
         text_centered(&mut c, g, &style(look, 13.0, colors.text), name, &a.name);
     }
     // Footer.
-    let fy = size.h - L_FOOT;
+    let foot = px(L_FOOT);
+    let fy = size.h - foot;
     let foot_bg = if look.dark { Color::rgba(0, 0, 0, 40) } else { Color::rgba(20, 60, 60, 10) };
-    c.set_clip(Rect::new(0, fy, size.w, L_FOOT));
-    c.fill_rounded_rect(full, 18.0, foot_bg);
+    c.set_clip(Rect::new(0, fy, size.w, foot));
+    c.fill_rounded_rect(full, pxf(18.0), foot_bg);
     c.reset_clip();
-    c.fill_rect(Rect::new(1, fy, size.w - 2, 1), look.popup_border);
-    let avatar = Rect::new(L_PAD - 4, fy + (L_FOOT - 32) / 2, 32, 32);
-    c.fill_circle(avatar.x as f32 + 16.0, avatar.y as f32 + 16.0, 16.0, colors.accent);
-    icons.draw_centered(&mut c, Icon::User, avatar, 18, colors.on_accent);
+    c.fill_rect(Rect::new(lw, fy, size.w - 2 * lw, lw), look.popup_border);
+    let av = px(32);
+    let avatar = Rect::new(px(L_PAD - 4), fy + (foot - av) / 2, av, av);
+    let ar = av as f32 * 0.5;
+    c.fill_circle(avatar.x as f32 + ar, avatar.y as f32 + ar, ar, colors.accent);
+    icons.draw_centered(&mut c, Icon::User, avatar, px(18), colors.on_accent);
     let n1 = style(look, 14.0, colors.text);
-    draw_text(&mut c, g, &n1, Point::new(avatar.right() + 10, fy + 26), "vibeOS");
-    draw_text(&mut c, g, &style(look, 11.5, colors.text_dim), Point::new(avatar.right() + 10, fy + 43), "Lagoon desktop");
+    draw_text(&mut c, g, &n1, Point::new(avatar.right() + px(10), fy + px(26)), "vibeOS");
+    draw_text(&mut c, g, &style(look, 11.5, colors.text_dim), Point::new(avatar.right() + px(10), fy + px(43)), "Lagoon desktop");
     if hover == Some(LauncherHit::Power) {
-        c.fill_rounded_rect(power, 10.0, look.btn_hover);
+        c.fill_rounded_rect(power, pxf(10.0), look.btn_hover);
     }
-    icons.draw_centered(&mut c, Icon::Power, power, 18, colors.text_dim);
+    icons.draw_centered(&mut c, Icon::Power, power, px(18), colors.text_dim);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -603,6 +642,8 @@ pub(crate) struct Menu {
     pub sel: Option<usize>,
     pub cache: Surface<'static>,
     pub dirty: bool,
+    /// The UI scale its geometry is computed for.
+    pub s: Scale,
 }
 
 /// Values shown in the menu.
@@ -614,29 +655,32 @@ pub(crate) struct MenuState {
 
 impl Menu {
     pub fn new() -> Menu {
-        Menu { open: false, rect: Rect::EMPTY, hover: None, sel: None, cache: Surface::new(0, 0), dirty: true }
+        Menu { open: false, rect: Rect::EMPTY, hover: None, sel: None, cache: Surface::new(0, 0), dirty: true, s: Scale::ONE }
     }
 
-    fn rows() -> impl Iterator<Item = (usize, Option<MenuItem>, Rect)> {
-        let mut y = M_PAD;
+    fn rows(s: Scale) -> impl Iterator<Item = (usize, Option<MenuItem>, Rect)> {
+        let pad = s.px(M_PAD);
+        let mut y = pad;
         MENU.iter().enumerate().map(move |(i, m)| {
-            let h = if m.is_some() { M_ROW } else { M_SEP };
-            let r = Rect::new(M_PAD, y, M_W - 2 * M_PAD, h);
+            let h = s.px(if m.is_some() { M_ROW } else { M_SEP });
+            let r = Rect::new(pad, y, s.px(M_W) - 2 * pad, h);
             y += h;
             (i, *m, r)
         })
     }
 
-    pub fn size() -> Size {
-        let h: i32 = Menu::rows().map(|(_, _, r)| r.h).sum();
-        Size::new(M_W, h + 2 * M_PAD)
+    pub fn size(&self) -> Size {
+        let h: i32 = Menu::rows(self.s).map(|(_, _, r)| r.h).sum();
+        Size::new(self.s.px(M_W), h + 2 * self.s.px(M_PAD))
     }
 
     /// Opens above `anchor` (screen rect), right-aligned with it.
-    pub fn place(&mut self, anchor: Rect, screen: Size) {
-        let s = Menu::size();
-        let x = (anchor.right() - s.w).clamp(4, (screen.w - s.w - 4).max(4));
-        self.rect = Rect::new(x, anchor.y - 10 - s.h, s.w, s.h);
+    pub fn place(&mut self, anchor: Rect, screen: Size, scale: Scale) {
+        self.s = scale;
+        let s = self.size();
+        let m = scale.px(4);
+        let x = (anchor.right() - s.w).clamp(m, (screen.w - s.w - m).max(m));
+        self.rect = Rect::new(x, anchor.y - scale.px(10) - s.h, s.w, s.h);
     }
 
     pub fn hit(&self, p: Point) -> Option<Option<usize>> {
@@ -644,7 +688,7 @@ impl Menu {
             return None;
         }
         let l = Point::new(p.x - self.rect.x, p.y - self.rect.y);
-        Some(Menu::rows().find(|(_, m, r)| m.is_some() && r.contains(l)).map(|(i, _, _)| i))
+        Some(Menu::rows(self.s).find(|(_, m, r)| m.is_some() && r.contains(l)).map(|(i, _, _)| i))
     }
 
     pub fn item(i: usize) -> Option<MenuItem> {
@@ -674,18 +718,21 @@ pub(crate) fn render_menu(m: &mut Menu, st: &MenuState, look: &Look, g: &mut Gly
     }
     let colors = look.ui.colors;
     let (hover, sel) = (m.hover, m.sel);
+    let scale = m.s;
     let mut c = m.cache.canvas();
     c.clear(Color::TRANSPARENT);
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let lw = look.line;
     let full = Rect::new(0, 0, size.w, size.h);
-    c.fill_rounded_rect(full, 14.0, look.popup_bg);
-    c.stroke_rounded_rect(full, 14.0, 1.0, look.popup_border);
-    for (i, item, r) in Menu::rows() {
+    c.fill_rounded_rect(full, pxf(14.0), look.popup_bg);
+    c.stroke_rounded_rect(full, pxf(14.0), lw as f32, look.popup_border);
+    for (i, item, r) in Menu::rows(scale) {
         let Some(item) = item else {
-            c.fill_rect(Rect::new(r.x + 8, r.y + r.h / 2, r.w - 16, 1), look.border);
+            c.fill_rect(Rect::new(r.x + px(8), r.y + (r.h - lw + 1) / 2, r.w - px(16), lw), look.border);
             continue;
         };
         if hover == Some(i) || sel == Some(i) {
-            c.fill_rounded_rect(r, 9.0, look.btn_hover);
+            c.fill_rounded_rect(r, pxf(9.0), look.btn_hover);
         }
         let danger = item == MenuItem::PowerOff;
         let (icon, label) = match item {
@@ -697,20 +744,21 @@ pub(crate) fn render_menu(m: &mut Menu, st: &MenuState, look: &Look, g: &mut Gly
             MenuItem::PowerOff => (Icon::Power, "Shut down"),
         };
         let fg = if danger { colors.danger } else { colors.text };
-        let ir = Rect::new(r.x + 10, r.y, 18, r.h);
+        let ir = Rect::new(r.x + px(10), r.y, px(18), r.h);
         if item == MenuItem::Layout {
             // No keyboard icon in the set: a small keycap grid drawn in the icon style.
-            let k = Rect::new(ir.x, ir.y + (ir.h - 13) / 2, 18, 13);
-            c.stroke_rounded_rect(k, 2.5, 1.5, colors.text_dim);
+            let kh = px(13);
+            let k = Rect::new(ir.x, ir.y + (ir.h - kh) / 2, px(18), kh);
+            c.stroke_rounded_rect(k, pxf(2.5), pxf(1.5), colors.text_dim);
             for (dx, dy) in [(4, 3), (8, 3), (12, 3), (4, 6), (8, 6), (12, 6)] {
-                c.fill_rect(Rect::new(k.x + dx, k.y + dy, 2, 2), colors.text_dim);
+                c.fill_rect(Rect::new(k.x + px(dx), k.y + px(dy), px(2), px(2)), colors.text_dim);
             }
-            c.fill_rect(Rect::new(k.x + 5, k.y + 9, 8, 1), colors.text_dim);
+            c.fill_rect(Rect::new(k.x + px(5), k.y + px(9), px(8), lw), colors.text_dim);
         } else {
-            icons.draw_centered(&mut c, icon, ir, 18, if danger { colors.danger } else { colors.text_dim });
+            icons.draw_centered(&mut c, icon, ir, px(18), if danger { colors.danger } else { colors.text_dim });
         }
         let s = style(look, 14.0, fg);
-        draw_text(&mut c, g, &s, Point::new(r.x + 40, baseline(&s, r.y, r.h)), label);
+        draw_text(&mut c, g, &s, Point::new(r.x + px(40), baseline(&s, r.y, r.h)), label);
         let toggle = match item {
             MenuItem::Dark => Some(st.dark),
             MenuItem::Motion => Some(st.reduce_motion),
@@ -718,16 +766,18 @@ pub(crate) fn render_menu(m: &mut Menu, st: &MenuState, look: &Look, g: &mut Gly
         };
         if let Some(on) = toggle {
             // A miniature switch, matching vibe-ui's.
-            let t = Rect::new(r.right() - 10 - 32, r.y + (r.h - 18) / 2, 32, 18);
-            c.fill_rounded_rect(t, 9.0, if on { colors.accent } else { colors.border_strong });
-            let kx = if on { t.right() - 9 } else { t.x + 9 };
-            c.fill_circle(kx as f32, t.y as f32 + 9.0, 7.0, Color::WHITE);
+            let (tw, th) = (px(32), px(18));
+            let t = Rect::new(r.right() - px(10) - tw, r.y + (r.h - th) / 2, tw, th);
+            let half = th / 2;
+            c.fill_rounded_rect(t, th as f32 * 0.5, if on { colors.accent } else { colors.border_strong });
+            let kx = if on { t.right() - half } else { t.x + half };
+            c.fill_circle(kx as f32, t.y as f32 + th as f32 * 0.5, pxf(7.0), Color::WHITE);
         }
         if item == MenuItem::Layout {
             let s = style(look, 13.0, colors.accent);
             let txt = st.layout.short_name();
             let w = measure(&s, txt) as i32;
-            draw_text(&mut c, g, &s, Point::new(r.right() - 12 - w, baseline(&s, r.y, r.h)), txt);
+            draw_text(&mut c, g, &s, Point::new(r.right() - px(12) - w, baseline(&s, r.y, r.h)), txt);
         }
     }
 }
@@ -746,6 +796,8 @@ pub(crate) struct Switcher {
     /// Thumbnails must be (re)rendered from the windows' pixels.
     pub thumbs_dirty: bool,
     pub hover: Option<usize>,
+    /// The UI scale its geometry is computed for.
+    pub s: Scale,
 }
 
 const S_TILE: Size = Size::new(208, 176);
@@ -764,17 +816,20 @@ impl Switcher {
             dirty: true,
             thumbs_dirty: true,
             hover: None,
+            s: Scale::ONE,
         }
     }
 
-    pub fn place(&mut self, screen: Size) {
+    pub fn place(&mut self, screen: Size, s: Scale) {
+        self.s = s;
         let n = self.order.len().max(1) as i32;
-        let per_row = ((screen.w - 2 * S_PAD - 80) / S_TILE.w).clamp(1, 6);
+        let (tw, th, pad) = (s.px(S_TILE.w), s.px(S_TILE.h), s.px(S_PAD));
+        let per_row = ((screen.w - 2 * pad - s.px(80)) / tw).clamp(1, 6);
         let cols = n.min(per_row);
         let rows = (n + per_row - 1) / per_row;
-        let size = Size::new(cols * S_TILE.w + 2 * S_PAD, rows * S_TILE.h + 2 * S_PAD);
-        self.rect = crate::look::center_in(size, Rect::new(0, 0, screen.w, screen.h - crate::look::PANEL_RESERVE));
-        self.tiles = (0..n).map(|i| Rect::new(S_PAD + (i % per_row) * S_TILE.w, S_PAD + (i / per_row) * S_TILE.h, S_TILE.w, S_TILE.h)).collect();
+        let size = Size::new(cols * tw + 2 * pad, rows * th + 2 * pad);
+        self.rect = crate::look::center_in(size, Rect::new(0, 0, screen.w, screen.h - s.px(crate::look::PANEL_RESERVE)));
+        self.tiles = (0..n).map(|i| Rect::new(pad + (i % per_row) * tw, pad + (i / per_row) * th, tw, th)).collect();
         self.dirty = true;
         self.thumbs_dirty = true;
     }
@@ -801,37 +856,42 @@ pub(crate) fn render_switcher(s: &mut Switcher, wins: &[Window], look: &Look, g:
     let order = s.order.clone();
     let mut c = s.cache.canvas();
     c.clear(Color::TRANSPARENT);
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let lw = look.line;
     let full = Rect::new(0, 0, size.w, size.h);
-    c.fill_rounded_rect(full, 20.0, look.popup_bg);
-    c.stroke_rounded_rect(full, 20.0, 1.0, look.popup_border);
+    c.fill_rounded_rect(full, pxf(20.0), look.popup_bg);
+    c.stroke_rounded_rect(full, pxf(20.0), lw as f32, look.popup_border);
     for (k, (id, t)) in order.iter().zip(&tiles).enumerate() {
         let Some(w) = wins.iter().find(|w| w.id == *id) else { continue };
-        let cell = t.inset(6, 6);
+        let i6 = px(6);
+        let cell = t.inset(i6, i6);
         if k == sel {
-            c.fill_rounded_rect(cell, 14.0, colors.accent_soft);
-            c.stroke_rounded_rect(cell, 14.0, 2.0, colors.accent);
+            c.fill_rounded_rect(cell, pxf(14.0), colors.accent_soft);
+            c.stroke_rounded_rect(cell, pxf(14.0), px(2) as f32, colors.accent);
         } else if hover == Some(k) {
-            c.fill_rounded_rect(cell, 14.0, look.btn_hover);
+            c.fill_rounded_rect(cell, pxf(14.0), look.btn_hover);
         }
         // Thumbnail: the window content scaled to fit, on a neutral card.
-        let area = Rect::new(t.x + (t.w - S_THUMB.w) / 2, t.y + 14, S_THUMB.w, S_THUMB.h);
+        let (thw, thh) = (px(S_THUMB.w), px(S_THUMB.h));
+        let area = Rect::new(t.x + (t.w - thw) / 2, t.y + px(14), thw, thh);
         let src = w.pixels.size();
         if src.w > 0 && src.h > 0 {
             let k = (area.w as f32 / src.w as f32).min(area.h as f32 / src.h as f32).min(1.0);
             let (tw, th) = (((src.w as f32 * k) as i32).max(1), ((src.h as f32 * k) as i32).max(1));
             let dst = Rect::new(area.x + (area.w - tw) / 2, area.y + (area.h - th) / 2, tw, th);
-            c.fill_rect(dst.outset(1), look.border);
+            c.fill_rect(dst.outset(lw), look.border);
             c.blit_scaled(&w.pixels.view(), w.pixels.bounds(), dst, Filter::Bilinear);
             if w.minimized {
                 c.fill_rect(dst, look.popup_bg.fade(110));
             }
         } else {
-            c.fill_rounded_rect(area, 8.0, look.content_bg);
+            c.fill_rounded_rect(area, pxf(8.0), look.content_bg);
         }
-        let label = Rect::new(t.x + 14, area.bottom() + 8, t.w - 28, 22);
-        icons.draw_centered(&mut c, w.icon, Rect::new(label.x, label.y, 16, label.h), 16, if k == sel { colors.accent } else { colors.text_dim });
+        let label = Rect::new(t.x + px(14), area.bottom() + px(8), t.w - px(28), px(22));
+        icons.draw_centered(&mut c, w.icon, Rect::new(label.x, label.y, px(16), label.h), px(16), if k == sel { colors.accent } else { colors.text_dim });
         let st = style(look, 13.0, colors.text);
-        draw_text_elided(&mut c, g, &st, Point::new(label.x + 22, baseline(&st, label.y, label.h)), &w.title, (label.w - 22) as f32);
+        let tx = px(22);
+        draw_text_elided(&mut c, g, &st, Point::new(label.x + tx, baseline(&st, label.y, label.h)), &w.title, (label.w - tx) as f32);
     }
 }
 

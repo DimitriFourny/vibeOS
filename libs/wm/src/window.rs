@@ -6,7 +6,7 @@ use vibe_gfx::{draw_text_elided, Color, GlyphCache, Point, Radii, Rect, Size, Su
 use vibe_proto::{CursorShape, Edges, WindowKind, WindowStates};
 use vibe_ui::{Icon, IconCache};
 
-use crate::look::{Look, SHADOW_REACH};
+use crate::look::Look;
 use crate::ClientId;
 
 /// Geometry state of a window.
@@ -133,6 +133,8 @@ pub(crate) struct Window {
     pub dying: bool,
     /// Taskbar order (creation sequence).
     pub seq: u32,
+    /// How far its shadow reaches beyond the frame ([`Look::reach`]).
+    pub reach: i32,
 }
 
 /// Inner resize band (inside the frame) and outer band (in the shadow), in pixels.
@@ -164,7 +166,7 @@ impl Window {
         if self.mode == Mode::Fullscreen {
             return self.frame;
         }
-        self.frame.outset(SHADOW_REACH + 2)
+        self.frame.outset(self.reach)
     }
 
     /// Visible on screen (or animating)?
@@ -225,11 +227,12 @@ impl Window {
             list[n] = Ctl::Minimize;
             n += 1;
         }
-        let y = (d.title - BTN_H) / 2;
-        let mut x = self.frame.w - BTN_MARGIN - BTN_W;
+        let (bw, bh) = (look.px(BTN_W), look.px(BTN_H));
+        let y = (d.title - bh) / 2;
+        let mut x = self.frame.w - look.px(BTN_MARGIN) - bw;
         for (i, c) in list[..n].iter().enumerate() {
-            out[i] = (*c, Rect::new(x, y, BTN_W, BTN_H));
-            x -= BTN_W + BTN_GAP;
+            out[i] = (*c, Rect::new(x, y, bw, bh));
+            x -= bw + look.px(BTN_GAP);
         }
         (out, n)
     }
@@ -239,10 +242,11 @@ impl Window {
         let f = self.frame;
         let d = self.decor(look);
         let can_resize = self.resizable && self.mode == Mode::Normal;
-        if can_resize && f.outset(EDGE_OUT).contains(p) && !f.inset(EDGE_IN, EDGE_IN).contains(p) {
+        let (edge_in, edge_out, corner) = (look.px(EDGE_IN), look.px(EDGE_OUT), look.px(CORNER));
+        if can_resize && f.outset(edge_out).contains(p) && !f.inset(edge_in, edge_in).contains(p) {
             let mut e = 0;
-            let (l, r) = (p.x < f.x + EDGE_IN, p.x >= f.right() - EDGE_IN);
-            let (t, b) = (p.y < f.y + EDGE_IN, p.y >= f.bottom() - EDGE_IN);
+            let (l, r) = (p.x < f.x + edge_in, p.x >= f.right() - edge_in);
+            let (t, b) = (p.y < f.y + edge_in, p.y >= f.bottom() - edge_in);
             if l {
                 e |= Edges::LEFT;
             }
@@ -256,16 +260,16 @@ impl Window {
                 e |= Edges::BOTTOM;
             }
             if l || r {
-                if p.y < f.y + CORNER {
+                if p.y < f.y + corner {
                     e |= Edges::TOP;
-                } else if p.y >= f.bottom() - CORNER {
+                } else if p.y >= f.bottom() - corner {
                     e |= Edges::BOTTOM;
                 }
             }
             if t || b {
-                if p.x < f.x + CORNER {
+                if p.x < f.x + corner {
                     e |= Edges::LEFT;
-                } else if p.x >= f.right() - CORNER {
+                } else if p.x >= f.right() - corner {
                     e |= Edges::RIGHT;
                 }
             }
@@ -331,28 +335,31 @@ impl Window {
         let bg = if focused { look.title_bg } else { look.title_bg_idle };
         let full = Rect::new(0, 0, size.w, size.h);
         c.fill_rounded_rect(full, Radii::top(r), bg);
+        let px = |v: i32| look.px(v);
+        let l = look.line;
         if d.border > 0 {
             // The frame hairline: a rounded outline taller than the bar, clipped to it.
-            c.stroke_rounded_rect(Rect::new(0, 0, size.w, size.h + 2 * d.radius + 2), Radii::all(r), 1.0, look.border);
+            c.stroke_rounded_rect(Rect::new(0, 0, size.w, size.h + 2 * d.radius + 2 * l), Radii::all(r), l as f32, look.border);
         }
-        c.fill_rect(Rect::new(d.border, size.h - 1, size.w - 2 * d.border, 1), look.title_sep);
+        c.fill_rect(Rect::new(d.border, size.h - l, size.w - 2 * d.border, l), look.title_sep);
         let colors = &look.ui.colors;
         // App badge: the app icon on a soft accent tile.
-        let badge = Rect::new(12, (size.h - 24) / 2, 24, 24);
+        let bs = px(24);
+        let badge = Rect::new(px(12), (size.h - bs) / 2, bs, bs);
         let (badge_bg, badge_fg) = if focused {
             (colors.accent_soft, colors.accent)
         } else {
             (Color::rgba(128, 140, 140, 30), look.title_fg_idle)
         };
-        c.fill_rounded_rect(badge, 7.0, badge_bg);
-        icons.draw_centered(&mut c, icon, badge, 16, badge_fg);
+        c.fill_rounded_rect(badge, look.pxf(7.0), badge_bg);
+        icons.draw_centered(&mut c, icon, badge, px(16), badge_fg);
         // Title.
         let fg = if focused { look.title_fg } else { look.title_fg_idle };
-        let style = TextStyle::new(look.ui.fonts.ui, 14.0, fg);
+        let style = TextStyle::new(look.ui.fonts.ui, look.pxf(14.0), fg);
         let lm = style.line_metrics();
         let baseline = ((size.h as f32 + lm.ascent - lm.descent) / 2.0) as i32;
-        let left = badge.right() + 10;
-        let right = if n > 0 { btns[n - 1].1.x - 8 } else { size.w - 12 };
+        let left = badge.right() + px(10);
+        let right = if n > 0 { btns[n - 1].1.x - px(8) } else { size.w - px(12) };
         draw_text_elided(&mut c, glyphs, &style, Point::new(left, baseline), title, (right - left).max(0) as f32);
         // Buttons.
         for (ctl, rect) in &btns[..n] {
@@ -366,7 +373,7 @@ impl Window {
                     (_, false) => look.btn_hover,
                     (_, true) => look.btn_press,
                 };
-                c.fill_rounded_rect(*rect, 7.0, fill);
+                c.fill_rounded_rect(*rect, look.pxf(7.0), fill);
                 ic = if *ctl == Ctl::Close { colors.on_danger } else { colors.text };
             }
             match ctl {
@@ -374,13 +381,15 @@ impl Window {
                     // "Restore": two stacked squares.
                     let cx = rect.x + rect.w / 2;
                     let cy = rect.y + rect.h / 2;
-                    c.stroke_rounded_rect(Rect::new(cx - 3, cy - 6, 9, 9), 2.0, 1.4, ic);
-                    c.fill_rounded_rect(Rect::new(cx - 6, cy - 3, 9, 9), 2.0, bg);
-                    c.stroke_rounded_rect(Rect::new(cx - 6, cy - 3, 9, 9), 2.0, 1.4, ic);
+                    let (a, b, n9) = (px(3), px(6), px(9));
+                    let (rr, sw) = (look.pxf(2.0), look.pxf(1.4));
+                    c.stroke_rounded_rect(Rect::new(cx - a, cy - b, n9, n9), rr, sw, ic);
+                    c.fill_rounded_rect(Rect::new(cx - b, cy - a, n9, n9), rr, bg);
+                    c.stroke_rounded_rect(Rect::new(cx - b, cy - a, n9, n9), rr, sw, ic);
                 }
-                Ctl::Maximize => icons.draw_centered(&mut c, Icon::Maximize, *rect, 16, ic),
-                Ctl::Minimize => icons.draw_centered(&mut c, Icon::Minimize, *rect, 16, ic),
-                Ctl::Close => icons.draw_centered(&mut c, Icon::Close, *rect, 16, ic),
+                Ctl::Maximize => icons.draw_centered(&mut c, Icon::Maximize, *rect, px(16), ic),
+                Ctl::Minimize => icons.draw_centered(&mut c, Icon::Minimize, *rect, px(16), ic),
+                Ctl::Close => icons.draw_centered(&mut c, Icon::Close, *rect, px(16), ic),
             }
         }
     }
@@ -390,7 +399,7 @@ pub(crate) fn decor_for(mode: Mode, look: &Look) -> Decor {
     match mode {
         Mode::Fullscreen => Decor { title: 0, border: 0, radius: 0 },
         Mode::Maximized | Mode::TiledLeft | Mode::TiledRight => Decor { title: look.title_h, border: 0, radius: 0 },
-        Mode::Normal => Decor { title: look.title_h, border: 1, radius: look.radius },
+        Mode::Normal => Decor { title: look.title_h, border: look.line, radius: look.radius },
     }
 }
 

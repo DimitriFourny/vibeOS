@@ -203,9 +203,15 @@ impl Engine {
                 self.send(client, Event::Clipboard { text });
             }
             Request::GetSettings => {
-                self.clients[ci].settings_sub = true;
+                let c = &mut self.clients[ci];
+                c.settings_sub = c.settings_sub.max(1);
                 let settings = self.settings();
-                self.send(client, Event::Settings { settings });
+                self.send_settings(client, settings);
+            }
+            Request::GetFullSettings => {
+                self.clients[ci].settings_sub = 2;
+                let settings = self.settings();
+                self.send_settings(client, settings);
             }
             Request::SetSetting { setting } => {
                 // Any greeted client may change the desktop settings (there is no per-app
@@ -267,6 +273,7 @@ impl Engine {
             hover: None,
             pressed: None,
             title_cache: Surface::new(0, 0),
+            reach: self.look.reach,
             title_dirty: true,
             snap: None,
             scaled: None,

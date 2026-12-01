@@ -6,11 +6,11 @@ use alloc::vec::Vec;
 
 use vibe_gfx::{Canvas, GlyphCache, Point, Rect, Region, ShadowCache, Size, Surface};
 use vibe_proto::{Event, Request};
-use vibe_ui::{Fonts, IconCache};
+use vibe_ui::{Fonts, IconCache, Scale};
 
 use crate::cursor::{CursorImage, CursorKind, CursorSet};
 use crate::keymap::{Keyboard, Layout};
-use crate::look::{wallpaper, Look, PANEL_RESERVE};
+use crate::look::{wallpaper, Look};
 use crate::shell::{ClockFace, Launcher, Menu, Panel, Switcher};
 use crate::window::{Ctl, Window};
 use crate::{AppEntry, ClientId, ClientMemory, Config, HostAction, Status};
@@ -40,8 +40,9 @@ pub(crate) struct Client {
     pub windows: u32,
     pub queued: u32,
     pub errors: u32,
-    /// Sent `GetSettings`: gets every settings change.
-    pub settings_sub: bool,
+    /// Settings subscription: 0 none, 1 `GetSettings` (gets `Settings` events), 2
+    /// `GetFullSettings` (gets `FullSettings` events).
+    pub settings_sub: u8,
 }
 
 /// Counters for tests and benchmarks.
@@ -78,6 +79,10 @@ pub struct Engine {
     pub(crate) corner: Vec<u8>,
     pub(crate) corner_r: i32,
     pub(crate) cursors: CursorSet,
+    /// Cursor size at 100 % ([`Config::cursor_size`]).
+    pub(crate) cursor_base: i32,
+    /// The mode the display booted in.
+    pub(crate) boot_screen: Size,
 
     /// Windows, bottom to top.
     pub(crate) wins: Vec<Window>,
@@ -144,6 +149,22 @@ pub struct WindowInfo {
     pub mapped: bool,
 }
 
+/// The screen size as a protocol resolution.
+pub(crate) fn res_of(s: Size) -> vibe_proto::Resolution {
+    vibe_proto::Resolution::new(s.w.clamp(0, u16::MAX as i32) as u16, s.h.clamp(0, u16::MAX as i32) as u16)
+}
+
+/// Glyph cache budget: 512 KiB at 100 %, growing with the glyph area (scale²).
+fn glyph_budget(s: Scale) -> usize {
+    let p = s.percent() as usize;
+    512 * 1024 * p * p / 10_000
+}
+
+/// Cursor image size for a 100 % size `base` at scale `s` (at most 64: the hardware cursor).
+fn cursor_px(base: i32, s: Scale) -> i32 {
+    s.px(base).min(64)
+}
+
 fn corner_mask(r: i32) -> Vec<u8> {
     let mut v = Vec::with_capacity((r * r) as usize);
     let rf = r as f32;
@@ -171,8 +192,9 @@ impl Engine {
     /// (as for vibe-ui). Renders the wallpaper and rasterizes the cursors (a few ms).
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
         let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
-        let look = Look::new(fonts, cfg.dark);
-        let corner_r = look.radius - 1;
+        let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
+        let look = Look::new(fonts, cfg.dark, scale);
+        let corner_r = look.radius - look.line;
         let mut kbd = Keyboard::new(cfg.layout);
         kbd.repeat_delay = cfg.repeat_delay_ms;
         kbd.repeat_interval = cfg.repeat_interval_ms;
@@ -186,13 +208,15 @@ impl Engine {
             clock_24h: cfg.clock_24h,
             fonts,
             look,
-            glyphs: GlyphCache::new(512 * 1024),
+            glyphs: GlyphCache::new(glyph_budget(scale)),
             icons: IconCache::new(),
             shadows: ShadowCache::new(6),
             wallpaper: wallpaper(screen, cfg.dark),
             corner: corner_mask(corner_r),
             corner_r,
-            cursors: CursorSet::new(cfg.cursor_size),
+            cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
+            cursor_base: cfg.cursor_size,
+            boot_screen: cfg.boot_screen.unwrap_or(screen),
             wins: Vec::new(),
             next_win: 1,
             next_seq: 0,
@@ -215,7 +239,7 @@ impl Engine {
             status: Status::default(),
             wall_offset: None,
             clock_face: ClockFace::Uptime(0),
-            panel: Panel::new(screen),
+            panel: Panel::new(screen, scale),
             launcher: Launcher::new(),
             menu: Menu::new(),
             switcher: Switcher::new(),
@@ -228,7 +252,7 @@ impl Engine {
             actions: VecDeque::new(),
             stats: Stats::default(),
         };
-        e.launcher.place(e.panel.rect);
+        e.launcher.place(e.panel.rect, scale);
         let apps = core::mem::take(&mut e.apps);
         e.launcher.filter(&apps);
         e.apps = apps;
@@ -246,7 +270,106 @@ impl Engine {
 
     /// The area windows maximize into (the screen minus the panel).
     pub fn work_area(&self) -> Rect {
-        Rect::new(0, 0, self.screen.w, self.screen.h - PANEL_RESERVE)
+        Rect::new(0, 0, self.screen.w, self.screen.h - self.look.panel_reserve())
+    }
+
+    /// The UI scale.
+    pub fn scale(&self) -> Scale {
+        self.look.s
+    }
+
+    /// Changes the UI scale (lowered to the largest one allowed on this screen, see
+    /// [`vibe_proto::scale_allowed`]): rebuilds the look, cursors and shell, keeps every
+    /// normal window's logical size and relative position (re-fitting maximized, tiled and
+    /// fullscreen ones), rescales size limits, configures every window and tells clients.
+    pub fn set_scale(&mut self, scale: Scale) {
+        let scale = Scale::new(vibe_proto::clamp_scale(res_of(self.screen), scale.percent())).unwrap_or(Scale::ONE);
+        let old = self.look.s;
+        if scale == old {
+            return;
+        }
+        self.look = Look::new(self.fonts, self.look.dark, scale);
+        self.corner_r = self.look.radius - self.look.line;
+        self.corner = corner_mask(self.corner_r);
+        self.glyphs = GlyphCache::new(glyph_budget(scale));
+        self.icons = IconCache::new();
+        self.shadows = ShadowCache::new(6);
+        self.cursors = CursorSet::new(cursor_px(self.cursor_base, scale));
+        self.cursor_changed = true;
+        self.panel.place(self.screen, scale);
+        self.launcher.place(self.panel.rect, scale);
+        self.launcher.dirty = true;
+        self.menu.open = false;
+        self.menu.dirty = true;
+        self.switcher.open = false;
+        self.snap = None;
+        let (o, n) = (old.percent() as i64, scale.percent() as i64);
+        let k = |v: i32| ((v as i64 * n + o / 2) / o) as i32;
+        for i in 0..self.wins.len() {
+            let look = self.look;
+            let w = &mut self.wins[i];
+            w.reach = look.reach;
+            w.title_dirty = true;
+            w.snap_dirty = true;
+            w.geo = None;
+            w.min = Size::new(k(w.min.w), k(w.min.h));
+            w.max = Size::new(if w.max.w > 0 { k(w.max.w) } else { 0 }, if w.max.h > 0 { k(w.max.h) } else { 0 });
+            // The normal frame: same logical content size, same relative centre.
+            let d = crate::window::decor_for(crate::Mode::Normal, &look);
+            let rescale = |f: Rect, old_d: crate::window::Decor| -> Rect {
+                let c = crate::window::content_of(f, old_d);
+                let size = crate::window::frame_for(Size::new(k(c.w).max(1), k(c.h).max(1)), d);
+                // The screen is unchanged: keeping the centre keeps the relative position.
+                let (cx, cy) = (f.x + f.w / 2, f.y + f.h / 2);
+                Rect::new(cx - size.w / 2, cy - size.h / 2, size.w, size.h)
+            };
+            let old_look_d = crate::window::Decor { title: old.px(crate::look::TITLE_H), border: old.line(), radius: old.px(crate::look::RADIUS) };
+            w.restore = rescale(w.restore, old_look_d);
+            if w.mode == crate::Mode::Normal {
+                w.frame = rescale(w.frame, old_look_d);
+            }
+        }
+        for i in 0..self.wins.len() {
+            let (mode, id) = (self.wins[i].mode, self.wins[i].id);
+            let f = if mode == crate::Mode::Normal { self.fit(self.wins[i].frame) } else { self.mode_frame(id, mode) };
+            self.wins[i].frame = f;
+            let r = self.fit(self.wins[i].restore);
+            self.wins[i].restore = r;
+            self.configure(i, true);
+        }
+        self.relayout_panel();
+        self.damage_all();
+        self.refresh_pointer();
+        self.broadcast_settings();
+    }
+
+    /// A frame moved fully inside the work area when it fits (else constrained as by a drag),
+    /// with its content shrunk to fit if needed.
+    pub(crate) fn fit(&self, f: Rect) -> Rect {
+        let work = self.work_area();
+        let w = f.w.min(work.w).max(1);
+        let h = f.h.min(work.h).max(1);
+        let x = f.x.clamp(work.x, (work.right() - w).max(work.x));
+        let y = f.y.clamp(work.y, (work.bottom() - h).max(work.y));
+        Rect::new(x, y, w, h)
+    }
+
+    /// The host switched the display after [`HostAction::SetResolution`] (or tried to):
+    /// `size` is the mode it is in now. A real change re-lays out the desktop
+    /// ([`Engine::resize_screen`]), lowers the scale if it is no longer allowed and emits
+    /// [`HostAction::SettingChanged`] for what changed; either way clients get the current
+    /// settings (so a failed switch shows the old mode again).
+    pub fn resolution_changed(&mut self, size: Size) {
+        let before = (self.screen, self.look.s);
+        self.resize_screen(size);
+        if self.screen != before.0 {
+            let r = res_of(self.screen);
+            self.actions.push_back(HostAction::SettingChanged { setting: vibe_proto::Setting::Resolution { w: r.width, h: r.height } });
+        }
+        if self.look.s != before.1 {
+            self.actions.push_back(HostAction::SettingChanged { setting: vibe_proto::Setting::Scale(self.look.s.percent()) });
+        }
+        self.broadcast_settings();
     }
 
     /// Changes the screen size (mode change): re-renders the wallpaper, re-fits maximized,
@@ -258,8 +381,13 @@ impl Engine {
         }
         self.screen = size;
         self.wallpaper = wallpaper(size, self.look.dark);
-        self.panel.place(size);
-        self.launcher.place(self.panel.rect);
+        let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);
+        if s != self.look.s {
+            // The new screen is too small for the scale: lower it first (it re-lays out).
+            self.set_scale(s);
+        }
+        self.panel.place(size, self.look.s);
+        self.launcher.place(self.panel.rect, self.look.s);
         self.launcher.dirty = true;
         self.menu.open = false;
         self.switcher.open = false;
@@ -280,6 +408,7 @@ impl Engine {
         self.relayout_panel();
         self.pointer = Point::new(self.pointer.x.min(size.w - 1), self.pointer.y.min(size.h - 1));
         self.damage_all();
+        self.broadcast_settings();
     }
 
     /// True if the dark theme is active.
@@ -292,7 +421,7 @@ impl Engine {
         if dark == self.look.dark {
             return;
         }
-        self.look = Look::new(self.fonts, dark);
+        self.look = Look::new(self.fonts, dark, self.look.s);
         self.wallpaper = wallpaper(self.screen, dark);
         for w in &mut self.wins {
             w.title_dirty = true;
@@ -391,6 +520,9 @@ impl Engine {
             tz_minutes: self.tz_minutes,
             reduce_motion: self.reduce_motion,
             clock_24h: self.clock_24h,
+            scale: self.look.s.percent(),
+            resolution: res_of(self.screen),
+            boot_resolution: res_of(self.boot_screen),
         }
     }
 
@@ -429,6 +561,23 @@ impl Engine {
                 self.set_clock_24h(*v);
                 c
             }
+            Setting::Scale(v) => {
+                let Some(k) = Scale::new(*v).filter(|_| vibe_proto::scale_allowed(res_of(self.screen), *v)) else { return false };
+                let c = k != self.look.s;
+                self.set_scale(k);
+                c
+            }
+            Setting::Resolution { w, h } => {
+                let r = vibe_proto::Resolution::new(*w, *h);
+                if !vibe_proto::resolution_allowed(r, res_of(self.screen), res_of(self.boot_screen)) {
+                    return false;
+                }
+                if r != res_of(self.screen) {
+                    // Applied by the host; persisted by `resolution_changed` once it worked.
+                    self.actions.push_back(HostAction::SetResolution { width: *w as u32, height: *h as u32 });
+                }
+                return true;
+            }
         };
         if changed {
             // Normalized (e.g. "AZERTY" → "fr") so the host persists the canonical value.
@@ -443,14 +592,27 @@ impl Engine {
 
     /// Sends the current settings to every subscribed client.
     pub(crate) fn broadcast_settings(&mut self) {
-        if !self.clients.iter().any(|c| c.settings_sub) {
+        if !self.clients.iter().any(|c| c.settings_sub > 0) {
             return;
         }
         let settings = self.settings();
-        let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.settings_sub).map(|c| c.id).collect();
+        let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.settings_sub > 0).map(|c| c.id).collect();
         for c in ids {
-            self.send(c, Event::Settings { settings: settings.clone() });
+            self.send_settings(c, settings.clone());
         }
+    }
+
+    /// Sends `settings` in the event the client subscribed with.
+    pub(crate) fn send_settings(&mut self, client: ClientId, settings: vibe_proto::Settings) {
+        let full = self.clients.iter().any(|c| c.id == client && c.settings_sub >= 2);
+        let ev = if full {
+            Event::FullSettings { settings }
+        } else {
+            // Exactly what a version-1 client decodes: the newer fields at their defaults.
+            let d = vibe_proto::Settings::default();
+            Event::Settings { settings: vibe_proto::Settings { scale: d.scale, resolution: d.resolution, boot_resolution: d.boot_resolution, ..settings } }
+        };
+        self.send(client, ev);
     }
 
     /// Replaces the launcher's app list.
@@ -554,7 +716,7 @@ impl Engine {
         let hidden = self.panel_hidden();
         if hidden != self.panel_was_hidden {
             self.panel_was_hidden = hidden;
-            self.damage.add(self.panel.rect.outset(crate::render::OVERLAY_REACH));
+            self.damage.add(self.panel.rect.outset(self.overlay_reach()));
         }
         self.prepare();
         let mut damage = core::mem::take(&mut self.damage);
@@ -727,7 +889,7 @@ impl Engine {
         }
         let id = ClientId(self.next_client);
         self.next_client = self.next_client.wrapping_add(1).max(1);
-        self.clients.push(Client { id, greeted: false, name: String::new(), icon: vibe_ui::Icon::Grid, windows: 0, queued: 0, errors: 0, settings_sub: false });
+        self.clients.push(Client { id, greeted: false, name: String::new(), icon: vibe_ui::Icon::Grid, windows: 0, queued: 0, errors: 0, settings_sub: 0 });
         Some(id)
     }
 

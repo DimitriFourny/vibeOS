@@ -10,6 +10,8 @@
 //! | `timezone` | offset from UTC: `+01:00`, `-05:30` or minutes (`60`) | `+00:00` |
 //! | `reduce_motion` | `true`/`false` (`yes`/`no`, `on`/`off`, `1`/`0`) | `false` |
 //! | `clock_24h` | the same booleans | `true` |
+//! | `scale` | UI scale in percent: `100`, `125`, `150`, `175`, `200` | `100` |
+//! | `resolution` | screen mode `WIDTHxHEIGHT` (`1920x1200`) | the mode the display booted in |
 //!
 //! Parsing is total and tolerant: garbage (binary bytes, lines without `=`, bad values, a file
 //! larger than [`MAX_FILE`]) is skipped with a warning and the setting keeps its default, so
@@ -18,14 +20,14 @@
 //!
 //! **Precedence** ([`resolve`]): built-in defaults < `hosttz=` on the command line (the host's
 //! zone, a default only) < the file < explicit command-line options (`theme=`, `kbd=`, `tz=`,
-//! `reducemotion`, `clock=`). Command-line values apply to that boot only: the host persists
+//! `reducemotion`, `clock=`, `scale=`, `res=`). Command-line values apply to that boot only: the host persists
 //! only settings the user changes ([`crate::HostAction::SettingChanged`] → [`store`]).
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use vibe_proto::{Setting, Settings, TZ_MAX_MINUTES, TZ_MIN_MINUTES};
+use vibe_proto::{Resolution, Setting, Settings, MAX_MODE_SIDE, SCALES, TZ_MAX_MINUTES, TZ_MIN_MINUTES};
 
 use crate::keymap::Layout;
 
@@ -46,6 +48,10 @@ pub const KEY_TIMEZONE: &str = "timezone";
 pub const KEY_REDUCE_MOTION: &str = "reduce_motion";
 /// Key of the 24-hour clock.
 pub const KEY_CLOCK_24H: &str = "clock_24h";
+/// Key of the UI scale.
+pub const KEY_SCALE: &str = "scale";
+/// Key of the screen resolution.
+pub const KEY_RESOLUTION: &str = "resolution";
 
 const HEADER: &str =
     "# vibeOS desktop preferences (written by the Settings app; edits are kept).\n";
@@ -274,6 +280,8 @@ pub fn entry(s: &Setting) -> (&'static str, String) {
         Setting::TzMinutes(m) => (KEY_TIMEZONE, format_offset(*m)),
         Setting::ReduceMotion(v) => (KEY_REDUCE_MOTION, b(*v)),
         Setting::Clock24h(v) => (KEY_CLOCK_24H, b(*v)),
+        Setting::Scale(v) => (KEY_SCALE, format!("{}", v)),
+        Setting::Resolution { w, h } => (KEY_RESOLUTION, format!("{}x{}", w, h)),
     }
 }
 
@@ -318,6 +326,32 @@ pub fn apply_file(p: &Prefs, s: &mut Settings, warnings: &mut Vec<String>) {
             None => bad(KEY_CLOCK_24H, v),
         }
     }
+    if let Some(v) = p.get(KEY_SCALE) {
+        match parse_scale(v) {
+            Some(k) => s.scale = k,
+            None => bad(KEY_SCALE, v),
+        }
+    }
+    if let Some(v) = p.get(KEY_RESOLUTION) {
+        match parse_resolution(v) {
+            Some(r) => s.resolution = r,
+            None => bad(KEY_RESOLUTION, v),
+        }
+    }
+}
+
+/// Parses a UI scale: one of [`vibe_proto::SCALES`], with an optional `%`.
+pub fn parse_scale(v: &str) -> Option<u16> {
+    let v = v.trim();
+    let v = v.strip_suffix('%').unwrap_or(v).trim_end();
+    let n = parse_int(v)?;
+    SCALES.iter().copied().find(|&s| s as i32 == n)
+}
+
+/// Parses a screen mode `WIDTHxHEIGHT` within the protocol's limits (at least 320x240, at
+/// most [`vibe_proto::MAX_MODE_SIDE`] a side).
+pub fn parse_resolution(v: &str) -> Option<Resolution> {
+    Resolution::parse(v).filter(|r| r.width >= 320 && r.height >= 240 && r.width <= MAX_MODE_SIDE && r.height <= MAX_MODE_SIDE)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -338,6 +372,10 @@ pub struct Overrides {
     pub reduce_motion: Option<bool>,
     /// `clock=24|12`.
     pub clock_24h: Option<bool>,
+    /// `scale=150`.
+    pub scale: Option<u16>,
+    /// `res=1920x1200`.
+    pub resolution: Option<Resolution>,
 }
 
 impl Overrides {
@@ -375,6 +413,14 @@ impl Overrides {
                     "24" | "24h" => o.clock_24h = Some(true),
                     "12" | "12h" => o.clock_24h = Some(false),
                     _ => warnings.push(format!("bad clock={} (12 or 24)", v)),
+                },
+                Some(("scale", v)) => match parse_scale(v) {
+                    Some(k) => o.scale = Some(k),
+                    None => warnings.push(format!("bad scale={} (100, 125, 150, 175 or 200)", v)),
+                },
+                Some(("res", v)) => match parse_resolution(v) {
+                    Some(r) => o.resolution = Some(r),
+                    None => warnings.push(format!("bad res={} (WIDTHxHEIGHT)", v)),
                 },
                 _ if a == "reducemotion" || a == "reduce_motion" => o.reduce_motion = Some(true),
                 _ => {}
@@ -421,6 +467,12 @@ pub fn resolve(file: Option<&[u8]>, o: &Overrides) -> Resolved {
     }
     if let Some(c) = o.clock_24h {
         s.clock_24h = c;
+    }
+    if let Some(k) = o.scale {
+        s.scale = k;
+    }
+    if let Some(r) = o.resolution {
+        s.resolution = r;
     }
     Resolved {
         settings: s,
@@ -486,7 +538,8 @@ mod tests {
                 layout: "fr".into(),
                 tz_minutes: 330,
                 reduce_motion: true,
-                clock_24h: false
+                clock_24h: false,
+                ..Settings::default()
             }
         );
         // No file: defaults (host zone as the default zone).
@@ -517,7 +570,8 @@ mod tests {
                 layout: "us".into(),
                 tz_minutes: -300,
                 reduce_motion: true,
-                clock_24h: true
+                clock_24h: true,
+                ..Settings::default()
             }
         );
         // ... without touching the document that will be written back.
@@ -530,6 +584,39 @@ mod tests {
         );
         assert_eq!(o, Overrides::default());
         assert_eq!(w.len(), 4);
+    }
+
+    #[test]
+    fn display_keys() {
+        let file = b"scale = 150\nresolution = 1920x1200\n";
+        let r = resolve(Some(file), &Overrides::default());
+        assert!(r.file_warnings.is_empty(), "{:?}", r.file_warnings);
+        assert_eq!(r.settings.scale, 150);
+        assert_eq!(r.settings.resolution, Resolution::new(1920, 1200));
+        // Absent resolution: unknown (keep the boot mode).
+        let r = resolve(Some(b"scale=125%\n"), &Overrides::default());
+        assert_eq!((r.settings.scale, r.settings.resolution), (125, Resolution::default()));
+        // The command line wins.
+        let mut w = Vec::new();
+        let o = Overrides::parse("scale=200 res=2560x1600".split(' '), &mut w);
+        assert!(w.is_empty(), "{w:?}");
+        let r = resolve(Some(file), &o);
+        assert_eq!((r.settings.scale, r.settings.resolution), (200, Resolution::new(2560, 1600)));
+        assert_eq!(r.prefs.get(KEY_SCALE), Some("150"));
+        // Bad values: warnings, defaults kept.
+        let r = resolve(Some(b"scale = 110\nresolution = big\n"), &Overrides::default());
+        assert_eq!(r.file_warnings.len(), 2);
+        assert_eq!((r.settings.scale, r.settings.resolution), (100, Resolution::default()));
+        let o = Overrides::parse(["scale=0", "res=10x10", "res=1920"].into_iter(), &mut w);
+        assert_eq!((o.scale, o.resolution), (None, None));
+        assert_eq!(w.len(), 3);
+        // Storing writes canonical values that read back.
+        let mut p = Prefs::new();
+        store(&mut p, &Setting::Scale(175));
+        store(&mut p, &Setting::Resolution { w: 1440, h: 900 });
+        assert!(p.to_text().ends_with("scale = 175\nresolution = 1440x900\n"));
+        let r = resolve(Some(p.to_text().as_bytes()), &Overrides::default());
+        assert_eq!((r.settings.scale, r.settings.resolution), (175, Resolution::new(1440, 900)));
     }
 
     #[test]

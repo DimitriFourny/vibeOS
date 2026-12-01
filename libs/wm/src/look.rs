@@ -2,17 +2,24 @@
 //! from the vibe-ui "Lagoon" theme), the procedural wallpaper, and small geometry helpers.
 
 use vibe_gfx::{Canvas, Color, GradientStop, LinearGradient, Path, Point, Rect, Size, Surface};
-use vibe_ui::{Fonts, Theme};
+use vibe_ui::{Fonts, Scale, Theme};
 
 /// Colours and metrics of everything the compositor draws itself.
 #[derive(Clone, Copy)]
 pub(crate) struct Look {
+    /// The vibe-ui theme at the desktop's scale.
     pub ui: Theme,
     pub dark: bool,
+    /// The UI scale every metric here is computed for.
+    pub s: Scale,
     /// Title bar height.
     pub title_h: i32,
     /// Window corner radius (normal state).
     pub radius: i32,
+    /// Hairline width (window border, separators).
+    pub line: i32,
+    /// How far a window shadow can reach beyond its frame (for damage).
+    pub reach: i32,
     /// Hairline around windows.
     pub border: Color,
     pub title_bg: Color,
@@ -42,8 +49,8 @@ pub(crate) const SHADOW_BLUR_FOCUS: i32 = 30;
 pub(crate) const SHADOW_OFF_FOCUS: i32 = 12;
 pub(crate) const SHADOW_BLUR_IDLE: i32 = 18;
 pub(crate) const SHADOW_OFF_IDLE: i32 = 6;
-/// How far any window shadow can reach beyond the frame (for damage).
-pub(crate) const SHADOW_REACH: i32 = SHADOW_BLUR_FOCUS + SHADOW_OFF_FOCUS;
+/// How far any window shadow can reach beyond the frame (for damage), plus slack.
+pub(crate) const SHADOW_REACH: i32 = SHADOW_BLUR_FOCUS + SHADOW_OFF_FOCUS + 2;
 /// Panel: floating bar at the bottom.
 pub(crate) const PANEL_H: i32 = 48;
 pub(crate) const PANEL_MARGIN: i32 = 8;
@@ -52,15 +59,19 @@ pub(crate) const PANEL_RADIUS: i32 = 14;
 pub(crate) const PANEL_RESERVE: i32 = PANEL_H + 2 * PANEL_MARGIN;
 
 impl Look {
-    pub fn new(fonts: Fonts, dark: bool) -> Look {
-        let ui = if dark { Theme::dark(fonts) } else { Theme::light(fonts) };
+    pub fn new(fonts: Fonts, dark: bool, s: Scale) -> Look {
+        let ui = if dark { Theme::dark(fonts) } else { Theme::light(fonts) }.scaled(s);
         let c = &ui.colors;
+        let (title_h, radius, line, reach) = (s.px(TITLE_H), s.px(RADIUS), s.line(), s.px(SHADOW_REACH));
         if dark {
             Look {
                 ui,
                 dark,
-                title_h: TITLE_H,
-                radius: RADIUS,
+                s,
+                title_h,
+                radius,
+                line,
+                reach,
                 border: Color::rgba(160, 200, 200, 40),
                 title_bg: Color::hex(0x222A2C),
                 title_bg_idle: Color::hex(0x1A2022),
@@ -83,8 +94,11 @@ impl Look {
             Look {
                 ui,
                 dark,
-                title_h: TITLE_H,
-                radius: RADIUS,
+                s,
+                title_h,
+                radius,
+                line,
+                reach,
                 border: Color::rgba(20, 50, 52, 46),
                 title_bg: Color::hex(0xFCFDFD),
                 title_bg_idle: Color::hex(0xEEF1F1),
@@ -104,6 +118,23 @@ impl Look {
                 popup_shadow: Color::rgba(8, 36, 40, 90),
             }
         }
+    }
+
+    /// Logical units to pixels at the desktop's scale.
+    #[inline]
+    pub fn px(&self, v: i32) -> i32 {
+        self.s.px(v)
+    }
+
+    /// Fractional logical lengths to pixels.
+    #[inline]
+    pub fn pxf(&self, v: f32) -> f32 {
+        self.s.pxf(v)
+    }
+
+    /// Screen space reserved at the bottom for the panel.
+    pub fn panel_reserve(&self) -> i32 {
+        self.px(PANEL_RESERVE)
     }
 }
 

@@ -30,7 +30,17 @@
 //! - time: [`Engine::tick`] when [`Engine::next_deadline`] passes;
 //! - settings: [`Engine::set_status`], [`Engine::set_wall_clock`], [`Engine::set_dark`],
 //!   [`Engine::set_layout`], [`Engine::set_reduce_motion`], [`Engine::set_apps`],
-//!   [`Engine::resize_screen`], [`Engine::set_timezone`], [`Engine::set_clock_24h`].
+//!   [`Engine::resize_screen`], [`Engine::set_timezone`], [`Engine::set_clock_24h`],
+//!   [`Engine::set_scale`].
+//!
+//! **Scale and resolution.** Everything the engine draws (frames, panel, launcher, menus,
+//! switcher, cursors) is sized by the UI scale ([`Config::scale`], [`Engine::set_scale`]);
+//! positions and sizes in the API stay physical pixels. A scale change keeps each window's
+//! logical size and relative position (re-fitting maximized / tiled / fullscreen ones) and
+//! tells clients through `Configure` + the settings event. A resolution requested through
+//! [`vibe_proto::Setting::Resolution`] is not applied by the engine: it emits
+//! [`HostAction::SetResolution`]; the host switches the display and reports the outcome with
+//! [`Engine::resolution_changed`].
 //!
 //! **Desktop settings.** [`Engine::settings`] reports the current [`vibe_proto::Settings`];
 //! clients read and change them through the protocol ([`vibe_proto::Request::GetSettings`],
@@ -215,8 +225,14 @@ pub struct Config {
     pub reduce_motion: bool,
     /// Draw the cursor into the framebuffer (fallback when there is no hardware cursor).
     pub software_cursor: bool,
-    /// Cursor image size in pixels (32 = 1×; at most 64).
+    /// Cursor image size in pixels at 100 % (32 = 1×); images are rasterized at this size
+    /// times the UI scale, at most 64.
     pub cursor_size: i32,
+    /// UI scale in percent (one of [`vibe_proto::SCALES`]; lowered to
+    /// [`vibe_proto::clamp_scale`] if the screen is too small for it).
+    pub scale: u16,
+    /// The mode the display booted in (offered by the Settings app; default: `screen`).
+    pub boot_screen: Option<Size>,
     /// Minimum time between frames (ms); 16 ≈ 60 Hz.
     pub frame_interval_ms: u32,
     /// Show the clock (wakes the engine once a minute).
@@ -243,6 +259,8 @@ impl Default for Config {
             reduce_motion: false,
             software_cursor: false,
             cursor_size: 32,
+            scale: 100,
+            boot_screen: None,
             frame_interval_ms: 16,
             clock: true,
             tz_minutes: 0,
@@ -284,6 +302,15 @@ pub enum HostAction {
     SettingChanged {
         /// The new value.
         setting: vibe_proto::Setting,
+    },
+    /// The user asked for another screen mode (validated): switch the display to it, then
+    /// call [`Engine::resolution_changed`] with the mode the display is in afterwards
+    /// (unchanged if the switch failed).
+    SetResolution {
+        /// Width in pixels.
+        width: u32,
+        /// Height in pixels.
+        height: u32,
     },
 }
 

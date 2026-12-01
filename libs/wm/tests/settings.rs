@@ -134,7 +134,10 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             layout: "fr".into(),
             tz_minutes: -330,
             reduce_motion: true,
-            clock_24h: false
+            clock_24h: false,
+            scale: 100,
+            resolution: vibe_proto::Resolution::new(1280, 800),
+            boot_resolution: vibe_proto::Resolution::new(1280, 800),
         }
     );
 
