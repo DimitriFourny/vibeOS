@@ -332,3 +332,56 @@ fn glob_expansion() {
     assert_eq!(x("nope/*"), Vec::<String>::new());
     assert_eq!(x("*.none"), Vec::<String>::new());
 }
+
+#[test]
+fn script_interpreter_line() {
+    use crate::script::{LINE_MAX, PROBE, Script, classify};
+    assert_eq!(
+        classify(b"#!/bin/sh\necho hi\n"),
+        Script::Interpreter("/bin/sh", None)
+    );
+    // Spaces, a CR, one argument (the rest of the line, as on Unix).
+    assert_eq!(
+        classify(b"#! /bin/sh \r\n"),
+        Script::Interpreter("/bin/sh", None)
+    );
+    assert_eq!(
+        classify(b"#!/bin/tool  -x  y z\t\nbody"),
+        Script::Interpreter("/bin/tool", Some("-x  y z"))
+    );
+    // The whole file is the line.
+    assert_eq!(classify(b"#!/bin/sh"), Script::Interpreter("/bin/sh", None));
+    // Not absolute, empty, not UTF-8, too long.
+    assert_eq!(classify(b"#!sh\n"), Script::BadLine);
+    assert_eq!(classify(b"#!\n"), Script::BadLine);
+    assert_eq!(classify(b"#!  \n"), Script::BadLine);
+    assert_eq!(classify(b"#!/bin/\xff\n"), Script::BadLine);
+    let mut long = format!("#!/{}", "a".repeat(LINE_MAX - 1)).into_bytes();
+    assert_eq!(long.len() - 2, LINE_MAX);
+    long.push(b'\n');
+    assert!(matches!(classify(&long), Script::Interpreter(..)));
+    long.insert(3, b'a');
+    assert_eq!(classify(&long), Script::BadLine);
+    let mut probe = b"#!/".to_vec();
+    probe.resize(PROBE, b'a');
+    assert_eq!(classify(&probe), Script::BadLine);
+}
+
+#[test]
+fn script_text_or_binary() {
+    use crate::script::{PROBE, Script, classify};
+    assert_eq!(classify(b"echo hello\nexit 3\n"), Script::Shell);
+    assert_eq!(classify(b""), Script::Shell);
+    assert_eq!(classify("echo h\u{e9}\n".as_bytes()), Script::Shell);
+    assert_eq!(classify(b"\x7fELF\x02\x01\x01\0\0"), Script::Binary);
+    assert_eq!(classify(b"text then \0 nul"), Script::Binary);
+    assert_eq!(classify(b"\xff\xfe junk"), Script::Binary);
+    // A character cut by the end of the probe is text; at the end of a short file it is not.
+    let mut cut = b"echo ".to_vec();
+    cut.resize(PROBE - 1, b'a');
+    cut.push(0xc3);
+    assert_eq!(classify(&cut), Script::Shell);
+    assert_eq!(classify(b"echo \xc3"), Script::Binary);
+    // `#` alone, or `# !`, is a comment: a shell script.
+    assert_eq!(classify(b"# comment\necho\n"), Script::Shell);
+}

@@ -13,12 +13,18 @@
 //!
 //! `-c` and scripts with a control channel still catch Ctrl-C and pass it on to their
 //! programs (and stop), so an interrupt never leaves an orphan behind.
+//!
+//! **Type-ahead** (a tty's INTR): nothing typed before a Ctrl-C runs after it. At the prompt
+//! the Ctrl-C drops the line being edited and the input queued but not read yet; while a
+//! foreground job runs, a Ctrl-C that terminates it drops the input queued behind it too
+//! (one that a program caught leaves the queue to that program). The terminal side drops
+//! what it still holds ([`Shell::discard_type_ahead`] says where the two meet).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use vibe_rt::abi::WaitItem;
-use vibe_rt::abi::signals;
+use vibe_rt::abi::{limits, obj, signals};
 use vibe_rt::env;
 use vibe_rt::fs::{self, path};
 use vibe_rt::handle::{wait_item, wait_many};
@@ -152,11 +158,20 @@ impl Shell {
         let mut c = Completer { cwd };
         let result = loop {
             if !self.pending.is_empty() {
+                // A Ctrl-C that came while a command ran discards the type-ahead read
+                // with it: see the notices before running more of it.
+                if self.term.ctl.is_some()
+                    && let Some(i) = self.control()
+                    && let Some(r) = self.at_prompt(i, ed, &mut buf)
+                {
+                    break r;
+                }
                 let (ev, used) = ed.feed_bytes(&self.pending, &mut buf, &mut c);
                 self.pending.drain(..used);
                 match ev {
                     Event::Pending => {}
                     Event::Line(l) => break Some(l),
+                    // The byte 0x03 (no control channel): what follows it was typed after.
                     Event::Interrupt => break Some(String::new()),
                     Event::Eof => break None,
                 }
@@ -164,19 +179,63 @@ impl Shell {
             let _ = self.out.write(&buf);
             buf.clear();
             let _ = self.out.flush();
-            match self.wait_input() {
-                Input::Bytes => {}
-                Input::Eof => break None,
-                Input::Interrupt => {
-                    ed.interrupt(&mut buf);
-                    break Some(String::new());
-                }
-                Input::Resized => ed.set_cols(self.term.cols(), &mut buf),
+            let i = self.wait_input();
+            if let Some(r) = self.at_prompt(i, ed, &mut buf) {
+                break r;
             }
         };
         let _ = self.out.write(&buf);
         self.term.scratch = buf;
         result
+    }
+
+    /// Applies `i` to the line being edited; `Some(result)` ends the line.
+    fn at_prompt(
+        &mut self,
+        i: Input,
+        ed: &mut Editor,
+        buf: &mut Vec<u8>,
+    ) -> Option<Option<String>> {
+        match i {
+            Input::Bytes => None,
+            Input::Eof => Some(None),
+            Input::Interrupt => {
+                ed.interrupt(buf);
+                self.discard_type_ahead();
+                Some(Some(String::new()))
+            }
+            Input::Resized => {
+                ed.set_cols(self.term.cols(), buf);
+                None
+            }
+        }
+    }
+
+    /// Ctrl-C from the terminal discards type-ahead, as a tty's INTR does: the bytes the
+    /// shell read but did not run, and those queued on its input. The notice and the bytes
+    /// travel on two queues with no common order, so bytes typed *after* the Ctrl-C that are
+    /// already queued when the shell sees it go too (a paste holding a Ctrl-C; never a
+    /// person, whose next key comes long after the shell has handled it). Only a channel is
+    /// drained (a file given as input is left alone), and boundedly.
+    fn discard_type_ahead(&mut self) {
+        self.pending.clear();
+        if !self
+            .input
+            .handle()
+            .info()
+            .is_ok_and(|i| i.obj_type == obj::CHANNEL)
+        {
+            return;
+        }
+        let mut b = [0u8; 4096];
+        let mut left = (limits::CHANNEL_QUEUE_MAX + 1) * limits::MSG_BYTES_MAX;
+        while left > 0 {
+            match self.input.try_read(&mut b) {
+                Ok(k) if k > 0 => left = left.saturating_sub(k),
+                // Empty, or the end of input (seen again by the next read).
+                _ => break,
+            }
+        }
     }
 
     /// Waits for input bytes (appended to `pending`) or a control notice.
@@ -291,11 +350,19 @@ impl Shell {
             } else {
                 let mut buf = [0u8; 64];
                 match self.input.try_read(&mut buf) {
-                    Ok(n) if buf[..n].contains(&0x03) => Some(Input::Interrupt),
-                    Ok(n) => {
-                        self.pending.extend_from_slice(&buf[..n]);
-                        None
-                    }
+                    Ok(n) => match buf[..n].iter().position(|&b| b == 0x03) {
+                        // In-band, so exact: what was typed before it is dropped, what
+                        // follows is kept.
+                        Some(i) => {
+                            self.pending.clear();
+                            self.pending.extend_from_slice(&buf[i + 1..n]);
+                            Some(Input::Interrupt)
+                        }
+                        None => {
+                            self.pending.extend_from_slice(&buf[..n]);
+                            None
+                        }
+                    },
                     Err(_) => None,
                 }
             };
@@ -306,9 +373,18 @@ impl Shell {
                 .filter_map(|(k, _)| k.as_mut());
             match ev {
                 Some(Input::Interrupt) => {
-                    let mut killed = false;
+                    let (mut killed, mut delivered) = (false, false);
                     for k in live {
-                        killed |= k.interrupt() == Interrupted::Killed;
+                        match k.interrupt() {
+                            Interrupted::Killed => killed = true,
+                            Interrupted::Delivered => delivered = true,
+                        }
+                    }
+                    // The job is over: what was typed ahead for it or for the shell is
+                    // dropped (before the `^C` that tells the terminal it was handled). A
+                    // program that caught the Ctrl-C keeps reading the queue: its call.
+                    if killed && !delivered && self.term.ctl.is_some() {
+                        self.discard_type_ahead();
                     }
                     if killed && !self.interrupted {
                         self.interrupted = true;

@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sh::glob;
+use sh::script::{self, Script};
 use sh::syntax::{self, AndOr, Connector, Pipeline, RedirKind};
 use vibe_rt::abi::{EXIT_KILLED, rights};
 use vibe_rt::channel::Channel;
@@ -19,7 +20,7 @@ use vibe_rt::fs::{self, OpenOptions};
 use vibe_rt::io::Stream;
 use vibe_rt::process::Command;
 use vibe_rt::session::Child;
-use vibe_rt::tty::{Control, Notice};
+use vibe_rt::tty::{Control, Notice, WinSize};
 use vibe_rt::{AsHandle, Error, Handle, env};
 
 use crate::builtins::is_builtin;
@@ -318,19 +319,15 @@ impl Shell {
         })
     }
 
-    /// The input of a program the shell starts in the foreground with no `<`.
-    fn default_input(&self, background: bool) -> Option<Handle> {
-        let shared = !background
+    /// The first command of a job with no `<` reads the shell's own input (the terminal's
+    /// queue, or a script's input) when it runs in the foreground in a terminal or a script;
+    /// otherwise it gets an empty input.
+    fn shares_input(&self, background: bool) -> bool {
+        !background
             && match self.mode {
                 Mode::Interactive => self.term.ctl.is_some(),
                 Mode::Script | Mode::Stage => true,
-            };
-        if shared {
-            self.input.handle().duplicate(rights::SAME).ok()
-        } else {
-            // End of input at once.
-            Channel::create().ok().map(|(a, _)| a.into_handle())
-        }
+            }
     }
 
     /// Starts the stages connected by channels. Returns the children (`None`: could not
@@ -346,14 +343,16 @@ impl Shell {
         let mut kids = Vec::with_capacity(n);
         let mut codes = Vec::with_capacity(n);
         let mut next_in: Option<Handle> = None;
-        let terminal = !background && self.term.ctl.is_some();
+        let size = (!background && self.term.ctl.is_some()).then_some(self.term.size);
         for (i, st) in stages.into_iter().enumerate() {
             let pipe_in = next_in.take();
+            // `Ok(None)`: the shell's own input.
             let input = match (st.input, pipe_in) {
-                (Some(h), _) => Some(h),
-                (None, Some(h)) => Some(h),
-                (None, None) if i == 0 => self.default_input(background),
-                (None, None) => None,
+                (Some(h), _) | (None, Some(h)) => Ok(Some(h)),
+                (None, None) if i == 0 && self.shares_input(background) => Ok(None),
+                // End of input at once.
+                (None, None) if i == 0 => Channel::create().map(|(a, _)| Some(a.into_handle())),
+                (None, None) => Err(Error::INVALID),
             };
             let mut output = st.output;
             if i + 1 < n {
@@ -367,9 +366,8 @@ impl Shell {
                     Err(e) => out!(self, "sh: {}\n", msg(e)),
                 }
             }
-            let output = output.or_else(|| self.out.stream().handle().duplicate(rights::SAME).ok());
             let name = st.argv.first().cloned().unwrap_or_default();
-            let (Some(input), Some(output)) = (input, output) else {
+            let Ok(input) = input else {
                 kids.push(None);
                 codes.push(Some(126));
                 continue;
@@ -380,43 +378,45 @@ impl Shell {
                 codes.push(Some(0));
                 continue;
             }
-            let path = if st.builtin {
-                String::from("/bin/sh")
-            } else if name.contains('/') {
-                env::absolute(&name).into_owned()
-            } else {
-                format!("/bin/{name}")
+            let job = Launch {
+                args: if st.builtin {
+                    &st.argv[..]
+                } else {
+                    &st.argv[1..]
+                },
+                assigns: &st.assigns,
+                input: input.as_ref().unwrap_or(self.input.handle()),
+                output: output.as_ref().unwrap_or(self.out.stream().handle()),
+                size,
             };
-            let mut cmd = Command::new(&path);
-            if st.builtin {
-                cmd = cmd.arg("--builtin");
-                cmd = cmd.args(st.argv.iter().map(String::as_str));
+            let r = if st.builtin {
+                job.start("/bin/sh", &["--builtin"]).map_err(Fail::Spawn)
+            } else if name.contains('/') {
+                job.launch(&env::absolute(&name))
             } else {
-                cmd = cmd.args(st.argv[1..].iter().map(String::as_str));
-            }
-            for (k, v) in &st.assigns {
-                cmd = cmd.env(k, v);
-            }
-            cmd = cmd.handle(input).handle(output);
-            let mut ctl = None;
-            if terminal && let Ok((c, h)) = Control::pair() {
-                let _ = c.send(Notice::WinSize(self.term.size));
-                cmd = cmd.handle(h);
-                ctl = Some(c);
-            }
-            match cmd.spawn() {
-                Ok(p) => {
-                    kids.push(Some(Child::new(p, ctl)));
+                job.launch(&format!("/bin/{name}"))
+            };
+            match r {
+                Ok(c) => {
+                    kids.push(Some(c));
                     codes.push(None);
                 }
-                Err(e) => {
-                    let code = match e {
-                        Error::NOT_FOUND => {
+                Err(f) => {
+                    let code = match f {
+                        Fail::Spawn(Error::NOT_FOUND) => {
                             out!(self, "{}: command not found\n", name);
                             127
                         }
-                        e => {
+                        Fail::Spawn(e) => {
                             out!(self, "{}: {}\n", name, msg(e));
+                            126
+                        }
+                        Fail::Interpreter(i, e) => {
+                            out!(self, "{}: bad interpreter {}: {}\n", name, i, msg(e));
+                            126
+                        }
+                        Fail::BadLine => {
+                            out!(self, "{}: bad #! line\n", name);
                             126
                         }
                     };
@@ -427,5 +427,76 @@ impl Shell {
         }
         let _ = self.out.flush();
         (kids, codes)
+    }
+}
+
+/// Why a command did not start.
+enum Fail {
+    Spawn(Error),
+    /// The `#!` interpreter could not be started.
+    Interpreter(String, Error),
+    /// The `#!` line is unusable.
+    BadLine,
+}
+
+/// One program to start: what it gets besides its path.
+struct Launch<'a> {
+    args: &'a [String],
+    assigns: &'a [(String, String)],
+    input: &'a Handle,
+    output: &'a Handle,
+    /// In a terminal: a control channel, starting with this size.
+    size: Option<WinSize>,
+}
+
+impl Launch<'_> {
+    /// Spawns `prog pre... args...`. The child gets duplicates of the streams: the kernel
+    /// takes a spawn's handles even when it refuses the file, and a script is started again.
+    fn start(&self, prog: &str, pre: &[&str]) -> Result<Child, Error> {
+        let mut cmd = Command::new(prog)
+            .args(pre.iter().copied())
+            .args(self.args.iter().map(String::as_str));
+        for (k, v) in self.assigns {
+            cmd = cmd.env(k, v);
+        }
+        cmd = cmd
+            .handle(self.input.duplicate(rights::SAME)?)
+            .handle(self.output.duplicate(rights::SAME)?);
+        let mut ctl = None;
+        if let Some(ws) = self.size
+            && let Ok((c, h)) = Control::pair()
+        {
+            let _ = c.send(Notice::WinSize(ws));
+            cmd = cmd.handle(h);
+            ctl = Some(c);
+        }
+        cmd.spawn().map(|p| Child::new(p, ctl))
+    }
+
+    /// Starts the program at `path`; a file the kernel refuses as not a program is run as
+    /// a script when it is one (see [`sh::script`]). Only that failure costs a read.
+    fn launch(&self, path: &str) -> Result<Child, Fail> {
+        match self.start(path, &[]) {
+            Err(Error::BAD_ELF) => {}
+            r => return r.map_err(Fail::Spawn),
+        }
+        let mut head = [0u8; script::PROBE];
+        let n = match fs::File::open(path).and_then(|f| f.read_at(&mut head, 0)) {
+            Ok(n) => n,
+            Err(Error::IS_DIR) => return Err(Fail::Spawn(Error::IS_DIR)),
+            Err(_) => return Err(Fail::Spawn(Error::BAD_ELF)),
+        };
+        match script::classify(&head[..n]) {
+            Script::Interpreter(i, arg) => {
+                let r = match arg {
+                    Some(a) => self.start(i, &[a, path]),
+                    None => self.start(i, &[path]),
+                };
+                r.map_err(|e| Fail::Interpreter(String::from(i), e))
+            }
+            Script::Shell => self.start("/bin/sh", &[path]).map_err(Fail::Spawn),
+            Script::BadLine => Err(Fail::BadLine),
+            Script::Binary => Err(Fail::Spawn(Error::BAD_ELF)),
+        }
     }
 }

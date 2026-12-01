@@ -34,7 +34,9 @@
 //! **Builtins** (`help` lists them): the file commands of [`files`], the shell commands of
 //! [`builtins`] and [`shell`] (`ps`, `threads`, `mem`, `jobs`, `kill`, `poweroff`,
 //! `reboot`, `exit`, `run`). Anything else runs `/bin/<name>` (or a path) with the shell's
-//! environment (working directory and exported variables, see `vibe_rt::env`). In a
+//! environment (working directory and exported variables, see `vibe_rt::env`); a file the
+//! kernel refuses as not a program runs as a script when it is one (`#!` line, or text:
+//! [`sh::script`]), so `./hello.sh` works like `sh hello.sh`. In a
 //! pipeline or in the background a builtin runs as `sh --builtin <name> <args>`, a process
 //! of its own (so `cd` there changes nothing, as in a POSIX subshell).
 

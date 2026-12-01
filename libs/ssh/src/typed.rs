@@ -14,8 +14,8 @@
 //! the discarded bytes give their window back to the client.
 //!
 //! What the program does with input it has not read yet when the interrupt arrives is up to
-//! it: the stream and the control channel are two queues. (The vibeOS shell, as under the GUI
-//! terminal and the serial console, reads such a line after handling the interrupt.)
+//! it: the stream and the control channel are two queues. (The vibeOS shell discards it, as
+//! under the GUI terminal and the serial console, which apply the same rule.)
 //!
 //! One limit no server can lift: a client whose whole channel window is used by type-ahead
 //! the program does not read cannot send the Ctrl-C byte at all until the window re-opens;

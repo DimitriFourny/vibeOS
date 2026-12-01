@@ -1,7 +1,8 @@
 //! The shell without a terminal: `sh -c` (pipes, redirections, statuses, variables), the
 //! process environment (working directory and variables inherited across spawn), the
 //! session library's `capture` (deadline, output bound, input), back-pressure in pipelines,
-//! and leak checks over hundreds of runs.
+//! scripts run by naming them (`./s.sh`, `#!`), Ctrl-C and type-ahead in a session, and leak
+//! checks over hundreds of runs.
 
 use alloc::format;
 use alloc::string::String;
@@ -41,6 +42,18 @@ pub static TESTS: &[Test] = &[
     Test {
         name: "shell::script_file",
         f: script_file,
+    },
+    Test {
+        name: "shell::scripts_by_name",
+        f: scripts_by_name,
+    },
+    Test {
+        name: "shell::ctrl_c_type_ahead",
+        f: ctrl_c_type_ahead,
+    },
+    Test {
+        name: "shell::plain_ctrl_c_keeps_what_follows",
+        f: plain_ctrl_c_keeps_what_follows,
     },
     Test {
         name: "shell::env_api",
@@ -349,6 +362,159 @@ fn script_file() {
     let c = capture(Command::new(SH).arg("/nope.sh"), b"", 4096, deadline(10)).unwrap();
     check_eq!(c.code, 127);
     let _ = fs::remove_dir_all(&d);
+}
+
+/// A file the kernel refuses as not a program is run as a script: `#!` names its
+/// interpreter, text without it is run by the shell, anything else stays refused (126).
+fn scripts_by_name() {
+    let d = scratch("byname");
+    let w = |name: &str, text: &[u8]| fs::write(&format!("{d}/{name}"), text).unwrap();
+    w("hello.sh", b"#!/bin/sh\necho hello $GREET\nexit 3\n");
+    w("plain.sh", b"# no #! line\necho plain $GREET\n");
+    // The interpreter gets its one argument, the script's path, then the arguments.
+    w("args.sh", b"#!/bin/tests child:shell.args\n");
+    w("cat.sh", b"cat\n");
+    w("inner.sh", b"echo inner\nexit 5\n");
+    w("outer.sh", b"./inner.sh; echo outer $?\n./plain.sh | cat\n");
+    w("empty.sh", b"");
+    w("junk", b"\x01\x02\0\0binary");
+    w("noint.sh", b"#!/bin/nope\necho never\n");
+    w("badline.sh", b"#!relative\necho never\n");
+    w("viascript.sh", format!("#!{d}/plain.sh\n").as_bytes());
+    w("input", b"from a file\n");
+    let run = |line: &str| sh(&format!("cd {d}; {line}"));
+    let c = run("./hello.sh; echo status $?");
+    check_eq!(text(&c), "hello\nstatus 3\n");
+    let c = run("./hello.sh");
+    check_eq!(c.code, 3);
+    // `NAME=value` reaches the script's commands; an absolute path works too.
+    let c = run(&format!("GREET=you ./plain.sh; GREET=abs {d}/hello.sh"));
+    check_eq!(text(&c), "plain you\nhello abs\n");
+    let c = run("./args.sh a 'b c'");
+    check_eq!(text(&c), format!("{d}/args.sh\na\nb c\n"));
+    check_eq!(c.code, 0);
+    // In a pipeline (any position), with redirections.
+    let c = run("echo piped | ./cat.sh | ./cat.sh | cat; ./hello.sh | cat; echo $?");
+    check_eq!(text(&c), "piped\nhello\n0\n");
+    let c = run("./cat.sh < input; ./hello.sh > out; ./plain.sh >> out; cat out");
+    check_eq!(text(&c), "from a file\nhello\nplain\n");
+    // A script running scripts.
+    let c = run("./outer.sh");
+    check_eq!(text(&c), "inner\nouter 5\nplain\n");
+    check_eq!(c.code, 0);
+    let c = run("./empty.sh; echo $?");
+    check_eq!(text(&c), "0\n");
+    // Not scripts.
+    let c = run("./junk; echo $?");
+    check_eq!(text(&c), "./junk: not an executable\n126\n");
+    let c = run("./noint.sh; echo $?");
+    check_eq!(
+        text(&c),
+        "./noint.sh: bad interpreter /bin/nope: no such file or directory\n126\n"
+    );
+    let c = run("./badline.sh; echo $?");
+    check_eq!(text(&c), "./badline.sh: bad #! line\n126\n");
+    // No recursion: an interpreter that is itself a script is not a program.
+    let c = run("./viascript.sh; echo $?");
+    check_eq!(
+        text(&c),
+        format!("./viascript.sh: bad interpreter {d}/plain.sh: not an executable\n126\n")
+    );
+    // A bare name is looked up in /bin only (no search path).
+    let c = run("hello.sh");
+    check_eq!(c.code, 127);
+    // In the background (not waited for).
+    let c = run("./hello.sh | ./cat.sh > bg & ./inner.sh");
+    check_eq!(text(&c), "inner\n");
+    check_eq!(c.code, 5);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Reads the session's output until `want` appears (only the tail is kept); the output
+/// never holds `marker` (what the type-ahead tests must not run).
+fn read_until(s: &mut Session, acc: &mut Vec<u8>, want: &str) {
+    let end = Instant::after(Duration::from_secs(20));
+    loop {
+        s.read_output(READ_BUDGET, |b| acc.extend_from_slice(b));
+        check!(
+            !acc.windows(6).any(|w| w == b"marker"),
+            "type-ahead ran: {:?}",
+            String::from_utf8_lossy(acc)
+        );
+        if let Some(i) = acc.windows(want.len()).position(|w| w == want.as_bytes()) {
+            acc.drain(..i + want.len());
+            return;
+        }
+        if acc.len() > 64 * 1024 {
+            acc.drain(..acc.len() - 4096);
+        }
+        check!(
+            Instant::now() < end,
+            "waiting for {:?}: {:?}",
+            want,
+            String::from_utf8_lossy(&acc[acc.len().saturating_sub(400)..])
+        );
+        let _ = s.output().as_handle().wait(
+            signals::READABLE | signals::PEER_CLOSED,
+            Some(Instant::after(Duration::from_millis(500))),
+        );
+    }
+}
+
+/// Nothing typed before a Ctrl-C runs after it (a tty's INTR), at the prompt and behind a
+/// running command; what is typed after it runs.
+fn ctrl_c_type_ahead() {
+    let d = scratch("typeahead");
+    // More output than the shell's output queue holds (64 messages of 64 KiB).
+    expect(&format!("tests child:yes 2000000 > {d}/big"), "", 0);
+    // Wide enough for the `cat` line not to wrap.
+    let ws = WinSize {
+        cols: 250,
+        rows: 24,
+        width_px: 0,
+        height_px: 0,
+    };
+    let mut s = Session::spawn(Command::new(SH).env("TERM", "dumb"), Some(ws)).unwrap();
+    let mut acc = Vec::new();
+    read_until(&mut s, &mut acc, "$ ");
+    check!(s.child_mut().catches_interrupt());
+
+    // At the prompt: the shell is busy writing `cat`'s output, which it cannot finish until
+    // it is read, so a line and a Ctrl-C are both queued when it comes back to the prompt.
+    let big = format!("{d}/big");
+    s.send(format!("cat {big} {big} {big} {big}\r").as_bytes());
+    read_until(&mut s, &mut acc, "/big\n");
+    s.send(b"echo marker-$TERM\r");
+    check_eq!(s.interrupt(), vibe_rt::session::Interrupted::Delivered);
+    read_until(&mut s, &mut acc, "^C");
+    s.send(b"echo after-$TERM\r");
+    read_until(&mut s, &mut acc, "after-dumb\n");
+
+    // Behind a running command: it ends with 130 and the type-ahead goes with it.
+    s.send(b"tests child:block\r");
+    read_until(&mut s, &mut acc, "child:block\n");
+    s.send(b"echo marker2-$TERM\r");
+    check_eq!(s.interrupt(), vibe_rt::session::Interrupted::Delivered);
+    read_until(&mut s, &mut acc, "^C\n");
+    s.send(b"echo after2-$?\r");
+    read_until(&mut s, &mut acc, "after2-130\n");
+    s.close_input();
+    check_eq!(s.wait().unwrap(), 0);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Without a control channel Ctrl-C is the byte 0x03 in the input: in order, so what was
+/// typed after it is kept.
+fn plain_ctrl_c_keeps_what_follows() {
+    let mut s = Session::spawn(Command::new(SH), None).unwrap();
+    let mut acc = Vec::new();
+    read_until(&mut s, &mut acc, "$ ");
+    s.send(b"tests child:block\r");
+    read_until(&mut s, &mut acc, "child:block\n");
+    s.send(b"\x03echo plain-$?\r");
+    read_until(&mut s, &mut acc, "plain-130\n");
+    s.close_input();
+    check_eq!(s.wait().unwrap(), 0);
 }
 
 fn env_api() {

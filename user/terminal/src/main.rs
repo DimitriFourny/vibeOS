@@ -363,6 +363,10 @@ impl App_ {
             }
             Action::Interrupt => {
                 self.term.scroll_to_bottom();
+                // A tty's INTR: never held back behind input waiting for room, which it
+                // drops (what the program's queue took stays ahead of it).
+                self.sess.discard_pending_input();
+                self.watch_writable();
                 let _ = self.sess.interrupt();
                 self.frame();
             }

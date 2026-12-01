@@ -165,7 +165,13 @@ userspace).
 - **Streams**: a command-line program gets startup handles 0 = input and 1 = output (byte streams: a
   channel, the console or a file) and, in a terminal, a `vibe_rt::tty` control channel (window size,
   Ctrl-C). There is **one output stream**: messages go with the output. Ctrl-C rule: a parent delivers
-  INTERRUPT to a child that declared CATCH_INTERRUPT and terminates any other child.
+  INTERRUPT to a child that declared CATCH_INTERRUPT and terminates any other child. Type-ahead (a tty's
+  INTR; the GUI terminal, the serial console and sshd alike): a typed Ctrl-C is never held back; the
+  terminal side drops the input it still holds (`Session::discard_pending_input`), bytes the program's
+  queue already took stay ahead of it. The shell drops those: at the prompt the Ctrl-C discards the line
+  and the queued input; a Ctrl-C that ends the foreground job discards the input queued behind it (one
+  a program caught leaves the queue to it). Nothing typed before a Ctrl-C runs after it (input and
+  notices are two queues: a paste holding a Ctrl-C may lose what follows it too).
 - **Sessions** (`vibe_rt::session`): the terminal side of that convention, shared by the GUI terminal, the
   serial console and any remote shell: `Session::spawn(cmd, Some(winsize))`, `read_output(budget, f)`
   (back-pressure, bounded work per call), `send`/`flush`/`close_input`, `set_size`, `interrupt` (applies the
@@ -178,7 +184,12 @@ userspace).
   paths in `vibe_rt::fs` resolve against the working directory (default `/data`, else `/`); the kernel and
   `Command::new` take absolute paths only.
 - **Shell** (`/bin/sh`; its parser is the host-tested library `user/sh/src/syntax.rs`): interactive,
-  `sh -c '<commands>'` or `sh <script>`, exit status of the last command. Quoting `"..."`, `'...'`, `\`;
+  `sh -c '<commands>'` or `sh <script>`, exit status of the last command. A command is a builtin,
+  a path, or a name in `/bin` (no search path). A file the kernel refuses as not a program runs as a
+  script (`user/sh/src/script.rs`): `#!/abs/interpreter [one-arg]` → `interpreter [arg] <path> <args>`
+  (an interpreter that is not a program is an error, 126); text without `#!` → `/bin/sh <path>`; binary
+  → 126. No permission bits: any text file named with a path runs this way (`./hello.sh`). Scripts get
+  no positional parameters (`sh <script> args` ignores them). Quoting `"..."`, `'...'`, `\`;
   `$NAME`, `${NAME}`, `$?`; `NAME=value` (with a command: for it only), `export`, `unset`; `a | b | c`
   (builtins too, at most 16), `;`, `&&`, `||`, `&`, newlines, `#` comments; `> f`, `>> f`, `< f` on any
   command; `*`/`?` filename patterns. Status: 127 not found, 126 cannot execute, 130 Ctrl-C, 128+n
@@ -196,9 +207,8 @@ userspace).
   user name. Host key `/data/etc/ssh/host_ed25519_key` (+ `.pub`), made on first start; no entropy
   source, no sshd. `ssh host` gets `/bin/sh` in a pty (Ctrl-C byte -> the Ctrl-C rule, window changes),
   `ssh host CMD` runs `sh -c CMD` on plain streams (`TERM=dumb`) with its exit status; `env` passes `LANG`,
-  `LC_*` and (without a pty) `TERM`. In a pty, Ctrl-C is never held back: what the program's input queue
-  already took stays ahead of it, type-ahead still waiting for room is discarded (a tty's INTR;
-  `vibe_ssh::typed`). Refused: forwarding of any kind, agent/X11, subsystems (no sftp/scp). The shell
+  `LC_*` and (without a pty) `TERM`. In a pty, Ctrl-C follows the type-ahead rule above
+  (`vibe_ssh::typed`). Refused: forwarding of any kind, agent/X11, subsystems (no sftp/scp). The shell
   gets no root resource (no `poweroff`); ending a session kills `sh`, not what it started. Limits: 6
   connections, 3 authenticating (when full, a newcomer pushes out a random connection of the lowest class
   present: no identification yet, else key exchange not finished; refused if all have keys in place:

@@ -110,10 +110,13 @@ pub fn relay(mut console: Stream, mut out: Stream, root: Option<Handle>) -> i32 
     }
 }
 
-/// Sends typed bytes to the shell; each `0x03` becomes an interrupt (in order).
+/// Sends typed bytes to the shell; each `0x03` becomes an interrupt (in order), never held
+/// back: bytes the shell's queue took stay ahead of it, the backlog still waiting for room
+/// is dropped (a tty's INTR, as the GUI terminal and sshd do).
 fn forward(s: &mut Session, mut bytes: &[u8]) {
     while let Some(i) = bytes.iter().position(|&b| b == 0x03) {
         s.send(&bytes[..i]);
+        s.discard_pending_input();
         let _ = s.interrupt();
         bytes = &bytes[i + 1..];
     }

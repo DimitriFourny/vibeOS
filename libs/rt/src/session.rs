@@ -23,7 +23,10 @@
 //!   [`INPUT_MAX`]) and sent when its queue has room again ([`Session::flush`]).
 //! * **Interrupts** ([`Session::interrupt`]) apply the rule: delivered to a program that
 //!   declared CATCH_INTERRUPT, otherwise the program is terminated. Without a control channel
-//!   the program is always terminated.
+//!   the program is always terminated. A terminal applying a typed Ctrl-C does what a tty's
+//!   INTR does: it calls [`Session::discard_pending_input`] first, so the interrupt is never
+//!   held back and type-ahead it still holds is dropped (what the program's queue took stays
+//!   ahead of it; the shell drops that at its prompt).
 //! * **Hang-up**: [`Session::output_closed`] / [`Session::control_closed`] say the program
 //!   closed its side; [`Session::try_status`] gives the exit code once it is gone. Dropping
 //!   the session closes the streams (the program sees end of input, then `PEER_CLOSED` on

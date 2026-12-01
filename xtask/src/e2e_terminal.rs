@@ -7,11 +7,13 @@
 //!   show text (dark on the light scheme) while the rows below stay blank;
 //! * line editing (cursor keys, Home) and history (Up) produce the edited command;
 //! * Tab completes a path;
-//! * Ctrl-C interrupts a running foreground job and the prompt comes back;
+//! * Ctrl-C interrupts a running foreground job, a line typed ahead behind it does not run,
+//!   and the prompt comes back;
 //! * a burst of several MB of output is absorbed while the pointer keeps moving, and the
 //!   prompt is back afterwards;
 //! * a pipeline of builtins prints through; after `cd`, a child process writes a file by a
-//!   relative path into the new working directory (the environment is inherited);
+//!   relative path into the new working directory (the environment is inherited); a script
+//!   written there runs by its name (`./hello.sh`);
 //! * `exit` closes the window and the program exits with 0;
 //! * on the serial console, Ctrl-C (the byte 0x03) follows the terminal's rule: delivered
 //!   to a program that catches it, the end of one that does not (status 130);
@@ -228,8 +230,11 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     shot(s, "term-04-editing", out)?;
 
     // 6. Ctrl-C interrupts a foreground job that never ends.
+    // A line typed ahead while it runs is dropped by the Ctrl-C (a tty's INTR).
     type_line(s, "tests child:block")?;
     sleep(500);
+    type_line(s, "echo ahead-lost")?;
+    sleep(200);
     s.chord(&["ctrl", "c"])?;
     sleep(400);
     type_line(s, "echo alive")?;
@@ -244,6 +249,9 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         }),
         || format!("Ctrl-C: {rows3:?}"),
     );
+    r.check(!rows3.iter().any(|l| l.contains("ahead-lost")), || {
+        format!("type-ahead ran after Ctrl-C: {rows3:?}")
+    });
     shot(s, "term-05-interrupt", out)?;
 
     // 7. A burst of output while the pointer moves; the prompt comes back.
@@ -269,6 +277,8 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         "tests child:shell.write rel.txt written",
         "cat ../e2e-cwd/rel.txt; echo",
         "pwd | cat",
+        "write hello.sh echo hello-from-script",
+        "./hello.sh",
     ] {
         type_line(s, l)?;
         sleep(150);
@@ -280,6 +290,9 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         has(&rows5, "written") && has(&rows5, "/data/e2e-cwd"),
         || format!("cd then a child writing a relative file: {rows5:?}"),
     );
+    r.check(has(&rows5, "hello-from-script"), || {
+        format!("a script run by its name: {rows5:?}")
+    });
     shot(s, "term-06b-pipeline", out)?;
 
     // 8. exit closes the window.
