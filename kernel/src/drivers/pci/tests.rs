@@ -517,6 +517,7 @@ fn fake_device(address: Address, parent: Option<usize>) -> PciDevice {
         parent,
         intx: None,
         claimed: Once::new(),
+        msix_cap: Once::new(),
     }
 }
 

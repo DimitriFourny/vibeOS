@@ -29,6 +29,7 @@ mod tests;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::bootargs;
 use crate::console::Level;
 use crate::dtb::{self, IrqSpec};
 use crate::mm::{self, mmio::MmioRegion};
@@ -105,6 +106,8 @@ pub struct PciDevice {
     parent: Option<usize>,
     intx: Option<IrqSpec>,
     claimed: Once<&'static str>,
+    /// Offset of the MSI-X capability (looked up once: config reads are VM exits).
+    msix_cap: Once<Option<u16>>,
 }
 
 struct Pci {
@@ -225,9 +228,13 @@ impl PciDevice {
         self.intx
     }
 
+    fn msix_cap(&self) -> Option<u16> {
+        *self.msix_cap.call_once(|| self.find_capability(cap::MSIX))
+    }
+
     /// Number of MSI-X vectors the function implements, if it has the capability.
     pub fn msix_vectors(&self) -> Option<u16> {
-        let c = self.find_capability(cap::MSIX)?;
+        let c = self.msix_cap()?;
         Some((self.read16(c + 2) & 0x7ff) + 1)
     }
 
@@ -236,7 +243,7 @@ impl PciDevice {
     /// nothing until handlers are registered ([`register_msi`] with `first + i`). Returns the
     /// first vector's INTID.
     pub fn enable_msix(&self, n: u16) -> Result<u32, PciError> {
-        let c = self.find_capability(cap::MSIX).ok_or(PciError::NoMsix)?;
+        let c = self.msix_cap().ok_or(PciError::NoMsix)?;
         let ctrl = self.read16(c + 2);
         if n == 0 || n > (ctrl & 0x7ff) + 1 {
             return Err(PciError::NoMsix);
@@ -268,13 +275,13 @@ impl PciDevice {
     }
 
     pub fn msix_enabled(&self) -> bool {
-        self.find_capability(cap::MSIX)
+        self.msix_cap()
             .is_some_and(|c| self.read16(c + 2) & (1 << 15) != 0)
     }
 
     /// Back to INTx (after a failed MSI-X setup). The SPIs stay allocated.
     pub fn disable_msix(&self) {
-        if let Some(c) = self.find_capability(cap::MSIX) {
+        if let Some(c) = self.msix_cap() {
             let ctrl = self.read16(c + 2);
             self.write16(c + 2, ctrl & !(1 << 15));
             let cmd = self.read16(config::COMMAND);
@@ -297,8 +304,13 @@ fn route_intx(devs: &[PciDevice], i: usize, pin: u8, map: &host::IntxMap) -> Opt
     map.lookup(d.address.bdf(), pin)
 }
 
-/// Late-init stage `pci`: scans every ECAM host bridge in the device tree.
+/// Late-init stage `pci`: scans every ECAM host bridge in the device tree (`pci=off` on the
+/// command line skips it: the scan of an empty bus costs ~0.2 ms of config-space exits under
+/// HVF). `pci=nomsi` keeps every device on INTx.
 pub fn init() {
+    if bootargs::value("pci") == Some("off") {
+        return;
+    }
     let t0 = Instant::now();
     let fdt = dtb::get();
     let mut hosts = Vec::new();
@@ -329,6 +341,7 @@ pub fn init() {
                 parent: f.parent.map(|p| p + base),
                 intx: None,
                 claimed: Once::new(),
+                msix_cap: Once::new(),
             });
         }
         for (k, pin) in pins.into_iter().enumerate() {

@@ -117,8 +117,8 @@ impl PciTransport {
             if id != cap::VENDOR {
                 continue;
             }
-            let ty = d.read8(off + 3);
-            let bar = d.read8(off + 4);
+            let ty = (d.read32(off) >> 24) as u8;
+            let bar = d.read32(off + 4) as u8;
             let usable = bar < 6 && d.bar(bar as usize).is_some_and(|b| b.assigned);
             if !(CAP_COMMON..=CAP_DEVICE).contains(&ty) || !usable || found[ty as usize].is_some() {
                 continue;

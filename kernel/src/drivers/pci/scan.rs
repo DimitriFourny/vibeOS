@@ -272,57 +272,66 @@ impl<'a> Scan<'a> {
             .write16(a, c::COMMAND, if self.assign { 0 } else { keep });
     }
 
+    /// Sizes the BAR at `*idx` (advancing past both halves of a 64-bit one). The original
+    /// value is written back unless assign mode is about to overwrite it anyway.
     fn size_bar(&self, a: Address, idx: &mut usize, n: usize) -> Option<Bar> {
         let off = c::BAR0 + 4 * *idx as u16;
         *idx += 1;
-        let orig = self.cfg.read32(a, off);
-        self.cfg.write32(a, off, u32::MAX);
-        let m = self.cfg.read32(a, off);
-        if m != orig {
-            self.cfg.write32(a, off, orig);
-        }
-        let (kind, prefetch, mask, pci) = if orig & 1 != 0 {
-            (BarKind::Io, false, (m & !3) as u64, (orig & !3) as u64)
+        let probe = |off: u16| {
+            let orig = self.cfg.read32(a, off);
+            self.cfg.write32(a, off, u32::MAX);
+            (orig, self.cfg.read32(a, off))
+        };
+        let restore = |off: u16, (orig, m): (u32, u32)| {
+            if m != orig {
+                self.cfg.write32(a, off, orig);
+            }
+        };
+        let lo = probe(off);
+        let (orig, m) = lo;
+        let mut hi = None;
+        let bar = if orig & 1 != 0 {
+            Some((BarKind::Io, false, (m & !3) as u64, (orig & !3) as u64))
         } else {
             match (orig >> 1) & 3 {
-                0 | 1 => (
+                0 | 1 => Some((
                     BarKind::Mem32,
                     orig & 8 != 0,
                     (m & !0xf) as u64,
                     (orig & !0xf) as u64,
-                ),
-                2 => {
-                    if *idx >= n {
-                        return None; // no upper half
-                    }
-                    let hi_off = off + 4;
+                )),
+                // A 64-bit BAR in the last slot has no upper half.
+                2 if *idx < n => {
                     *idx += 1;
-                    let hi = self.cfg.read32(a, hi_off);
-                    self.cfg.write32(a, hi_off, u32::MAX);
-                    let mhi = self.cfg.read32(a, hi_off);
-                    self.cfg.write32(a, hi_off, hi);
-                    (
+                    let (horig, hm) = probe(off + 4);
+                    hi = Some((horig, hm));
+                    Some((
                         BarKind::Mem64,
                         orig & 8 != 0,
-                        (mhi as u64) << 32 | (m & !0xf) as u64,
-                        (hi as u64) << 32 | (orig & !0xf) as u64,
-                    )
+                        (hm as u64) << 32 | (m & !0xf) as u64,
+                        (horig as u64) << 32 | (orig & !0xf) as u64,
+                    ))
                 }
-                _ => return None,
+                _ => None,
             }
         };
-        let size = mask.isolate_lowest_one();
-        if size == 0 {
-            return None;
+        let bar = bar
+            .filter(|b| b.2 != 0)
+            .map(|(kind, prefetch, mask, pci)| Bar {
+                kind,
+                prefetch,
+                size: mask.isolate_lowest_one(),
+                pci,
+                cpu: 0,
+                assigned: false,
+            });
+        if bar.is_none() || !self.assign {
+            restore(off, lo);
+            if let Some(h) = hi {
+                restore(off + 4, h);
+            }
         }
-        Some(Bar {
-            kind,
-            prefetch,
-            size,
-            pci,
-            cpu: 0,
-            assigned: false,
-        })
+        bar
     }
 
     /// Validates (keep mode) or allocates (assign mode) BAR `slot`, then translates it.
@@ -336,7 +345,12 @@ impl<'a> Scan<'a> {
             let addr = pick.and_then(|w| w.alloc(b.size, b.size.max(16)));
             let v = addr.unwrap_or(0);
             let off = c::BAR0 + 4 * slot as u16;
-            let flags = self.cfg.read32(a, off) & if b.kind == BarKind::Io { 3 } else { 0xf };
+            // The low bits are read-only type flags: what is written there does not matter.
+            let flags = match b.kind {
+                BarKind::Io => 1,
+                BarKind::Mem32 => (b.prefetch as u32) << 3,
+                BarKind::Mem64 => 4 | (b.prefetch as u32) << 3,
+            };
             self.cfg.write32(a, off, v as u32 | flags);
             if b.kind == BarKind::Mem64 {
                 self.cfg.write32(a, off + 4, (v >> 32) as u32);
