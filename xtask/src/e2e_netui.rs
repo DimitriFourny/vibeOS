@@ -5,7 +5,8 @@
 //! 1. Settings → Network shows the DHCP address 10.0.2.15/24 (the page's status line in the
 //!    log, the accent status icon in pixels). Manual: an invalid address shows its message
 //!    (red pixels under the field); 10.0.2.20/24 with gateway 10.0.2.2 is applied with Enter;
-//!    the page follows the change through its net watch (status line "Manual | 10.0.2.20").
+//!    the page follows the change through its net watch (status line "Manual | 10.0.2.20"),
+//!    and the cable going down and up (QMP `set_link`).
 //!    In the Terminal, `ifconfig` shows 10.0.2.20/24 and `curl` reaches the host server.
 //!    The System Monitor, opened before a `wget` of the 8 MiB file, shows the burst in its
 //!    network graph (graph-coloured pixels that were not there before) and in its trace.
@@ -371,6 +372,22 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     );
     sleep(300);
     shot(&mut s, "netui-02b-manual-applied", out)?;
+    // The cable, from the host: the page follows the carrier both ways.
+    s.qmp("set_link", Some(r#"{"name":"n0","up":false}"#))?;
+    let down = s.wait_serial("settings: network disconnected", Duration::from_secs(10));
+    r.check(down.is_ok(), || {
+        "boot 1: the page did not show the link going down".into()
+    });
+    sleep(300);
+    shot(&mut s, "netui-02c-link-down", out)?;
+    s.qmp("set_link", Some(r#"{"name":"n0","up":true}"#))?;
+    let up = s.wait_serial(
+        "settings: network connected: Manual",
+        Duration::from_secs(10),
+    );
+    r.check(up.is_ok(), || {
+        "boot 1: the page did not show the link coming back".into()
+    });
     terminal_and_monitor(&mut s, &mut r, out, servers.http)?;
     shut_down(&mut s, &mut r, "boot 1")?;
     p.finish(s, "1");
