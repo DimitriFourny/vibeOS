@@ -8,6 +8,7 @@
 use crate::color::Color;
 use crate::geom::{PointF, Rect};
 use crate::math::{ceil, clamp01, cov_to_u8, floor, sqrt, to_i32};
+use crate::color::mul_alpha;
 use crate::span::{blend_px, paint_solid};
 use crate::surface::Canvas;
 
@@ -93,6 +94,35 @@ impl RRect {
     #[inline]
     fn coverage(&self, px: f32, py: f32) -> f32 {
         clamp01(0.5 - self.sdf(px, py))
+    }
+
+    /// The columns `[a, b)` of `x0..x1` on the row of pixel-centre `py` where [`RRect::sdf`]
+    /// does not depend on x (the straight top or bottom edge): there `qx <= min(qy, 0)`, so
+    /// `sdf` is exactly `qy - r` for every column. Empty when the two corners of this side
+    /// differ. Checked with the very same float operations as `sdf` at both ends; `qx` is
+    /// monotonic in the distance to the centre, so every column in between qualifies too.
+    fn flat_cols(&self, py: f32, x0: i32, x1: i32) -> (i32, i32) {
+        let dy = py - self.cy;
+        let (rl, rr) = if dy < 0.0 { (self.r.tl, self.r.tr) } else { (self.r.bl, self.r.br) };
+        if rl != rr {
+            return (x0, x0);
+        }
+        let r = rl;
+        let lim = (dy.abs() - (self.hh - r)).min(0.0);
+        let flat = |x: i32| (x as f32 + 0.5 - self.cx).abs() - (self.hw - r) <= lim;
+        let reach = self.hw - r + lim;
+        if !(reach >= 0.0) {
+            return (x0, x0);
+        }
+        let mut a = to_i32(ceil(self.cx - reach - 0.5)).max(x0);
+        let mut b = to_i32(floor(self.cx + reach - 0.5)).min(x1 - 1);
+        while a <= b && !flat(a) {
+            a += 1;
+        }
+        while b >= a && !flat(b) {
+            b -= 1;
+        }
+        if a > b { (x0, x0) } else { (a, b + 1) }
     }
 }
 
@@ -201,7 +231,22 @@ impl Canvas<'_> {
                 self.aa_span(y, a.x, a.x + band, c.0, &cov);
                 self.aa_span(y, a.right() - band, a.right(), c.0, &cov);
             } else {
-                self.aa_span(y, a.x, a.right(), c.0, &cov);
+                // Top / bottom rows: between the corners coverage depends on y only, so it
+                // is computed once and painted as a solid span (same pixels as per-pixel).
+                let py = fy + 0.5;
+                let (o0, o1) = outer.flat_cols(py, a.x, a.right());
+                let (i0, i1) = inner.flat_cols(py, a.x, a.right());
+                let (f0, f1) = (o0.max(i0).max(self.clip.x), o1.min(i1).min(self.clip.right()));
+                if f0 < f1 {
+                    self.aa_span(y, a.x, f0, c.0, &cov);
+                    let k = cov_to_u8(cov(f0 as f32 + 0.5, py));
+                    if k != 0 {
+                        paint_solid(self.row_mut(y, f0, f1), mul_alpha(c.0, k));
+                    }
+                    self.aa_span(y, f1, a.right(), c.0, &cov);
+                } else {
+                    self.aa_span(y, a.x, a.right(), c.0, &cov);
+                }
             }
         }
     }
@@ -370,6 +415,7 @@ pub(crate) fn capsule(a: PointF, b: PointF, width: f32, clip: Rect, f: &mut dyn 
 mod tests {
     use super::*;
     use crate::{Point, Surface};
+    use crate::math::to_i32;
 
     fn coverage_sum(s: &Surface) -> f64 {
         s.pixels().iter().map(|p| (p >> 24) as f64 / 255.0).sum()
@@ -403,6 +449,79 @@ mod tests {
         // Perimeter of the rounded rect (centre line) times width, roughly.
         let p = 2.0 * (100.0 + 80.0 - 4.0 * 12.0) + 2.0 * core::f64::consts::PI * (12.0 - 0.75);
         assert!((got - p * 1.5).abs() < p * 1.5 * 0.03, "{got} {}", p * 1.5);
+    }
+
+    /// The previous stroke loop, pixel by pixel (every row of the top/bottom bands evaluated
+    /// in full): the solid-span fast path must give exactly these pixels.
+    fn stroke_reference(cv: &mut Canvas<'_>, r: Rect, radii: Radii, width: f32, c: Color) {
+        let a = cv.to_abs(r);
+        let rows = a.intersect(&cv.clip);
+        if rows.is_empty() || c.0 == 0 || !(width > 0.0) {
+            return;
+        }
+        let (x0, y0, x1, y1) = (a.x as f32, a.y as f32, a.right() as f32, a.bottom() as f32);
+        let outer = RRect::new(x0, y0, x1, y1, radii);
+        let w = width.min(outer.hw.min(outer.hh));
+        let inner = RRect::new(x0 + w, y0 + w, x1 - w, y1 - w, outer.r.shrink(w));
+        let cov = |px: f32, py: f32| clamp01(outer.coverage(px, py) - inner.coverage(px, py));
+        let band = to_i32(ceil(w)) + 1;
+        let top_band = y0 + w + outer.r.tl.max(outer.r.tr);
+        let bot_band = y1 - w - outer.r.bl.max(outer.r.br);
+        let clip = cv.clip;
+        for y in rows.y..rows.bottom() {
+            let fy = y as f32;
+            let straight = fy >= top_band && fy + 1.0 <= bot_band && a.w > 2 * band;
+            for x in a.x.max(clip.x)..a.right().min(clip.right()) {
+                if straight && x >= a.x + band && x < a.right() - band {
+                    continue;
+                }
+                let k = cov_to_u8(cov(x as f32 + 0.5, fy + 0.5));
+                if k != 0 {
+                    blend_px(&mut cv.row_mut(y, x, x + 1)[0], c.0, k);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stroke_fast_path_is_exact() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n.max(1)
+        };
+        for i in 0..3000 {
+            let (w, h) = (1 + rnd(300) as i32, 1 + rnd(120) as i32);
+            let r = Rect::new(rnd(20) as i32 - 5, rnd(20) as i32 - 5, w, h);
+            let rad = |k: u32| [0.0, 0.5, 1.0, 3.0, 9.5, 14.0, 18.0, 40.0][k as usize % 8];
+            let radii = match i % 3 {
+                0 => Radii::all(rad(rnd(8))),
+                1 => Radii::top(rad(rnd(8))),
+                _ => Radii { tl: rad(rnd(8)), tr: rad(rnd(8)), br: rad(rnd(8)), bl: rad(rnd(8)) },
+            };
+            let width = [1.0f32, 1.5, 2.0, 3.0, 0.75, 6.0][rnd(6) as usize];
+            let col = [Color::WHITE, Color::rgba(20, 50, 52, 46), Color::rgba(255, 255, 255, 150)][rnd(3) as usize];
+            let (sw, sh) = (w + 40, h + 40);
+            let bg: alloc::vec::Vec<u32> = (0..sw * sh).map(|_| rnd(u32::MAX) | 0xFF00_0000).collect();
+            let clip = if i % 4 == 0 { Rect::new(rnd(40) as i32, rnd(40) as i32, rnd(200) as i32, rnd(80) as i32) } else { Rect::new(0, 0, sw, sh) };
+            let mut s1 = Surface::new(sw, sh);
+            s1.pixels_mut().copy_from_slice(&bg);
+            let mut s2 = Surface::new(sw, sh);
+            s2.pixels_mut().copy_from_slice(&bg);
+            {
+                let mut c = s1.canvas();
+                c.set_clip(clip);
+                c.stroke_rounded_rect(r, radii, width, col);
+            }
+            {
+                let mut c = s2.canvas();
+                c.set_clip(clip);
+                stroke_reference(&mut c, r, radii, width, col);
+            }
+            assert!(s1.pixels() == s2.pixels(), "case {i}: {r:?} {radii:?} w={width} clip={clip:?}");
+        }
     }
 
     #[test]

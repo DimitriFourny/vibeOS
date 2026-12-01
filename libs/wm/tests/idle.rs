@@ -117,3 +117,27 @@ fn steady_state_interaction_does_not_allocate() {
     }
     assert_eq!(allocs() - before, 0, "steady-state motion + commits + frames allocated");
 }
+
+/// A status sample or a clock tick repaints only that panel item (its band), not the whole
+/// panel: an idle desktop's periodic work stays a few thousand pixels.
+#[test]
+fn panel_ticks_repaint_only_their_item() {
+    let (mut r, _) = settled();
+    let panel_y = 800 - 8 - 48;
+    let check = |d: &Region, max: u64| {
+        assert!(!d.is_empty());
+        assert!(d.area() <= max, "panel tick repainted {} px", d.area());
+        for rect in d.iter() {
+            assert!(rect.y >= panel_y && rect.bottom() <= 800 - 8, "{rect:?} outside the panel");
+        }
+    };
+    r.eng.set_status(Status { cpu: 55, mem_used: 200, mem_total: 1000 });
+    let d = r.frame();
+    check(&d, 72 * 48);
+    r.eng.set_wall_clock(r.now, Some(1_764_000_000_000));
+    r.wait(100);
+    r.now += 60_000;
+    r.eng.tick(r.now);
+    let d = r.frame();
+    check(&d, 92 * 48);
+}

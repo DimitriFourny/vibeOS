@@ -637,7 +637,7 @@ impl Engine {
         self.status = s;
         let pct = |u: u64, t: u64| u.min(t).saturating_mul(100).checked_div(t).unwrap_or(0);
         if old.cpu != s.cpu || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
-            self.dirty_panel();
+            self.dirty_panel_item(crate::shell::PanelHit::Status);
         }
     }
 
@@ -694,7 +694,7 @@ impl Engine {
         if face != self.clock_face {
             self.clock_face = face;
             if self.show_clock {
-                self.dirty_panel();
+                self.dirty_panel_item(crate::shell::PanelHit::Clock);
             }
         }
     }
