@@ -78,6 +78,10 @@ pub static TESTS: &[Test] = &[
         name: "shell::globs",
         f: globs,
     },
+    Test {
+        name: "shell::tools",
+        f: tools,
+    },
 ];
 
 /// `tests child:shell.<mode>`.
@@ -718,5 +722,68 @@ fn globs() {
     let c = sh(&format!("{pre}echo x > *.rs"));
     check!(text(&c).contains("ambiguous"), "{:?}", text(&c));
     expect(&format!("{pre}echo x > *.txt; cat c.txt"), "x\n", 0);
+    let _ = fs::remove_dir_all(&d);
+}
+
+fn tools() {
+    let d = scratch("tools");
+    let pre = format!(
+        "cd {d}; echo hello world > f; echo Hello again >> f; echo bye >> f; mkdir -p s; echo hello deep > s/g; "
+    );
+    expect("true && false; echo $?", "1\n", 0);
+    expect("false || true", "", 0);
+    // grep
+    expect(&format!("{pre}grep -n hello f"), "1:hello world\n", 0);
+    expect(
+        &format!("{pre}grep -i HELLO f"),
+        "hello world\nHello again\n",
+        0,
+    );
+    expect(&format!("{pre}grep -v -i hello f"), "bye\n", 0);
+    expect(&format!("{pre}cat f | grep bye"), "bye\n", 0);
+    expect(
+        &format!("{pre}grep -r hello ."),
+        "./f:hello world\n./s/g:hello deep\n",
+        0,
+    );
+    expect(&format!("{pre}grep -rl hello"), "f\ns/g\n", 0);
+    expect(
+        &format!("{pre}grep hello f s/g"),
+        "f:hello world\ns/g:hello deep\n",
+        0,
+    );
+    expect(&format!("{pre}grep nothing f"), "", 1);
+    let c = sh(&format!("{pre}grep x /nope s"));
+    check!(
+        c.code == 2 && text(&c).contains("is a directory"),
+        "{:?}",
+        text(&c)
+    );
+    // head, tail, wc
+    expect(
+        "tests child:yes 100000 | head -n 2 | wc -l; tests child:yes 100000 | head -2 | grep -v yes",
+        "      2\n",
+        1,
+    );
+    expect("tests child:yes 0 | head -1 | wc -l", "      1\n", 0);
+    expect(&format!("{pre}tail -n 2 f"), "Hello again\nbye\n", 0);
+    expect(&format!("{pre}cat f | tail -1"), "bye\n", 0);
+    expect(
+        &format!("{pre}head -1 f s/g"),
+        "==> f <==\nhello world\n\n==> s/g <==\nhello deep\n",
+        0,
+    );
+    expect(&format!("{pre}cat f | wc"), "      3       5      28\n", 0);
+    expect(
+        &format!("{pre}wc -l f s/g"),
+        "      3 f\n      1 s/g\n      4 total\n",
+        0,
+    );
+    // find
+    expect(&format!("{pre}find . -name 'g*'"), "./s/g\n", 0);
+    expect(&format!("{pre}find -type d"), ".\n./s\n", 0);
+    expect(&format!("{pre}find {d}/s"), &format!("{d}/s\n{d}/s/g\n"), 0);
+    // env
+    expect("export ZZ=9; Y=1 env | grep ZZ=", "ZZ=9\n", 0);
     let _ = fs::remove_dir_all(&d);
 }
