@@ -64,6 +64,30 @@ impl Gpu {
     }
 }
 
+/// Which bus the virtio devices sit on (`--bus`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    /// virtio-mmio (`virtio-*-device`), the default.
+    Mmio,
+    /// virtio-pci (`virtio-*-pci`) on the `virt` PCIe host bridge; the rng sits behind a
+    /// PCIe root port so a bridge is always exercised.
+    Pci,
+    /// Both at once: GPU, tablet and NIC on PCI; keyboard, rng and the disks on MMIO (the
+    /// disks stay on one bus so `vda`.. keep their command-line order).
+    Mixed,
+}
+
+impl Bus {
+    pub fn parse(v: &str) -> Option<Bus> {
+        match v {
+            "mmio" => Some(Bus::Mmio),
+            "pci" => Some(Bus::Pci),
+            "mixed" => Some(Bus::Mixed),
+            _ => None,
+        }
+    }
+}
+
 /// Boot through UEFI firmware from a disk image instead of `-kernel`/`-initrd`.
 #[derive(Clone, Debug)]
 pub struct UefiBoot {
@@ -109,37 +133,55 @@ pub struct QemuConfig {
     /// host loopback 10.0.2.2, DNS proxy 10.0.2.3), with `hostfwd` rules such as
     /// `tcp::8080-:80`. `None`: no NIC.
     pub net: Option<Vec<String>>,
+    pub bus: Bus,
 }
 
 impl QemuConfig {
     /// Devices beyond the `virt` board's built-ins (PL011, GIC, timer, PSCI).
     /// The virtio devices are always present (also headless: screenshots read the GPU's
     /// scanout); the kernel's virtio driver speaks only the modern (v2) MMIO interface.
+    /// `virtio-<kind>-device` or `virtio-<kind>-pci` (`pci_in_mixed`: which bus `--bus mixed`
+    /// puts this kind on).
+    fn virtio(&self, kind: &str, pci_in_mixed: bool) -> String {
+        let pci = match self.bus {
+            Bus::Mmio => false,
+            Bus::Pci => true,
+            Bus::Mixed => pci_in_mixed,
+        };
+        format!("virtio-{kind}-{}", if pci { "pci" } else { "device" })
+    }
+
     fn devices(&self) -> Vec<String> {
         let mut d: Vec<String> = vec!["-global".into(), "virtio-mmio.force-legacy=false".into()];
         match self.gpu {
             Gpu::Virtio => d.extend([
                 "-device".into(),
                 format!(
-                    "virtio-gpu-device,xres={},yres={}",
-                    self.screen.0, self.screen.1
+                    "{},xres={},yres={}",
+                    self.virtio("gpu", true),
+                    self.screen.0,
+                    self.screen.1
                 ),
             ]),
             Gpu::Ramfb => d.extend(["-device".into(), "ramfb".into()]),
             Gpu::None => {}
         }
-        d.extend(
-            [
-                "-device",
-                "virtio-keyboard-device",
-                "-device",
-                "virtio-tablet-device",
-                "-device",
-                "virtio-rng-device",
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
+        d.extend([
+            "-device".into(),
+            self.virtio("keyboard", false),
+            "-device".into(),
+            self.virtio("tablet", true),
+        ]);
+        if self.bus == Bus::Pci {
+            d.extend([
+                "-device".into(),
+                "pcie-root-port,id=rp0,chassis=1".into(),
+                "-device".into(),
+                "virtio-rng-pci,bus=rp0".into(),
+            ]);
+        } else {
+            d.extend(["-device".into(), self.virtio("rng", false)]);
+        }
         if let Some(fwd) = &self.net {
             let mut nd = String::from("user,id=n0");
             for f in fwd {
@@ -150,7 +192,7 @@ impl QemuConfig {
                 "-netdev".into(),
                 nd,
                 "-device".into(),
-                "virtio-net-device,netdev=n0".into(),
+                format!("{},netdev=n0", self.virtio("net", true)),
             ]);
         }
         for (i, drv) in self.drives.iter().enumerate() {
@@ -162,7 +204,7 @@ impl QemuConfig {
                     drv.path.display()
                 ),
                 "-device".into(),
-                format!("virtio-blk-device,drive=hd{i}"),
+                format!("{},drive=hd{i}", self.virtio("blk", false)),
             ]);
         }
         if let Some(u) = &self.uefi {
@@ -170,7 +212,7 @@ impl QemuConfig {
                 "-drive".into(),
                 format!("if=none,id=boot,format=raw,file={}", u.disk.display()),
                 "-device".into(),
-                "virtio-blk-device,drive=boot,bootindex=0".into(),
+                format!("{},drive=boot,bootindex=0", self.virtio("blk", false)),
             ]);
         }
         d

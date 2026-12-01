@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use qemu::{Accel, Display, Gpu, QemuConfig};
+use qemu::{Accel, Bus, Display, Gpu, QemuConfig};
 
 const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
@@ -95,6 +95,10 @@ options:
                         display device (default virtio): `ramfb` is a plain framebuffer
                         (no hardware cursor; the desktop draws the pointer), `none` boots
                         to the serial shell without a display
+  --bus mmio|pci|mixed  where the virtio devices sit (default mmio): `pci` uses the
+                        virtio-*-pci devices on the PCIe host bridge (the rng behind a
+                        root port), `mixed` puts some on each bus; combines with --uefi
+                        and --gpu
   --tz MINUTES          desktop time zone, minutes east of UTC (`tz=`; without it `run`
                         passes the host's offset as `hosttz=`, a default the zone saved
                         in /data/etc/desktop.conf overrides)
@@ -134,6 +138,8 @@ struct Opts {
     uefi: bool,
     /// No virtio-net NIC.
     no_net: bool,
+    /// `--bus`: where the virtio devices sit.
+    bus: Bus,
     /// `run`: QEMU `hostfwd` rules (`tcp::8080-:80`).
     hostfwd: Vec<String>,
 }
@@ -158,6 +164,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         gpu: Gpu::Virtio,
         uefi: false,
         no_net: false,
+        bus: Bus::Mmio,
         hostfwd: Vec::new(),
     };
     let mut it = args.iter();
@@ -189,6 +196,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-disk" => o.no_disk = true,
             "--uefi" => o.uefi = true,
             "--no-net" => o.no_net = true,
+            "--bus" => {
+                let v = val("--bus")?;
+                o.bus =
+                    Bus::parse(&v).ok_or_else(|| format!("bad --bus {v} (mmio, pci or mixed)"))?;
+            }
             "--hostfwd" => o.hostfwd.push(val("--hostfwd")?),
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
@@ -448,6 +460,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         gpu: o.gpu,
         uefi,
         net: (!o.no_net).then(|| o.hostfwd.clone()),
+        bus: o.bus,
     }
 }
 

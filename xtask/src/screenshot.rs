@@ -126,6 +126,7 @@ fn crate_value_opt(a: &str) -> bool {
             | "--res"
             | "--scale"
             | "--gpu"
+            | "--bus"
     )
 }
 
