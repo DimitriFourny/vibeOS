@@ -19,8 +19,16 @@
 //! a remote shell.
 //!
 //! Limits: [`MAX_CONNECTIONS`] connections, at most [`MAX_UNAUTHENTICATED`] of them still
-//! authenticating (more wait in the listen backlog), 2 sessions per connection; every
-//! connection must authenticate within 30 s.
+//! authenticating, 2 sessions per connection. Everything queued is accepted; a newcomer
+//! pushes out the oldest unauthenticated connection when those slots are full
+//! (`vibe_ssh::admit`), so silent connections cannot lock the owner out; each phase has a
+//! deadline from the connection's start (identification 5 s, key exchange 10 s, login 30 s).
+//! An authenticated client that sends nothing for `alive_interval` (sshd.conf, default 60 s)
+//! gets a keep-alive probe; after `alive_count` (3) unanswered ones it is disconnected and
+//! its programs killed.
+//!
+//! Exit codes: 0 (disabled), [`EXIT_CONFIG`], [`EXIT_REFUSED`] are clean refusals; init
+//! restarts sshd after anything else (a crash), with a backoff.
 
 #![no_std]
 #![no_main]
@@ -39,9 +47,10 @@ use vibe_rt::net::{Ipv4Addr, SocketAddr, TcpListener};
 use vibe_rt::random::{self, OsRng};
 use vibe_rt::time::Instant;
 use vibe_rt::{Error, fs, println, process};
+use vibe_ssh::admit::{Admit, Slot, admit};
 use vibe_ssh::conf::{self, SshdConf};
 use vibe_ssh::keys::AuthorizedKeys;
-use vibe_ssh::{Config, Limits, Server};
+use vibe_ssh::{Config, Server};
 
 use conn::Conn;
 
@@ -51,7 +60,11 @@ pub const AUTHORIZED_KEYS: &str = "/data/etc/ssh/authorized_keys";
 const MAX_CONNECTIONS: usize = 6;
 const MAX_UNAUTHENTICATED: usize = 3;
 /// Largest `authorized_keys` read.
-const AUTHORIZED_KEYS_MAX: u64 = 64 * 1024;
+const AUTHORIZED_KEYS_MAX: usize = 64 * 1024;
+/// Exit codes: a clean refusal (logged) that a restart would not fix — bad settings, and
+/// no entropy, host key or port. init restarts sshd after any other exit but 0.
+pub const EXIT_CONFIG: i32 = 2;
+pub const EXIT_REFUSED: i32 = 3;
 
 // Every item fits one wait: the listener, and per connection its socket and per channel
 // the program, its output, its control channel and its input.
@@ -60,18 +73,13 @@ const _: () = assert!(WAIT_ITEMS <= limits::WAIT_MANY_MAX);
 
 fn settings(args: &[&str]) -> Result<SshdConf, alloc::string::String> {
     let mut c = SshdConf::default();
-    match fs::read(conf::PATH) {
-        Ok(b) if b.len() > conf::MAX_LEN => {
-            return Err(alloc::format!("{}: too large", conf::PATH));
-        }
-        Ok(b) => {
-            let text = core::str::from_utf8(&b)
-                .map_err(|_| alloc::format!("{}: not UTF-8", conf::PATH))?;
-            c.apply_file(text)
-                .map_err(|e| alloc::format!("{}: {}", conf::PATH, e))?;
-        }
-        Err(Error::NOT_FOUND) => {}
-        Err(e) => return Err(alloc::format!("{}: {:?}", conf::PATH, e)),
+    if fs::exists(conf::PATH) {
+        let b = read_capped(conf::PATH, conf::MAX_LEN)
+            .ok_or_else(|| alloc::format!("{}: unreadable or too large", conf::PATH))?;
+        let text =
+            core::str::from_utf8(&b).map_err(|_| alloc::format!("{}: not UTF-8", conf::PATH))?;
+        c.apply_file(text)
+            .map_err(|e| alloc::format!("{}: {}", conf::PATH, e))?;
     }
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -93,15 +101,39 @@ fn settings(args: &[&str]) -> Result<SshdConf, alloc::string::String> {
     Ok(c)
 }
 
+/// Reads at most `max` bytes of `path` (one open, one bounded read loop): `None` if the
+/// file is missing, unreadable or larger.
+fn read_capped(path: &str, max: usize) -> Option<Vec<u8>> {
+    let f = fs::File::open(path).ok()?;
+    let mut v = alloc::vec![0u8; max + 1];
+    let mut n = 0;
+    while n < v.len() {
+        match f.read(&mut v[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return None,
+        }
+    }
+    if n > max {
+        return None;
+    }
+    v.truncate(n);
+    Some(v)
+}
+
 /// The keys allowed in, read for each new connection (bounded; skipped lines reported).
 fn authorized_keys(verbose: bool) -> AuthorizedKeys {
-    let text = match fs::metadata(AUTHORIZED_KEYS) {
-        Ok(m) if m.len() > AUTHORIZED_KEYS_MAX => {
-            println!("sshd: {} is larger than 64 KiB: ignored", AUTHORIZED_KEYS);
-            return AuthorizedKeys::default();
+    let text = match read_capped(AUTHORIZED_KEYS, AUTHORIZED_KEYS_MAX) {
+        Some(t) => t,
+        None => {
+            if verbose && fs::exists(AUTHORIZED_KEYS) {
+                println!(
+                    "sshd: {} unreadable or larger than 64 KiB: ignored",
+                    AUTHORIZED_KEYS
+                );
+            }
+            Vec::new()
         }
-        Ok(_) => fs::read(AUTHORIZED_KEYS).unwrap_or_default(),
-        Err(_) => Vec::new(),
     };
     let (keys, skipped) = AuthorizedKeys::parse(&alloc::string::String::from_utf8_lossy(&text));
     if verbose {
@@ -124,7 +156,7 @@ fn main() -> i32 {
         Ok(c) => c,
         Err(e) => {
             println!("sshd: {e}; not started");
-            return 2;
+            return EXIT_CONFIG;
         }
     };
     if !cfg.enabled {
@@ -135,20 +167,20 @@ fn main() -> i32 {
         println!(
             "sshd: no entropy source: refusing to start (host and session keys need random bytes)"
         );
-        return 1;
+        return EXIT_REFUSED;
     }
     let host = match hostkey::load_or_create() {
         Ok(k) => Rc::new(k),
         Err(e) => {
             println!("sshd: {e}; not started");
-            return 1;
+            return EXIT_REFUSED;
         }
     };
     let listener = match TcpListener::bind(SocketAddr::v4(Ipv4Addr::UNSPECIFIED, cfg.port)) {
         Ok(l) => l,
         Err(e) => {
             println!("sshd: cannot listen on port {}: {:?}", cfg.port, e);
-            return 1;
+            return EXIT_REFUSED;
         }
     };
     authorized_keys(true);
@@ -158,23 +190,36 @@ fn main() -> i32 {
         host.fingerprint()
     );
 
-    let limits = Limits::default();
+    let limits = cfg.limits();
     let mut conns: Vec<Conn> = Vec::new();
     let mut next_id = 1u32;
     let mut items = Vec::with_capacity(limits::WAIT_MANY_MAX);
+    // Where each connection's items are in `items`.
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(MAX_CONNECTIONS);
     loop {
         for c in conns.iter_mut() {
             c.step();
         }
         conns.retain(|c| !c.is_dead());
-        // Accept while there is room (the rest waits in the backlog).
+        // Accept everything queued; make room by the admission policy.
         loop {
-            let unauth = conns.iter().filter(|c| !c.is_authenticated()).count();
-            if conns.len() >= MAX_CONNECTIONS || unauth >= MAX_UNAUTHENTICATED {
-                break;
-            }
             match listener.accept_deadline(Some(Instant::from_nanos(0))) {
                 Ok((sock, peer)) => {
+                    let slots: Vec<Slot> = conns.iter().map(|c| c.slot()).collect();
+                    match admit(&slots, MAX_CONNECTIONS, MAX_UNAUTHENTICATED) {
+                        Admit::Accept => {}
+                        Admit::Evict(i) => {
+                            let mut old = conns.remove(i);
+                            old.drop_for_newcomer();
+                        }
+                        Admit::Refuse => {
+                            println!(
+                                "sshd: connection from {} refused: every slot is in use",
+                                peer
+                            );
+                            continue;
+                        }
+                    }
                     let sc = Config {
                         authorized_keys: authorized_keys(false),
                         limits,
@@ -192,29 +237,42 @@ fn main() -> i32 {
                 }
             }
         }
+        conns.retain(|c| !c.is_dead());
         items.clear();
-        let full = conns.len() >= MAX_CONNECTIONS
-            || conns.iter().filter(|c| !c.is_authenticated()).count() >= MAX_UNAUTHENTICATED;
-        if !full {
-            items.push(wait_item(&listener, signals::READABLE));
-        }
+        spans.clear();
+        items.push(wait_item(&listener, signals::READABLE));
         let mut deadline: Option<Instant> = None;
         for c in conns.iter_mut() {
+            let at = items.len();
             c.wait_items(&mut items);
+            spans.push((at, items.len()));
             if let Some(d) = c.deadline() {
                 deadline = Some(deadline.map_or(d, |x| x.min(d)));
             }
         }
-        if items.is_empty() && deadline.is_none() {
-            // Full and nothing to do cannot happen (every connection has a deadline before
-            // authentication); be safe anyway.
-            deadline = Some(Instant::after(vibe_rt::time::Duration::from_secs(1)));
-        }
         match wait_many(&mut items, deadline) {
             Ok(_) | Err(Error::TIMED_OUT) => {}
             Err(e) => {
-                println!("sshd: wait: {:?}", e);
-                return 1;
+                // One bad handle fails the whole wait: find whose it is, and end only that
+                // connection (the listener's is fatal: init restarts us).
+                let now = Some(Instant::from_nanos(0));
+                if !matches!(
+                    wait_many(&mut items[..1], now),
+                    Ok(_) | Err(Error::TIMED_OUT)
+                ) {
+                    println!("sshd: listener failed: {:?}", e);
+                    return 1;
+                }
+                for (c, &(a, b)) in conns.iter_mut().zip(spans.iter()) {
+                    if a < b
+                        && !matches!(
+                            wait_many(&mut items[a..b], now),
+                            Ok(_) | Err(Error::TIMED_OUT)
+                        )
+                    {
+                        c.fail("a wait on its handles failed");
+                    }
+                }
             }
         }
     }

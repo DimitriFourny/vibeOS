@@ -60,7 +60,12 @@ const DEFERRED_MAX: usize = 64 * 1024;
 /// Limits and timeouts (milliseconds).
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// From connection to successful authentication (version, key exchange, auth).
+    /// From connection to the client's identification line.
+    pub version_timeout_ms: u64,
+    /// From connection to the end of the first key exchange.
+    pub initial_kex_timeout_ms: u64,
+    /// From connection to successful authentication (version, key exchange, auth). All three
+    /// count from the connection's start: nothing the peer sends extends them.
     pub login_grace_ms: u64,
     /// A re-key must finish within this.
     pub kex_timeout_ms: u64,
@@ -74,11 +79,19 @@ pub struct Limits {
     pub rekey_packets: u64,
     /// ... or this long.
     pub rekey_interval_ms: u64,
+    /// After this long without receiving anything from an authenticated client, ask it for
+    /// a sign of life (`keepalive@openssh.com` with want-reply; every client answers, with
+    /// success or failure)...
+    pub alive_interval_ms: u64,
+    /// ... and disconnect when this many such probes in a row got nothing back.
+    pub alive_max: u32,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
+            version_timeout_ms: 5_000,
+            initial_kex_timeout_ms: 10_000,
             login_grace_ms: 30_000,
             kex_timeout_ms: 60_000,
             max_auth_failures: 6,
@@ -86,6 +99,10 @@ impl Default for Limits {
             rekey_bytes: 1 << 30,
             rekey_packets: 1 << 31,
             rekey_interval_ms: 3_600_000,
+            // A vanished client (sleeping laptop, broken link) frees its slot and kills its
+            // programs within about 4 minutes, for one small packet per idle minute.
+            alive_interval_ms: 60_000,
+            alive_max: 3,
         }
     }
 }
@@ -204,6 +221,13 @@ pub struct Server<R: CryptoRng> {
     start_ms: u64,
     kex_start_ms: u64,
     keys_ms: u64,
+    /// When the last packet arrived, and when the last keep-alive probe went out.
+    rx_ms: u64,
+    probe_ms: u64,
+    /// Probes sent since the client last sent anything.
+    probes: u32,
+    /// Replies the client still owes us (REQUEST_SUCCESS/FAILURE to our probes).
+    replies_due: u32,
     /// Connection-layer messages held during a key exchange: `u32 length || payload`.
     deferred: Vec<u8>,
     pub(crate) channels: Vec<Option<channel::Channel>>,
@@ -237,6 +261,10 @@ impl<R: CryptoRng> Server<R> {
             start_ms: now_ms,
             kex_start_ms: now_ms,
             keys_ms: now_ms,
+            rx_ms: now_ms,
+            probe_ms: now_ms,
+            probes: 0,
+            replies_due: 0,
             deferred: Vec::new(),
             channels,
             no_more_sessions: false,
@@ -308,12 +336,24 @@ impl<R: CryptoRng> Server<R> {
         }
         let l = &self.cfg.limits;
         if !self.authenticated {
-            return Some(self.start_ms.saturating_add(l.login_grace_ms));
+            let phase = if self.v_c.is_none() {
+                l.version_timeout_ms
+            } else if !self.initial_done {
+                l.initial_kex_timeout_ms
+            } else {
+                l.login_grace_ms
+            };
+            return Some(self.start_ms.saturating_add(phase.min(l.login_grace_ms)));
         }
-        Some(match self.kex {
+        let kex = match self.kex {
             Kex::Idle => self.keys_ms.saturating_add(l.rekey_interval_ms),
             _ => self.kex_start_ms.saturating_add(l.kex_timeout_ms),
-        })
+        };
+        let alive = self
+            .rx_ms
+            .max(self.probe_ms)
+            .saturating_add(l.alive_interval_ms);
+        Some(kex.min(alive))
     }
 
     /// Processes buffered input and timers; returns the next event, `None` when there is
@@ -330,6 +370,18 @@ impl<R: CryptoRng> Server<R> {
                 Err(e)
             }
         }
+    }
+
+    /// Records the result of a glue call: an error becomes the connection's (reported by
+    /// the next [`Server::poll`]), so nothing is silently lost (a dropped WINDOW_ADJUST, EOF
+    /// or CLOSE would stall a channel).
+    pub(crate) fn latch<T>(&mut self, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r
+            && self.error.is_none()
+        {
+            self.fail(*e);
+        }
+        r
     }
 
     fn fail(&mut self, e: Error) {
@@ -400,6 +452,8 @@ impl<R: CryptoRng> Server<R> {
             };
             // The payload is lent out of the receive buffer while handlers mutate the rest
             // of the server (the buffer's contents are not touched until the next packet).
+            self.rx_ms = now;
+            self.probes = 0;
             let buf = core::mem::take(&mut self.rx.buf);
             self.payload_at = range.start;
             let r = self.dispatch(&buf[range], now);
@@ -412,11 +466,30 @@ impl<R: CryptoRng> Server<R> {
 
     fn check_time(&mut self, now: u64) -> Result<()> {
         let l = self.cfg.limits;
+        let age = now.saturating_sub(self.start_ms);
         if !self.authenticated {
-            if now.saturating_sub(self.start_ms) >= l.login_grace_ms {
+            if self.v_c.is_none() && age >= l.version_timeout_ms {
+                return Err(Error::Timeout("no identification line in time"));
+            }
+            if !self.initial_done && age >= l.initial_kex_timeout_ms {
+                return Err(Error::Timeout("key exchange not completed in time"));
+            }
+            if age >= l.login_grace_ms {
                 return Err(Error::Timeout("authentication not completed in time"));
             }
             return Ok(());
+        }
+        if now.saturating_sub(self.rx_ms.max(self.probe_ms)) >= l.alive_interval_ms {
+            if self.probes >= l.alive_max {
+                return Err(Error::Timeout("client not answering keep-alives"));
+            }
+            let mut m = vec![GLOBAL_REQUEST];
+            put_string(&mut m, b"keepalive@openssh.com");
+            put_bool(&mut m, true);
+            self.send_conn(&[&m])?;
+            self.probes += 1;
+            self.replies_due += 1;
+            self.probe_ms = now;
         }
         match self.kex {
             Kex::Idle => {
@@ -517,6 +590,8 @@ impl<R: CryptoRng> Server<R> {
         let in_exchange = matches!(self.kex, Kex::WaitInit | Kex::WaitNewKeys(_));
         match t {
             IGNORE | DEBUG | UNIMPLEMENTED => Ok(None),
+            // A re-key before authentication only costs us work: none is allowed.
+            KEXINIT if !self.authenticated => Err(Error::kex("re-key before authentication")),
             KEXINIT if matches!(self.kex, Kex::Idle | Kex::Sent) => {
                 self.on_kexinit(p, now).map(|_| None)
             }
@@ -541,6 +616,11 @@ impl<R: CryptoRng> Server<R> {
                 Ok(None)
             }
             USERAUTH_REQUEST if self.service => self.on_userauth(p),
+            // Answers to our keep-alive probes (the only global requests we send).
+            REQUEST_SUCCESS | REQUEST_FAILURE if self.authenticated && self.replies_due > 0 => {
+                self.replies_due -= 1;
+                Ok(None)
+            }
             GLOBAL_REQUEST..=CHANNEL_FAILURE if self.authenticated => self.conn_message(p),
             _ if !self.authenticated => {
                 Err(Error::proto("unexpected message before authentication"))
@@ -719,6 +799,11 @@ impl<R: CryptoRng> Server<R> {
         put_string(&mut m, b"publickey");
         put_bool(&mut m, false);
         self.send_conn(&[&m])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tx_set_seq_for_test(&mut self, seq: u32) {
+        self.tx.set_seq(seq);
     }
 
     /// The client sent EOF on `channel` (also before the program started).

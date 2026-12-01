@@ -26,8 +26,22 @@ pub fn read_pub(path: &Path) -> Result<Vec<[u8; 32]>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let k = vibe_ssh::keys::parse_public_line(line)
-            .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
+        if line.starts_with("-----BEGIN") {
+            return Err(format!(
+                "{} is a private key: give the public key file (FILE.pub) instead",
+                path.display()
+            ));
+        }
+        // The line itself is never echoed (it might be something secret pasted by mistake).
+        let k = vibe_ssh::keys::parse_public_line(line).map_err(|e| {
+            let why = match e {
+                vibe_ssh::keys::Skipped::Options => {
+                    "not an \"ssh-ed25519 AAAA...\" public key line"
+                }
+                other => return format!("{} line {}: {other}", path.display(), i + 1),
+            };
+            format!("{} line {}: {why}", path.display(), i + 1)
+        })?;
         keys.push(k);
     }
     if keys.is_empty() {

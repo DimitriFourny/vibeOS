@@ -220,7 +220,7 @@ impl Receiver {
     }
 
     #[cfg(test)]
-    fn set_seq(&mut self, seq: u32) {
+    pub(crate) fn set_seq(&mut self, seq: u32) {
         self.seq = seq;
     }
 
@@ -240,6 +240,9 @@ pub struct Sender {
     /// Bytes before this were handed to the socket.
     pos: usize,
     seq: u32,
+    /// A send failed: nothing more is sealed (a nonce is never used twice, a packet never
+    /// skipped).
+    failed: bool,
     key: Option<ChaCha20Poly1305OpenSsh>,
     pub counters: Counters,
 }
@@ -250,6 +253,7 @@ impl Sender {
             out: Vec::new(),
             pos: 0,
             seq: 0,
+            failed: false,
             key: None,
             counters: Counters::default(),
         }
@@ -260,8 +264,18 @@ impl Sender {
         self.out.extend_from_slice(b);
     }
 
-    /// One packet whose payload is the concatenation of `parts`.
+    /// One packet whose payload is the concatenation of `parts`. Any failure is permanent:
+    /// the packet is not queued and every later call fails too.
     pub fn send(&mut self, parts: &[&[u8]]) -> Result<()> {
+        if self.failed {
+            return Err(Error::Closed("sender failed earlier"));
+        }
+        // The sequence number this packet uses must have a successor: the last one is never
+        // used, so a nonce cannot repeat even if a caller ignored an error.
+        let Some(next) = self.seq.checked_add(1) else {
+            self.failed = true;
+            return Err(Error::Closed("sequence number would wrap"));
+        };
         let payload: usize = parts.iter().map(|p| p.len()).sum();
         let aligned = if self.key.is_some() { 1 } else { 5 } + payload;
         let mut pad = BLOCK - aligned % BLOCK;
@@ -278,18 +292,24 @@ impl Sender {
         }
         self.out.resize(at + 4 + len, 0);
         if let Some(k) = &self.key {
-            let tag = k
-                .seal_in_place(self.seq, &mut self.out[at..])
-                .map_err(|_| Error::Closed("packet encryption failed"))?;
-            self.out.extend_from_slice(tag.as_bytes());
+            match k.seal_in_place(self.seq, &mut self.out[at..]) {
+                Ok(tag) => self.out.extend_from_slice(tag.as_bytes()),
+                Err(_) => {
+                    self.out.truncate(at);
+                    self.failed = true;
+                    return Err(Error::Closed("packet encryption failed"));
+                }
+            }
         }
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or(Error::Closed("sequence number wrapped"))?;
+        self.seq = next;
         self.counters.packets += 1;
         self.counters.bytes += (self.out.len() - at) as u64;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_seq(&mut self, seq: u32) {
+        self.seq = seq;
     }
 
     /// Switches to `key` right after sending NEWKEYS (sequence numbers restart: strict KEX).
@@ -407,6 +427,25 @@ mod tests {
             n += 1;
         }
         assert!(n >= 5, "{n} usable vectors");
+    }
+
+    /// The reviewer's proof of concept, inverted: at the end of the sequence space the
+    /// sender refuses (queues nothing) and stays refused, so no nonce is ever reused.
+    #[test]
+    fn sender_never_reuses_a_nonce_at_wrap() {
+        let mut tx = Sender::new();
+        tx.set_key(ChaCha20Poly1305OpenSsh::new(&[0x42; 64]));
+        tx.seq = u32::MAX - 1;
+        tx.send(&[&[0xaa; 40]]).unwrap();
+        let first = tx.pending().len();
+        assert!(tx.send(&[&[0x55; 40]]).is_err());
+        assert!(tx.send(&[&[0x55; 40]]).is_err());
+        assert_eq!(
+            tx.pending().len(),
+            first,
+            "nothing queued after the failure"
+        );
+        assert_eq!(tx.seq, u32::MAX);
     }
 
     #[test]

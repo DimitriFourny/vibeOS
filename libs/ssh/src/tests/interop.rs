@@ -615,6 +615,25 @@ fn openssh_client() {
     );
     assert_eq!(o.status, 0, "{}", o.stderr);
 
+    // Our keep-alive probes: OpenSSH answers them, so an idle session survives several
+    // intervals (1 s probes, 2 unanswered allowed, a 3.5 s quiet command).
+    let f3 = Fixture {
+        port: start_server(
+            Limits {
+                alive_interval_ms: 1000,
+                alive_max: 2,
+                ..Limits::default()
+            },
+            auth.clone(),
+        ),
+        dir: d.clone(),
+    };
+    let o = f3.ssh("id", &["-v"], Some("sleep 3500"), None);
+    assert_eq!(o.status, 0, "{}", o.stderr);
+    let probes = o.stderr.matches("rtype keepalive@openssh.com want_reply 1").count();
+    assert!(probes >= 2, "{probes} probes seen by the client");
+    eprintln!("keep-alive: {probes} probes answered, idle session kept");
+
     // Remote port forwarding refused.
     let o = f.ssh(
         "id",
@@ -643,14 +662,14 @@ fn openssh_client() {
     // The host key stayed the same throughout (StrictHostKeyChecking would have refused a
     // change).
     let kh = std::fs::read_to_string(d.join("known_hosts")).unwrap();
-    // (One line per server port: the second server has the same key.)
+    // (One line per server port: the other servers have the same key.)
     let keys: Vec<&str> = kh
         .lines()
         .filter_map(|l| l.split_once(' ').map(|x| x.1))
         .collect();
-    assert_eq!(keys.len(), 2, "{kh}");
+    assert_eq!(keys.len(), 3, "{kh}");
     assert!(
-        keys[0] == keys[1] && keys[0].starts_with("ssh-ed25519 "),
+        keys.iter().all(|k| *k == keys[0]) && keys[0].starts_with("ssh-ed25519 "),
         "{kh}"
     );
     eprintln!(

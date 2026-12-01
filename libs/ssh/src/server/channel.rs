@@ -179,7 +179,7 @@ impl<R: CryptoRng> Server<R> {
                 }
                 // Not for the program (stderr from a client, data before the program
                 // started or after we closed): dropped, window given back.
-                self.channel_consumed(id, len as usize)?;
+                self.consumed_inner(id, len as usize)?;
                 Ok(None)
             }
             CHANNEL_EOF => {
@@ -289,11 +289,15 @@ impl<R: CryptoRng> Server<R> {
         let open = !c.started && !c.sent_close;
         let (ok, ev) = match kind {
             b"pty-req" => {
-                let term = r.utf8(256)?;
+                let term = r.string()?;
                 let size = win(r)?;
                 r.string()?; // terminal modes: there is no line discipline to apply them to
                 r.finish()?;
-                if open && c.pty.is_none() && valid_term(term) {
+                let term = core::str::from_utf8(term).ok().filter(|t| valid_term(t));
+                if let Some(term) = term
+                    && open
+                    && c.pty.is_none()
+                {
                     c.pty = Some(Pty {
                         term: term.into(),
                         size,
@@ -304,11 +308,15 @@ impl<R: CryptoRng> Server<R> {
                 }
             }
             b"env" => {
-                let name = r.utf8(64)?;
-                let value = r.utf8(256)?;
+                let name = r.string()?;
+                let value = r.string()?;
                 r.finish()?;
-                let ok = open && c.env.len() < MAX_ENV && env_allowed(name) && env_value_ok(value);
-                if ok {
+                // Names match a fixed pattern and values are printable ASCII: no NUL, no
+                // `=` in names, nothing that could split the child's environment.
+                let name = core::str::from_utf8(name).ok().filter(|n| env_allowed(n));
+                let value = core::str::from_utf8(value).ok().filter(|v| env_value_ok(v));
+                let ok = open && c.env.len() < MAX_ENV && name.is_some() && value.is_some();
+                if let (true, Some(name), Some(value)) = (ok, name, value) {
                     c.env.retain(|(n, _)| n != name);
                     c.env.push((name.into(), value.into()));
                 }
@@ -324,9 +332,16 @@ impl<R: CryptoRng> Server<R> {
                 }
             }
             b"exec" => {
-                let cmd = r.utf8(MAX_COMMAND)?;
+                let cmd = r.string()?;
                 r.finish()?;
-                if open {
+                // Refused (not disconnected): too long, not UTF-8, or holding a NUL (the
+                // program's arguments are NUL-separated).
+                let cmd = core::str::from_utf8(cmd)
+                    .ok()
+                    .filter(|c| c.len() <= MAX_COMMAND && !c.contains('\0'));
+                if let Some(cmd) = cmd
+                    && open
+                {
                     c.started = true;
                     c.command = Some(cmd.into());
                     (true, Some(Ev::Start { channel: id }))
@@ -383,6 +398,59 @@ impl<R: CryptoRng> Server<R> {
 
     // ---- the glue's side -------------------------------------------------------------
 
+    /// Sends program output on `channel`; returns how much was taken (at most
+    /// [`Server::channel_room`]).
+    /// An error is final and also reported by the next [`Server::poll`].
+    pub fn channel_send(&mut self, channel: u32, data: &[u8]) -> Result<usize> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let r = self.send_inner(channel, data);
+        self.latch(r)
+    }
+
+    /// The glue delivered `n` bytes of this channel's data to the program: the window is
+    /// re-opened once half of it has been used.
+    /// An error is final and also reported by the next [`Server::poll`].
+    pub fn channel_consumed(&mut self, channel: u32, n: usize) -> Result<()> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let r = self.consumed_inner(channel, n);
+        self.latch(r)
+    }
+
+    /// Sends the program's `exit-status` (before EOF and close).
+    /// An error is final and also reported by the next [`Server::poll`].
+    pub fn channel_exit_status(&mut self, channel: u32, status: u32) -> Result<()> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let r = self.exit_status_inner(channel, status);
+        self.latch(r)
+    }
+
+    /// No more output on `channel`.
+    /// An error is final and also reported by the next [`Server::poll`].
+    pub fn channel_eof(&mut self, channel: u32) -> Result<()> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let r = self.eof_inner(channel);
+        self.latch(r)
+    }
+
+    /// Closes `channel` from our side (the client answers with its own CLOSE, reported as
+    /// [`crate::Event::Closed`]).
+    /// An error is final and also reported by the next [`Server::poll`].
+    pub fn channel_close(&mut self, channel: u32) -> Result<()> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let r = self.close_inner(channel);
+        self.latch(r)
+    }
+
     /// Bytes [`Server::channel_send`] takes now (0 during a key exchange, before the
     /// program started, after EOF or close, or while the output buffer is full).
     pub fn channel_room(&self, channel: u32) -> usize {
@@ -398,7 +466,7 @@ impl<R: CryptoRng> Server<R> {
 
     /// Sends program output on `channel`; returns how much was taken (at most
     /// [`Server::channel_room`]).
-    pub fn channel_send(&mut self, channel: u32, data: &[u8]) -> Result<usize> {
+    fn send_inner(&mut self, channel: u32, data: &[u8]) -> Result<usize> {
         let room = self.channel_room(channel);
         let n = data.len().min(room);
         if n == 0 {
@@ -419,7 +487,7 @@ impl<R: CryptoRng> Server<R> {
 
     /// The glue delivered `n` bytes of this channel's data to the program: the window is
     /// re-opened once half of it has been used.
-    pub fn channel_consumed(&mut self, channel: u32, n: usize) -> Result<()> {
+    fn consumed_inner(&mut self, channel: u32, n: usize) -> Result<()> {
         let Some(Some(c)) = self.channels.get_mut(channel as usize) else {
             return Ok(());
         };
@@ -437,7 +505,7 @@ impl<R: CryptoRng> Server<R> {
     }
 
     /// Sends the program's `exit-status` (before EOF and close).
-    pub fn channel_exit_status(&mut self, channel: u32, status: u32) -> Result<()> {
+    fn exit_status_inner(&mut self, channel: u32, status: u32) -> Result<()> {
         let Some(Some(c)) = self.channels.get(channel as usize) else {
             return Ok(());
         };
@@ -454,7 +522,7 @@ impl<R: CryptoRng> Server<R> {
     }
 
     /// No more output on `channel`.
-    pub fn channel_eof(&mut self, channel: u32) -> Result<()> {
+    fn eof_inner(&mut self, channel: u32) -> Result<()> {
         let Some(Some(c)) = self.channels.get_mut(channel as usize) else {
             return Ok(());
         };
@@ -469,7 +537,7 @@ impl<R: CryptoRng> Server<R> {
 
     /// Closes `channel` from our side (the client answers with its own CLOSE, reported as
     /// [`crate::Event::Closed`]).
-    pub fn channel_close(&mut self, channel: u32) -> Result<()> {
+    fn close_inner(&mut self, channel: u32) -> Result<()> {
         let Some(Some(c)) = self.channels.get_mut(channel as usize) else {
             return Ok(());
         };

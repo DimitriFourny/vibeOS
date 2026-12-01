@@ -149,7 +149,7 @@ fn sshd_loopback() {
         // Fail closed: no entropy, no server.
         let p = spawn_sshd();
         let code = p.wait_deadline(Some(Instant::after(Duration::from_secs(10))));
-        check_eq!(code, Ok(1));
+        check_eq!(code, Ok(3)); // sshd's EXIT_REFUSED: a clean refusal, not restarted
         check!(TcpStream::connect(("127.0.0.1", PORT)).is_err());
         println!("  no entropy source: sshd refused to start");
         return;
@@ -199,10 +199,19 @@ fn sshd_loopback() {
     }));
     c.c.data(r, b"echo pty-$TERM\r").unwrap();
     check!(c.drive(|e| text_of(e).contains("pty-xterm\r\n")));
+    // Each step waits for the shell's answer to the previous one (the client sends only
+    // inside `drive`): the echoed line ends with CR LF once the shell accepted it, and the
+    // next thing it reads from its control channel is in its wait for `grep`, so the Ctrl-C
+    // reaches grep, not the prompt.
     c.c.data(r, b"grep never\r").unwrap();
-    sleep(Duration::from_millis(300));
+    check!(c.drive(|e| text_of(e).contains("grep never\r\n")));
+    let before = text_of(&c.events).len();
     c.c.data(r, &[3]).unwrap();
-    sleep(Duration::from_millis(300));
+    check!(
+        c.drive(|e| text_of(e)[before..].contains("^C")),
+        "{:?}",
+        text_of(&c.events)
+    );
     c.c.data(r, b"echo after-$?\r").unwrap();
     check!(
         c.drive(|e| text_of(e).contains("after-130")),

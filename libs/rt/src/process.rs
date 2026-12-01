@@ -88,7 +88,8 @@ pub struct Command<'a> {
     name: &'a str,
     cpu: u32,
     env: crate::env::Changes,
-    /// An argument equal to the environment marker was given (refused at spawn).
+    /// An argument equal to the environment marker, or holding a NUL (the separator of the
+    /// startup blob), was given: refused at spawn rather than silently split.
     bad_arg: bool,
 }
 
@@ -109,7 +110,7 @@ impl<'a> Command<'a> {
     }
 
     pub fn arg(mut self, a: &str) -> Self {
-        self.bad_arg |= a.as_bytes() == crate::env::MARK;
+        self.bad_arg |= a.as_bytes() == crate::env::MARK || a.contains('\0');
         self.args.push(0);
         self.args.extend_from_slice(a.as_bytes());
         self
@@ -173,16 +174,26 @@ impl<'a> Command<'a> {
         self
     }
 
-    /// Starts the program. `INVALID` if an argument is the environment marker
-    /// (`"\x1e"`), a variable name is empty or holds `=`/NUL, or arguments and environment
-    /// exceed `limits::ARGS_MAX`.
-    pub fn spawn(mut self) -> Result<Process> {
+    /// Checks what [`Command::spawn`] refuses: an argument that is the environment marker
+    /// (`"\x1e"`) or holds a NUL, a working directory holding a NUL, a variable whose name is
+    /// empty or holds `=`/NUL or whose value holds a NUL. Each would otherwise be split at the
+    /// NUL in the startup blob, turning one argument into several, or into a working
+    /// directory and variables of the caller's choosing.
+    fn validate(&self) -> Result<()> {
         let bad_env = self.env.vars.iter().any(|(k, v)| {
             k.is_empty() || k.contains(['=', '\0']) || v.as_ref().is_some_and(|v| v.contains('\0'))
         });
-        if self.bad_arg || bad_env {
+        let bad_cwd = self.env.cwd.as_ref().is_some_and(|d| d.contains('\0'));
+        if self.bad_arg || bad_env || bad_cwd {
             return Err(crate::Error::INVALID);
         }
+        Ok(())
+    }
+
+    /// Starts the program. `INVALID` if [`Command::validate`] refuses it, or arguments and
+    /// environment exceed `limits::ARGS_MAX`.
+    pub fn spawn(mut self) -> Result<Process> {
+        self.validate()?;
         crate::env::encode_for_child(&self.env, &mut self.args);
         if self.args.len() > vibe_abi::limits::ARGS_MAX {
             return Err(crate::Error::INVALID);
@@ -210,5 +221,38 @@ impl<'a> Command<'a> {
         // still ours (a consumed handle's value is stale and the close fails harmlessly).
         // SAFETY: fresh process handle owned by us.
         r.map(|h| Process(unsafe { Handle::from_raw(h) }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_and_marker_are_refused_everywhere() {
+        assert!(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg("echo ok")
+                .validate()
+                .is_ok()
+        );
+        let bad = [
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg("echo safe\0\x1e\0/\0EVIL=1"),
+            Command::new("/bin/sh").arg("\x1e"),
+            Command::new("/bin/sh").args(["a", "b\0c"]),
+            Command::new("/bin/sh").current_dir("/data\0X=1"),
+            Command::new("/bin/sh").env("A", "1\0B=2"),
+            Command::new("/bin/sh").env("A\0B", "1"),
+            Command::new("/bin/sh").env("A=B", "1"),
+            Command::new("/bin/sh").env("", "1"),
+        ];
+        for (i, c) in bad.iter().enumerate() {
+            assert_eq!(c.validate(), Err(crate::Error::INVALID), "case {i}");
+        }
+        // A marker inside a longer argument is harmless (it is not a separate element).
+        assert!(Command::new("/bin/sh").arg("a\x1eb").validate().is_ok());
     }
 }

@@ -25,7 +25,10 @@
 //!
 //! The SSH server (`/bin/sshd`) is started when the kernel command line says `sshd=...` or
 //! `/data/etc/sshd.conf` exists; it decides from those whether to run (off by default,
-//! defaults < the file < the command line) and exits at once when disabled.
+//! defaults < the file < the command line) and exits at once when disabled. If it dies
+//! otherwise than by a clean refusal (exit 0, 2: bad settings, 3: no entropy/host key/port,
+//! each logged by sshd), init restarts it after 1, 2, 4, 8, 16 s; after 5 restarts with no
+//! run of 10 minutes in between it gives up.
 //!
 //! A session receives the display, the input queue and a duplicate of the root resource (so
 //! the desktop's power menu can power off / reboot), and as arguments the values of its flag
@@ -171,6 +174,49 @@ fn start_sshd(args: &[&str]) -> Option<Process> {
             println!("init: cannot start /bin/sshd: {:?}", e);
             None
         }
+    }
+}
+
+/// The SSH server and its restarts.
+struct Sshd {
+    proc: Option<Process>,
+    started: Instant,
+    /// Restarts since the last run that lasted [`SSHD_HEALTHY`].
+    restarts: u32,
+    restart_at: Option<Instant>,
+}
+
+const SSHD_MAX_RESTARTS: u32 = 5;
+const SSHD_HEALTHY: Duration = Duration::from_secs(600);
+
+impl Sshd {
+    fn exited(&mut self) {
+        let code = self
+            .proc
+            .take()
+            .and_then(|p| p.try_wait().ok().flatten())
+            .unwrap_or(0);
+        if matches!(code, 0 | 2 | 3) {
+            return;
+        }
+        if self.started.elapsed() >= SSHD_HEALTHY {
+            self.restarts = 0;
+        }
+        if self.restarts >= SSHD_MAX_RESTARTS {
+            println!(
+                "init: /bin/sshd exited with {}; giving up after {} restarts",
+                code, self.restarts
+            );
+            return;
+        }
+        let delay = Duration::from_secs(1 << self.restarts);
+        self.restarts += 1;
+        println!(
+            "init: /bin/sshd exited with {}, restarting in {} s",
+            code,
+            delay.as_secs()
+        );
+        self.restart_at = Some(Instant::after(delay));
     }
 }
 
@@ -324,7 +370,12 @@ fn main() {
         s.start(&dev);
     }
 
-    let mut sshd = start_sshd(&args);
+    let mut sshd = Sshd {
+        proc: start_sshd(&args),
+        started: Instant::now(),
+        restarts: 0,
+        restart_at: None,
+    };
 
     let shell = match console {
         Some(c) if vibe_rt::fs::stat("/bin/sh").is_ok() => {
@@ -352,15 +403,27 @@ fn main() {
         if let Some(p) = session.as_ref().and_then(|s| s.proc.as_ref()) {
             items.push(wait_item(p, signals::TERMINATED));
         }
-        if let Some(p) = &sshd {
+        if let Some(p) = &sshd.proc {
             items.push(wait_item(p, signals::TERMINATED));
         }
-        if items.is_empty() {
-            vibe_rt::time::sleep(Duration::from_secs(3600));
+        if let Some(t) = sshd.restart_at
+            && Instant::now() >= t
+        {
+            sshd.restart_at = None;
+            sshd.started = Instant::now();
+            sshd.proc = start_sshd(&args);
             continue;
         }
-        if handle::wait_many(&mut items, None).is_err() {
+        if items.is_empty() {
+            match sshd.restart_at {
+                Some(t) => vibe_rt::time::sleep_until(t),
+                None => vibe_rt::time::sleep(Duration::from_secs(3600)),
+            }
             continue;
+        }
+        match handle::wait_many(&mut items, sshd.restart_at) {
+            Ok(_) => {}
+            Err(_) => continue,
         }
         if let Some(sh) = &shell
             && items[0].observed & signals::TERMINATED != 0
@@ -369,16 +432,12 @@ fn main() {
             println!("init: shell exited with {}, powering off", code);
             poweroff(root);
         }
-        if let Some(p) = &sshd
+        if let Some(p) = &sshd.proc
             && items
                 .iter()
                 .any(|it| it.handle == p.raw() && it.observed & signals::TERMINATED != 0)
         {
-            let code = p.try_wait().ok().flatten().unwrap_or(0);
-            if code != 0 {
-                println!("init: /bin/sshd exited with {}", code);
-            }
-            sshd = None;
+            sshd.exited();
         }
         if let Some(s) = session.as_mut()
             && let Some(p) = &s.proc

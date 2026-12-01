@@ -5,6 +5,7 @@
 mod fuzz;
 mod interop;
 mod paths;
+mod review;
 
 use std::rc::Rc;
 use std::vec::Vec;

@@ -51,6 +51,8 @@ pub enum ClientEvent {
     WindowAdjust(u32, u32),
     GlobalFailure,
     GlobalSuccess,
+    /// The server asked something (a keep-alive); answered with REQUEST_FAILURE.
+    GlobalRequest,
     Unimplemented(u32),
     Disconnect(u32),
 }
@@ -262,6 +264,14 @@ impl<R: CryptoRng> Client<R> {
                 }
             }
             REQUEST_FAILURE => self.events.push(ClientEvent::GlobalFailure),
+            GLOBAL_REQUEST => {
+                // Like OpenSSH: nothing is granted, but a reply is owed (keep-alives).
+                r.string()?;
+                if r.bool()? {
+                    self.tx.send(&[&[REQUEST_FAILURE]])?;
+                }
+                self.events.push(ClientEvent::GlobalRequest);
+            }
             REQUEST_SUCCESS => self.events.push(ClientEvent::GlobalSuccess),
             UNIMPLEMENTED => self.events.push(ClientEvent::Unimplemented(r.u32()?)),
             DISCONNECT => self.events.push(ClientEvent::Disconnect(r.u32()?)),

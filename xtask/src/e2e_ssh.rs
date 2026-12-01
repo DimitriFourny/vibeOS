@@ -72,8 +72,41 @@ impl Out {
     }
 }
 
-/// Input for `ssh`: chunks written with pauses (typing into a running program).
-type Script = Vec<(Duration, Vec<u8>)>;
+/// Input for `ssh`, step by step: typing waits for the guest's answer to what was typed
+/// before (no timing assumptions).
+enum Step {
+    Send(Vec<u8>),
+    /// Wait until the output (after the previous `Expect`'s match) contains this.
+    Expect(&'static str),
+    /// Wait until the test says so.
+    Gate(std::sync::mpsc::Receiver<()>),
+}
+
+type Script = Vec<Step>;
+
+/// The output read so far, shared with the input thread.
+type Shared = std::sync::Arc<(std::sync::Mutex<Vec<u8>>, std::sync::Condvar)>;
+
+/// Waits until `out[*from..]` contains `pat` (60 s at most); moves `from` past it.
+fn expect(out: &Shared, from: &mut usize, pat: &str) -> bool {
+    let end = Instant::now() + Duration::from_secs(60);
+    let (m, cv) = &**out;
+    let mut g = m.lock().unwrap();
+    loop {
+        if let Some(i) = g[*from..]
+            .windows(pat.len())
+            .position(|w| w == pat.as_bytes())
+        {
+            *from += i + pat.len();
+            return true;
+        }
+        let now = Instant::now();
+        if now >= end {
+            return false;
+        }
+        g = cv.wait_timeout(g, end - now).unwrap().0;
+    }
+}
 
 struct Host {
     dir: PathBuf,
@@ -139,24 +172,37 @@ impl Host {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| format!("ssh: {e}"))?;
+        let shared: Shared = Default::default();
         if let Some(script) = input {
             let mut w = child.stdin.take().unwrap();
+            let out = shared.clone();
             std::thread::spawn(move || {
-                for (pause, bytes) in script {
-                    std::thread::sleep(pause);
-                    if w.write_all(&bytes).is_err() {
-                        return;
+                let mut from = 0;
+                for step in script {
+                    let ok = match step {
+                        Step::Send(bytes) => w.write_all(&bytes).and_then(|_| w.flush()).is_ok(),
+                        Step::Expect(p) => expect(&out, &mut from, p),
+                        Step::Gate(rx) => rx.recv_timeout(Duration::from_secs(60)).is_ok(),
+                    };
+                    if !ok {
+                        return; // the checks on the output report what is missing
                     }
-                    let _ = w.flush();
                 }
             });
         }
         let mut so = child.stdout.take().unwrap();
         let mut se = child.stderr.take().unwrap();
+        let out = shared.clone();
         let t_out = std::thread::spawn(move || {
-            let mut v = Vec::new();
-            let _ = so.read_to_end(&mut v);
-            v
+            let mut b = [0u8; 4096];
+            while let Ok(n) = so.read(&mut b) {
+                if n == 0 {
+                    break;
+                }
+                out.0.lock().unwrap().extend_from_slice(&b[..n]);
+                out.1.notify_all();
+            }
+            core::mem::take(&mut *out.0.lock().unwrap())
         });
         let t_err = std::thread::spawn(move || {
             let mut v = String::new();
@@ -309,6 +355,59 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     Ok((r, bad))
 }
 
+fn count(s: &Session, text: &str) -> usize {
+    s.serial_lines().iter().filter(|l| l.contains(text)).count()
+}
+
+/// Waits (30 s at most) until `n` serial lines contain `text`.
+fn wait_count(s: &Session, text: &str, n: usize) -> Result<(), String> {
+    let end = Instant::now() + Duration::from_secs(30);
+    while count(s, text) < n {
+        if Instant::now() >= end {
+            return Err(format!("timeout waiting for {n} lines with \"{text}\""));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Silent connections (TCP open, nothing sent) do not keep the owner out: newcomers push
+/// the oldest unauthenticated ones out, and each ends at its identification deadline.
+fn idle_connections_do_not_lock_out(h: &Host, s: &Session, r: &mut Report) -> Result<(), String> {
+    let mut idle = Vec::new();
+    for _ in 0..5 {
+        let n = count(s, "connection from");
+        let c = std::net::TcpStream::connect(("127.0.0.1", h.port)).map_err(|e| e.to_string())?;
+        // One at a time (see the note on QEMU's user networking below).
+        wait_count(s, "connection from", n + 1)?;
+        idle.push(c);
+    }
+    let t = Instant::now();
+    let o = h.ssh("id", &[], Some("echo admitted"), None)?;
+    r.check(o.status == 0 && o.text() == "admitted\n", || {
+        format!(
+            "login with 5 idle connections: status {} {:?} {}",
+            o.status,
+            o.text(),
+            o.stderr
+        )
+    });
+    r.check(t.elapsed() < Duration::from_secs(10), || {
+        format!(
+            "login with 5 idle connections took {} ms",
+            t.elapsed().as_millis()
+        )
+    });
+    r.check(
+        count(s, "dropped: too many connections still authenticating") >= 3,
+        || "idle connections were not pushed out".into(),
+    );
+    // The survivors end at the identification deadline (5 s from their start).
+    wait_count(s, "no identification line in time", 1)?;
+    drop(idle);
+    Ok(())
+}
+
 fn first_boot(
     h: &Host,
     s: &mut Session,
@@ -353,7 +452,7 @@ fn first_boot(
         "id",
         &[],
         Some("cat > /data/big; wc -c /data/big"),
-        Some(vec![(Duration::ZERO, big.clone())]),
+        Some(vec![Step::Send(big.clone())]),
     )?;
     r.check(
         o.status == 0 && o.text().contains(&(1u32 << 20).to_string()),
@@ -381,13 +480,21 @@ fn first_boot(
     );
 
     // An interactive session in a pty: a typed command, Ctrl-C on a running program.
-    let ms = |m| Duration::from_millis(m);
+    // Each key press waits for the shell's answer to the previous one: the prompt, the
+    // command's output, the echo of the accepted `grep` line (after which the shell's next
+    // read of its control channel is in its wait for grep: the Ctrl-C reaches grep), the
+    // `^C` the shell prints when grep is gone.
     let script: Script = vec![
-        (ms(1500), b"echo typed-in-pty\r".to_vec()),
-        (ms(1000), b"grep zzz\r".to_vec()),
-        (ms(2500), vec![3]),
-        (ms(1500), b"echo status-$?\r".to_vec()),
-        (ms(1000), b"exit\r".to_vec()),
+        Step::Expect("$ "),
+        Step::Send(b"echo typed-in-pty\r".to_vec()),
+        Step::Expect("\r\ntyped-in-pty\r\n"),
+        Step::Send(b"grep zzz\r".to_vec()),
+        Step::Expect("grep zzz\r\n"),
+        Step::Send(vec![3]),
+        Step::Expect("^C"),
+        Step::Send(b"echo status-$?\r".to_vec()),
+        Step::Expect("status-130"),
+        Step::Send(b"exit\r".to_vec()),
     ];
     let o = h.ssh("id", &["-tt"], None, Some(script))?;
     let text = o.text();
@@ -399,6 +506,12 @@ fn first_boot(
         format!("pty session: status {} {}", o.status, o.stderr)
     });
     eprintln!("e2e ssh: pty session ({} ms)", t.elapsed().as_millis());
+
+    idle_connections_do_not_lock_out(h, s, r)?;
+    eprintln!(
+        "e2e ssh: login past idle connections ({} ms)",
+        t.elapsed().as_millis()
+    );
 
     // A stranger's key; passwords not offered.
     let o = h.ssh("stranger", &[], Some("echo no"), None)?;
@@ -422,10 +535,13 @@ fn first_boot(
         || format!("password: status {}, {}", o.status, o.stderr),
     );
 
-    // Two connections at once: the first waits for its input while the second runs. (Not
-    // started at the same instant: QEMU's user networking resets host connections that
-    // arrive at a forwarded port together, before the guest sees them.)
+    // Two connections at once: the first waits for its input until the second has finished.
+    // (The second starts once the first is logged in, not at the same instant: QEMU's user
+    // networking resets host connections that arrive at a forwarded port together, before
+    // the guest sees them.)
     let data: Vec<u8> = vec![b'x'; 200_000];
+    let (go, gate) = std::sync::mpsc::channel();
+    let logins = count(s, "authenticated 'vibe'");
     let first = {
         let h = Host {
             dir: h.dir.clone(),
@@ -438,17 +554,18 @@ fn first_boot(
                 "id",
                 &[],
                 Some("wc -c"),
-                Some(vec![(Duration::from_millis(3000), d)]),
+                Some(vec![Step::Gate(gate), Step::Send(d)]),
             )
         })
     };
-    std::thread::sleep(Duration::from_millis(800));
+    wait_count(s, "authenticated 'vibe'", logins + 1)?;
     let o = h.ssh(
         "id",
         &[],
         Some("wc -c"),
-        Some(vec![(Duration::ZERO, data.clone())]),
+        Some(vec![Step::Send(data.clone())]),
     )?;
+    let _ = go.send(());
     r.check(o.status == 0 && o.text().trim() == "200000", || {
         format!(
             "second connection: status {}, out {:?}, err {}",

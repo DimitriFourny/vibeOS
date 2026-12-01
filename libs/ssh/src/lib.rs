@@ -14,6 +14,8 @@
 //! | [`wire`] | RFC 4251 data types (bounds-checked reader), mpint, base64 |
 //! | [`msg`] | message numbers and algorithm names |
 //! | [`conf`] | `sshd`'s settings (`/data/etc/sshd.conf`, the `sshd=` boot argument) |
+//! | [`admit`] | which connections to keep when a new one arrives (unauthenticated ones are dropped oldest first) |
+//! | [`typed`] | keys typed in a remote terminal: Ctrl-C after the bytes typed before it |
 //! | `client` | (feature `client`, tests only) the client half: drives a server in tests |
 //!
 //! ## One suite, nothing negotiable downwards
@@ -42,8 +44,13 @@
 //! every length is checked before anything is sliced or allocated; packets are bounded
 //! (16 KiB before authentication, 35000 bytes after) and the receive buffer holds one;
 //! replies stop being produced while the client does not read ([`server::OUTPUT_LIMIT`]);
-//! every phase has a deadline; a forged or corrupted packet ends the connection without a
-//! reply; nothing panics on input (the mutation tests check it). Signatures are verified
+//! every phase has a deadline counted from the connection's start, which nothing the peer
+//! sends extends (identification 5 s, key exchange 10 s, login 30 s), and no re-key is
+//! allowed before authentication; silent connections are pushed out by newcomers
+//! ([`admit`]); a client that stops answering keep-alive probes is disconnected; a forged or
+//! corrupted packet ends the connection without a reply; a failed send is final (no nonce
+//! is ever used twice) and every error of the glue's calls ends the connection; nothing
+//! panics on input (the mutation tests check it). Signatures are verified
 //! only for keys that are authorized (so strangers cannot make us do Ed25519 work beyond the
 //! cheap checks); `authorized_keys` comparisons are constant time; secrets (ephemeral
 //! X25519 key, shared secret, session keys, host key) live in types that erase themselves and
@@ -54,8 +61,16 @@
 //! gives them. What this does not protect against: an attacker who can read the host key
 //! file or write `authorized_keys` (vibeOS has no file permissions yet: any local program
 //! can); traffic analysis (packet sizes and timing are visible); denial of service by
-//! someone who can open many TCP connections (bounded per process by `sshd`, not
-//! prevented); a compromised client machine.
+//! someone who can open many TCP connections quickly (bounded by `sshd`, not prevented:
+//! evicting a real login takes several connections during its sub-second handshake);
+//! a compromised client machine. As in OpenSSH, the signature-less `publickey` query tells a
+//! client whether a key it already holds is authorized (an oracle on public data), and a
+//! client offering more than 6 wrong keys is disconnected before trying the right one
+//! (`ssh -i KEY -o IdentitiesOnly=yes`).
+//!
+//! Ending a session kills the program `sshd` started (`/bin/sh`), not the programs *it*
+//! started: those keep running after a disconnect until they exit (vibeOS has no process
+//! groups or jobs to kill a tree; the GUI terminal has the same property).
 //!
 //! Deliberately absent: every other algorithm, certificates, passwords, port/agent/X11
 //! forwarding, SFTP/scp, compression, the `none` cipher, host key rotation
@@ -67,6 +82,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod admit;
 pub mod conf;
 pub mod error;
 pub mod kex;
@@ -74,6 +90,7 @@ pub mod keys;
 pub mod msg;
 pub mod server;
 pub mod transport;
+pub mod typed;
 pub mod wire;
 
 #[cfg(any(test, feature = "client"))]

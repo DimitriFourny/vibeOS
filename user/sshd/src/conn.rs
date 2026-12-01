@@ -6,7 +6,9 @@
 //!
 //! * client → program: the SSH channel window ([`vibe_ssh::server::LOCAL_WINDOW`]) is
 //!   re-opened only for bytes the program's input queue took (`Session::send` keeps at most
-//!   `INPUT_MAX` >= the window, so nothing is ever dropped);
+//!   `INPUT_MAX` >= the window, so nothing is ever dropped); in a pty, typed bytes go through
+//!   `vibe_ssh::typed::TypedInput`, so a Ctrl-C is applied only after everything typed before
+//!   it is in the program's input queue;
 //! * program → client: output is read from the program only when the client's window and our
 //!   output buffer have room (`read_output` with that budget); the program blocks in its
 //!   `write` otherwise.
@@ -23,7 +25,9 @@ use vibe_rt::session::{READ_BUDGET, Session};
 use vibe_rt::time::{Duration, Instant};
 use vibe_rt::tty::{Control, WinSize};
 use vibe_rt::{AsHandle, Error, println, sys};
+use vibe_ssh::admit::Slot;
 use vibe_ssh::keys::fingerprint;
+use vibe_ssh::typed::{Sink, TypedInput};
 use vibe_ssh::{Event, Server, Signal};
 
 /// How long a failing connection may take to flush its DISCONNECT.
@@ -33,6 +37,8 @@ const LINGER: Duration = Duration::from_secs(2);
 struct Chan {
     sess: Session,
     pty: bool,
+    /// Pty input not yet handed to the session (held behind a Ctrl-C).
+    typed: TypedInput,
     /// Program output (translated for a terminal) not yet taken by the server.
     stage: Vec<u8>,
     /// Client bytes handed to the program, not yet acknowledged to the client.
@@ -50,6 +56,24 @@ pub struct Conn {
     /// The connection failed: flush what is queued until then, and drop it.
     linger_until: Option<Instant>,
     dead: bool,
+    /// The reason it ended was logged.
+    logged: bool,
+    accepted_ms: u64,
+}
+
+/// A session as the place typed bytes go.
+struct SessionSink<'a>(&'a mut Session);
+
+impl Sink for SessionSink<'_> {
+    fn send(&mut self, b: &[u8]) {
+        self.0.send(b);
+    }
+    fn blocked(&self) -> bool {
+        self.0.input_blocked()
+    }
+    fn interrupt(&mut self) {
+        self.0.interrupt();
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -90,15 +114,42 @@ impl Conn {
             chans: (0..max_channels).map(|_| None).collect(),
             linger_until: None,
             dead: false,
+            logged: false,
+            accepted_ms: now_ms(),
         }
+    }
+
+    /// What the admission policy needs.
+    pub fn slot(&self) -> Slot {
+        Slot {
+            authenticated: self.srv.is_authenticated(),
+            since_ms: self.accepted_ms,
+        }
+    }
+
+    /// Dropped to make room for a newer connection (it was not authenticated).
+    pub fn drop_for_newcomer(&mut self) {
+        println!(
+            "sshd: #{} dropped: too many connections still authenticating",
+            self.id
+        );
+        self.logged = true;
+        self.srv.close("too many connections");
+        let _ = sys::socket_send(self.sock.raw(), self.srv.output(), 0);
+        self.dead = true;
+        self.teardown();
+    }
+
+    /// Ends the connection at once (its handles failed).
+    pub fn fail(&mut self, why: &str) {
+        println!("sshd: #{} closed: {}", self.id, why);
+        self.logged = true;
+        self.dead = true;
+        self.teardown();
     }
 
     pub fn is_dead(&self) -> bool {
         self.dead
-    }
-
-    pub fn is_authenticated(&self) -> bool {
-        self.srv.is_authenticated()
     }
 
     /// The next time [`Conn::step`] must run without any handle being ready.
@@ -142,7 +193,14 @@ impl Conn {
                 }
             }
         }
-        if self.srv.error().is_some() {
+        if let Some(e) = self.srv.error() {
+            // An error the server latched from one of our calls (or reported by poll).
+            if !self.logged {
+                println!("sshd: #{} disconnected: {}", self.id, e);
+                self.logged = true;
+                self.kill_all();
+                self.linger_until = Some(Instant::after(LINGER));
+            }
             let late = self.linger_until.is_some_and(|t| Instant::now() >= t);
             if self.srv.output().is_empty() || late {
                 self.dead = true;
@@ -175,7 +233,10 @@ impl Conn {
                 Ok(Some(ev)) => deliver(*id, chans, ev),
                 Ok(None) => break,
                 Err(e) => {
-                    println!("sshd: #{} disconnected: {}", self.id, e);
+                    if !self.logged {
+                        println!("sshd: #{} disconnected: {}", self.id, e);
+                        self.logged = true;
+                    }
                     self.kill_all();
                     self.linger_until = Some(Instant::after(LINGER));
                     return true;
@@ -198,8 +259,9 @@ impl Conn {
     }
 
     fn end(&mut self, why: &str) {
-        if self.srv.error().is_none() {
+        if !self.logged {
             println!("sshd: #{} {}", self.id, why);
+            self.logged = true;
         }
         self.dead = true;
     }
@@ -225,9 +287,15 @@ impl Conn {
             return false;
         }
         let mut progress = false;
-        // Input: what the program's queue took is acknowledged (re-opens the window).
+        // Input: typed bytes held behind a Ctrl-C go once the queue has room; what the
+        // program's queue took is acknowledged (re-opens the window). Results of the server
+        // calls are not lost if ignored here: the server keeps any error and the next round
+        // reports and ends the connection.
         c.sess.flush();
-        if c.unacked > 0 && !c.sess.input_blocked() {
+        if !c.typed.is_empty() {
+            c.typed.deliver(&mut SessionSink(&mut c.sess));
+        }
+        if c.unacked > 0 && c.typed.is_empty() && !c.sess.input_blocked() {
             let n = core::mem::take(&mut c.unacked);
             let _ = self.srv.channel_consumed(ch, n);
             progress = true;
@@ -312,7 +380,7 @@ impl Conn {
             {
                 items.push(wait_item(ctl, Control::SIGNALS));
             }
-            if c.sess.input_blocked()
+            if (c.sess.input_blocked() || !c.typed.is_empty())
                 && let Some(i) = c.sess.input()
             {
                 items.push(wait_item(i, signals::WRITABLE | signals::PEER_CLOSED));
@@ -357,7 +425,8 @@ fn deliver(id: u32, chans: &mut [Option<Chan>], ev: Event<'_>) -> Act {
             match chans.get_mut(channel as usize).and_then(|c| c.as_mut()) {
                 Some(c) => {
                     if c.pty {
-                        forward_typed(&mut c.sess, data);
+                        c.typed.push(data);
+                        c.typed.deliver(&mut SessionSink(&mut c.sess));
                     } else {
                         c.sess.send(data);
                     }
@@ -429,6 +498,13 @@ fn start(id: u32, srv: &mut Server<OsRng>, chans: &mut [Option<Chan>], ch: u32) 
         cmd = cmd.env("TERM", term);
     }
     let size = pty.as_ref().map(|p| winsize(p.size));
+    // A second guard (the server grants one start per channel): never replace a running
+    // session, which would leave its program unsupervised.
+    if chans.get(ch as usize).is_none_or(|c| c.is_some()) {
+        println!("sshd: #{} channel {} already has a program", id, ch);
+        let _ = srv.channel_close(ch);
+        return;
+    }
     match Session::spawn(cmd, size) {
         Ok(mut sess) => {
             if srv.channel_peer_eof(ch) {
@@ -438,6 +514,7 @@ fn start(id: u32, srv: &mut Server<OsRng>, chans: &mut [Option<Chan>], ch: u32) 
                 *slot = Some(Chan {
                     sess,
                     pty: pty.is_some(),
+                    typed: TypedInput::default(),
                     stage: Vec::new(),
                     unacked: 0,
                     exit: None,
@@ -453,17 +530,6 @@ fn start(id: u32, srv: &mut Server<OsRng>, chans: &mut [Option<Chan>], ch: u32) 
             let _ = srv.channel_close(ch);
         }
     }
-}
-
-/// Keys typed in a terminal: each Ctrl-C (byte 0x03) becomes an interrupt, in order (the
-/// rule of the GUI terminal and the serial console).
-fn forward_typed(s: &mut Session, mut bytes: &[u8]) {
-    while let Some(i) = bytes.iter().position(|&b| b == 0x03) {
-        s.send(&bytes[..i]);
-        let _ = s.interrupt();
-        bytes = &bytes[i + 1..];
-    }
-    s.send(bytes);
 }
 
 /// `\n` → `\r\n`, appended (what a terminal's line discipline does to output).

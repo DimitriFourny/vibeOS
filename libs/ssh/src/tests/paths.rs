@@ -344,12 +344,19 @@ fn authentication_paths() {
 }
 
 /// A signed publickey request built by hand, with one thing wrong.
+fn string(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    put_string(&mut v, b);
+    v
+}
+
 fn forged(
     p: &Pair,
     user: &str,
     alg: &[u8],
     blob: &[u8],
-    signed_sid: &[u8],
+    // What precedes the request in the signed data, as is (normally `string session_id`).
+    signed_prefix: &[u8],
     sig_alg: &[u8],
     sign_with: &HostKey,
 ) -> Vec<u8> {
@@ -360,8 +367,7 @@ fn forged(
     body.push(1);
     put_string(&mut body, alg);
     put_string(&mut body, blob);
-    let mut data = Vec::new();
-    put_string(&mut data, signed_sid);
+    let mut data = signed_prefix.to_vec();
     data.push(USERAUTH_REQUEST);
     data.extend_from_slice(&body);
     let sig = sign_with.sign(&data);
@@ -389,7 +395,7 @@ fn signature_must_cover_this_session_with_the_offered_key() {
                     "vibe",
                     b"ssh-ed25519",
                     &blob,
-                    &[0u8; 32],
+                    &string(&[0u8; 32]),
                     b"ssh-ed25519",
                     &user_key(),
                 )
@@ -404,7 +410,7 @@ fn signature_must_cover_this_session_with_the_offered_key() {
                     "vibe",
                     b"ssh-ed25519",
                     &blob,
-                    &sid,
+                    &string(&sid),
                     b"ssh-ed25519",
                     &stranger_key(),
                 )
@@ -419,7 +425,7 @@ fn signature_must_cover_this_session_with_the_offered_key() {
                     "vibe",
                     b"rsa-sha2-512",
                     &blob,
-                    &sid,
+                    &string(&sid),
                     b"ssh-ed25519",
                     &user_key(),
                 )
@@ -434,7 +440,7 @@ fn signature_must_cover_this_session_with_the_offered_key() {
                     "vibe",
                     b"ssh-ed25519",
                     &blob,
-                    &sid,
+                    &string(&sid),
                     b"ssh-rsa",
                     &user_key(),
                 )
@@ -443,14 +449,43 @@ fn signature_must_cover_this_session_with_the_offered_key() {
         (
             "session id without length",
             Box::new(|p: &Pair| {
+                // The right session id, but signed as raw bytes (no length prefix).
                 let sid = *p.s.session_id().unwrap();
-                // Signed over raw sid (not a string): must not verify.
-                let mut m = forged(
+                forged(
                     p,
                     "vibe",
                     b"ssh-ed25519",
                     &blob,
                     &sid,
+                    b"ssh-ed25519",
+                    &user_key(),
+                )
+            }),
+        ),
+        (
+            "no session id at all",
+            Box::new(|p: &Pair| {
+                forged(
+                    p,
+                    "vibe",
+                    b"ssh-ed25519",
+                    &blob,
+                    &[],
+                    b"ssh-ed25519",
+                    &user_key(),
+                )
+            }),
+        ),
+        (
+            "one flipped signature bit",
+            Box::new(|p: &Pair| {
+                let sid = *p.s.session_id().unwrap();
+                let mut m = forged(
+                    p,
+                    "vibe",
+                    b"ssh-ed25519",
+                    &blob,
+                    &string(&sid),
                     b"ssh-ed25519",
                     &user_key(),
                 );
@@ -477,7 +512,7 @@ fn signature_must_cover_this_session_with_the_offered_key() {
         "vibe",
         b"ssh-ed25519",
         &blob,
-        &sid,
+        &string(&sid),
         b"ssh-ed25519",
         &user_key(),
     );
