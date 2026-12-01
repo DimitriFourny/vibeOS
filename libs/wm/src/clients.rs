@@ -112,10 +112,8 @@ impl Engine {
                     if self.wins[i].in_taskbar() {
                         self.relayout_panel();
                     }
-                    if self.switcher.open {
-                        self.switcher.dirty = true;
-                        self.damage.add(self.switcher.rect);
-                    }
+                    let id = self.wins[i].id;
+                    self.dirty_switcher_win(id);
                 }
             }
             Request::SetSizeLimits { window, min_width, min_height, max_width, max_height } => {
@@ -400,6 +398,7 @@ impl Engine {
             return self.protocol_error(client, ErrorCode::NoBuffer, window);
         }
         self.wins[i].full_copy = false;
+        let wid = self.wins[i].id;
         let w = &mut self.wins[i];
         w.frame_cb = true;
         w.snap_dirty = true;
@@ -417,11 +416,8 @@ impl Engine {
             && let Some(j) = self.idx_of(client, window) {
                 self.configure(j, false);
             }
-        if self.switcher.open {
-            // Live thumbnails while Alt-Tab is held.
-            self.switcher.dirty = true;
-            self.damage.add(self.switcher.rect);
-        }
+        // Live thumbnails while Alt-Tab is held.
+        self.dirty_switcher_win(wid);
     }
 }
 
