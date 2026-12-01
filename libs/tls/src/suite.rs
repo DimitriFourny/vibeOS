@@ -12,6 +12,8 @@
 //!   `SealingKey`/`OpeningKey`, which own the 64-bit record sequence number and build
 //!   the per-record nonce (section 5.3), so a nonce cannot repeat.
 
+use alloc::boxed::Box;
+
 use vibe_crypto::aead::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305, OpeningKey, SealingKey};
 use vibe_crypto::hash::{Hash, Sha256, Sha384};
 use vibe_crypto::kdf::Hkdf;
@@ -314,18 +316,20 @@ fn traffic_key(suite: CipherSuite, secret: &Secret) -> ([u8; 32], [u8; 12]) {
     (key, iv)
 }
 
-/// One direction's record protection (sending).
+/// One direction's record protection (sending). The AEAD state (for AES, about 1 KiB of
+/// expanded round keys) is keyed in place on the heap, so no moved copy of it is left in dead
+/// stack frames (`vibe_crypto::zeroize`).
 pub(crate) enum Sealer {
-    ChaCha(SealingKey<ChaCha20Poly1305>),
-    Aes128(SealingKey<Aes128Gcm>),
-    Aes256(SealingKey<Aes256Gcm>),
+    ChaCha(Box<SealingKey<ChaCha20Poly1305>>),
+    Aes128(Box<SealingKey<Aes128Gcm>>),
+    Aes256(Box<SealingKey<Aes256Gcm>>),
 }
 
 /// One direction's record protection (receiving). Dead after one bad record.
 pub(crate) enum Opener {
-    ChaCha(OpeningKey<ChaCha20Poly1305>),
-    Aes128(OpeningKey<Aes128Gcm>),
-    Aes256(OpeningKey<Aes256Gcm>),
+    ChaCha(Box<OpeningKey<ChaCha20Poly1305>>),
+    Aes128(Box<OpeningKey<Aes128Gcm>>),
+    Aes256(Box<OpeningKey<Aes256Gcm>>),
 }
 
 impl Sealer {
@@ -333,14 +337,21 @@ impl Sealer {
         let (mut key, mut iv) = traffic_key(suite, secret);
         let s = match suite {
             CipherSuite::ChaCha20Poly1305Sha256 => {
-                Sealer::ChaCha(SealingKey::new(ChaCha20Poly1305::new(&key), &iv))
+                let mut k = Box::new(SealingKey::new(ChaCha20Poly1305::unkeyed(), &iv));
+                k.aead_mut().set_key(&key);
+                Sealer::ChaCha(k)
             }
             CipherSuite::Aes128GcmSha256 => {
-                let k: &[u8; 16] = key[..16].try_into().unwrap_or(&[0; 16]);
-                Sealer::Aes128(SealingKey::new(Aes128Gcm::new(k), &iv))
+                let mut k = Box::new(SealingKey::new(Aes128Gcm::unkeyed(), &iv));
+                if let Some(k16) = key.first_chunk::<16>() {
+                    k.aead_mut().set_key(k16);
+                }
+                Sealer::Aes128(k)
             }
             CipherSuite::Aes256GcmSha384 => {
-                Sealer::Aes256(SealingKey::new(Aes256Gcm::new(&key), &iv))
+                let mut k = Box::new(SealingKey::new(Aes256Gcm::unkeyed(), &iv));
+                k.aead_mut().set_key(&key);
+                Sealer::Aes256(k)
             }
         };
         key.zeroize();
@@ -371,14 +382,21 @@ impl Opener {
         let (mut key, mut iv) = traffic_key(suite, secret);
         let o = match suite {
             CipherSuite::ChaCha20Poly1305Sha256 => {
-                Opener::ChaCha(OpeningKey::new(ChaCha20Poly1305::new(&key), &iv))
+                let mut k = Box::new(OpeningKey::new(ChaCha20Poly1305::unkeyed(), &iv));
+                k.aead_mut().set_key(&key);
+                Opener::ChaCha(k)
             }
             CipherSuite::Aes128GcmSha256 => {
-                let k: &[u8; 16] = key[..16].try_into().unwrap_or(&[0; 16]);
-                Opener::Aes128(OpeningKey::new(Aes128Gcm::new(k), &iv))
+                let mut k = Box::new(OpeningKey::new(Aes128Gcm::unkeyed(), &iv));
+                if let Some(k16) = key.first_chunk::<16>() {
+                    k.aead_mut().set_key(k16);
+                }
+                Opener::Aes128(k)
             }
             CipherSuite::Aes256GcmSha384 => {
-                Opener::Aes256(OpeningKey::new(Aes256Gcm::new(&key), &iv))
+                let mut k = Box::new(OpeningKey::new(Aes256Gcm::unkeyed(), &iv));
+                k.aead_mut().set_key(&key);
+                Opener::Aes256(k)
             }
         };
         key.zeroize();

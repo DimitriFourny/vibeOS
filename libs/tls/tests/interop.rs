@@ -480,9 +480,28 @@ fn key_update_from_server() {
 
 #[test]
 #[ignore]
-fn hello_retry_request_with_cookie() {
+fn hello_retry_request() {
+    // The client offers no key share (test-only probe), so OpenSSL must answer with a
+    // HelloRetryRequest selecting x25519; `-stateless` adds a cookie to it. (Offering an
+    // x25519 share, as the client normally does, gets a plain ServerHello even from a
+    // `-stateless` server: no HelloRetryRequest happens.)
+    for extra in [&[][..], &["-stateless"]] {
+        let mut args = vec!["-WWW", "-naccept", "1"];
+        args.extend_from_slice(extra);
+        let server = Server::start("p256", &args);
+        let mut c = cfg();
+        c.probe_hello_retry = true;
+        let mut conn = Conn::connect(server.port, "localhost", c).unwrap();
+        assert!(
+            conn.c.saw_hello_retry_request(),
+            "{extra:?}: no HelloRetryRequest"
+        );
+        assert_eq!(www_get(&mut conn, "hello.txt"), b"hello over TLS 1.3\n");
+    }
+    // Without the probe: a ServerHello at once.
     let server = Server::start("p256", &["-WWW", "-stateless", "-naccept", "1"]);
     let mut conn = Conn::connect(server.port, "localhost", cfg()).unwrap();
+    assert!(!conn.c.saw_hello_retry_request());
     assert_eq!(www_get(&mut conn, "hello.txt"), b"hello over TLS 1.3\n");
 }
 
@@ -578,78 +597,224 @@ fn client_certificate_requested() {
     );
 }
 
-/// Records a session for the offline known-answer and fuzz tests
-/// (`src/tests/kat.rs`, `src/tests/fuzz.rs`): fixed client randomness, the real time, a
-/// P-256 server. Rewrites `tests/data/kat/openssl_session.bin` only with `RECORD_KAT=1`;
-/// otherwise records into target/ and checks that the format round-trips.
-#[test]
-#[ignore]
-fn record_openssl_session() {
-    const SEED: u8 = 0x5a;
-    let server = Server::start("p256", &["-WWW", "-alpn", "http/1.1", "-naccept", "1"]);
-    let anchor = std::fs::read(certs().join("ca.der")).unwrap();
-    let request = b"GET /hello.txt HTTP/1.0\r\n\r\n".to_vec();
-    let now = now();
-    let mut cfg = cfg();
-    cfg.alpn = vec![b"http/1.1".to_vec()];
-    let s = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let mut c = Client::new(
-        Arc::new(cfg),
-        "localhost",
-        now,
-        &mut Csprng::new(&[SEED; 32]),
-    )
-    .unwrap();
-    let (mut sent, mut got, mut response) = (Vec::new(), Vec::new(), Vec::new());
-    let mut s = s;
-    let mut wrote = false;
-    loop {
-        let out = c.output().to_vec();
-        c.consume_output(out.len());
-        s.write_all(&out).unwrap();
-        sent.extend_from_slice(&out);
-        if !c.is_handshaking() && !wrote {
-            wrote = true;
-            c.write(&request).unwrap();
-            continue;
+/// Drives a client over TCP and records everything for an exact offline replay
+/// (`src/tests/kat.rs`, format `VTLSREC2`).
+struct Recorder {
+    c: Client,
+    s: TcpStream,
+    sent: Vec<u8>,
+    got: Vec<u8>,
+    data: Vec<u8>,
+    events: Vec<u8>,
+    n_events: u32,
+}
+
+impl Recorder {
+    fn out(&mut self) {
+        let o = self.c.output().to_vec();
+        self.c.consume_output(o.len());
+        self.s.write_all(&o).unwrap();
+        self.sent.extend_from_slice(&o);
+    }
+
+    /// One socket read, fed to the client; false at end of stream.
+    fn read_once(&mut self) -> bool {
+        let mut tmp = vec![0u8; self.c.input_space().len()];
+        let n = self.s.read(&mut tmp).unwrap();
+        if n == 0 {
+            return false;
         }
-        let mut buf = [0u8; 4096];
+        self.got.extend_from_slice(&tmp[..n]);
+        self.c.input_space()[..n].copy_from_slice(&tmp[..n]);
+        self.c.input_filled(n).unwrap();
+        let mut b = [0u8; 4096];
         loop {
-            let n = c.read(&mut buf).unwrap();
-            if n == 0 {
+            let k = self.c.read(&mut b).unwrap();
+            if k == 0 {
                 break;
             }
-            response.extend_from_slice(&buf[..n]);
+            self.data.extend_from_slice(&b[..k]);
         }
-        if c.peer_closed() {
-            break;
+        self.out();
+        true
+    }
+
+    fn event(&mut self, kind: u8) {
+        self.events
+            .extend_from_slice(&(self.got.len() as u32).to_be_bytes());
+        self.events.push(kind);
+        self.n_events += 1;
+    }
+
+    fn write(&mut self, b: &[u8]) {
+        self.event(1);
+        self.events
+            .extend_from_slice(&(b.len() as u32).to_be_bytes());
+        self.events.extend_from_slice(b);
+        assert_eq!(self.c.write(b).unwrap(), b.len());
+        self.out();
+    }
+
+    fn key_update(&mut self, request: bool) {
+        self.event(2);
+        self.events.push(request as u8);
+        self.c.key_update(request).unwrap();
+        self.out();
+    }
+
+    fn handshake(&mut self) {
+        self.out();
+        while self.c.is_handshaking() {
+            assert!(self.read_once(), "closed during the handshake");
         }
-        let mut tmp = vec![0u8; c.input_space().len()];
-        let n = s.read(&mut tmp).unwrap();
-        assert!(n > 0, "server closed without close_notify");
-        got.extend_from_slice(&tmp[..n]);
-        c.input_space()[..n].copy_from_slice(&tmp[..n]);
-        c.input_filled(n).unwrap();
     }
-    let mut file = b"VTLSREC1".to_vec();
-    file.extend_from_slice(&now.to_be_bytes());
-    file.push(SEED);
-    for sec in [&b"localhost"[..], &anchor, &request, &sent, &got, &response] {
-        file.extend_from_slice(&(sec.len() as u32).to_be_bytes());
-        file.extend_from_slice(sec);
+
+    fn read_until(&mut self, done: impl Fn(&Recorder) -> bool) {
+        while !done(self) && !self.c.peer_closed() {
+            if !self.read_once() {
+                break;
+            }
+        }
     }
-    eprintln!(
-        "recorded {} bytes, response {:?}",
-        file.len(),
-        String::from_utf8_lossy(&response)
-    );
-    let path = if std::env::var("RECORD_KAT").is_ok() {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/kat/openssl_session.bin")
-    } else {
-        dir().join("openssl_session.bin")
+}
+
+/// Records the three sessions the offline known-answer and fuzz tests replay
+/// (`tests/data/kat/{basic,hrr,keyupdate}.bin`): fixed client randomness, the real time.
+/// Rewrites the committed files only with `RECORD_KAT=1`; otherwise records into target/.
+///
+/// * basic: a P-256 server (`-WWW`), `GET`, the response, close_notify;
+/// * hrr: the same, but the client offers no key share, so OpenSSL must send a real
+///   HelloRetryRequest selecting x25519 (asserted);
+/// * keyupdate: `TLS_AES_256_GCM_SHA384` with a P-384 server in interactive mode: the client
+///   updates its key and asks for the server's, sends a line; the server (`K` on its
+///   stdin) updates and asks for ours, sends a line; the client answers with its next write.
+#[test]
+#[ignore]
+fn record_openssl_sessions() {
+    let anchor = std::fs::read(certs().join("ca.der")).unwrap();
+    let record = |name: &str,
+                  seed: u8,
+                  suites: Vec<CipherSuite>,
+                  probe: bool,
+                  server: &mut Server,
+                  script: &mut dyn FnMut(&mut Recorder, &mut Server)| {
+        let now = now();
+        let mut cfg = cfg();
+        cfg.alpn = vec![b"http/1.1".to_vec()];
+        if !suites.is_empty() {
+            cfg.suites = suites.clone();
+        }
+        cfg.probe_hello_retry = probe;
+        let s = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.set_nodelay(true).unwrap();
+        let c = Client::new(
+            Arc::new(cfg),
+            "localhost",
+            now,
+            &mut Csprng::new(&[seed; 32]),
+        )
+        .unwrap();
+        let mut r = Recorder {
+            c,
+            s,
+            sent: Vec::new(),
+            got: Vec::new(),
+            data: Vec::new(),
+            events: Vec::new(),
+            n_events: 0,
+        };
+        r.handshake();
+        script(&mut r, server);
+        assert!(r.c.error().is_none(), "{name}: {:?}", r.c.error());
+        let mut f = b"VTLSREC2".to_vec();
+        f.extend_from_slice(&now.to_be_bytes());
+        f.push(seed);
+        f.push(probe as u8);
+        f.push(suites.len() as u8);
+        for s in &suites {
+            f.extend_from_slice(&s.code().to_be_bytes());
+        }
+        for sec in [
+            &b"localhost"[..],
+            &anchor,
+            b"http/1.1",
+            &r.sent,
+            &r.got,
+            &r.data,
+        ] {
+            f.extend_from_slice(&(sec.len() as u32).to_be_bytes());
+            f.extend_from_slice(sec);
+        }
+        f.extend_from_slice(&r.n_events.to_be_bytes());
+        f.extend_from_slice(&r.events);
+        f.extend_from_slice(&(r.c.key_updates_received as u32).to_be_bytes());
+        f.extend_from_slice(&(r.c.key_updates_sent as u32).to_be_bytes());
+        f.push(r.c.peer_closed() as u8);
+        f.push(r.c.saw_hello_retry_request() as u8);
+        eprintln!(
+            "{name}: {} bytes, suite {:?}, HRR {}, key updates received {} sent {}, response {:?}",
+            f.len(),
+            r.c.cipher_suite(),
+            r.c.saw_hello_retry_request(),
+            r.c.key_updates_received,
+            r.c.key_updates_sent,
+            String::from_utf8_lossy(&r.data)
+        );
+        let path = if std::env::var("RECORD_KAT").is_ok() {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/kat/{name}.bin"))
+        } else {
+            dir().join(format!("{name}.bin"))
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &f).unwrap();
+        r
     };
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, &file).unwrap();
-    eprintln!("wrote {}", path.display());
+    let get = &mut |r: &mut Recorder, _: &mut Server| {
+        r.write(b"GET /hello.txt HTTP/1.0\r\n\r\n");
+        r.read_until(|r| r.c.peer_closed());
+        assert!(r.c.peer_closed());
+    };
+    let mut server = Server::start("p256", &["-WWW", "-alpn", "http/1.1", "-naccept", "1"]);
+    let r = record("basic", 0x5a, vec![], false, &mut server, get);
+    assert!(!r.c.saw_hello_retry_request());
+    let mut server = Server::start("p256", &["-WWW", "-alpn", "http/1.1", "-naccept", "1"]);
+    let r = record("hrr", 0x5b, vec![], true, &mut server, get);
+    assert!(
+        r.c.saw_hello_retry_request(),
+        "OpenSSL sent no HelloRetryRequest"
+    );
+    let mut server = Server::start(
+        "p384",
+        &[
+            "-alpn",
+            "http/1.1",
+            "-ciphersuites",
+            "TLS_AES_256_GCM_SHA384",
+            "-naccept",
+            "1",
+        ],
+    );
+    let pause = || std::thread::sleep(Duration::from_millis(300));
+    let r = record(
+        "keyupdate",
+        0x5c,
+        vec![CipherSuite::Aes256GcmSha384],
+        false,
+        &mut server,
+        &mut |r, srv| {
+            r.key_update(true);
+            r.write(b"ping\n");
+            pause();
+            srv.command("K\n");
+            pause();
+            srv.command("pong\n");
+            r.read_until(|r| r.data.ends_with(b"pong\n"));
+            assert!(r.c.key_update_owed());
+            r.write(b"bye\n");
+            pause();
+        },
+    );
+    assert_eq!(r.c.cipher_suite(), Some(CipherSuite::Aes256GcmSha384));
+    assert!(r.c.key_updates_received >= 1 && r.c.key_updates_sent >= 2);
 }

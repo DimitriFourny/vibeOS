@@ -12,10 +12,10 @@
 //!   handshake messages (random types, lengths and bodies, and near-valid ones) in place of
 //!   the server's flight or of its CertificateVerify.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::kat::{recording, replay};
+
 use super::*;
 
 /// Offsets of the version bytes of every record header in `stream`, and where the server's
@@ -31,12 +31,7 @@ fn layout(stream: &[u8]) -> (Vec<usize>, usize) {
     let rec = recording();
     let mut hs_end = 0;
     let mut at = 0;
-    let mut roots = RootStore::new();
-    roots.add_der(rec.anchor.clone()).unwrap();
-    let mut cfg = Config::new(Arc::new(roots));
-    cfg.alpn = vec![b"http/1.1".to_vec()];
-    let host = core::str::from_utf8(&rec.host).unwrap();
-    let mut c = Client::new(Arc::new(cfg), host, rec.now, &mut rng(rec.seed)).unwrap();
+    let mut c = super::kat::recorded_client(&rec);
     while at + 5 <= stream.len() {
         let end = at + 5 + u16::from_be_bytes([stream[at + 3], stream[at + 4]]) as usize;
         feed(&mut c, &stream[at..end]).unwrap();

@@ -10,6 +10,7 @@
 mod fuzz;
 mod kat;
 mod paths;
+mod rfc8448;
 
 use alloc::sync::Arc;
 use alloc::vec;
@@ -271,8 +272,11 @@ pub fn parse_client_hello(msg: &[u8]) -> Hello {
         if t == 51 {
             let mut k = Reader::new(b);
             let mut l = Reader::new(k.vec16().unwrap());
-            assert_eq!(l.u16().unwrap(), 0x001d);
-            key_share.copy_from_slice(l.vec16().unwrap());
+            // An empty list (the HelloRetryRequest probe) leaves the share zero.
+            if !l.is_empty() {
+                assert_eq!(l.u16().unwrap(), 0x001d);
+                key_share.copy_from_slice(l.vec16().unwrap());
+            }
         }
         exts.push((t, b.to_vec()));
     }
@@ -471,7 +475,8 @@ impl Srv {
             .agree(&PublicKey(hello.key_share), |s| {
                 extract(alg, salt.as_bytes(), s)
             })
-            .unwrap();
+            // No share from the client (the probe): any keys, the client must refuse first.
+            .unwrap_or_else(|_| extract(alg, salt.as_bytes(), &[1; 32]));
         let th = t.current();
         let c_hs = derive_secret(alg, &hs, b"c hs traffic", th.as_bytes());
         let s_hs = derive_secret(alg, &hs, b"s hs traffic", th.as_bytes());

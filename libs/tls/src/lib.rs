@@ -12,7 +12,7 @@
 //! | [`suite`] | cipher suites, the key schedule (HKDF-Expand-Label, Derive-Secret), transcript hash, record keys |
 //! | [`x509`] | certificates: strict parsing, path building and validation, host names, name constraints |
 //! | [`roots`] | the trust store: a compact file indexed by subject (`/etc/ssl/roots.bin`) + PEM roots |
-//! | [`der`], [`pem`] | strict DER reader; PEM certificates |
+//! | [`der`], [`pem`] | strict DER reader; PEM certificates (one linear pass) |
 //! | [`error`] | [`Error`] (every failure is final) and the alert codes |
 //!
 //! ## What is spoken
@@ -36,6 +36,23 @@
 //! * KeyUpdate both ways: answered when requested, sent before a key reaches its AEAD limit
 //!   (2^24 records for AES-GCM), and the peer is asked to update when it reaches it.
 //! * NewSessionTicket is checked and ignored.
+//!
+//! ## Trust
+//!
+//! * **System roots** (`/etc/ssl/roots.bin`, built from the build host's CA bundle): trust
+//!   anchors in RFC 5280's name-and-key sense, v1 roots included (a bundle is a list of CAs);
+//!   a root whose basicConstraints says cA=FALSE or whose keyUsage lacks keyCertSign is
+//!   dropped when the file is built. The image trusts whatever the build host's bundle trusts,
+//!   locally added corporate or development roots included (xtask lists them next to the image).
+//! * **User certificates** (`/data/etc/ssl/certs/*.pem`, [`roots::RootStore::add_pem`]): one
+//!   with basicConstraints cA=TRUE (and keyCertSign when keyUsage is present) is a CA and may
+//!   issue for any name; any other is **pinned**: accepted only as the exact certificate a
+//!   server presents, after the host name, validity and the other leaf checks, never as an
+//!   issuer. Anything able to write `/data/etc/ssl/certs` controls HTTPS trust (vibeOS has no
+//!   file permissions yet); `vibe_rt::tls` logs every certificate it loads (subject, CA or
+//!   pinned, SHA-256) and every one it refuses.
+//! * No revocation (CRL, OCSP) and no distrust-after dates: a revoked or distrusted certificate
+//!   is accepted until it expires or its root leaves the bundle.
 //!
 //! ## Deliberately absent
 //!
@@ -64,7 +81,12 @@
 //! `cargo test -p vibe-tls` runs the state-machine tests against a scripted server (every
 //! forbidden path), the RFC 8448 key-schedule values, a recorded OpenSSL session replayed byte
 //! for byte, deterministic fuzzing of the server's byte stream, and the X.509 corpus and
-//! fuzzing. `cargo test -p vibe-tls --release -- --ignored --test-threads 1` adds the live
+//! fuzzing, x509-limbo (a filtered subset, `tests/x509_limbo.rs`), the RFC 8448 traces
+//! extracted from the RFC's text (`src/tests/rfc8448.rs`) and three recorded OpenSSL sessions
+//! replayed byte for byte (basic, a real HelloRetryRequest, AES-256-GCM with KeyUpdates both
+//! ways). Feature `testing` adds the test-only `Config::probe_hello_retry` (see
+//! `Cargo.toml` for what feature unification does with it).
+//! `cargo test -p vibe-tls --release -- --ignored --test-threads 1` adds the live
 //! runs against `openssl s_server` on 127.0.0.1 (each suite and key type, HelloRetryRequest,
 //! KeyUpdate both ways, large transfers, TLS 1.2-only servers, bad chains) and regenerates
 //! the X.509 corpus.

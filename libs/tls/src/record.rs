@@ -168,6 +168,13 @@ impl RecordIn {
         if len < TAG + 1 {
             return Err(Error::decode("protected record too short"));
         }
+        // TLSInnerPlaintext (content, type, padding) is at most 2^14 + 1 bytes (5.4).
+        if len - TAG > MAX_PLAINTEXT + 1 {
+            return Err(Error::proto(
+                alert::RECORD_OVERFLOW,
+                "inner plaintext too long",
+            ));
+        }
         let mut aad = [0u8; HEADER];
         aad.copy_from_slice(&self.buf[start - HEADER..start]);
         let (body, tag) = self.buf[start..raw_end].split_at_mut(len - TAG);

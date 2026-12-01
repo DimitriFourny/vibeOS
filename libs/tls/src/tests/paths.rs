@@ -1121,3 +1121,116 @@ fn client_hello_contents() {
     assert_ne!(h.session_id, h2.session_id);
     assert_ne!(h.msg[6..38], h2.msg[6..38]);
 }
+
+#[test]
+fn key_update_flood_queues_nothing() {
+    // The reviewer's proof of concept: 4000 KeyUpdate requests used to queue 4000 KeyUpdates.
+    let (mut c, mut s) = connected(CHACHA);
+    for _ in 0..4000 {
+        s.key_update(true);
+    }
+    feed(&mut c, &s.take()).unwrap();
+    assert_eq!(c.output().len(), 0);
+    assert_eq!(c.key_updates_received, 4000);
+    assert!(c.key_update_owed());
+    // One KeyUpdate answers them all, before the next application data.
+    c.write(b"x").unwrap();
+    let got = s.open_app(&take(&mut c));
+    assert_eq!(got[0], (HANDSHAKE, vec![24, 0, 0, 1, 0]));
+    assert_eq!(got[1], (APPLICATION_DATA, b"x".to_vec()));
+    assert_eq!(got.len(), 2);
+    assert_eq!(c.key_updates_sent, 1);
+    assert!(!c.key_update_owed());
+    // An update of our own answers a pending request too.
+    s.key_update(true);
+    feed(&mut c, &s.take()).unwrap();
+    c.key_update(false).unwrap();
+    c.write(b"y").unwrap();
+    let got = s.open_app(&take(&mut c));
+    assert_eq!(got.len(), 2, "{got:?}");
+}
+
+#[test]
+fn inner_plaintext_limit() {
+    // Content 2^14 + type byte: the largest TLSInnerPlaintext, accepted.
+    let seal = |s: &mut Srv, inner: &mut Vec<u8>| {
+        let key = s.out.key.as_mut().unwrap();
+        let len = inner.len() + 16;
+        let hdr = [23, 3, 3, (len >> 8) as u8, len as u8];
+        let tag = key.seal(&hdr, inner).unwrap();
+        let mut rec = hdr.to_vec();
+        rec.extend_from_slice(inner);
+        rec.extend_from_slice(tag.as_bytes());
+        rec
+    };
+    let (mut c, mut s) = connected(CHACHA);
+    let mut inner = vec![b'a'; 1 << 14];
+    inner.push(APPLICATION_DATA);
+    let rec = seal(&mut s, &mut inner);
+    feed(&mut c, &rec).unwrap();
+    assert_eq!(read_all(&mut c).unwrap().len(), 1 << 14);
+    // One padding byte more: 2^14 + 2, record_overflow (RFC 8446 5.4).
+    let (mut c, mut s) = connected(CHACHA);
+    let mut inner = vec![b'a'; 1 << 14];
+    inner.push(APPLICATION_DATA);
+    inner.push(0);
+    let rec = seal(&mut s, &mut inner);
+    assert!(proto(alert::RECORD_OVERFLOW)(
+        &feed(&mut c, &rec).unwrap_err()
+    ));
+    // Short content with padding up to the ciphertext limit.
+    let (mut c, mut s) = connected(CHACHA);
+    let mut inner = b"x".to_vec();
+    inner.push(APPLICATION_DATA);
+    inner.extend(vec![0u8; (1 << 14) + 200]);
+    let rec = seal(&mut s, &mut inner);
+    assert!(proto(alert::RECORD_OVERFLOW)(
+        &feed(&mut c, &rec).unwrap_err()
+    ));
+}
+
+#[test]
+fn hello_retry_probe() {
+    let pki = pki(HOST, 1);
+    let probe = || {
+        let mut cfg = config(&pki);
+        cfg.probe_hello_retry = true;
+        cfg
+    };
+    // The probe sends no share; the server's HelloRetryRequest selects x25519.
+    let mut c = client(probe(), 9);
+    let mut s = Srv::new(&pki, CHACHA);
+    let h1 = s.read_client_hello(&take(&mut c));
+    let ks = h1.exts.iter().find(|e| e.0 == 51).unwrap();
+    assert_eq!(ks.1, [0, 0]);
+    s.send_hrr(&h1, &[(51, vec![0x00, 0x1d])]);
+    feed(&mut c, &s.take()).unwrap();
+    let h2 = s.read_client_hello(&take(&mut c));
+    assert_ne!(h2.key_share, [0; 32]);
+    let sh = s.default_sh(&h2);
+    s.send_server_hello(h2, &sh);
+    let f = s.good_flight();
+    s.send_flight(&f);
+    feed(&mut c, &s.take()).unwrap();
+    assert!(!c.is_handshaking());
+    assert!(c.saw_hello_retry_request());
+    s.read_client_finished(&take(&mut c));
+    // A ServerHello answering a share we never sent; an HRR without a group.
+    let mut c = client(probe(), 9);
+    let mut s = Srv::new(&pki, CHACHA);
+    let h1 = s.read_client_hello(&take(&mut c));
+    let sh = s.default_sh(&h1);
+    s.send_server_hello(h1, &sh);
+    let r = feed(&mut c, &s.take());
+    assert_failed(&mut c, r, proto(alert::ILLEGAL_PARAMETER));
+    let mut c = client(probe(), 9);
+    let mut s = Srv::new(&pki, CHACHA);
+    let h1 = s.read_client_hello(&take(&mut c));
+    s.send_hrr(&h1, &[(44, vec![0, 2, 1, 2])]);
+    let r = feed(&mut c, &s.take());
+    assert_failed(&mut c, r, proto(alert::ILLEGAL_PARAMETER));
+    // Without the probe, nothing changes.
+    let (c, r) = handshake_with(CHACHA, |_| {}, |_| {});
+    r.unwrap();
+    assert!(!c.saw_hello_retry_request());
+}

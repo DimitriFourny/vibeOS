@@ -103,6 +103,11 @@ pub struct Config {
     /// Cipher suites to offer, in preference order (default: all three, ChaCha20 first).
     pub suites: Vec<CipherSuite>,
     pub limits: Limits,
+    /// Test only (feature `testing`): send an empty `key_share` list (legal, RFC 8446 4.2.8)
+    /// so that the server must answer with a HelloRetryRequest selecting x25519. This is how
+    /// the HelloRetryRequest path meets an independent peer in the tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub probe_hello_retry: bool,
 }
 
 impl Config {
@@ -112,6 +117,8 @@ impl Config {
             alpn: Vec::new(),
             suites: CipherSuite::ALL.to_vec(),
             limits: Limits::default(),
+            #[cfg(any(test, feature = "testing"))]
+            probe_hello_retry: false,
         }
     }
 }
@@ -138,6 +145,9 @@ struct Hs {
     client_hello1: Vec<u8>,
     transcript: Option<Transcript>,
     hrr_suite: Option<CipherSuite>,
+    /// Our ClientHello carries an x25519 share (always, except for the test-only probe before
+    /// a HelloRetryRequest).
+    share_sent: bool,
     cookie: Option<Vec<u8>>,
     ccs_sent: bool,
     c_hs: Option<Secret>,
@@ -171,6 +181,11 @@ pub struct Client {
     write_closed: bool,
     /// We asked the peer for a KeyUpdate under its current key (reset when it changes).
     update_requested: bool,
+    /// The peer asked for a KeyUpdate: ours goes out before our next application data
+    /// (4.6.3). One flag, however many requests: a peer cannot make us queue output.
+    update_owed: bool,
+    /// A HelloRetryRequest was followed in this handshake.
+    saw_hrr: bool,
     /// KeyUpdates received / sent (for tests and logs).
     pub key_updates_received: u64,
     pub key_updates_sent: u64,
@@ -209,6 +224,7 @@ impl Client {
             client_hello1: Vec::new(),
             transcript: None,
             hrr_suite: None,
+            share_sent: true,
             cookie: None,
             ccs_sent: false,
             c_hs: None,
@@ -237,9 +253,17 @@ impl Client {
             peer_closed: false,
             write_closed: false,
             update_requested: false,
+            update_owed: false,
+            saw_hrr: false,
             key_updates_received: 0,
             key_updates_sent: 0,
         };
+        #[cfg(any(test, feature = "testing"))]
+        if c.config.probe_hello_retry
+            && let Some(hs) = c.hs.as_mut()
+        {
+            hs.share_sent = false;
+        }
         let ch = c.client_hello();
         c.tx.push(HANDSHAKE, &ch)?;
         c.tx.plain_version = 0x0303;
@@ -345,7 +369,7 @@ impl Client {
         let mut taken = 0;
         while taken < n {
             let k = (n - taken).min(MAX_PLAINTEXT);
-            if self.send_limit_reached() {
+            if self.update_owed || self.send_limit_reached() {
                 self.guard(|c| c.send_key_update(false))?;
             }
             let r = self.tx.push(APPLICATION_DATA, &data[taken..taken + k]);
@@ -394,6 +418,16 @@ impl Client {
     /// The protocol the server chose by ALPN.
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
+    }
+
+    /// Whether this handshake followed a HelloRetryRequest.
+    pub fn saw_hello_retry_request(&self) -> bool {
+        self.saw_hrr
+    }
+
+    /// The peer asked for a KeyUpdate that goes out with our next write.
+    pub fn key_update_owed(&self) -> bool {
+        self.update_owed
     }
 
     /// The type and size of the server's key (`("P-256", 256)`), once validated.
@@ -658,8 +692,13 @@ impl Client {
         end(&mut m, l, 2);
         end(&mut m, e, 2);
         put_u16(&mut m, EXT_KEY_SHARE);
-        m.extend_from_slice(&[0, 38, 0, 36, 0x00, 0x1d, 0, 32]);
-        m.extend_from_slice(hs.key.public_key().as_bytes());
+        if hs.share_sent {
+            m.extend_from_slice(&[0, 38, 0, 36, 0x00, 0x1d, 0, 32]);
+            m.extend_from_slice(hs.key.public_key().as_bytes());
+        } else {
+            // An empty client_shares list (the test-only probe).
+            m.extend_from_slice(&[0, 2, 0, 0]);
+        }
         if !self.config.alpn.is_empty() {
             put_u16(&mut m, EXT_ALPN);
             let e = begin(&mut m, 2);
@@ -778,7 +817,7 @@ impl Client {
         let group = kr.u16()?;
         let peer = kr.vec16()?;
         kr.finish()?;
-        if group != X25519 {
+        if group != X25519 || !self.hs()?.share_sent {
             return Err(Error::illegal("key_share group not offered"));
         }
         let peer: [u8; 32] = peer
@@ -859,16 +898,23 @@ impl Client {
                 t => return Err(self.misplaced(t)),
             }
         }
-        if let Some(g) = group {
-            // We sent a share for our only group; asking for it again, or for anything
-            // else, cannot succeed (4.1.4).
-            return Err(if g == X25519 {
-                Error::illegal("HelloRetryRequest for the group already offered")
-            } else {
-                Error::UnsupportedGroup(g)
-            });
+        let share_sent = self.hs()?.share_sent;
+        match group {
+            // A group we already sent a share for, or one we do not have, cannot succeed
+            // (4.1.4). x25519 is our only group: legitimate only when no share went out.
+            Some(X25519) if !share_sent => {}
+            Some(X25519) => {
+                return Err(Error::illegal(
+                    "HelloRetryRequest for the group already offered",
+                ));
+            }
+            Some(g) => return Err(Error::UnsupportedGroup(g)),
+            None if !share_sent => {
+                return Err(Error::illegal("HelloRetryRequest without a group"));
+            }
+            None => {}
         }
-        if cookie.is_none() {
+        if group.is_none() && cookie.is_none() {
             return Err(Error::illegal("HelloRetryRequest that changes nothing"));
         }
         let alg = suite.hash();
@@ -877,6 +923,8 @@ impl Client {
         t.update(msg);
         hs.cookie = cookie;
         hs.hrr_suite = Some(suite);
+        hs.share_sent = true;
+        self.saw_hrr = true;
         let ch2 = self.client_hello();
         let hs = self.hs()?;
         t.update(&ch2);
@@ -1081,10 +1129,10 @@ impl Client {
         self.s_ap = Some(next);
         self.update_requested = false;
         self.key_updates_received += 1;
-        // 4.6.3: answer before sending more application data. After our close_notify we
-        // send nothing (the peer will not read it anyway).
+        // 4.6.3: answered before our next application data (in `write`). After our
+        // close_notify we send nothing (the peer will not read it anyway).
         if request && !self.write_closed {
-            self.send_key_update(false)?;
+            self.update_owed = true;
         }
         Ok(())
     }
@@ -1098,6 +1146,8 @@ impl Client {
         self.tx.key = Some(Sealer::new(suite, &next));
         self.c_ap = Some(next);
         self.key_updates_sent += 1;
+        // Any KeyUpdate of ours answers a pending request.
+        self.update_owed = false;
         Ok(())
     }
 }
