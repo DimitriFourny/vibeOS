@@ -72,7 +72,9 @@ fn sub_mod(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
         borrow = a[i].wrapping_sub(b[i] + (borrow >> 63));
         d[i] = borrow & M52;
     }
-    let mask = (borrow >> 63).wrapping_neg();
+    // Through the barrier: without it LLVM turns `L[i] & mask` into a branch on the borrow
+    // (seen in the aarch64 release code of `mont_mul`).
+    let mask = Choice::from_bit((borrow >> 63) as u8).mask_u64();
     let mut carry = 0u64;
     for i in 0..5 {
         carry = (carry >> 52) + d[i] + (L[i] & mask);

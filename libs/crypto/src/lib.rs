@@ -25,8 +25,12 @@
 //!   variable-latency instruction depends on secret data. Secret bits become masks
 //!   ([`ct::Choice`]) behind an optimization barrier. Functions that are variable time on
 //!   purpose (signature verification on public data) say `vartime` in their name. The
-//!   release-mode aarch64 code of the secret-dependent helpers was inspected (`csel`/mask
-//!   arithmetic, no conditional branches on the secret).
+//!   release-mode aarch64 code of the secret-dependent paths was inspected: the swap, the
+//!   table select, the equality, the scalar and field reductions, the ladder and the
+//!   fixed-window loop branch only on lengths and loop counters. (That inspection caught LLVM
+//!   turning an un-barriered borrow mask in the scalar reduction into a branch; every
+//!   secret mask now goes through [`ct::Choice`].) Re-check after compiler upgrades:
+//!   `cargo rustc -p vibe-crypto --release --target aarch64-unknown-none -- --emit asm`.
 //! * **Misuse-resistant types.** Keys, nonces and tags are fixed-size arrays. Secret types
 //!   (`x25519::SecretKey`, `ed25519::SigningKey`, `Scalar`, AEAD and MAC states, the CSPRNG)
 //!   are not `Copy`, print as `..`, and erase themselves when dropped. AEAD decryption

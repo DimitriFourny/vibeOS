@@ -157,7 +157,7 @@ impl CtSelect for NielsPoint {
 /// `table[|d| - 1]` (or the identity for `d = 0`), negated if `d < 0`, by scanning the whole
 /// table with masked selects: the memory access pattern and timing do not depend on `d`.
 fn select_signed(table: &[NielsPoint; 8], d: i8) -> NielsPoint {
-    let sign = (d >> 7) as u8; // 0xff if negative (arithmetic shift), else 0
+    let sign = ct::barrier((d >> 7) as u8); // 0xff if negative (arithmetic shift), else 0
     let abs = (d as u8 ^ sign).wrapping_sub(sign);
     let mut t = NielsPoint::IDENTITY;
     for (j, e) in table.iter().enumerate() {
