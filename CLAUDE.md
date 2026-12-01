@@ -37,7 +37,12 @@ libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, 
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
-libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pure library)
+libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and
+                             push), server-sent events (pure library)
+libs/json/     vibe-json     strict JSON (RFC 8259) parser and serializer (pure library)
+libs/agent/    vibe-agent    the agent's core: provider wire formats (Anthropic Messages, DeepSeek Chat Completions),
+                             the loop as a state machine, tools, sessions, agent.conf (pure library; also the
+                             scripted fake model the tests use)
 libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, HMAC, HKDF, ChaCha20, Poly1305,
                              ChaCha20-Poly1305, X25519, Ed25519, constant-time helpers, zeroization, and the
                              ChaCha20 fast-key-erasure `Csprng` the kernel uses; vectors in libs/crypto/tests/vectors
@@ -50,12 +55,12 @@ libs/app/      vibe-app      GUI app glue: compositor connection, window buffers
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
                              files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
                              ifconfig, host, cksum), text tools (grep, head, tail, wc, find, env, true,
-                             false), tests, gfxdemo; every crate here is
-                             built and installed as /bin/<name> in the system image
+                             false), agent (the coding/operations agent), tests, gfxdemo; every crate here
+                             is built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `crypto`) never make syscalls: OS glue feeds them events and time.
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `agent`, `crypto`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -194,10 +199,13 @@ cargo xtask fstest           # persistence across reboot + power-cut tests on sc
 cargo xtask disk ls /        # inspect the persistent disk image (target/vibeos/disk.img) from the host
 cargo xtask image --check    # UEFI-bootable GPT disk image target/vibeos/<profile>/vibeos.img, re-read + host tools
 cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
+cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http://10.0.2.2:8787); keys from the
+                             # host's ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `run --relay` starts it with QEMU
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http, vibe-crypto; `-p sh` the shell's parser and patterns,
-                             # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor)
+                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent, vibe-crypto; `-p sh` the
+                             # shell's parser and patterns, `-p vibe-rt` the runtime's pure parts: paths,
+                             # environment encoding, line editor)
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 ```
 
@@ -210,7 +218,14 @@ virtio devices on PCI (`--bus mixed`: some on each bus).
 Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless
 `--no-net`. Network tests are hermetic: `test` and `e2e` start small servers on the host's 127.0.0.1
 (`xtask/src/netserve.rs`: HTTP routes, TCP/UDP echo, DNS) and pass their ports as `nettest=`; tests needing
-them say `skipped` without them. Nothing reaches the Internet or the host's DNS.
+them say `skipped` without them. Nothing reaches the Internet or the host's DNS. The agent's tests use a scripted
+fake model server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`); no test uses an API key.
+
+The agent (`/bin/agent`, launcher entry "Agent"): no TLS in the guest, so it speaks plain HTTP to the relay, which
+holds the keys (never in the guest, a command line or a log) and forwards over HTTPS with the host's curl. The
+provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`, `max_tokens`, `effort`;
+`fallbacks = on` enables Anthropic's beta server-side refusal fallback, off by default) or, when unset, from the
+relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
 
 ## Conventions
 

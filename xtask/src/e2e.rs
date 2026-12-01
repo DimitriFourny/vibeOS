@@ -300,7 +300,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         .find(|(k, _)| k == "--only")
         .map(|(_, v)| v.clone());
     let quiet = own.iter().any(|(k, _)| k == "--quiet");
-    let phases: [(&str, &str, &str, Phase); 8] = [
+    let phases: [(&str, &str, &str, Phase); 9] = [
         ("kernel", "gfxdemo", "gfxdemo: ready", run),
         ("user", "ugfx", "ugfx: ready", crate::e2e_user::run),
         (
@@ -324,6 +324,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             crate::e2e_editor::run,
         ),
         ("net", "wmlog", "compositor: ready", crate::e2e_net::run),
+        ("agent", "wmlog", "compositor: ready", crate::e2e_agent::run),
     ];
     if let Some(o) = &only
         && !phases.iter().any(|p| p.0 == o)
@@ -332,7 +333,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         && o != "netui"
     {
         return Err(format!(
-            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display, net or netui, not '{o}'"
+            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display, net, netui or agent, not '{o}'"
         ));
     }
     let out: PathBuf = crate::root().join("target").join("e2e");
@@ -372,6 +373,30 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             append.push_str(&sv.cmdline());
             _servers = Some(sv);
         }
+        // The agent phase: the fake model behind the relay, which serves DeepSeek only (as
+        // for a person with only a DeepSeek key); a data disk pointing the agent at it.
+        let mut _model = None;
+        if name == "agent" {
+            if common.no_net {
+                eprintln!("xtask: e2e agent: skipped (--no-net)");
+                continue;
+            }
+            crate::relay::check_curl()?;
+            let m = crate::fakemodel::FakeModel::start()?;
+            let cfg = crate::relay::Config {
+                anthropic: None,
+                deepseek: Some(crate::relay::Route::deepseek(Some(&format!(
+                    "http://127.0.0.1:{}",
+                    m.port
+                )))),
+                body_max: 32 << 20,
+                log: !quiet,
+            };
+            let port = crate::relay::start(0, cfg)?;
+            let _ = crate::e2e_agent::RELAY_PORT.set(port);
+            common.disk = Some(crate::e2e_agent::prepare_disk(&out, port)?);
+            _model = Some(m);
+        }
         if !common.append.is_empty() {
             append.push(' ');
             append.push_str(&std::mem::take(&mut common.append));
@@ -396,6 +421,9 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         }
         if name == "editor" {
             crate::e2e_editor::check_disk(&out, &mut r)?;
+        }
+        if name == "agent" {
+            crate::e2e_agent::check_disk(&out, &mut r)?;
         }
         let b = bad_log_lines(&log);
         eprintln!(
