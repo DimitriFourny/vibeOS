@@ -198,7 +198,7 @@ fn chacha20_poly1305() {
     let mut bad = buf.clone();
     bad[5] ^= 1;
     check!(
-        aead.decrypt_in_place_detached(&nonce, &aad, &mut bad, &tag.into_bytes())
+        aead.decrypt_in_place_detached(&nonce, &aad, &mut bad, &tag.clone().into_bytes())
             .is_err()
     );
     aead.decrypt_in_place_detached(&nonce, &aad, &mut buf, &tag.into_bytes())

@@ -496,6 +496,10 @@ fn secrets_are_erased_on_drop() {
     let mut h = Sha256::new();
     h.update(&secret[..20]); // stays in the block buffer
     assert!(!contains(&bytes_after_drop(h), &secret[..8]));
+    // A MAC tag (often a key: HMAC outputs feed HKDF and TLS Finished).
+    let t = vibe_crypto::mac::HmacSha256::mac(&secret, b"m");
+    let tb: Vec<u8> = t.as_bytes().to_vec();
+    assert!(!contains(&bytes_after_drop(t), &tb[..8]));
     let z = Zeroizing::new(secret);
     assert!(bytes_after_drop(z).iter().all(|&b| b == 0));
     let mut a = [0x77u64; 9];
