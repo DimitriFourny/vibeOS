@@ -697,3 +697,15 @@ fn unreachable_exit() -> ! {
     // SAFETY: an undefined instruction kills the process.
     unsafe { asm!("udf #0", options(noreturn)) }
 }
+
+pub fn random(buf: &mut [u8]) -> Result<u64> {
+    ret(raw(
+        sys::RANDOM,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    ))
+}

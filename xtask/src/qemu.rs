@@ -134,6 +134,8 @@ pub struct QemuConfig {
     /// `tcp::8080-:80`. `None`: no NIC.
     pub net: Option<Vec<String>>,
     pub bus: Bus,
+    /// A virtio-rng entropy device (`--no-rng` removes it to test the kernel failing closed).
+    pub rng: bool,
 }
 
 impl QemuConfig {
@@ -172,14 +174,14 @@ impl QemuConfig {
             "-device".into(),
             self.virtio("tablet", true),
         ]);
-        if self.bus == Bus::Pci {
+        if self.rng && self.bus == Bus::Pci {
             d.extend([
                 "-device".into(),
                 "pcie-root-port,id=rp0,chassis=1".into(),
                 "-device".into(),
                 "virtio-rng-pci,bus=rp0".into(),
             ]);
-        } else {
+        } else if self.rng {
             d.extend(["-device".into(), self.virtio("rng", false)]);
         }
         if let Some(fwd) = &self.net {

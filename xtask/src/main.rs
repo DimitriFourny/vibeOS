@@ -109,6 +109,8 @@ options:
   --no-disk             run: boot without the default disk
   --no-net              no network card (default: virtio-net on QEMU user networking, so
                         the guest has 10.0.2.15 by DHCP, the host is 10.0.2.2)
+  --no-rng              no virtio-rng entropy device: the kernel CSPRNG must fail closed
+                        (`test` adds `norng` to the command line so the suite expects it)
   --hostfwd RULE        run: forward a host port to the guest (QEMU syntax, repeatable),
                         e.g. --hostfwd tcp::8080-:80
   --timeout SECS        kill QEMU after SECS (test default 60)
@@ -139,6 +141,8 @@ struct Opts {
     uefi: bool,
     /// No virtio-net NIC.
     no_net: bool,
+    /// No virtio-rng.
+    no_rng: bool,
     /// `--bus`: where the virtio devices sit.
     bus: Bus,
     /// `run`: QEMU `hostfwd` rules (`tcp::8080-:80`).
@@ -165,6 +169,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         gpu: Gpu::Virtio,
         uefi: false,
         no_net: false,
+        no_rng: false,
         bus: Bus::Mmio,
         hostfwd: Vec::new(),
     };
@@ -197,6 +202,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-disk" => o.no_disk = true,
             "--uefi" => o.uefi = true,
             "--no-net" => o.no_net = true,
+            "--no-rng" => o.no_rng = true,
             "--bus" => {
                 let v = val("--bus")?;
                 o.bus =
@@ -462,6 +468,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         uefi,
         net: (!o.no_net).then(|| o.hostfwd.clone()),
         bus: o.bus,
+        rng: !o.no_rng,
     }
 }
 
@@ -537,6 +544,9 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         Some(netserve::Servers::start()?)
     };
     let mut append = String::from("test utest data=vdc");
+    if o.no_rng {
+        append.push_str(" norng");
+    }
     if let Some(s) = &servers {
         append.push(' ');
         append.push_str(&s.cmdline());
