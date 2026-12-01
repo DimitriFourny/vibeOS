@@ -30,6 +30,7 @@ mod t_polish;
 mod t_proc;
 mod t_review;
 mod t_sched;
+mod t_shell;
 mod t_soak;
 mod t_stress;
 mod t_term;
@@ -130,6 +131,7 @@ static TESTS: &[&[Test]] = &[
     t_display::TESTS,
     t_desktop::TESTS,
     t_term::TESTS,
+    t_shell::TESTS,
     t_stress::TESTS,
     t_sched::TESTS,
     bench::TESTS,
