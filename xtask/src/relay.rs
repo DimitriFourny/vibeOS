@@ -474,7 +474,9 @@ fn forward(
 
 /// A complete head at the start of `buf`: (its length, status, headers). Accepts
 /// `HTTP/1.1 200 OK` and `HTTP/2 200`.
-fn find_head(buf: &[u8]) -> Option<(usize, u16, Vec<(String, String)>)> {
+type Headers = Vec<(String, String)>;
+
+fn find_head(buf: &[u8]) -> Option<(usize, u16, Headers)> {
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
     let text = String::from_utf8_lossy(&buf[..end]);
     let mut lines = text.split("\r\n");

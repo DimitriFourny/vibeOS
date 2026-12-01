@@ -129,11 +129,8 @@ impl Run {
         let mut buf = Vec::new();
         let mut hs = Vec::new();
         loop {
-            loop {
-                match self.out.read(&mut buf, &mut hs) {
-                    Ok(()) => self.text.push_str(&String::from_utf8_lossy(&buf)),
-                    Err(_) => break,
-                }
+            while self.out.read(&mut buf, &mut hs).is_ok() {
+                self.text.push_str(&String::from_utf8_lossy(&buf));
             }
             if self.text.contains(want) {
                 return true;
