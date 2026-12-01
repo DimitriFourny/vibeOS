@@ -184,3 +184,61 @@ impl Drop for Poly1305 {
         self.buf.zeroize();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `((h mod p) + s) mod 2^128` for `h = h0 + h1·2^44 + h2·2^88 < 2^132`, computed exactly
+    /// as (bits 128.., bits 0..128) without the limb code under test.
+    fn expected(h: [u64; 3], s: u128) -> [u8; 16] {
+        let mut lo = h[0] as u128;
+        let mut hi = 0u128;
+        let (v, c) = lo.overflowing_add((h[1] as u128) << 44);
+        lo = v;
+        hi += c as u128;
+        let (v, c) = lo.overflowing_add(((h[2] & ((1 << 40) - 1)) as u128) << 88);
+        lo = v;
+        hi += c as u128 + (h[2] >> 40) as u128;
+        // p = 3·2^128 + (2^128 - 5); h < 2p here, so at most one subtraction.
+        let (p_hi, p_lo) = (3u128, u128::MAX - 4);
+        if (hi, lo) >= (p_hi, p_lo) {
+            let (v, b) = lo.overflowing_sub(p_lo);
+            lo = v;
+            hi = hi - p_hi - b as u128;
+        }
+        assert!(hi < 4);
+        lo.wrapping_add(s).to_le_bytes()
+    }
+
+    /// The final reduction from every edge-case accumulator allowed by the invariant kept
+    /// between blocks (h0 < 2^44, h1 < 2^44 + 2^7, h2 < 2^42). Some of these states (h1 at or
+    /// above 2^44 together with h2 = 2^42 - 1 and h0 near 2^44) are not reachable with the
+    /// simple keys a test message can steer, so they are set directly.
+    #[test]
+    fn final_reduction_edge_states() {
+        let h0s = [0, 1, 4, 5, (1 << 44) - 6, (1 << 44) - 5, (1 << 44) - 1];
+        let h1s = [0, 1, (1 << 44) - 1, 1 << 44, (1 << 44) + 1, (1 << 44) + 127];
+        let h2s = [0, 1, (1 << 42) - 2, (1 << 42) - 1];
+        let pads = [0u128, 1, u128::MAX, 5, u128::MAX - 4];
+        let mut n = 0;
+        for h0 in h0s {
+            for h1 in h1s {
+                for h2 in h2s {
+                    for s in pads {
+                        let mut p = Poly1305::new(&[0; 32]);
+                        p.h = [h0, h1, h2];
+                        p.pad = s.to_le_bytes();
+                        assert_eq!(
+                            p.finalize(),
+                            expected([h0, h1, h2], s),
+                            "{h0} {h1} {h2} {s}"
+                        );
+                        n += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 7 * 6 * 4 * 5);
+    }
+}
