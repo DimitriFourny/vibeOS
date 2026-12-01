@@ -101,65 +101,76 @@ ktest!(
             "same pages"
         );
         assert!(d.framebuffer_vmo(3).is_err());
-        // Cursor.
-        let img = alloc::vec![0xff00_ff00u32; (CURSOR_SIZE * CURSOR_SIZE) as usize];
-        assert_eq!(d.set_cursor(&img[1..], 0, 0, 0), Err(Error::INVALID));
-        assert_eq!(d.set_cursor(&img, 0, 64, 0), Err(Error::INVALID));
-        d.set_cursor(&img, 1, 1, 7).expect("set_cursor");
-        assert!(d.cursor_visible());
-        assert_eq!(d.controller(), 7);
-        d.move_cursor(-5, 1 << 40, 7).expect("move");
-        assert_eq!(d.cursor_pos(), (0, m.height as i32 - 1), "clamped");
-        // Tracking: tablet packets and clamped mouse deltas move the cursor in the IRQ path.
-        assert!(!d.track(true, 7));
-        assert!(d.is_tracking());
-        input::publish(&[
-            ev(2, iabi::EV_ABS, iabi::ABS_X, 100),
-            ev(2, iabi::EV_ABS, iabi::ABS_Y, 50),
-        ]);
-        assert_eq!(
-            d.cursor_pos(),
-            (0, m.height as i32 - 1),
-            "moves on SYN only"
-        );
-        input::publish(&[ev(2, iabi::EV_SYN, iabi::SYN_REPORT, 0)]);
-        assert_eq!(d.cursor_pos(), (100, 50));
-        input::publish(&[
-            ev(3, iabi::EV_REL, iabi::REL_X, -500),
-            ev(3, iabi::EV_REL, iabi::REL_Y, 25),
-            ev(3, iabi::EV_SYN, iabi::SYN_REPORT, 0),
-            ev(1, iabi::EV_KEY, 30, 1),
-            ev(1, iabi::EV_SYN, iabi::SYN_REPORT, 0),
-        ]);
-        assert_eq!(d.cursor_pos(), (0, 75));
-        let info = d.info();
-        assert_eq!(
-            info.flags,
-            dabi::FLAG_CURSOR_VISIBLE | dabi::FLAG_CURSOR_TRACKING
-        );
-        assert_eq!((info.cursor_x, info.cursor_y), (0, 75));
-        assert!(d.track(false, 7));
-        input::publish(&[
-            ev(2, iabi::EV_ABS, iabi::ABS_X, 300),
-            ev(2, iabi::EV_SYN, iabi::SYN_REPORT, 0),
-        ]);
-        assert_eq!(d.cursor_pos(), (0, 75), "not tracking any more");
-        d.hide_cursor(7).expect("hide");
-        assert_eq!(d.info().flags, 0);
-        // Mode change: signalled, serial bumped, the old VMO keeps its pages.
-        let old = d.framebuffer_vmo(dabi::CACHE_DEFAULT).expect("fb vmo");
-        let old_base = old.page(0).unwrap();
-        let serial = d.info().mode_serial;
-        assert_eq!(s.get() & signals::MODE_CHANGED, 0);
-        d.set_mode(640, 480).expect("set_mode");
-        assert_ne!(s.get() & signals::MODE_CHANGED, 0);
-        let info = d.info();
-        assert_eq!(s.get() & signals::MODE_CHANGED, 0, "info clears it");
-        assert_eq!((info.width, info.height, info.stride), (640, 480, 2560));
-        assert_eq!(info.mode_serial, serial + 1);
-        assert_eq!(old.page(0).unwrap(), old_base);
-        assert_eq!(d.set_mode(0, 1), Err(Error::INVALID));
-        d.set_mode(m.width, m.height).expect("restore mode");
+        if dev.has_hw_cursor() {
+            // Cursor.
+            let img = alloc::vec![0xff00_ff00u32; (CURSOR_SIZE * CURSOR_SIZE) as usize];
+            assert_eq!(d.set_cursor(&img[1..], 0, 0, 0), Err(Error::INVALID));
+            assert_eq!(d.set_cursor(&img, 0, 64, 0), Err(Error::INVALID));
+            d.set_cursor(&img, 1, 1, 7).expect("set_cursor");
+            assert!(d.cursor_visible());
+            assert_eq!(d.controller(), 7);
+            d.move_cursor(-5, 1 << 40, 7).expect("move");
+            assert_eq!(d.cursor_pos(), (0, m.height as i32 - 1), "clamped");
+            // Tracking: tablet packets and clamped mouse deltas move the cursor in the IRQ path.
+            assert!(!d.track(true, 7).unwrap());
+            assert!(d.is_tracking());
+            input::publish(&[
+                ev(2, iabi::EV_ABS, iabi::ABS_X, 100),
+                ev(2, iabi::EV_ABS, iabi::ABS_Y, 50),
+            ]);
+            assert_eq!(
+                d.cursor_pos(),
+                (0, m.height as i32 - 1),
+                "moves on SYN only"
+            );
+            input::publish(&[ev(2, iabi::EV_SYN, iabi::SYN_REPORT, 0)]);
+            assert_eq!(d.cursor_pos(), (100, 50));
+            input::publish(&[
+                ev(3, iabi::EV_REL, iabi::REL_X, -500),
+                ev(3, iabi::EV_REL, iabi::REL_Y, 25),
+                ev(3, iabi::EV_SYN, iabi::SYN_REPORT, 0),
+                ev(1, iabi::EV_KEY, 30, 1),
+                ev(1, iabi::EV_SYN, iabi::SYN_REPORT, 0),
+            ]);
+            assert_eq!(d.cursor_pos(), (0, 75));
+            let info = d.info();
+            assert_eq!(
+                info.flags & (dabi::FLAG_CURSOR_VISIBLE | dabi::FLAG_CURSOR_TRACKING),
+                dabi::FLAG_CURSOR_VISIBLE | dabi::FLAG_CURSOR_TRACKING
+            );
+            assert_eq!((info.cursor_x, info.cursor_y), (0, 75));
+            assert!(d.track(false, 7).unwrap());
+            input::publish(&[
+                ev(2, iabi::EV_ABS, iabi::ABS_X, 300),
+                ev(2, iabi::EV_SYN, iabi::SYN_REPORT, 0),
+            ]);
+            assert_eq!(d.cursor_pos(), (0, 75), "not tracking any more");
+            d.hide_cursor(7).expect("hide");
+            assert_eq!(d.info().flags & dabi::FLAG_CURSOR_VISIBLE, 0);
+        } else {
+            kprint!(
+                "  no hardware cursor ({}): cursor part skipped\n",
+                dev.name()
+            );
+        }
+        if !dev.fixed_mode() {
+            // Mode change: signalled, serial bumped, the old VMO keeps its pages.
+            let old = d.framebuffer_vmo(dabi::CACHE_DEFAULT).expect("fb vmo");
+            let old_base = old.page(0).unwrap();
+            let serial = d.info().mode_serial;
+            assert_eq!(s.get() & signals::MODE_CHANGED, 0);
+            d.set_mode(640, 480).expect("set_mode");
+            assert_ne!(s.get() & signals::MODE_CHANGED, 0);
+            let info = d.info();
+            assert_eq!(s.get() & signals::MODE_CHANGED, 0, "info clears it");
+            assert_eq!((info.width, info.height, info.stride), (640, 480, 2560));
+            assert_eq!(info.mode_serial, serial + 1);
+            assert_eq!(old.page(0).unwrap(), old_base);
+            assert_eq!(d.set_mode(0, 1), Err(Error::INVALID));
+            d.set_mode(m.width, m.height).expect("restore mode");
+        } else {
+            assert_eq!(d.set_mode(640, 480).err(), Some(Error::UNSUPPORTED));
+        }
         drop(d);
     }
 );

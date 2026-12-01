@@ -661,6 +661,9 @@ pub struct Settings {
     pub resolution: Resolution,
     /// The mode the display started in (always offered by [`resolution_choices`]).
     pub boot_resolution: Resolution,
+    /// The display cannot change mode (a firmware framebuffer): only the current resolution
+    /// is offered, and [`Setting::Resolution`] accepts nothing else.
+    pub fixed_resolution: bool,
 }
 
 impl Default for Settings {
@@ -676,6 +679,7 @@ impl Default for Settings {
             scale: 100,
             resolution: Resolution::default(),
             boot_resolution: Resolution::default(),
+            fixed_resolution: false,
         }
     }
 }
@@ -696,6 +700,9 @@ impl Settings {
 
     /// The resolution choices for these settings ([`resolution_choices`]).
     pub fn resolution_choices(&self) -> Vec<Resolution> {
+        if self.fixed_resolution {
+            return alloc::vec![self.resolution];
+        }
         resolution_choices(self.resolution, self.boot_resolution)
     }
 }
@@ -1663,6 +1670,7 @@ impl Event {
                 w.u16(settings.resolution.height);
                 w.u16(settings.boot_resolution.width);
                 w.u16(settings.boot_resolution.height);
+                w.bool(settings.fixed_resolution);
             }
         }
         Ok(())
@@ -1732,6 +1740,7 @@ impl Event {
                     scale: r.u16()?,
                     resolution: Resolution::new(r.u16()?, r.u16()?),
                     boot_resolution: Resolution::new(r.u16()?, r.u16()?),
+                    fixed_resolution: r.bool()?,
                 },
             },
             op => return Err(DecodeError::UnknownOpcode(op)),

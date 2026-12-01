@@ -154,6 +154,10 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         h: t0.h,
     };
 
+    // A plain framebuffer (`--gpu ramfb`, or GOP under `--uefi`) has no hardware cursor:
+    // the kernel neither tracks nor resets one, so those two checks change (see below).
+    let hw_cursor = s.find_serial("no hardware cursor").is_none();
+
     // 1. The scene.
     sleep(200);
     let img = shot(s, "ugfx-start", out)?;
@@ -234,12 +238,17 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         s.button(btn, true)?;
         s.button(btn, false)?;
         let l = s.wait_serial("ugfx: click", Duration::from_secs(10))?;
-        r.check(
+        // Without a hardware cursor nothing tracks the pointer in the kernel.
+        let ok = if hw_cursor {
             l.ends_with(&format!(
                 "ugfx: click {code:#x} at {x},{y} (kernel cursor {x},{y})"
-            )),
-            || format!("{btn} click at {x},{y}: gfxdemo saw \"{l}\""),
-        );
+            ))
+        } else {
+            l.contains(&format!("ugfx: click {code:#x} at {x},{y} (kernel cursor "))
+        };
+        r.check(ok, || {
+            format!("{btn} click at {x},{y}: gfxdemo saw \"{l}\"")
+        });
     }
     sleep(150);
     let img = shot(s, "ugfx-click", out)?;
@@ -336,15 +345,27 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     // 8. Take-over after a crash.
     s.chord(&["f12"])?;
     s.wait_serial("ugfx: exiting with 3", Duration::from_secs(10))?;
-    let l = s.wait_serial("display: controller pid", Duration::from_secs(10))?;
-    r.check(l.contains("cursor hidden, tracking off"), || {
-        format!("kernel did not reset the dead controller's cursor: \"{l}\"")
-    });
+    if hw_cursor {
+        let l = s.wait_serial("display: controller pid", Duration::from_secs(10))?;
+        r.check(l.contains("cursor hidden, tracking off"), || {
+            format!("kernel did not reset the dead controller's cursor: \"{l}\"")
+        });
+    }
+    let mark = s.position();
     s.wait_serial(
         "init: /bin/gfxdemo exited with 3, restarting",
         Duration::from_secs(10),
     )?;
     s.wait_serial("ugfx: ready", Duration::from_secs(20))?;
+    if !hw_cursor {
+        // No cursor was shown or tracked, so there is nothing to reset (and no log line).
+        let reset = s.serial_lines()[mark..]
+            .iter()
+            .any(|l| l.contains("display: controller pid"));
+        r.check(!reset, || {
+            "cursor reset logged without a hardware cursor".into()
+        });
+    }
     sleep(200);
     let img = shot(s, "ugfx-restarted", out)?;
     for i in 0..cols * rows {
@@ -363,11 +384,15 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     s.button("left", true)?;
     s.button("left", false)?;
     let l = s.wait_serial("ugfx: click", Duration::from_secs(10))?;
-    r.check(
+    let ok = if hw_cursor {
         l.ends_with(&format!(
             "ugfx: click 0x110 at {x},{y} (kernel cursor {x},{y})"
-        )),
-        || format!("restarted instance: click saw \"{l}\""),
-    );
+        ))
+    } else {
+        l.contains(&format!("ugfx: click 0x110 at {x},{y} (kernel cursor "))
+    };
+    r.check(ok, || {
+        format!("restarted instance: click saw \"{l}\"")
+    });
     Ok(r)
 }

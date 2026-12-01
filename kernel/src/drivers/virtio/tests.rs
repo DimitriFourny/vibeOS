@@ -281,8 +281,8 @@ fn pattern(x: u32, y: u32, k: u32) -> u32 {
 
 ktest!(
     fn gpu_present_and_cursor() {
-        let Some(d) = display::get() else {
-            kprint!("  no display, skipped\n");
+        let Some(d) = display::get().filter(|d| d.name() == "virtio-gpu") else {
+            kprint!("  no virtio-gpu display, skipped\n");
             return;
         };
         let gpu = super::gpu::device().expect("virtio-gpu");
@@ -388,8 +388,8 @@ ktest!(
 
 ktest!(
     fn gpu_mode_change_and_observer() {
-        let Some(d) = display::get() else {
-            kprint!("  no display, skipped\n");
+        let Some(d) = display::get().filter(|d| d.name() == "virtio-gpu") else {
+            kprint!("  no virtio-gpu display, skipped\n");
             return;
         };
         static NOTES: AtomicU64 = AtomicU64::new(0);

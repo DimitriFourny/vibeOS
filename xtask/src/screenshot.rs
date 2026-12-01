@@ -44,6 +44,9 @@ Examples:
       --script \"move 640 400; click; key a; type Hi!; wait gfxdemo: key 23; sleep 100\"
 ";
 
+/// Kernel display drivers, as they prefix their `display WxH` / `mode set to WxH` log lines.
+const DRIVERS: [&str; 3] = ["virtio-gpu", "ramfb", "simplefb"];
+
 /// Serial console capture shared with the reader thread.
 #[derive(Default)]
 struct SerialLog {
@@ -122,6 +125,7 @@ fn crate_value_opt(a: &str) -> bool {
             | "--tz"
             | "--res"
             | "--scale"
+            | "--gpu"
     )
 }
 
@@ -201,21 +205,22 @@ impl Session {
             s.kill();
             return Err(e);
         }
-        if let Some(m) = s.find_serial("virtio-gpu: display ") {
-            // "... virtio-gpu: display 1280x800 (stride ..."
-            let dims = m.split("virtio-gpu: display ").nth(1).unwrap_or("");
-            let dims = dims.split_whitespace().next().unwrap_or("");
-            if let Some((w, h)) = dims.split_once('x')
-                && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
-            {
-                s.screen = (w, h);
-            }
+        // "... virtio-gpu: display 1280x800 (stride ..." (or ramfb:, simplefb:)
+        let found = DRIVERS.iter().find_map(|d| {
+            let key = format!("{d}: display ");
+            let m = s.find_serial(&key)?;
+            let dims = m.split(key.as_str()).nth(1)?.split_whitespace().next()?;
+            let (w, h) = dims.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        });
+        if let Some(wh) = found {
+            s.screen = wh;
         }
         Ok(s)
     }
 
-    /// Follows runtime mode switches (`virtio-gpu: mode set to WxH`): pointer coordinates
-    /// map to the current mode.
+    /// Follows runtime mode switches (`virtio-gpu: mode set to WxH`, `ramfb: ...`): pointer
+    /// coordinates map to the current mode.
     pub fn refresh_screen(&mut self) {
         let last = self
             .serial
@@ -224,7 +229,11 @@ impl Session {
             .unwrap()
             .iter()
             .rev()
-            .find(|l| l.contains("virtio-gpu: mode set to "))
+            .find(|l| {
+                DRIVERS
+                    .iter()
+                    .any(|d| l.contains(&format!("{d}: mode set to ")))
+            })
             .cloned();
         if let Some(l) = last {
             let dims = l.split("mode set to ").nth(1).unwrap_or("");

@@ -138,6 +138,7 @@ fn get_subscribes_and_set_applies_validates_and_broadcasts() {
             scale: 100,
             resolution: vibe_proto::Resolution::new(1280, 800),
             boot_resolution: vibe_proto::Resolution::new(1280, 800),
+            fixed_resolution: false,
         }
     );
 

@@ -41,6 +41,29 @@ pub enum Display {
     Headless,
 }
 
+/// The display device (`--gpu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gpu {
+    /// virtio-gpu-device (the default): the kernel drives it, hardware cursor, any mode.
+    Virtio,
+    /// QEMU's `ramfb`: a plain framebuffer in guest RAM configured through fw_cfg (the kernel's
+    /// `ramfb` driver, or the firmware's GOP under `--uefi`). No hardware cursor.
+    Ramfb,
+    /// No display device at all (the system boots to the serial shell).
+    None,
+}
+
+impl Gpu {
+    pub fn parse(v: &str) -> Option<Gpu> {
+        match v {
+            "virtio" => Some(Gpu::Virtio),
+            "ramfb" => Some(Gpu::Ramfb),
+            "none" => Some(Gpu::None),
+            _ => None,
+        }
+    }
+}
+
 /// A raw disk image attached as a virtio-blk device.
 #[derive(Clone, Debug)]
 pub struct Drive {
@@ -69,6 +92,7 @@ pub struct QemuConfig {
     pub drives: Vec<Drive>,
     /// virtio-gpu scanout size the device boots in.
     pub screen: (u32, u32),
+    pub gpu: Gpu,
 }
 
 impl QemuConfig {
@@ -76,24 +100,30 @@ impl QemuConfig {
     /// The virtio devices are always present (also headless: screenshots read the GPU's
     /// scanout); the kernel's virtio driver speaks only the modern (v2) MMIO interface.
     fn devices(&self) -> Vec<String> {
-        let mut d: Vec<String> = [
-            "-global",
-            "virtio-mmio.force-legacy=false",
-            "-device",
-            &format!(
-                "virtio-gpu-device,xres={},yres={}",
-                self.screen.0, self.screen.1
-            ),
-            "-device",
-            "virtio-keyboard-device",
-            "-device",
-            "virtio-tablet-device",
-            "-device",
-            "virtio-rng-device",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let mut d: Vec<String> = vec!["-global".into(), "virtio-mmio.force-legacy=false".into()];
+        match self.gpu {
+            Gpu::Virtio => d.extend([
+                "-device".into(),
+                format!(
+                    "virtio-gpu-device,xres={},yres={}",
+                    self.screen.0, self.screen.1
+                ),
+            ]),
+            Gpu::Ramfb => d.extend(["-device".into(), "ramfb".into()]),
+            Gpu::None => {}
+        }
+        d.extend(
+            [
+                "-device",
+                "virtio-keyboard-device",
+                "-device",
+                "virtio-tablet-device",
+                "-device",
+                "virtio-rng-device",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
         for (i, drv) in self.drives.iter().enumerate() {
             let ro = if drv.read_only { ",readonly=on" } else { "" };
             d.extend([

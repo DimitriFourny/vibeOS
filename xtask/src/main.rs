@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use qemu::{Accel, Display, QemuConfig};
+use qemu::{Accel, Display, Gpu, QemuConfig};
 
 const KERNEL_TARGET: &str = "aarch64-unknown-none-softfloat";
 
@@ -77,6 +77,10 @@ options:
                         preferences (`res=`)
   --scale PCT           desktop UI scale: 100, 125, 150, 175 or 200 (`scale=`; it must
                         leave at least 800x480 logical pixels, else it is lowered)
+  --gpu virtio|ramfb|none
+                        display device (default virtio): `ramfb` is a plain framebuffer
+                        (no hardware cursor; the desktop draws the pointer), `none` boots
+                        to the serial shell without a display
   --tz MINUTES          desktop time zone, minutes east of UTC (`tz=`; without it `run`
                         passes the host's offset as `hosttz=`, a default the zone saved
                         in /data/etc/desktop.conf overrides)
@@ -108,6 +112,7 @@ struct Opts {
     tz_given: bool,
     /// virtio-gpu boot mode (`--res`).
     screen: (u32, u32),
+    gpu: Gpu,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -127,6 +132,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         desktop: Vec::new(),
         tz_given: false,
         screen: qemu::SCREEN,
+        gpu: Gpu::Virtio,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -149,6 +155,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--qemu-log" => o.qemu_log = Some(val("--qemu-log")?),
             "--disk" => o.disk = Some(val("--disk")?),
+            "--gpu" => {
+                let v = val("--gpu")?;
+                o.gpu = Gpu::parse(&v)
+                    .ok_or_else(|| format!("bad --gpu {v} (virtio, ramfb or none)"))?;
+            }
             "--no-disk" => o.no_disk = true,
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
@@ -280,6 +291,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
             })
             .collect(),
         screen: o.screen,
+        gpu: o.gpu,
     }
 }
 

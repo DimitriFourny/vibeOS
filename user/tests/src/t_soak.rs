@@ -561,7 +561,8 @@ fn display_storm() {
     );
     let _ = d.track_cursor(false);
     let _ = d.hide_cursor();
-    if let Err(e) = d.set_mode(info0.width, info0.height) {
+    let fixed = info0.flags & vibe_rt::abi::display::FLAG_FIXED_MODE != 0;
+    if !fixed && let Err(e) = d.set_mode(info0.width, info0.height) {
         let s = sysinfo::system().unwrap();
         check!(
             false,

@@ -364,3 +364,40 @@ fn clients_can_resize_their_own_window() {
     r.req(c, Request::SetSize { window: 7, width: 10, height: 10 });
     assert!(r.take(c).iter().any(|e| matches!(e, Event::Error { window: 7, .. })));
 }
+
+#[test]
+fn fixed_resolution_offers_only_the_current_mode() {
+    let mut r = Raw::with(Config {
+        screen: Size::new(1024, 768),
+        fixed_resolution: true,
+        ..Config::default()
+    });
+    let sub = r.client();
+    r.req(sub, Request::GetFullSettings);
+    let s = full_settings(&r.take(sub));
+    assert!(s[0].fixed_resolution);
+    assert_eq!(s[0].resolution_choices(), [Resolution::new(1024, 768)]);
+    // Another mode (even one of the usual list) is refused; nothing reaches the host.
+    r.req(
+        sub,
+        Request::SetSetting {
+            setting: Setting::Resolution { w: 1280, h: 800 },
+        },
+    );
+    r.wait(100);
+    r.drain();
+    assert!(
+        !r.actions
+            .iter()
+            .any(|a| matches!(a, HostAction::SetResolution { .. }))
+    );
+    // Scale still works on a fixed mode.
+    r.req(
+        sub,
+        Request::SetSetting {
+            setting: Setting::Scale(125),
+        },
+    );
+    r.wait(100);
+    assert_eq!(r.eng.scale(), k(125));
+}
