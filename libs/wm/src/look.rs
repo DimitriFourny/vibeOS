@@ -207,25 +207,35 @@ pub(crate) fn dist2(a: Point, b: Point) -> i64 {
 // Wallpaper
 
 /// Adds an elliptical soft glow (`color` at the centre fading to nothing at the rim).
-fn glow(c: &mut Canvas<'_>, size: Size, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
+/// Works on whole rows of the wallpaper: the per-pixel float expressions are exactly those of
+/// a pixel-by-pixel loop, with `dx²` hoisted per column.
+fn glow(s: &mut Surface<'_>, cx: f32, cy: f32, rx: f32, ry: f32, color: Color) {
+    let (size, stride) = (s.size(), s.stride());
     let x0 = ((cx - rx).max(0.0)) as i32;
     let x1 = ((cx + rx) as i32 + 1).min(size.w);
     let y0 = ((cy - ry).max(0.0)) as i32;
     let y1 = ((cy + ry) as i32 + 1).min(size.h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let dx2: alloc::vec::Vec<f32> = (x0..x1)
+        .map(|x| {
+            let dx = (x as f32 + 0.5 - cx) / rx;
+            dx * dx
+        })
+        .collect();
     for y in y0..y1 {
         let dy = (y as f32 + 0.5 - cy) / ry;
-        for x in x0..x1 {
-            let dx = (x as f32 + 0.5 - cx) / rx;
-            let v = 1.0 - (dx * dx + dy * dy);
-            if v <= 0.0 {
-                continue;
-            }
+        let dy2 = dy * dy;
+        let o = y as usize * stride;
+        let row = &mut s.pixels_mut()[o + x0 as usize..o + x1 as usize];
+        for (d, &dx2) in row.iter_mut().zip(&dx2) {
+            // Outside the ellipse (v <= 0) the bell is 0 and blending 0 leaves the pixel as
+            // it is, so clamping instead of branching changes nothing (and vectorizes).
+            let v = (1.0 - (dx2 + dy2)).max(0.0);
             // Smooth bell: v² · (3 − 2v) keeps the rim invisible.
             let a = v * v * (3.0 - 2.0 * v);
-            let px = color.fade((a * 255.0) as u8);
-            if let Some(d) = c.pixel(x, y) {
-                c.set_pixel(x, y, Color(vibe_gfx::blend_over(d, px.0)));
-            }
+            *d = vibe_gfx::blend_over(*d, color.fade((a * 255.0) as u8).0);
         }
     }
 }
@@ -267,46 +277,48 @@ fn wobble(t: f32) -> f32 {
 pub(crate) fn wallpaper(size: Size, dark: bool) -> Surface<'static> {
     let mut s = Surface::new(size.w, size.h);
     let (w, h) = (size.w as f32, size.h as f32);
-    {
+    let full = Rect::new(0, 0, size.w, size.h);
+    if dark {
+        let stops = [
+            GradientStop::new(0.0, Color::hex(0x0D2830)),
+            GradientStop::new(0.55, Color::hex(0x0A1D24)),
+            GradientStop::new(1.0, Color::hex(0x07141A)),
+        ];
+        s.canvas().fill_gradient(full, &LinearGradient::vertical(full, &stops));
+        glow(&mut s, w * 0.18, h * 0.86, w * 0.55, h * 0.55, Color::rgba(30, 150, 136, 120));
+        glow(&mut s, w * 0.86, h * 0.12, w * 0.5, h * 0.6, Color::rgba(40, 80, 150, 100));
+        glow(&mut s, w * 0.62, h * 0.62, w * 0.35, h * 0.3, Color::rgba(46, 187, 170, 40));
         let mut c = s.canvas();
-        let full = Rect::new(0, 0, size.w, size.h);
-        if dark {
-            let stops = [
-                GradientStop::new(0.0, Color::hex(0x0D2830)),
-                GradientStop::new(0.55, Color::hex(0x0A1D24)),
-                GradientStop::new(1.0, Color::hex(0x07141A)),
-            ];
-            c.fill_gradient(full, &LinearGradient::vertical(full, &stops));
-            glow(&mut c, size, w * 0.18, h * 0.86, w * 0.55, h * 0.55, Color::rgba(30, 150, 136, 120));
-            glow(&mut c, size, w * 0.86, h * 0.12, w * 0.5, h * 0.6, Color::rgba(40, 80, 150, 100));
-            glow(&mut c, size, w * 0.62, h * 0.62, w * 0.35, h * 0.3, Color::rgba(46, 187, 170, 40));
-            wave(&mut c, size, h * 0.64, h * 0.035, 0.0, h * 0.5, Color::rgba(46, 187, 170, 18));
-            wave(&mut c, size, h * 0.74, h * 0.03, 2.3, h * 0.4, Color::rgba(46, 187, 170, 22));
-            wave(&mut c, size, h * 0.85, h * 0.025, 4.1, h * 0.3, Color::rgba(4, 16, 22, 90));
-        } else {
-            let stops = [
-                GradientStop::new(0.0, Color::hex(0xD8EDF0)),
-                GradientStop::new(0.6, Color::hex(0xCDE6E3)),
-                GradientStop::new(1.0, Color::hex(0xB9DCD6)),
-            ];
-            c.fill_gradient(full, &LinearGradient::vertical(full, &stops));
-            glow(&mut c, size, w * 0.84, h * 0.08, w * 0.5, h * 0.55, Color::rgba(255, 255, 255, 190));
-            glow(&mut c, size, w * 0.12, h * 0.95, w * 0.55, h * 0.5, Color::rgba(40, 160, 146, 120));
-            glow(&mut c, size, w * 0.95, h * 0.95, w * 0.45, h * 0.45, Color::rgba(250, 236, 205, 150));
-            wave(&mut c, size, h * 0.62, h * 0.035, 0.0, h * 0.5, Color::rgba(255, 255, 255, 60));
-            wave(&mut c, size, h * 0.72, h * 0.03, 2.3, h * 0.4, Color::rgba(20, 140, 128, 34));
-            wave(&mut c, size, h * 0.84, h * 0.025, 4.1, h * 0.3, Color::rgba(10, 110, 100, 40));
-        }
+        wave(&mut c, size, h * 0.64, h * 0.035, 0.0, h * 0.5, Color::rgba(46, 187, 170, 18));
+        wave(&mut c, size, h * 0.74, h * 0.03, 2.3, h * 0.4, Color::rgba(46, 187, 170, 22));
+        wave(&mut c, size, h * 0.85, h * 0.025, 4.1, h * 0.3, Color::rgba(4, 16, 22, 90));
+    } else {
+        let stops = [
+            GradientStop::new(0.0, Color::hex(0xD8EDF0)),
+            GradientStop::new(0.6, Color::hex(0xCDE6E3)),
+            GradientStop::new(1.0, Color::hex(0xB9DCD6)),
+        ];
+        s.canvas().fill_gradient(full, &LinearGradient::vertical(full, &stops));
+        glow(&mut s, w * 0.84, h * 0.08, w * 0.5, h * 0.55, Color::rgba(255, 255, 255, 190));
+        glow(&mut s, w * 0.12, h * 0.95, w * 0.55, h * 0.5, Color::rgba(40, 160, 146, 120));
+        glow(&mut s, w * 0.95, h * 0.95, w * 0.45, h * 0.45, Color::rgba(250, 236, 205, 150));
+        let mut c = s.canvas();
+        wave(&mut c, size, h * 0.62, h * 0.035, 0.0, h * 0.5, Color::rgba(255, 255, 255, 60));
+        wave(&mut c, size, h * 0.72, h * 0.03, 2.3, h * 0.4, Color::rgba(20, 140, 128, 34));
+        wave(&mut c, size, h * 0.84, h * 0.025, 4.1, h * 0.3, Color::rgba(10, 110, 100, 40));
     }
     // Ordered dither (±1 level) hides 8-bit gradient banding on large calm areas.
     const BAYER: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
     let stride = s.stride();
-    for (i, p) in s.pixels_mut().iter_mut().enumerate() {
-        let (x, y) = (i % stride, i / stride);
-        let d = BAYER[(y & 3) * 4 + (x & 3)] - 8; // -8..7
-        let adj = |v: u32| (v as i32 + (d + 4) / 8).clamp(0, 255) as u32;
-        let (r, g, b) = (adj((*p >> 16) & 255), adj((*p >> 8) & 255), adj(*p & 255));
-        *p = 0xFF00_0000 | r << 16 | g << 8 | b;
+    for (y, row) in s.pixels_mut().chunks_mut(stride.max(1)).enumerate() {
+        // Per column of the 4×4 pattern: what each channel gains, (d + 4) / 8 for d = -8..7
+        // (0 or 1), saturating at 255.
+        let k: [u8; 4] = core::array::from_fn(|i| ((BAYER[(y & 3) * 4 + i] - 8 + 4) / 8) as u8);
+        for (x, p) in row.iter_mut().enumerate() {
+            let a = k[x & 3];
+            let [b, g, r, _] = p.to_le_bytes();
+            *p = u32::from_le_bytes([b.saturating_add(a), g.saturating_add(a), r.saturating_add(a), 0xFF]);
+        }
     }
     s
 }

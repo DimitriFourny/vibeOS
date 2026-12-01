@@ -363,6 +363,17 @@ fn main() {
     }
     if let Some((name, scale, secs)) = lp {
         let &(w, h, _) = CONFIGS.iter().find(|c| c.2 == scale).unwrap_or(&CONFIGS[0]);
+        if name == "engine-new" {
+            let t = Instant::now();
+            let mut n = 0;
+            while t.elapsed().as_secs_f64() < secs {
+                let cfg = Config { screen: Size::new(w, h), scale, ..Config::default() };
+                std::hint::black_box(vibe_wm::Engine::new(cfg, fonts()));
+                n += 1;
+            }
+            println!("{name}: {n} rounds");
+            return;
+        }
         let f = SCENARIOS.iter().find(|s| s.0 == name).expect("scenario").1;
         let mut s = desktop(w, h, scale, o.sw);
         let t = Instant::now();
