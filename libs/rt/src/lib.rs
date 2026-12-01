@@ -23,6 +23,7 @@
 //! | [`io`] | `print!`, `println!`, `Stream` (byte stream over console / channel), `Read` / `Write` traits |
 //! | [`net`] | std-like sockets: `TcpStream`, `TcpListener`, `UdpSocket`, `PingSocket`, addresses, `ToSocketAddrs`, DNS resolver, interface info |
 //! | [`tty`] | terminal control channel: window size, Ctrl-C (`Control`, `Notice`) |
+//! | [`session`] | the terminal side: run a program on streams + control channel (`Session`, `Child`), or to completion (`capture`) |
 //! | [`env`] | working directory and environment variables, inherited by children (`current_dir`, `var`, ...) |
 //! | [`lineedit`] | line editor state machine (keys in, edited line and terminal output out; history, completion) |
 //! | [`cli`] | command-line programs: standard streams, buffered output, catching Ctrl-C |
@@ -87,6 +88,7 @@ pub mod msg;
 pub mod net;
 pub mod process;
 pub mod service;
+pub mod session;
 pub mod start;
 pub mod sync;
 pub mod sys;

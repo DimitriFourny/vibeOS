@@ -1,7 +1,7 @@
 //! terminal: the vibeOS terminal window — a [`vibe_term::Terminal`] in a `vibe_ui` canvas,
 //! connected to `/bin/sh` (or `terminal <program> [args]`) through channels.
 //!
-//! * **Output** is read in bounded batches (see [`session`]) and fed to the terminal; the grid
+//! * **Output** is read in bounded batches ([`vibe_rt::session`]) and fed to the terminal; the grid
 //!   is painted at most once per displayed frame ([`Context::request_frame`]), only the cells
 //!   that changed, and never while minimized. Idle and unfocused: no timer, no wake-up.
 //! * **Input**: keys/text through [`keys`]; Ctrl-C interrupts (the `vibe_rt::tty`
@@ -20,7 +20,6 @@
 extern crate alloc;
 
 mod keys;
-mod session;
 
 use alloc::format;
 use alloc::string::String;
@@ -29,6 +28,8 @@ use alloc::vec::Vec;
 use vibe_app::{Context, WindowOptions};
 use vibe_gfx::{Font, GlyphCache};
 use vibe_rt::abi::signals;
+use vibe_rt::process::Command;
+use vibe_rt::session::{READ_BUDGET, Session, onlcr};
 use vibe_rt::tty::WinSize;
 use vibe_rt::{println, process};
 use vibe_term::{
@@ -38,7 +39,6 @@ use vibe_term::{
 use vibe_ui::*;
 
 use keys::Action;
-use session::Session;
 
 vibe_rt::entry!(main);
 
@@ -79,6 +79,8 @@ struct App_ {
     title: String,
     /// Bytes for the program, reused.
     out: Vec<u8>,
+    /// Program output after `\n` → `\r\n`, reused.
+    crlf: Vec<u8>,
     // Pointer state.
     pointer: Point,
     selecting: bool,
@@ -172,6 +174,7 @@ impl App_ {
             ctl_watch: None,
             title: String::new(),
             out: Vec::new(),
+            crlf: Vec::new(),
             pointer: Point::ZERO,
             selecting: false,
             pressed: None,
@@ -199,14 +202,15 @@ impl App_ {
         ui.focus(a.canvas);
         let s = &a.sess;
         a.output_watch = cx
-            .watch(&s.output, signals::READABLE | signals::PEER_CLOSED, |_| {
+            .watch(s.output(), signals::READABLE | signals::PEER_CLOSED, |_| {
                 Msg::Output
             })
             .ok();
-        a.ctl_watch = cx
-            .watch(&s.ctl, vibe_rt::tty::Control::SIGNALS, |_| Msg::Control)
-            .ok();
-        let _ = cx.watch_once(&s.proc, signals::TERMINATED, |_| Msg::Exited);
+        a.ctl_watch = s.control().and_then(|c| {
+            cx.watch(c, vibe_rt::tty::Control::SIGNALS, |_| Msg::Control)
+                .ok()
+        });
+        let _ = cx.watch_once(s.process(), signals::TERMINATED, |_| Msg::Exited);
         cx.on_theme_change(Msg::Theme);
         a
     }
@@ -227,16 +231,17 @@ impl App_ {
     }
 
     fn watch_writable(&mut self) {
-        if self.sess.blocked() && self.writable.is_none() {
+        if self.sess.input_blocked()
+            && self.writable.is_none()
+            && let Some(input) = self.sess.input()
+        {
             self.writable = self
                 .cx
-                .watch(
-                    &self.sess.input,
-                    signals::WRITABLE | signals::PEER_CLOSED,
-                    |_| Msg::Writable,
-                )
+                .watch(input, signals::WRITABLE | signals::PEER_CLOSED, |_| {
+                    Msg::Writable
+                })
                 .ok();
-        } else if !self.sess.blocked()
+        } else if !self.sess.input_blocked()
             && let Some(id) = self.writable.take()
         {
             self.cx.cancel(id);
@@ -244,9 +249,12 @@ impl App_ {
     }
 
     fn output(&mut self, ui: &mut Ui<Msg>) {
-        let term = &mut self.term;
-        let r = self.sess.read_output(|b| term.feed(b));
-        if r.bytes > 0 {
+        let (term, crlf) = (&mut self.term, &mut self.crlf);
+        let r = self.sess.read_output(READ_BUDGET, |b| {
+            onlcr(b, crlf);
+            term.feed(crlf)
+        });
+        if r > 0 {
             if !self.first_output {
                 self.first_output = true;
             }
@@ -265,7 +273,7 @@ impl App_ {
             }
             self.frame();
         }
-        if self.sess.output_closed
+        if self.sess.output_closed()
             && let Some(id) = self.output_watch.take()
         {
             self.cx.cancel(id);
@@ -298,15 +306,19 @@ impl App_ {
         // Show whatever the program wrote last (bounded: a background job of it may still
         // be writing).
         for _ in 0..16 {
-            if self.sess.output_closed {
+            if self.sess.output_closed() {
                 break;
             }
-            let term = &mut self.term;
-            if self.sess.read_output(|b| term.feed(b)).bytes == 0 {
+            let (term, crlf) = (&mut self.term, &mut self.crlf);
+            let n = self.sess.read_output(READ_BUDGET, |b| {
+                onlcr(b, crlf);
+                term.feed(crlf)
+            });
+            if n == 0 {
                 break;
             }
         }
-        let code = self.sess.proc.try_wait().ok().flatten().unwrap_or(-1);
+        let code = self.sess.try_status().unwrap_or(-1);
         println!("terminal: program exited with {}", code);
         if code == 0 {
             ui.close();
@@ -351,7 +363,7 @@ impl App_ {
             }
             Action::Interrupt => {
                 self.term.scroll_to_bottom();
-                self.sess.interrupt();
+                let _ = self.sess.interrupt();
                 self.frame();
             }
             Action::Copy => self.copy(ui),
@@ -596,7 +608,7 @@ impl App for App_ {
             }
             Msg::Control => {
                 self.sess.read_control();
-                if self.sess.ctl_closed
+                if self.sess.control_closed()
                     && let Some(id) = self.ctl_watch.take()
                 {
                     self.cx.cancel(id);
@@ -658,7 +670,11 @@ fn main() -> i32 {
     } else {
         format!("/bin/{path}")
     };
-    let sess = match Session::spawn(&path, rest, win_size(&term, px)) {
+    // A `TERM=dumb` inherited from the serial console's shell does not describe this one.
+    let cmd = Command::new(&path)
+        .args(rest.iter().copied())
+        .env_remove("TERM");
+    let sess = match Session::spawn(cmd, Some(win_size(&term, px))) {
         Ok(s) => s,
         Err(e) => {
             println!("terminal: cannot start {}: {}", path, e);

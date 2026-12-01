@@ -27,6 +27,10 @@
 //! console's), so programs write plain `\n`.
 //!
 //! The channel closing means the other side is gone (hang-up).
+//!
+//! The parent's side (spawning on fresh streams, the interrupt rule, window sizes, bounded
+//! reads) is [`crate::session`]: the GUI terminal, the serial console's shell and the shell's
+//! foreground jobs all use it.
 
 use alloc::vec::Vec;
 
