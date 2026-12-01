@@ -40,6 +40,48 @@ struct Opts {
 struct F {
     ns: u64,
     px: u64,
+    /// Instructions retired and cycles (0 where the host cannot count them).
+    insn: u64,
+    cycles: u64,
+}
+
+/// Instructions retired and cycles of this process so far (macOS `proc_pid_rusage`; the
+/// same counters `/usr/bin/time -l` prints). Unlike wall time they barely move with host
+/// load, and on an AArch64 host they count the same instruction set the guest runs.
+#[cfg(target_os = "macos")]
+fn counters() -> (u64, u64) {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        fn getpid() -> i32;
+    }
+    // rusage_info_v4: a 16-byte uuid, then u64 fields; ri_instructions and ri_cycles are
+    // fields 29 and 30.
+    let mut buf = [0u64; 64];
+    // SAFETY: `buf` (512 bytes) is larger than `struct rusage_info_v4` (flavor 4).
+    let r = unsafe { proc_pid_rusage(getpid(), 4, buf.as_mut_ptr()) };
+    if r != 0 { (0, 0) } else { (buf[2 + 29], buf[2 + 30]) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn counters() -> (u64, u64) {
+    (0, 0)
+}
+
+/// What a `counters()` pair costs by itself (the minimum over a few tries).
+fn overhead() -> (u64, u64) {
+    use std::sync::OnceLock;
+    static O: OnceLock<(u64, u64)> = OnceLock::new();
+    *O.get_or_init(|| {
+        let mut best = (u64::MAX, u64::MAX);
+        for _ in 0..50 {
+            let (i0, c0) = counters();
+            let t = Instant::now();
+            std::hint::black_box(t.elapsed());
+            let (i1, c1) = counters();
+            best = (best.0.min(i1 - i0), best.1.min(c1 - c0));
+        }
+        best
+    })
 }
 
 fn evict() {
@@ -65,10 +107,16 @@ fn frame(s: &mut Sim, o: &Opts, out: &mut Vec<F>) {
         if o.idle_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(o.idle_ms));
         }
+        let (i0, c0) = counters();
         let t = Instant::now();
         let d = s.eng.render(s.now, &mut s.fb.canvas());
         let ns = t.elapsed().as_nanos() as u64;
-        out.push(F { ns, px: d.area() });
+        let (i1, c1) = counters();
+        if std::env::var_os("PROFILE_TRACE").is_some() {
+            eprintln!("t={} damage {:?}", s.now, d.rects());
+        }
+        let (oi, oc) = overhead();
+        out.push(F { ns, px: d.area(), insn: i1.saturating_sub(i0 + oi), cycles: c1.saturating_sub(c0 + oc) });
     }
     s.pump();
 }
@@ -395,7 +443,7 @@ fn main() {
         return;
     }
     println!(
-        "{:<12} {:>9} {:>6} {:>10} {:>9} {:>9} {:>8}   (engine render per frame; median over {} rounds{}{})",
+        "{:<12} {:>9} {:>6} {:>10} {:>9} {:>9} {:>8} {:>9} {:>6} {:>5}   (engine render per frame; median over {} rounds{}{})",
         "scenario",
         "screen",
         "frames",
@@ -403,6 +451,9 @@ fn main() {
         "med µs",
         "spread",
         "ns/px",
+        "Kinsn",
+        "insn/px",
+        "IPC",
         o.rounds,
         if o.cold { ", cold caches" } else { "" },
         if o.sw { ", software cursor" } else { "" }
@@ -476,6 +527,7 @@ fn main() {
             let mut out = Vec::new();
             f(&mut s, &o, &mut out); // warm-up
             let mut per_round = Vec::new();
+            let (mut insn, mut cyc) = (Vec::new(), Vec::new());
             let (mut frames, mut px) = (0usize, 0u64);
             for _ in 0..o.rounds {
                 out.clear();
@@ -486,6 +538,8 @@ fn main() {
                     continue;
                 }
                 frames = busy.len();
+                insn.push(busy.iter().map(|x| x.insn).sum::<u64>() as f64 / busy.len() as f64);
+                cyc.push(busy.iter().map(|x| x.cycles).sum::<u64>() as f64 / busy.len() as f64);
                 px = busy.iter().map(|x| x.px).sum::<u64>() / busy.len() as u64;
                 per_round
                     .push(busy.iter().map(|x| x.ns).sum::<u64>() as f64 / busy.len() as f64 / 1e3);
@@ -496,8 +550,12 @@ fn main() {
             );
             let med = median(&mut per_round);
             let nspx = if px > 0 { med * 1e3 / px as f64 } else { 0.0 };
+            let (ki, kc) = (median(&mut insn), median(&mut cyc));
+            let ipx = if px > 0 { ki / px as f64 } else { 0.0 };
+            let ipc = if kc > 0.0 { ki / kc } else { 0.0 };
             println!(
-                "{name:<12} {sc:>9} {frames:>6} {px:>10} {med:>9.1} {mn:>4.0}-{mx:<4.0} {nspx:>8.2}"
+                "{name:<12} {sc:>9} {frames:>6} {px:>10} {med:>9.1} {mn:>4.0}-{mx:<4.0} {nspx:>8.2} {:>9.1} {ipx:>6.2} {ipc:>5.2}",
+                ki / 1e3
             );
         }
     }
