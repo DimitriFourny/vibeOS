@@ -44,7 +44,7 @@ vibe_rt::entry!(main);
 
 const TITLE: &str = "Terminal";
 const DOUBLE_CLICK_MS: u64 = 400;
-/// Pixels of wheel motion per scrolled line (a 48 px notch scrolls 3 lines).
+/// Wheel motion per scrolled line, logical units (a 48-unit notch scrolls 3 lines).
 const WHEEL_PX_PER_LINE: i32 = 16;
 
 #[derive(Clone, Debug)]
@@ -94,6 +94,43 @@ struct App_ {
     shown_output: bool,
     /// The first canvas size arrived.
     sized: bool,
+    /// The UI scale the cell metrics are set for.
+    scale: Scale,
+    /// After a scale change: the canvas size asked for to keep the grid (cols, rows), which
+    /// is kept until that size (or any other the user picks later) arrives.
+    /// `(wanted size, grid, size it was asked from)`.
+    keep_grid: Option<(Size, (u16, u16), Size)>,
+}
+
+/// Font size and padding of the terminal at 100 %.
+const FONT_SIZE: f32 = 15.0;
+const PADDING: i32 = 8;
+
+/// Sets the terminal's font for UI scale `k`: the largest size (from `15 × k` down, in
+/// quarter-pixel steps) whose cell is at most `k ×` the 100 % cell in both directions, with
+/// `k ×` the padding. A window sized for `cols × rows` at 100 % and scaled by `k` (which is
+/// what the compositor and `vibe_app::run` do) then holds exactly the same grid: the terminal
+/// keeps its columns and rows and only its pixel size changes.
+fn set_scale(term: &mut Terminal, k: Scale) {
+    term.set_font_size(FONT_SIZE, PADDING);
+    let base = term.cell_size();
+    if k.is_one() {
+        return;
+    }
+    let (max_w, max_h) = (
+        base.w * k.percent() as i32 / 100,
+        base.h * k.percent() as i32 / 100,
+    );
+    let mut size = k.pxf(FONT_SIZE);
+    let floor = size * 0.8;
+    loop {
+        term.set_font_size(size, k.px(PADDING));
+        let c = term.cell_size();
+        if (c.w <= max_w && c.h <= max_h) || size - 0.25 < floor {
+            break;
+        }
+        size -= 0.25;
+    }
 }
 
 fn win_size(t: &Terminal, px: Size) -> WinSize {
@@ -146,6 +183,8 @@ impl App_ {
             first_output: false,
             shown_output: false,
             sized: false,
+            scale: Scale::ONE,
+            keep_grid: None,
         };
         let bg = a.term.config().scheme.bg;
         ui.build(|b| {
@@ -354,7 +393,36 @@ impl App_ {
     fn canvas(&mut self, ui: &mut Ui<Msg>, ev: CanvasEvent) {
         match ev {
             CanvasEvent::Resized(size) => {
-                if self.term.resize_to_fit(size) || !self.sized {
+                let k = ui.scale();
+                let rescaled = k != self.scale;
+                if rescaled {
+                    self.scale = k;
+                    set_scale(&mut self.term, k);
+                    let p = k.percent() as usize;
+                    self.glyphs = GlyphCache::new(256 * 1024 * p * p / 10_000);
+                    // Same grid, new cell size: ask for exactly the window that holds it (the
+                    // compositor scaled the window, but cells are whole pixels).
+                    let grid = self.term.size();
+                    let want = self.term.pixel_size_for(grid.0, grid.1);
+                    if want != size {
+                        let c = ui.rect(self.canvas);
+                        let extra = Size::new(ui.size().w - c.w, ui.size().h - c.h);
+                        self.cx
+                            .request_size(Size::new(want.w + extra.w, want.h + extra.h));
+                        self.keep_grid = Some((want, grid, size));
+                    }
+                }
+                if let Some((_, grid, from)) = self.keep_grid {
+                    if size == from && self.term.size() == grid {
+                        // The window is still on its way to `want`: keep the grid.
+                        self.term.invalidate();
+                        self.frame();
+                        return;
+                    }
+                    // Arrived (or the compositor chose another size): follow the window.
+                    self.keep_grid = None;
+                }
+                if self.term.resize_to_fit(size) || !self.sized || rescaled {
                     self.sized = true;
                     let ws = win_size(&self.term, size);
                     self.sess.set_size(ws);
@@ -445,11 +513,12 @@ impl App_ {
             CanvasEvent::PointerLeave => {}
             CanvasEvent::Scroll { dy, .. } => {
                 self.wheel += dy;
-                let lines = self.wheel / WHEEL_PX_PER_LINE;
+                let step = ui.scale().px(WHEEL_PX_PER_LINE);
+                let lines = self.wheel / step;
                 if lines == 0 {
                     return;
                 }
-                self.wheel -= lines * WHEEL_PX_PER_LINE;
+                self.wheel -= lines * step;
                 // Programs that take the mouse get one event per notch-ish (3 lines).
                 let n = if self.term.modes().mouse != MouseMode::Off {
                     (lines / 3).max(1) * lines.signum()

@@ -743,6 +743,20 @@ impl<M: Clone + 'static> Ui<M> {
         self.core.repaint(i);
     }
 
+    /// Enables or disables single entries of a segmented control or tab bar
+    /// (`enabled[k]` for entry `k`; missing entries are enabled). A disabled entry is greyed
+    /// out and cannot be picked by pointer or arrow keys; [`Ui::set_selected`] still works.
+    pub fn set_items_enabled(&mut self, id: WidgetId, enabled: &[bool]) {
+        let Some(i) = self.core.index(id) else { return };
+        if let Kind::Segmented(s) = &mut self.core.nodes[i].kind {
+            let mask = enabled.iter().take(64).enumerate().filter(|(_, on)| !**on).fold(0u64, |m, (k, _)| m | 1 << k);
+            if mask != s.disabled {
+                s.disabled = mask;
+                self.core.repaint(i);
+            }
+        }
+    }
+
     /// Enables or disables a widget (and its subtree).
     pub fn set_enabled(&mut self, id: WidgetId, on: bool) {
         if let Some(i) = self.core.index(id) {

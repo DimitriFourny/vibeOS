@@ -2,7 +2,7 @@
 //! drawn with the palette of the theme they preview.
 
 use vibe_gfx::{Canvas, Color, GradientStop, LinearGradient, Rect};
-use vibe_ui::Palette;
+use vibe_ui::{Palette, Scale};
 
 /// How a tile is shown.
 #[derive(Clone, Copy, Default)]
@@ -14,15 +14,24 @@ pub struct TileState {
 
 /// Draws a preview of the light or dark desktop filling `c`. `look` is the palette of the
 /// previewed theme, `host` the palette of the current one (the card behind the tile, the
-/// selection ring).
-pub fn draw(c: &mut Canvas<'_>, dark: bool, look: &Palette, host: &Palette, st: TileState) {
+/// selection ring). `k` is the UI scale (the canvas is in pixels).
+pub fn draw(
+    c: &mut Canvas<'_>,
+    dark: bool,
+    look: &Palette,
+    host: &Palette,
+    st: TileState,
+    k: Scale,
+) {
+    let (px, pxf) = (|v: i32| k.px(v), |v: f32| k.pxf(v));
     let s = c.size();
     c.clear(host.surface);
-    let r = Rect::new(4, 4, s.w - 8, s.h - 8);
-    if r.w < 40 || r.h < 30 {
+    let m = px(4);
+    let r = Rect::new(m, m, s.w - 2 * m, s.h - 2 * m);
+    if r.w < px(40) || r.h < px(30) {
         return;
     }
-    let radius = 10.0;
+    let radius = pxf(10.0);
     // Wallpaper ("Lagoon" colours of the shell).
     let stops = if dark {
         [
@@ -57,72 +66,80 @@ pub fn draw(c: &mut Canvas<'_>, dark: bool, look: &Palette, host: &Palette, st: 
         w * 44 / 100,
         h * 46 / 100,
     );
-    window(c, back, look, false);
+    window(c, back, look, false, k);
     let front = Rect::new(
         r.x + w * 10 / 100,
         r.y + h * 22 / 100,
         w * 58 / 100,
         h * 52 / 100,
     );
-    window(c, front, look, true);
+    window(c, front, look, true, k);
     // The floating panel.
-    let ph = (h / 9).max(8);
-    let panel = Rect::new(r.x + 6, r.bottom() - ph - 5, w - 12, ph);
+    let ph = (h / 9).max(px(8));
+    let panel = Rect::new(r.x + px(6), r.bottom() - ph - px(5), w - px(12), ph);
     c.fill_rounded_rect(panel, ph as f32 / 2.0, look.chrome.fade(235));
     c.fill_circle(
-        (panel.x + ph / 2 + 2) as f32,
+        (panel.x + ph / 2 + px(2)) as f32,
         (panel.y + ph / 2) as f32,
         ph as f32 / 4.0,
         look.accent,
     );
-    let tb = Rect::new(panel.x + ph + 6, panel.y + ph / 3, w / 6, ph / 3);
-    c.fill_rounded_rect(tb, 2.0, look.text_dim.fade(110));
-    let clock = Rect::new(panel.right() - w / 7 - 4, panel.y + ph / 3, w / 7, ph / 3);
-    c.fill_rounded_rect(clock, 2.0, look.text.fade(160));
+    let tb = Rect::new(panel.x + ph + px(6), panel.y + ph / 3, w / 6, ph / 3);
+    c.fill_rounded_rect(tb, pxf(2.0), look.text_dim.fade(110));
+    let clock = Rect::new(
+        panel.right() - w / 7 - px(4),
+        panel.y + ph / 3,
+        w / 7,
+        ph / 3,
+    );
+    c.fill_rounded_rect(clock, pxf(2.0), look.text.fade(160));
     c.reset_clip();
     // Round the wallpaper's corners: a thick ring in the card colour hides what is outside.
-    c.stroke_rounded_rect(r.outset(4), radius + 4.0, 8.0, host.surface);
-    c.stroke_rounded_rect(r, radius, 1.0, host.border);
-    let ring = Rect::new(1, 1, s.w - 2, s.h - 2);
+    c.stroke_rounded_rect(r.outset(m), radius + pxf(4.0), pxf(8.0), host.surface);
+    let l = k.line();
+    c.stroke_rounded_rect(r, radius, l as f32, host.border);
+    let ring = Rect::new(l, l, s.w - 2 * l, s.h - 2 * l);
     if st.selected {
-        c.stroke_rounded_rect(ring, radius + 3.0, 2.5, host.accent);
+        c.stroke_rounded_rect(ring, radius + pxf(3.0), pxf(2.5), host.accent);
     } else if st.hover {
-        c.stroke_rounded_rect(ring, radius + 3.0, 1.5, host.border_strong);
+        c.stroke_rounded_rect(ring, radius + pxf(3.0), pxf(1.5), host.border_strong);
     }
     if st.focused && !st.selected {
-        c.stroke_rounded_rect(ring, radius + 3.0, 2.0, host.accent_soft);
+        c.stroke_rounded_rect(ring, radius + pxf(3.0), pxf(2.0), host.accent_soft);
     } else if st.focused {
         c.stroke_rounded_rect(
             Rect::new(0, 0, s.w, s.h),
-            radius + 4.0,
-            1.0,
+            radius + pxf(4.0),
+            l as f32,
             host.accent_soft,
         );
     }
 }
 
-fn window(c: &mut Canvas<'_>, r: Rect, p: &Palette, front: bool) {
-    let rad = 5.0;
+fn window(c: &mut Canvas<'_>, r: Rect, p: &Palette, front: bool, k: Scale) {
+    let (px, pxf) = (|v: i32| k.px(v), |v: f32| k.pxf(v));
+    let rad = pxf(5.0);
     // Soft shadow.
     c.fill_rounded_rect(
-        r.translate(0, 2),
+        r.translate(0, px(2)),
         rad,
         Color::rgba(0, 0, 0, if front { 40 } else { 24 }),
     );
     c.fill_rounded_rect(r, rad, p.bg);
-    let title_h = (r.h / 6).clamp(7, 14);
+    let title_h = (r.h / 6).clamp(px(7), px(14));
     let tb = Rect::new(r.x, r.y, r.w, title_h);
     c.fill_rounded_rect(tb, rad, p.chrome);
-    c.fill_rect(Rect::new(r.x, r.y + title_h - 3, r.w, 3), p.chrome);
-    c.fill_rect(Rect::new(r.x, r.y + title_h, r.w, 1), p.border);
+    let three = px(3);
+    c.fill_rect(Rect::new(r.x, r.y + title_h - three, r.w, three), p.chrome);
+    c.fill_rect(Rect::new(r.x, r.y + title_h, r.w, k.line()), p.border);
     c.fill_rounded_rect(
-        Rect::new(r.x + 6, r.y + title_h / 2 - 1, r.w / 3, 3),
-        1.5,
+        Rect::new(r.x + px(6), r.y + title_h / 2 - px(1), r.w / 3, three),
+        three as f32 * 0.5,
         p.text_dim.fade(150),
     );
     let dot = title_h as f32 / 5.0;
     c.fill_circle(
-        (r.right() - 7) as f32,
+        (r.right() - px(7)) as f32,
         (r.y + title_h / 2) as f32,
         dot,
         p.text_dim.fade(160),
@@ -131,25 +148,32 @@ fn window(c: &mut Canvas<'_>, r: Rect, p: &Palette, front: bool) {
         return;
     }
     // A card with text lines and an accent button.
-    let body = Rect::new(r.x + 6, r.y + title_h + 6, r.w - 12, r.h - title_h - 12);
-    c.fill_rounded_rect(body, 4.0, p.surface);
-    let mut y = body.y + 6;
-    for (k, frac) in [70, 90, 55].iter().enumerate() {
-        let col = if k == 0 {
+    let six = px(6);
+    let body = Rect::new(
+        r.x + six,
+        r.y + title_h + six,
+        r.w - 2 * six,
+        r.h - title_h - 2 * six,
+    );
+    c.fill_rounded_rect(body, pxf(4.0), p.surface);
+    let mut y = body.y + six;
+    for (i, frac) in [70, 90, 55].iter().enumerate() {
+        let col = if i == 0 {
             p.text.fade(200)
         } else {
             p.text_dim.fade(140)
         };
         c.fill_rounded_rect(
-            Rect::new(body.x + 6, y, (body.w - 12) * frac / 100, 3),
-            1.5,
+            Rect::new(body.x + six, y, (body.w - 2 * six) * frac / 100, three),
+            three as f32 * 0.5,
             col,
         );
-        y += 7;
+        y += px(7);
     }
     let bw = body.w / 3;
-    let btn = Rect::new(body.right() - bw - 6, body.bottom() - 11, bw, 7);
+    let bh = px(7);
+    let btn = Rect::new(body.right() - bw - six, body.bottom() - px(11), bw, bh);
     if btn.y > y {
-        c.fill_rounded_rect(btn, 3.5, p.accent);
+        c.fill_rounded_rect(btn, bh as f32 * 0.5, p.accent);
     }
 }

@@ -126,6 +126,9 @@ fn open_settings(s: &mut Session) -> Result<(i32, i32), String> {
     Ok((x, y))
 }
 
+/// Sidebar entries of the Settings app.
+const KEYBOARD: i32 = 2;
+
 /// Sidebar entry `k` of the Settings window at content origin `c`.
 fn section(s: &mut Session, c: (i32, i32), k: i32) -> Result<(), String> {
     click(s, c.0 + 80, c.1 + 71 + 38 * k)?;
@@ -135,7 +138,7 @@ fn section(s: &mut Session, c: (i32, i32), k: i32) -> Result<(), String> {
 
 /// Types `keys` (US key names) into the keyboard test field; waits for the app's log line.
 fn type_test(s: &mut Session, c: (i32, i32), keys: &str, want: &str) -> Result<bool, String> {
-    section(s, c, 1)?;
+    section(s, c, KEYBOARD)?;
     click(s, c.0 + 497, c.1 + 306)?;
     sleep(150);
     s.type_text(keys)?;
@@ -186,7 +189,7 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
         luma_at(&dark, (c.0 + 300) as u32, (c.1 + 440) as u32) < 80,
         || "boot 1: the Settings window did not follow the theme".into(),
     );
-    section(&mut s, c, 1)?;
+    section(&mut s, c, KEYBOARD)?;
     click(&mut s, c.0 + 248, c.1 + 174)?; // "Français — AZERTY"
     let saved = s.wait_serial("compositor: settings saved", Duration::from_secs(5));
     r.check(saved.is_ok(), || "boot 1: layout change not saved".into());

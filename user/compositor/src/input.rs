@@ -7,6 +7,12 @@ use vibe_wm::{Engine, WHEEL_NOTCH};
 const BTN_GEAR_DOWN: u16 = 0x150;
 const BTN_GEAR_UP: u16 = 0x151;
 
+/// Pixels per wheel notch: [`WHEEL_NOTCH`] at the UI scale, so a notch scrolls the same
+/// distance on screen at every scale.
+fn notch(eng: &Engine) -> i32 {
+    eng.scale().px(WHEEL_NOTCH)
+}
+
 /// Pointer state accumulated between `SYN_REPORT`s.
 #[derive(Default)]
 pub struct Decoder {
@@ -32,11 +38,11 @@ impl Decoder {
                 (input::EV_REL, input::REL_Y) => self.dy = self.dy.saturating_add(e.value),
                 (input::EV_REL, input::REL_WHEEL) => {
                     self.flush(eng, now);
-                    eng.pointer_scroll(now, 0, e.value.saturating_mul(-WHEEL_NOTCH));
+                    eng.pointer_scroll(now, 0, e.value.saturating_mul(-notch(eng)));
                 }
                 (input::EV_REL, input::REL_HWHEEL) => {
                     self.flush(eng, now);
-                    eng.pointer_scroll(now, e.value.saturating_mul(WHEEL_NOTCH), 0);
+                    eng.pointer_scroll(now, e.value.saturating_mul(notch(eng)), 0);
                 }
                 (input::EV_SYN, input::SYN_REPORT) => self.flush(eng, now),
                 (input::EV_SYN, input::SYN_DROPPED) => {
@@ -53,7 +59,7 @@ impl Decoder {
                         BTN_GEAR_DOWN | BTN_GEAR_UP => {
                             if down {
                                 let s = if code == BTN_GEAR_UP { -1 } else { 1 };
-                                eng.pointer_scroll(now, 0, s * WHEEL_NOTCH);
+                                eng.pointer_scroll(now, 0, s * notch(eng));
                             }
                         }
                         c if c >= 0x100 => {

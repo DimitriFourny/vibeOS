@@ -48,6 +48,7 @@ fn requests() -> Vec<Request> {
         Request::SetSetting { setting: Setting::Scale(u16::MAX) },
         Request::SetSetting { setting: Setting::Resolution { w: 1920, h: 1200 } },
         Request::GetFullSettings,
+        Request::SetSize { window: 2, width: 1104, height: 708 },
     ]
 }
 

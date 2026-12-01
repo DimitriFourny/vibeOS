@@ -430,7 +430,8 @@ impl<M: Clone + From<DialogMsg> + 'static> Dialogs<M> {
     /// Opens a message box; `done(Some(button index))` or `done(None)` (cancel) comes back.
     pub fn message(&mut self, ui: &mut Ui<M>, mb: MessageBox, done: fn(Option<usize>) -> M) {
         self.cancel(ui);
-        let w = (ui.size().w - 48).clamp(200, 440);
+        // Builder sizes are logical: so is the window size here.
+        let w = (ui.scale().logical(ui.size().w) - 48).clamp(200, 440);
         let mut first = WidgetId::NONE;
         ui.open_modal(|b| {
             b.card().width(w).padding(20).spacing(14).children(|b| {
@@ -524,14 +525,20 @@ impl<M: Clone + From<DialogMsg> + 'static> Dialogs<M> {
             newrow: WidgetId::NONE,
             newname: WidgetId::NONE,
         });
+        let k = ui.scale();
         let size = ui.size();
-        let (w, h) = ((size.w - 40).clamp(320, 700), (size.h - 40).clamp(260, 480));
+        let (w, h) = (
+            (k.logical(size.w) - 40).clamp(320, 700),
+            (k.logical(size.h) - 40).clamp(260, 480),
+        );
         let save = s.opts.mode == FileMode::Save;
         let filter_names: Vec<String> = s.filters.iter().map(|f| f.name.clone()).collect();
         let names: Vec<&str> = filter_names.iter().map(String::as_str).collect();
         // Columns as wide as their widest text: they never elide.
         let theme = *ui.theme();
-        let mw = |t: &str| ceil_i(vibe_ui::TextRole::Body.measure(&theme, t)) + 28;
+        // Measured in pixels, given to the builder in logical units (rounded up).
+        let up = |v: i32| (v * 100 + k.percent() as i32 - 1) / k.percent() as i32;
+        let mw = |t: &str| up(ceil_i(vibe_ui::TextRole::Body.measure(&theme, t))) + 28;
         let size_w = mw("1023 bytes").max(mw("99999 items"));
         let date_w = mw(s.clock.widest_short()).max(mw("28 Sep 2026"));
         let st = &mut *s;

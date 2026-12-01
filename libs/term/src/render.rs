@@ -376,20 +376,27 @@ impl Renderer {
         // Scrollback position indicator, in the area right of the grid.
         let g = self.grid_rect();
         let strip = Rect::from_ltrb(g.right(), 0, size.w, size.h);
+        // Indicator sizes follow the padding (8 px at 100 %: 3 px wide, 3 px margins), so
+        // they grow with a host's UI scale.
+        let (iw, im, ir) = (
+            (self.m.pad * 3 / 8).max(3),
+            (self.m.pad * 3 / 8).max(3),
+            (self.m.pad / 4).max(2),
+        );
         let ind = if offset > 0 && hist_len > 0 && strip.w > 0 {
-            let track = (size.h - 2 * 3).max(1);
+            let track = (size.h - 2 * im).max(1);
             let total = (hist_len + rows) as i64;
             let th = ((track as i64 * rows as i64 / total) as i32).max(self.m.ch.min(track));
             let pos = ((track - th) as i64 * (hist_len - offset) as i64 / hist_len as i64) as i32;
-            Some((3 + pos, 3 + pos + th))
+            Some((im + pos, im + pos + th))
         } else {
             None
         };
         if ind != self.last_indicator && !strip.is_empty() {
             cv.fill_rect(strip, def_bg);
             if let Some((y0, y1)) = ind {
-                let w = 3.min(strip.w);
-                let x = size.w - w - 2.min(strip.w - w);
+                let w = iw.min(strip.w);
+                let x = size.w - w - ir.min(strip.w - w);
                 cv.fill_rounded_rect(
                     Rect::new(x, y0, w, y1 - y0),
                     w as f32 / 2.0,

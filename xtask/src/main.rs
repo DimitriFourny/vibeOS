@@ -4,6 +4,7 @@ mod disk;
 mod e2e;
 mod e2e_apps;
 mod e2e_desktop;
+mod e2e_display;
 mod e2e_editor;
 mod e2e_files;
 mod e2e_settings;
@@ -50,7 +51,8 @@ commands:
   e2e                   end-to-end display/input checks: the kernel `gfxdemo` boot mode, the
                         userspace path (`ugfx`: init -> /bin/gfxdemo), then the desktop
                         (compositor + apps), terminal, apps, files, editor, settings;
-                        `--only kernel|user|desktop|terminal|apps|files|editor|settings`
+                        display (resolution / UI scale);
+                        `--only kernel|user|desktop|terminal|apps|files|editor|settings|display`
   fstest                persistent filesystem: persistence across reboot, foreign/no disk,
                         power cuts at random moments + host fsck (`--iterations N`,
                         `--bench` for throughput numbers); scratch images only
@@ -70,6 +72,11 @@ options:
   --kbd us|fr           desktop keyboard layout (kernel cmdline `kbd=`)
   --theme light|dark    desktop theme (`theme=`)
   --swcursor            desktop draws the pointer itself (visible in screenshots)
+  --res WxH             screen resolution: the virtio-gpu boots in this mode (default
+                        1280x800) and it wins over a resolution saved in the desktop
+                        preferences (`res=`)
+  --scale PCT           desktop UI scale: 100, 125, 150, 175 or 200 (`scale=`; it must
+                        leave at least 800x480 logical pixels, else it is lowered)
   --tz MINUTES          desktop time zone, minutes east of UTC (`tz=`; without it `run`
                         passes the host's offset as `hosttz=`, a default the zone saved
                         in /data/etc/desktop.conf overrides)
@@ -99,6 +106,8 @@ struct Opts {
     /// Desktop boot options (`kbd=fr`, `theme=dark`, ...), appended to the command line.
     desktop: Vec<String>,
     tz_given: bool,
+    /// virtio-gpu boot mode (`--res`).
+    screen: (u32, u32),
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -117,6 +126,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         no_disk: false,
         desktop: Vec::new(),
         tz_given: false,
+        screen: qemu::SCREEN,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -143,6 +153,18 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
+            "--res" => {
+                let v = val("--res")?;
+                o.screen = parse_res(&v).ok_or_else(|| format!("bad --res {v} (WIDTHxHEIGHT)"))?;
+                o.desktop.push(format!("res={}x{}", o.screen.0, o.screen.1));
+            }
+            "--scale" => {
+                let v = val("--scale")?;
+                if !["100", "125", "150", "175", "200"].contains(&v.as_str()) {
+                    return Err(format!("bad --scale {v} (100, 125, 150, 175 or 200)"));
+                }
+                o.desktop.push(format!("scale={v}"));
+            }
             "--tz" => {
                 let v: i32 = val("--tz")?.parse().map_err(|_| "bad --tz")?;
                 o.desktop.push(format!("tz={v}"));
@@ -155,6 +177,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         }
     }
     Ok(o)
+}
+
+/// `"1920x1200"` within what virtio-gpu and the desktop accept (320x240 ..= 4096x4096).
+fn parse_res(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once(['x', 'X'])?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    ((320..=4096).contains(&w) && (240..=4096).contains(&h)).then_some((w, h))
 }
 
 fn root() -> PathBuf {
@@ -250,6 +279,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
                     .ok()
             })
             .collect(),
+        screen: o.screen,
     }
 }
 

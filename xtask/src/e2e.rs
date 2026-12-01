@@ -33,7 +33,9 @@
 //!
 //! 10. Several boots on a scratch disk: settings persistence (see `e2e_settings.rs`).
 //!
-//! `--only kernel|user|desktop|terminal|apps|files|editor|settings` runs one phase. PNG
+//! 11. Several boots: resolution and UI scale, live and persistent (see `e2e_display.rs`).
+//!
+//! `--only kernel|user|desktop|terminal|apps|files|editor|settings|display` runs one phase. PNG
 //! copies of the screenshots go to `target/e2e/`, serial logs to
 //! `target/e2e/serial-<phase>.log`.
 
@@ -282,9 +284,10 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
     if let Some(o) = &only
         && !phases.iter().any(|p| p.0 == o)
         && o != "settings"
+        && o != "display"
     {
         return Err(format!(
-            "--only takes kernel, user, desktop, terminal, apps, files, editor or settings, not '{o}'"
+            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings or display, not '{o}'"
         ));
     }
     let out: PathBuf = crate::root().join("target").join("e2e");
@@ -346,6 +349,18 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         let (r, b) = crate::e2e_settings::run(&rest, quiet, &out)?;
         eprintln!(
             "xtask: e2e settings: {} checks, {} failed, {b} warning/error log lines",
+            r.checks,
+            r.failures.len()
+        );
+        checks += r.checks;
+        failures += r.failures.len();
+        bad += b;
+    }
+    // Resolution and UI scale: several boots (its own sessions).
+    if only.as_deref().is_none_or(|o| o == "display") {
+        let (r, b) = crate::e2e_display::run(&rest, quiet, &out)?;
+        eprintln!(
+            "xtask: e2e display: {} checks, {} failed, {b} warning/error log lines",
             r.checks,
             r.failures.len()
         );

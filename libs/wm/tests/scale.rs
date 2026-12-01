@@ -344,3 +344,23 @@ fn damage_is_exact_at_other_scales() {
         assert!(!sim.eng.wants_frame(), "{p}: settles to idle");
     }
 }
+
+#[test]
+fn clients_can_resize_their_own_window() {
+    let mut r = Raw::new();
+    let c = r.client();
+    r.window(c, 1, 400, 300);
+    r.wait(300);
+    let before = r.info(c, 1);
+    r.req(c, Request::SetSize { window: 1, width: 500, height: 320 });
+    let after = r.info(c, 1);
+    assert_eq!(after.content.size(), Size::new(500, 320));
+    // Grows about its centre.
+    assert!((before.frame.x + before.frame.w / 2 - (after.frame.x + after.frame.w / 2)).abs() <= 1);
+    assert_eq!(r.last_configure(c, 1), Some((500, 320)));
+    // Clamped to the screen; unknown windows are errors.
+    r.req(c, Request::SetSize { window: 1, width: 9000, height: 9000 });
+    assert!(r.eng.work_area().contains_rect(&r.info(c, 1).frame));
+    r.req(c, Request::SetSize { window: 7, width: 10, height: 10 });
+    assert!(r.take(c).iter().any(|e| matches!(e, Event::Error { window: 7, .. })));
+}

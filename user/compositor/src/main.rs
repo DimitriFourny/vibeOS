@@ -189,6 +189,29 @@ fn main() -> i32 {
             return 1;
         }
     };
+    let t_setup = Instant::now().as_nanos();
+    let (apps, grants) = options::load_apps();
+    let (settings, store) = prefs::load(process::args().skip(1));
+    // A persisted (or `res=`) mode other than the boot mode: switch before the first frame.
+    let boot = vibe_proto::Resolution::new(info.width as u16, info.height as u16);
+    let mut screen = Size::new(info.width as i32, info.height as i32);
+    let want = settings.resolution;
+    if want.width > 0 && want != boot {
+        if vibe_proto::resolution_allowed(want, boot, boot) {
+            match display.set_mode(want.width as u32, want.height as u32) {
+                Ok(()) => screen = Size::new(want.width as i32, want.height as i32),
+                Err(e) => println!(
+                    "compositor: cannot switch to {}: {:?}, keeping {}",
+                    want, e, boot
+                ),
+            }
+        } else {
+            println!(
+                "compositor: resolution {} not offered, keeping {}",
+                want, boot
+            );
+        }
+    }
     let fb = match display.map_framebuffer() {
         Ok(f) => f,
         Err(e) => {
@@ -207,11 +230,10 @@ fn main() -> i32 {
         println!("compositor: no timer");
         return 1;
     };
-    let t_setup = Instant::now().as_nanos();
-    let (apps, grants) = options::load_apps();
-    let (settings, store) = prefs::load(process::args().skip(1));
     let cfg = Config {
-        screen: Size::new(info.width as i32, info.height as i32),
+        screen,
+        scale: settings.scale,
+        boot_screen: Some(Size::new(info.width as i32, info.height as i32)),
         dark: settings.dark,
         layout: vibe_wm::Layout::from_code(&settings.layout).unwrap_or_default(),
         reduce_motion: settings.reduce_motion,
@@ -225,13 +247,14 @@ fn main() -> i32 {
     let eng = Engine::new(cfg, fonts);
     let t_engine = Instant::now().as_nanos();
     println!(
-        "compositor: {}x{}, {} apps, layout {}, {} theme, tz {:+} min{}{} (setup {} us, engine {} us)",
-        info.width,
-        info.height,
+        "compositor: {}x{}, {} apps, layout {}, {} theme, tz {:+} min, scale {} %{}{} (setup {} us, engine {} us)",
+        screen.w,
+        screen.h,
         napps,
         eng.layout().short_name(),
         if settings.dark { "dark" } else { "light" },
         settings.tz_minutes,
+        eng.scale().percent(),
         if opts.sw_cursor {
             ", software cursor"
         } else {
@@ -665,7 +688,15 @@ impl Compositor {
                     let h = self.grant(&command);
                     launch(&command, h)
                 }
-                HostAction::SettingChanged { setting } => self.store.changed(&setting, now),
+                HostAction::SettingChanged { setting } => {
+                    if matches!(setting, vibe_proto::Setting::Scale(_)) {
+                        self.log_display();
+                    }
+                    self.store.changed(&setting, now)
+                }
+                HostAction::SetResolution { width, height } => {
+                    self.switch_mode(width, height, now);
+                }
                 HostAction::PowerOff | HostAction::Reboot => {
                     let reboot = matches!(a, HostAction::Reboot);
                     self.store.flush_now();
@@ -691,6 +722,71 @@ impl Compositor {
         }
         if self.opts.perf {
             self.perf_log();
+        }
+    }
+
+    /// Logs the display mode and UI scale (startup line style; tests read it).
+    fn log_display(&self) {
+        let s = self.eng.screen_size();
+        println!(
+            "compositor: display {}x{} scale {} %",
+            s.w,
+            s.h,
+            self.eng.scale().percent()
+        );
+    }
+
+    /// Switches the display to `w × h` (asked for by the user through the settings): waits
+    /// for an in-flight present, sets the mode, maps the new framebuffer (dropping the old
+    /// mapping) and re-lays out the desktop; the pointer keeps its relative position. If the
+    /// switch fails the desktop stays in its mode and clients are told so.
+    fn switch_mode(&mut self, w: u32, h: u32, now: u64) {
+        let old = self.eng.screen_size();
+        if self.in_flight.take().is_some() {
+            // The host may still be reading the old framebuffer.
+            let _ = self.display.wait_present_done(Some(Instant::after(
+                vibe_rt::time::Duration::from_millis(500),
+            )));
+        }
+        let t0 = Instant::now().as_nanos();
+        let r = self
+            .display
+            .set_mode(w, h)
+            .and_then(|_| self.display.map_framebuffer());
+        match r {
+            Ok(fb) => {
+                // The old mapping is unmapped here.
+                self.fb = fb;
+                let size = Size::new(self.fb.width() as i32, self.fb.height() as i32);
+                let p = self.eng.pointer();
+                self.eng.resolution_changed(size);
+                let (x, y) = (
+                    (p.x as i64 * size.w as i64 / old.w.max(1) as i64) as i32,
+                    (p.y as i64 * size.h as i64 / old.h.max(1) as i64) as i32,
+                );
+                self.eng.pointer_motion(now, x, y);
+                let p = self.eng.pointer();
+                let _ = self.display.move_cursor(p.x, p.y);
+                println!(
+                    "compositor: mode {}x{} in {} us",
+                    size.w,
+                    size.h,
+                    (Instant::now().as_nanos() - t0) / 1000
+                );
+                self.log_display();
+            }
+            Err(e) => {
+                println!(
+                    "compositor: cannot switch to {}x{}: {:?}, staying at {}x{}",
+                    w, h, e, old.w, old.h
+                );
+                if self.fb.mode_serial() != self.display.info().map_or(0, |i| i.mode_serial) {
+                    // The mode changed but mapping failed: there is no way back; stay up
+                    // with the old mapping (not shown) rather than crash.
+                    println!("compositor: framebuffer lost after a mode switch");
+                }
+                self.eng.resolution_changed(old);
+            }
         }
     }
 

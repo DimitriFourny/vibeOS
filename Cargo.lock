@@ -81,6 +81,7 @@ version = "0.1.0"
 dependencies = [
  "vibe-app",
  "vibe-gfx",
+ "vibe-proto",
  "vibe-rt",
  "vibe-ui",
 ]

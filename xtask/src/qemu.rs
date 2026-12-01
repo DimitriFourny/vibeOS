@@ -48,7 +48,8 @@ pub struct Drive {
     pub read_only: bool,
 }
 
-/// Initial virtio-gpu scanout size (the kernel uses whatever mode the device reports).
+/// Default virtio-gpu scanout size (the kernel uses whatever mode the device reports;
+/// `--res WxH` picks another one).
 pub const SCREEN: (u32, u32) = (1280, 800);
 
 #[derive(Clone, Debug)]
@@ -66,6 +67,8 @@ pub struct QemuConfig {
     pub extra: Vec<String>,
     /// virtio-blk disks, in order (`vda`, `vdb`, ...).
     pub drives: Vec<Drive>,
+    /// virtio-gpu scanout size the device boots in.
+    pub screen: (u32, u32),
 }
 
 impl QemuConfig {
@@ -77,7 +80,10 @@ impl QemuConfig {
             "-global",
             "virtio-mmio.force-legacy=false",
             "-device",
-            &format!("virtio-gpu-device,xres={},yres={}", SCREEN.0, SCREEN.1),
+            &format!(
+                "virtio-gpu-device,xres={},yres={}",
+                self.screen.0, self.screen.1
+            ),
             "-device",
             "virtio-keyboard-device",
             "-device",
@@ -124,7 +130,14 @@ impl QemuConfig {
         ]);
         match self.display {
             Display::Headless => c.args(["-display", "none"]),
-            Display::Window if cfg!(target_os = "macos") => c.args(["-display", "cocoa"]),
+            // Cocoa sizes the window to the guest mode divided by the screen's backing scale
+            // (one guest pixel per device pixel on a Retina screen) and draws 1:1: a 2560x1600
+            // guest at 200 % is a sharp 1280x800-point window. zoom-to-fit stays off (on, it
+            // makes the window resizable and rescales the image); zoom-interpolation only
+            // smooths the picture if the user zooms from the View menu.
+            Display::Window if cfg!(target_os = "macos") => {
+                c.args(["-display", "cocoa,zoom-to-fit=off,zoom-interpolation=on"])
+            }
             Display::Window => c.args(["-display", "default"]),
         };
         c.arg("-kernel").arg(&self.kernel);

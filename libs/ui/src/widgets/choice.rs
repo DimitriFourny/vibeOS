@@ -163,6 +163,8 @@ pub(crate) struct Segmented {
     /// Pill inset and tab indicator height in pixels (set at arrange time).
     inset: i32,
     bar: i32,
+    /// Bit `k` set: item `k` is disabled (greyed out, cannot be picked).
+    pub disabled: u64,
 }
 
 const SEG_PAD: i32 = 16;
@@ -170,7 +172,7 @@ const TAB_PAD: i32 = 14;
 
 impl Segmented {
     pub fn new(items: Vec<String>, selected: usize, tabs: bool) -> Segmented {
-        Segmented { items, selected, tabs, prev: selected, hovered: None, anim: Anim::new(255), spans: Vec::new(), inset: 2, bar: 3 }
+        Segmented { items, selected, tabs, prev: selected, hovered: None, anim: Anim::new(255), spans: Vec::new(), inset: 2, bar: 3, disabled: 0 }
     }
 
     pub fn measure(&self, t: &Theme) -> Size {
@@ -247,7 +249,7 @@ impl Segmented {
         for (k, item) in self.items.iter().enumerate() {
             let ir = self.item_rect(r, k);
             let sel = k == self.selected;
-            let col = if !s.enabled {
+            let col = if !s.enabled || self.is_disabled(k) {
                 c.text_disabled
             } else if sel || self.hovered == Some(k) {
                 c.text
@@ -266,6 +268,22 @@ impl Segmented {
         }
     }
 
+    pub fn is_disabled(&self, k: usize) -> bool {
+        k < 64 && self.disabled & (1 << k) != 0
+    }
+
+    /// The nearest enabled item from `k` in direction `d` (-1 / +1), if any.
+    fn step_from(&self, k: usize, d: isize) -> Option<usize> {
+        let mut i = k as isize + d;
+        while i >= 0 && (i as usize) < self.items.len() {
+            if !self.is_disabled(i as usize) {
+                return Some(i as usize);
+            }
+            i += d;
+        }
+        None
+    }
+
     pub fn select(&mut self, k: usize, now: u64) -> bool {
         if k == self.selected || k >= self.items.len() {
             return false;
@@ -277,6 +295,9 @@ impl Segmented {
     }
 
     fn pick(&mut self, k: usize, cx: &mut WCx<'_>) {
+        if self.is_disabled(k) {
+            return;
+        }
         if self.select(k, cx.now) {
             cx.animate();
             cx.action(Action::Select(k));
@@ -308,11 +329,15 @@ impl Segmented {
                 true
             }
             WEvent::Key { key: Key::Left, .. } if n > 0 => {
-                self.pick(self.selected.saturating_sub(1), cx);
+                if let Some(k) = self.step_from(self.selected, -1) {
+                    self.pick(k, cx);
+                }
                 true
             }
             WEvent::Key { key: Key::Right, .. } if n > 0 => {
-                self.pick((self.selected + 1).min(n - 1), cx);
+                if let Some(k) = self.step_from(self.selected, 1) {
+                    self.pick(k, cx);
+                }
                 true
             }
             _ => false,

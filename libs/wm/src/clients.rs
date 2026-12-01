@@ -139,6 +139,26 @@ impl Engine {
                 }
                 self.configure(i, false);
             }
+            Request::SetSize { window, width, height } => {
+                let Some(i) = self.idx_of(client, window) else {
+                    return self.protocol_error(client, ErrorCode::BadWindow, window);
+                };
+                if self.wins[i].mode == Mode::Normal {
+                    let d = self.wins[i].decor(&self.look);
+                    let cs = self.wins[i].clamp_content(Size::new(dim(width), dim(height)));
+                    let fs = crate::window::frame_for(cs, d);
+                    let f = self.wins[i].frame;
+                    // Grows from the centre, kept inside the work area.
+                    let nf = self.fit(Rect::new(f.x + (f.w - fs.w) / 2, f.y + (f.h - fs.h) / 2, fs.w, fs.h));
+                    if nf != f {
+                        self.damage_win(i);
+                        self.wins[i].frame = nf;
+                        self.wins[i].title_dirty = true;
+                        self.damage_win(i);
+                    }
+                }
+                self.configure(i, true);
+            }
             Request::SetCursor { window, shape } => {
                 let Some(i) = self.idx_of(client, window) else {
                     return self.protocol_error(client, ErrorCode::BadWindow, window);

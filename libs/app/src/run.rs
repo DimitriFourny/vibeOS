@@ -64,6 +64,20 @@ where
     }
 }
 
+/// `o` with its logical sizes converted to pixels at scale `k`.
+fn physical(o: &WindowOptions, k: vibe_ui::Scale) -> WindowOptions {
+    let px = |v: u32| k.px(v.min(i32::MAX as u32 / 4) as i32).max(0) as u32;
+    WindowOptions {
+        width: px(o.width),
+        height: px(o.height),
+        min_width: px(o.min_width),
+        min_height: px(o.min_height),
+        max_width: px(o.max_width),
+        max_height: px(o.max_height),
+        ..o.clone()
+    }
+}
+
 /// State of the loop besides the app.
 struct Looper<M> {
     conn: Connection,
@@ -148,9 +162,21 @@ where
     let start_ms = now_ms();
     let fonts = crate::fonts()?;
     let mut conn = Connection::connect(&opts.app_name, opts.icon)?;
-    let win = conn.create_window(opts)?;
+    // The UI scale must be known before the window is created (its size is logical).
+    let _ = conn.fetch_settings()?;
+    let k = conn.scale;
+    let win = conn.create_window(&physical(opts, k))?;
     let cx = Context::new(conn.dark, conn.screen, start_ms);
-    let mut ui = Ui::new(crate::theme(fonts, conn.dark), win.configured_size());
+    {
+        let mut i = cx.inner.borrow_mut();
+        i.settings = conn.settings.clone();
+        i.scale = k;
+        i.window = win.id();
+    }
+    let mut ui = Ui::new(
+        crate::theme(fonts, conn.dark).scaled(k),
+        win.configured_size(),
+    );
     let mut app = build(&mut ui, &cx);
     let mut l = Looper {
         conn,
@@ -261,13 +287,21 @@ impl<M: Clone + 'static> Looper<M> {
                 PEvent::ThemeChanged { dark } => {
                     self.cx.inner.borrow_mut().dark = dark;
                     if let Ok(f) = crate::fonts() {
-                        ui.set_theme(crate::theme(f, dark));
+                        ui.set_theme(crate::theme(f, dark).scaled(ui.scale()));
                     }
                     if let Some(m) = self.cx.theme_changed(dark) {
                         self.msgs.push(m);
                     }
                 }
-                PEvent::Settings { settings } => {
+                PEvent::Settings { settings } | PEvent::FullSettings { settings } => {
+                    // A new scale: re-theme now; the compositor's Configure with the window's
+                    // new pixel size follows and resizes the buffer.
+                    let k = self.conn.scale;
+                    if k != ui.scale() {
+                        ui.set_scale(k);
+                        self.cx.inner.borrow_mut().scale = k;
+                    }
+                    self.cx.inner.borrow_mut().screen = self.conn.screen;
                     let mut i = self.cx.inner.borrow_mut();
                     if let Some(f) = i.on_settings.as_mut() {
                         self.msgs.push(f(&settings));

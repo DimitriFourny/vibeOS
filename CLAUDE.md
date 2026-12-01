@@ -96,12 +96,18 @@ userspace).
 - The **compositor is a userspace process**. Clients render into shared `Vmo` surfaces and talk to the
   compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
 - `vibe-gfx` is pure computation (no syscalls, no globals) so it is unit-tested and benchmarked on the host.
+- **UI scale** (100/125/150/175/200 %, a desktop setting like the resolution): sizes given to the toolkit
+  (builder widths, paddings, icon sizes, `WindowOptions`) are *logical* units; `vibe_ui::Scale::px` turns
+  them into physical pixels (the rounding and hairline rule lives there), so layout, damage and drawing stay in
+  integer pixels and text/icons are rasterized at the scaled size. The wire protocol and the compositor are
+  physical; custom canvases scale their own lengths with `CanvasDraw::px`. At 100 % output is unchanged.
 
 ## Build, run, test
 
 ```sh
 cargo xtask build            # build kernel (+ userland + image when they exist)
-cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN)
+cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN,
+                             # --res 1920x1200, --scale 150)
 cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail
 cargo xtask fstest           # persistence across reboot + power-cut tests on scratch disk images

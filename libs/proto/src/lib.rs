@@ -95,7 +95,8 @@
 //! by `FullSettings` (event 17, every [`Settings`] field including the UI scale and the
 //! screen resolution), and the [`Setting::Scale`] / [`Setting::Resolution`] values (tags 5 and
 //! 6 of `SetSetting`). A client subscribed with `GetFullSettings` gets `FullSettings` (never
-//! `Settings`) after every change; `Settings` keeps its version-1 encoding.
+//! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
+//! (request 19) lets a client resize its own window.
 //!
 //! ## Display: resolution and UI scale
 //!
@@ -176,13 +177,22 @@ pub fn scale_allowed(res: Resolution, scale: u16) -> bool {
 
 /// The largest allowed scale at or below `scale` on a `res` screen (100 at worst).
 pub fn clamp_scale(res: Resolution, scale: u16) -> u16 {
-    SCALES.iter().rev().copied().find(|&s| s <= scale && scale_allowed(res, s)).unwrap_or(100)
+    SCALES
+        .iter()
+        .rev()
+        .copied()
+        .find(|&s| s <= scale && scale_allowed(res, s))
+        .unwrap_or(100)
 }
 
 /// The modes the Settings app offers: [`MODES`] within [`MAX_MODE_PIXELS`], plus `current`
 /// and `boot` (the mode the display started in), sorted by area then width, no duplicates.
 pub fn resolution_choices(current: Resolution, boot: Resolution) -> Vec<Resolution> {
-    let mut v: Vec<Resolution> = MODES.iter().copied().filter(|m| m.pixels() <= MAX_MODE_PIXELS).collect();
+    let mut v: Vec<Resolution> = MODES
+        .iter()
+        .copied()
+        .filter(|m| m.pixels() <= MAX_MODE_PIXELS)
+        .collect();
     for m in [current, boot] {
         if m.width > 0 && m.height > 0 && !v.contains(&m) {
             v.push(m);
@@ -199,7 +209,9 @@ pub fn resolution_allowed(res: Resolution, current: Resolution, boot: Resolution
         && res.height >= 240
         && res.width <= MAX_MODE_SIDE
         && res.height <= MAX_MODE_SIDE
-        && (res == current || res == boot || (MODES.contains(&res) && res.pixels() <= MAX_MODE_PIXELS))
+        && (res == current
+            || res == boot
+            || (MODES.contains(&res) && res.pixels() <= MAX_MODE_PIXELS))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -864,6 +876,17 @@ pub enum Request {
     /// Like [`Request::GetSettings`] for every field (UI scale, resolution, ...): answered by
     /// [`Event::FullSettings`], and every later change is sent as another `FullSettings`.
     GetFullSettings,
+    /// Asks for a new content size (pixels; clamped to the window's limits and the screen),
+    /// e.g. a terminal keeping its grid across a UI scale change. Only windows in the normal
+    /// (not maximized, tiled or fullscreen) state are resized; a `Configure` answers.
+    SetSize {
+        /// Window id.
+        window: u32,
+        /// Content width.
+        width: u32,
+        /// Content height.
+        height: u32,
+    },
 }
 
 /// Compositor → client messages.
@@ -1406,6 +1429,12 @@ impl Request {
                 setting.encode(&mut w)?;
             }
             Request::GetFullSettings => w.u8(18),
+            Request::SetSize { window, width, height } => {
+                w.u8(19);
+                w.u32(*window);
+                w.u32(*width);
+                w.u32(*height);
+            }
         }
         Ok(())
     }
@@ -1495,6 +1524,7 @@ impl Request {
             16 => Request::GetSettings,
             17 => Request::SetSetting { setting: Setting::decode(&mut r)? },
             18 => Request::GetFullSettings,
+            19 => Request::SetSize { window: r.u32()?, width: r.u32()?, height: r.u32()? },
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;

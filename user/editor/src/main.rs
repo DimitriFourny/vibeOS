@@ -1029,7 +1029,7 @@ impl Editor {
                 .icon(Icon::Close),
         ];
         let r = ui.rect(ui.root());
-        ui.popup_menu(Point::new(r.x + 8, r.y + 38), items, None);
+        ui.popup_menu(Point::new(r.x + ui.px(8), r.y + ui.px(38)), items, None);
     }
 
     fn context_menu(&mut self, ui: &mut Ui<Msg>) {

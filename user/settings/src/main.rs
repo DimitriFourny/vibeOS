@@ -19,7 +19,7 @@ mod preview;
 use alloc::format;
 use alloc::string::String;
 
-use vibe_app::{Context, Setting, Settings, WindowOptions};
+use vibe_app::{Context, Resolution, Setting, Settings, WindowOptions};
 use vibe_rt::fs;
 use vibe_rt::process::Command;
 use vibe_ui::*;
@@ -29,15 +29,16 @@ use pages::Ids;
 vibe_rt::entry!(main);
 
 /// Sidebar sections, in order.
-pub const SECTIONS: [(&str, Icon); 5] = [
+pub const SECTIONS: [(&str, Icon); 6] = [
     ("Appearance", Icon::Sun),
+    ("Display", Icon::Grid),
     ("Keyboard", Icon::Edit),
     ("Date & time", Icon::Clock),
     ("Storage", Icon::Folder),
     ("About", Icon::Info),
 ];
-const DATE_TIME: usize = 2;
-const STORAGE: usize = 3;
+const DATE_TIME: usize = 3;
+const STORAGE: usize = 4;
 
 #[derive(Clone)]
 pub enum Msg {
@@ -54,6 +55,8 @@ pub enum Msg {
     Clock24(bool),
     Refresh,
     OpenAbout,
+    Resolution(usize),
+    Scale(usize),
 }
 
 struct SettingsApp {
@@ -68,6 +71,10 @@ struct SettingsApp {
     focus: [bool; 2],
     tick_gen: u32,
     ticking: bool,
+    /// The resolution choices shown in the dropdown.
+    modes: alloc::vec::Vec<Resolution>,
+    /// A resolution was asked for and the compositor has not answered yet.
+    pending_res: Option<Resolution>,
 }
 
 impl SettingsApp {
@@ -96,6 +103,8 @@ impl SettingsApp {
             focus: [false; 2],
             tick_gen: 0,
             ticking: false,
+            modes: alloc::vec::Vec::new(),
+            pending_res: None,
         };
         // `settings --page N` opens a section directly (tests, shortcuts).
         let mut args = vibe_rt::process::args().skip(1);
@@ -163,7 +172,8 @@ impl SettingsApp {
                 focused: self.focus[k],
             };
             ui.draw_canvas(self.ids.tiles[k], |d| {
-                preview::draw(&mut d.canvas, dark, &look, &host, st)
+                let k = d.theme.scale;
+                preview::draw(&mut d.canvas, dark, &look, &host, st, k)
             });
         }
     }
@@ -185,6 +195,8 @@ impl SettingsApp {
         ui.set_text(self.ids.offset_value, &clock::offset_text(s.tz_minutes));
         ui.set_text(self.ids.zone_caption, &clock::zone_caption(s.tz_minutes));
         ui.set_checked(self.ids.clock24, s.clock_24h);
+        self.apply_display(ui);
+        let s = &self.settings;
         let (tz, h24) = (s.tz_minutes, s.clock_24h);
         self.redraw_tiles(ui);
         if self.ticking {
@@ -199,6 +211,78 @@ impl SettingsApp {
 
     fn set(&mut self, s: Setting) {
         self.cx.set_setting(s);
+    }
+
+    /// The Display page from the reported settings: resolution choices, the scales allowed
+    /// on this screen, the logical size, and the outcome of a requested mode switch.
+    fn apply_display(&mut self, ui: &mut Ui<Msg>) {
+        let s = &self.settings;
+        let res = s.resolution;
+        let modes = s.resolution_choices();
+        if modes != self.modes {
+            let names: alloc::vec::Vec<String> =
+                modes.iter().map(|m| pages::res_text(*m)).collect();
+            let refs: alloc::vec::Vec<&str> = names.iter().map(String::as_str).collect();
+            ui.set_items(self.ids.resolution, &refs);
+            self.modes = modes;
+        }
+        if let Some(k) = self.modes.iter().position(|m| *m == res) {
+            ui.set_selected(self.ids.resolution, Some(k));
+        }
+        // Scales that would leave less than the minimum logical screen are disabled.
+        let allowed = pages::SCALES.map(|p| vibe_proto::scale_allowed(res, p));
+        ui.set_items_enabled(self.ids.scale, &allowed);
+        if let Some(k) = pages::SCALES.iter().position(|&p| p == s.scale) {
+            ui.set_selected(self.ids.scale, Some(k));
+        }
+        let (lw, lh) = (
+            res.width as u32 * 100 / s.scale.max(1) as u32,
+            res.height as u32 * 100 / s.scale.max(1) as u32,
+        );
+        ui.set_text(
+            self.ids.looks_like,
+            &format!("Looks like {} \u{d7} {}", lw, lh),
+        );
+        let blocked = pages::SCALES
+            .iter()
+            .zip(allowed)
+            .filter(|(_, ok)| !ok)
+            .map(|(p, _)| *p)
+            .min();
+        match blocked {
+            Some(p) => {
+                let need_w = vibe_proto::MIN_LOGICAL_W * p as u32 / 100;
+                let need_h = vibe_proto::MIN_LOGICAL_H * p as u32 / 100;
+                ui.set_text(
+                    self.ids.scale_note,
+                    &format!(
+                        "{} % and above need a screen of at least {} \u{d7} {}, so that it stays at least {} \u{d7} {} at that size.",
+                        p, need_w, need_h, vibe_proto::MIN_LOGICAL_W, vibe_proto::MIN_LOGICAL_H
+                    ),
+                );
+                ui.set_visible(self.ids.scale_note, true);
+            }
+            None => ui.set_visible(self.ids.scale_note, false),
+        }
+        if let Some(want) = self.pending_res.take() {
+            let failed = want != res;
+            if failed {
+                ui.set_text(
+                    self.ids.display_error,
+                    &format!(
+                        "Could not switch to {}: the display stays at {}.",
+                        pages::res_text(want),
+                        pages::res_text(res)
+                    ),
+                );
+                vibe_rt::println!(
+                    "settings: resolution {}x{} refused",
+                    want.width,
+                    want.height
+                );
+            }
+            ui.set_visible(self.ids.display_error, failed);
+        }
     }
 
     fn tile_event(&mut self, ui: &mut Ui<Msg>, dark: bool, ev: CanvasEvent) {
@@ -357,6 +441,26 @@ impl App for SettingsApp {
             }
             Msg::Clock24(on) => self.set(Setting::Clock24h(on)),
             Msg::Refresh => self.refresh_storage(ui),
+            Msg::Resolution(i) => {
+                if let Some(&m) = self.modes.get(i)
+                    && m != self.settings.resolution
+                {
+                    self.pending_res = Some(m);
+                    vibe_rt::println!("settings: resolution {}x{} requested", m.width, m.height);
+                    self.set(Setting::Resolution {
+                        w: m.width,
+                        h: m.height,
+                    });
+                }
+            }
+            Msg::Scale(i) => {
+                if let Some(&p) = pages::SCALES.get(i)
+                    && p != self.settings.scale
+                {
+                    vibe_rt::println!("settings: scale {} requested", p);
+                    self.set(Setting::Scale(p));
+                }
+            }
             Msg::OpenAbout => match Command::new("/bin/about").spawn() {
                 Ok(_) => {}
                 Err(e) => vibe_rt::println!("settings: cannot start /bin/about: {:?}", e),

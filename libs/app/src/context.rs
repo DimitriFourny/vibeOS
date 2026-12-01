@@ -47,6 +47,9 @@ pub(crate) struct Inner<M> {
     pub(crate) focused: bool,
     pub(crate) dark: bool,
     pub(crate) screen: Size,
+    pub(crate) scale: vibe_ui::Scale,
+    /// The protocol id of the app's window (set by `run`).
+    pub(crate) window: u32,
     pub(crate) quit: Option<i32>,
     /// Message for the next frame ([`Context::request_frame`]).
     frame: Option<M>,
@@ -97,6 +100,8 @@ impl<M: Clone + 'static> Context<M> {
                 focused: false,
                 dark,
                 screen,
+                scale: vibe_ui::Scale::ONE,
+                window: 0,
                 quit: None,
                 frame: None,
                 theme_cb: None,
@@ -216,7 +221,8 @@ impl<M: Clone + 'static> Context<M> {
     pub fn watch_settings(&self, f: impl FnMut(&Settings) -> M + 'static) {
         let mut i = self.inner.borrow_mut();
         if i.on_settings.is_none() {
-            i.outbox.push(Request::GetSettings);
+            // `run` is subscribed already; asking again brings the first message.
+            i.outbox.push(Request::GetFullSettings);
         }
         i.on_settings = Some(Box::new(f));
     }
@@ -243,6 +249,25 @@ impl<M: Clone + 'static> Context<M> {
     /// Screen size in pixels.
     pub fn screen_size(&self) -> Size {
         self.inner.borrow().screen
+    }
+
+    /// Asks the compositor to resize the window's content to `size` **pixels** (clamped to
+    /// its limits and the screen; ignored while maximized, tiled or fullscreen). The new size
+    /// arrives as usual (`Event::Resize`, canvas `Resized`). For apps whose natural size is a
+    /// whole number of something, like a terminal's character grid after a scale change.
+    pub fn request_size(&self, size: Size) {
+        let mut i = self.inner.borrow_mut();
+        let window = i.window;
+        i.outbox.push(Request::SetSize {
+            window,
+            width: size.w.max(1) as u32,
+            height: size.h.max(1) as u32,
+        });
+    }
+
+    /// The desktop's UI scale (the toolkit follows it by itself; `ui.scale()` is the same).
+    pub fn scale(&self) -> vibe_ui::Scale {
+        self.inner.borrow().scale
     }
 
     /// Monotonic time of the current loop iteration, in ms (the `now` the toolkit sees).
