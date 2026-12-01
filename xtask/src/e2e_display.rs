@@ -282,9 +282,13 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
         Duration::from_secs(10),
     );
     r.check(changed.is_ok(), || "boot 1: scale 150 % not applied".into());
-    // The settled window list may be logged before or after that line.
+    // The settled window list may be logged before or after that line (and older lists may
+    // still come first under TCG): take the first one with the new geometry.
     s.rewind(mark);
-    let (f1, c1) = wait_window(&mut s, "Settings")?;
+    let (mut f1, mut c1) = wait_window(&mut s, "Settings")?;
+    while c1 == c0 {
+        (f1, c1) = wait_window(&mut s, "Settings")?;
+    }
     sleep(600);
     let after = shot(&mut s, "display-02-150", out)?;
     r.check(c1.w == 1200, || {
