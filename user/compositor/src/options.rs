@@ -57,6 +57,9 @@ pub mod caps {
     /// `process`: may open any process by pid (end processes): the launcher passes it a
     /// duplicate of the root resource reduced to `BASIC | OPEN_PROCESS`.
     pub const PROCESS: u32 = 1;
+    /// `network`: may reconfigure the network interface (the Settings app's Network page):
+    /// the handle carries `NET_ADMIN`.
+    pub const NETWORK: u32 = 2;
 }
 
 /// An app's launch command and the capabilities `apps.conf` grants it.
@@ -66,7 +69,7 @@ pub struct Grant {
 }
 
 /// Parses `apps.conf`: one `name, icon, command[, capabilities]` per line, `#` comments, blank
-/// lines ignored. Capabilities are space-separated names (`process`). Bad lines are reported
+/// lines ignored. Capabilities are space-separated names (`process`, `network`). Bad lines are reported
 /// and skipped; an unknown icon falls back to `grid`, an unknown capability is ignored.
 pub fn parse_apps(text: &str) -> (Vec<AppEntry>, Vec<Grant>) {
     let mut out = Vec::new();
@@ -102,6 +105,7 @@ pub fn parse_apps(text: &str) -> (Vec<AppEntry>, Vec<Grant>) {
         for cap in f.next().unwrap_or("").split_whitespace() {
             match cap {
                 "process" => c |= caps::PROCESS,
+                "network" => c |= caps::NETWORK,
                 _ => println!(
                     "compositor: {}:{}: unknown capability {:?}",
                     APPS_CONF,

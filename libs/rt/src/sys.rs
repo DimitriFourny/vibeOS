@@ -641,15 +641,37 @@ pub fn socket_info(h: u32, out: &mut vibe_abi::SocketInfo) -> Result<u64> {
 }
 
 pub fn net_info(out: &mut vibe_abi::NetInfo) -> Result<u64> {
+    net_info_watched(out, 0)
+}
+
+/// `NET_INFO` clearing net watch `watch` (0: none) first.
+pub fn net_info_watched(out: &mut vibe_abi::NetInfo, watch: u32) -> Result<u64> {
     ret(raw(
         sys::NET_INFO,
         out as *mut _ as u64,
         core::mem::size_of::<vibe_abi::NetInfo>() as u64,
+        watch as u64,
+        0,
+        0,
+        0,
+    ))
+}
+
+pub fn net_sockets(out: &mut [vibe_abi::NetSocket]) -> Result<usize> {
+    ret(raw(
+        sys::NET_SOCKETS,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
         0,
         0,
         0,
         0,
     ))
+    .map(|v| v as usize)
+}
+
+pub fn net_watch() -> Result<u32> {
+    ret(raw(sys::NET_WATCH, 0, 0, 0, 0, 0, 0)).map(|v| v as u32)
 }
 
 pub fn net_configure(resource: u32, cfg: &vibe_abi::NetConfig) -> Result<u64> {

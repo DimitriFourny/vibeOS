@@ -9,13 +9,13 @@ use alloc::sync::Arc;
 use alloc::vec;
 
 use vibe_abi::{
-    DEADLINE_INFINITE, DatagramInfo, NetConfig, NetInfo, SockAddr, SocketInfo, net as nabi, rights,
-    signals, sys,
+    DEADLINE_INFINITE, DatagramInfo, NetConfig, NetInfo, NetSocket, SockAddr, SocketInfo,
+    net as nabi, rights, signals, sys,
 };
 use vibe_net::{Error as NErr, IpAddr, Ipv4Addr, Kind, Shutdown, SocketAddr, Stack, tcp};
 
 use super::SysResult;
-use crate::net::{self, Socket};
+use crate::net::{self, NetWatch, Socket};
 use crate::object::signal::{self, WaitOutcome};
 use crate::object::{Error, KResult, ObjRef, Resource};
 use crate::proc;
@@ -35,6 +35,8 @@ unsafe impl Pod for SocketInfo {}
 unsafe impl Pod for NetInfo {}
 // SAFETY: as above.
 unsafe impl Pod for NetConfig {}
+// SAFETY: as above.
+unsafe impl Pod for NetSocket {}
 
 const SOCKET_RIGHTS: u32 = rights::BASIC | rights::READ | rights::WRITE;
 /// Bytes moved per stack call by send/recv (the TCP buffer size: more cannot fit anyway).
@@ -53,8 +55,10 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::SOCKET_RECVFROM => recv(hv(a[0])?, a[1], a[2], Some(a[3]), a[4], a[5]),
         sys::SOCKET_SHUTDOWN => shutdown(hv(a[0])?, a[1]),
         sys::SOCKET_INFO => socket_info(hv(a[0])?, a[1], a[2]),
-        sys::NET_INFO => net_info(a[0], a[1]),
+        sys::NET_INFO => net_info(a[0], a[1], hv(a[2])?),
         sys::NET_CONFIGURE => net_configure(hv(a[0])?, a[1], a[2]),
+        sys::NET_SOCKETS => net_sockets(a[0], a[1]),
+        sys::NET_WATCH => net_watch(),
         _ => Err(Error::NOSYS),
     }
 }
@@ -458,20 +462,57 @@ pub fn info() -> NetInfo {
     ni.tcp_connections = i.tcp_connections as u32;
     ni.buffer_bytes = i.buffer_bytes as u64;
     ni.tcp_retransmits = c.tcp_retransmits;
+    ni.generation = n.generation();
     ni
 }
 
-fn net_info(out: u64, len: u64) -> SysResult {
+fn net_info(out: u64, len: u64, watch: u32) -> SysResult {
     if (len as usize) < core::mem::size_of::<NetInfo>() {
         return Err(Error::BUFFER_TOO_SMALL);
     }
     check_range(out as usize, core::mem::size_of::<NetInfo>())?;
+    if watch != 0 {
+        // Cleared before the snapshot: a change made after it asserts the signal again.
+        proc::current()
+            .get::<NetWatch>(watch, rights::READ)?
+            .clear();
+    }
     write_user(out as usize, &info())?;
     Ok(core::mem::size_of::<NetInfo>() as u64)
 }
 
+const WATCH_RIGHTS: u32 = rights::BASIC | rights::READ;
+
+fn net_watch() -> SysResult {
+    let p = proc::current();
+    if !p.with_handles(|t| t.has_room(1)) {
+        return Err(Error::LIMIT);
+    }
+    p.add_handle(NetWatch::new(), WATCH_RIGHTS).map(u64::from)
+}
+
+/// `NET_CONFIGURE` authority: a resource with `MANAGE` (root) or `NET_ADMIN` (the reduced
+/// handle given to the Settings app), checked in the usual order (handle, type, rights).
+fn require_net_admin(res: u32) -> KResult<()> {
+    let (is_resource, r) = proc::current().with_handles(|t| {
+        t.get(res).map(|e| {
+            (
+                crate::object::downcast_ref::<Resource>(&e.obj).is_some(),
+                e.rights,
+            )
+        })
+    })?;
+    if !is_resource {
+        return Err(Error::WRONG_TYPE);
+    }
+    if r & (rights::MANAGE | rights::NET_ADMIN) == 0 {
+        return Err(Error::ACCESS);
+    }
+    Ok(())
+}
+
 fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {
-    proc::current().get::<Resource>(res, rights::MANAGE)?;
+    require_net_admin(res)?;
     if (len as usize) < core::mem::size_of::<NetConfig>() {
         return Err(Error::INVALID);
     }
@@ -509,4 +550,50 @@ fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {
     }
     net::kick();
     Ok(0)
+}
+
+fn net_sockets(out: u64, cap: u64) -> SysResult {
+    let cap = usize::try_from(cap).map_err(|_| Error::INVALID)?;
+    let rec = core::mem::size_of::<NetSocket>();
+    check_range(out as usize, cap.checked_mul(rec).ok_or(Error::FAULT)?)?;
+    let n = net::get().ok_or(Error::NET_DOWN)?;
+    let owners = n.owners();
+    let (list, now) = with(|st, now| {
+        let mut v = alloc::vec::Vec::new();
+        st.sockets(&mut v);
+        (v, now)
+    })?;
+    let recs: alloc::vec::Vec<NetSocket> = list
+        .iter()
+        .take(cap)
+        .map(|s| {
+            let mut flags = 0;
+            if !s.open && !s.unaccepted {
+                flags |= nabi::SOCK_ORPHAN;
+            }
+            if s.unaccepted {
+                flags |= nabi::SOCK_UNACCEPTED;
+            }
+            NetSocket {
+                id: s.id.0,
+                kind: match s.kind {
+                    Kind::Tcp => nabi::KIND_STREAM,
+                    Kind::Udp => nabi::KIND_DGRAM,
+                    Kind::Ping => nabi::KIND_PING,
+                },
+                state: s.tcp_state.map_or(0, tcp_state),
+                flags,
+                local: to_sockaddr(s.local),
+                peer: s.remote.map_or(SockAddr::default(), to_sockaddr),
+                recv_queued: s.recv_queued as u32,
+                send_queued: s.send_queued as u32,
+                buffer_bytes: s.buffer_bytes as u32,
+                pid: owners.get(&s.id.0).copied().unwrap_or(0) as u32,
+                age_ns: now.saturating_sub(s.created),
+                timer_ns: s.deadline.map_or(0, |d| d.saturating_sub(now).max(1)),
+            }
+        })
+        .collect();
+    copy_to_user(out as usize, crate::proc::usercopy::slice_bytes(&recs))?;
+    Ok(list.len() as u64)
 }

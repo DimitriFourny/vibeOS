@@ -384,16 +384,31 @@ pub mod sys {
     /// `socket_info(h, out: *mut SocketInfo, len) -> size`. Local and peer address, state,
     /// queues, pending error, TCP internals. Errors: `BUFFER_TOO_SMALL`.
     pub const SOCKET_INFO: u64 = 150;
-    /// `net_info(out: *mut NetInfo, len) -> size`. Interface state, configuration and
-    /// counters. Works without a network interface (`net::FLAG_PRESENT` clear). Errors:
+    /// `net_info(out: *mut NetInfo, len, watch_h) -> size`. Interface state, configuration and
+    /// counters. Works without a network interface (`net::FLAG_PRESENT` clear). `watch_h`: 0,
+    /// or a net watch (`NET_WATCH`, needs `READ`) whose `SIGNALED` is cleared *before* the
+    /// state is read, so a change made after the read asserts it again. Errors:
     /// `BUFFER_TOO_SMALL`.
     pub const NET_INFO: u64 = 151;
     /// `net_configure(resource_h, cfg: *const NetConfig, len) -> 0`. Needs a resource handle
-    /// with `MANAGE` (the root resource). `cfg.op`: `net::CONFIG_DHCP` (start DHCP),
+    /// with `MANAGE` (the root resource) or `NET_ADMIN` (the reduced handle the launcher gives
+    /// apps flagged `network` in `apps.conf`). `cfg.op`: `net::CONFIG_DHCP` (start DHCP),
     /// `CONFIG_STATIC` (address/prefix, gateway, DNS from `cfg`; stops DHCP),
     /// `CONFIG_LINK_DOWN` / `CONFIG_LINK_UP` (administratively). Errors: `ACCESS`,
     /// `NET_DOWN` (no interface), `INVALID`.
     pub const NET_CONFIGURE: u64 = 152;
+    /// `net_sockets(out: *mut NetSocket, cap) -> total`. Every socket the stack holds —
+    /// including connections finishing their close after their last handle went (orphans,
+    /// `net::SOCK_ORPHAN`) and connections waiting in a listener's queue — for monitors and
+    /// leak diagnostics. Fills up to `cap` records and returns how many exist.
+    pub const NET_SOCKETS: u64 = 153;
+    /// `net_watch() -> watch_h`. A net watch (`obj::NET_WATCH`, rights `BASIC | READ`): its
+    /// `SIGNALED` is asserted whenever the interface's link or configuration changes (link up
+    /// or down, address or prefix, gateway, DNS servers, DHCP started or stopped — not the
+    /// counters, nor DHCP renewals that keep the same lease) and stays asserted until
+    /// `NET_INFO` is called with it. `NetInfo::generation` counts those changes. Waiting on a
+    /// watch costs nothing while the network is quiet. Errors: `LIMIT`, `NO_MEMORY`.
+    pub const NET_WATCH: u64 = 154;
     /// First and last numbers of the network range (`NOSYS` for unassigned ones).
     pub const NET_FIRST: u64 = 140;
     pub const NET_LAST: u64 = 159;
@@ -513,6 +528,8 @@ pub mod obj {
     pub const INPUT_QUEUE: u32 = 10;
     /// A network socket (TCP, UDP or ICMP echo), see [`super::net`].
     pub const SOCKET: u32 = 11;
+    /// Change notification for the network interface (`sys::NET_WATCH`).
+    pub const NET_WATCH: u32 = 12;
 }
 
 /// Handle rights.
@@ -528,6 +545,8 @@ pub mod rights {
     pub const MANAGE: u32 = 1 << 7;
     /// On a resource: open any process by pid (`PROCESS_OPEN`).
     pub const OPEN_PROCESS: u32 = 1 << 8;
+    /// On a resource: reconfigure the network interface (`NET_CONFIGURE`), nothing else.
+    pub const NET_ADMIN: u32 = 1 << 9;
     /// `HANDLE_DUPLICATE`: keep the same rights.
     pub const SAME: u32 = u32::MAX;
     pub const BASIC: u32 = DUPLICATE | TRANSFER | WAIT;
@@ -546,7 +565,8 @@ pub mod signals {
     pub const PEER_CLOSED: u32 = 1 << 2;
     /// Process / thread: it has exited.
     pub const TERMINATED: u32 = 1 << 3;
-    /// Timer: the deadline passed.
+    /// Timer: the deadline passed. Net watch: the interface changed since the last
+    /// `NET_INFO` through it.
     pub const SIGNALED: u32 = 1 << 4;
     /// Display: every present submitted so far has completed (the host has copied the
     /// pixels): the whole framebuffer may be drawn again. See [`super::display`].
@@ -876,7 +896,9 @@ const _: () = assert!(
 /// as a [`SockAddr`] with a `family` field and 16 address bytes, so IPv6 needs no new calls.
 /// Configured by DHCP at boot unless the kernel command line says `ip=ADDR/PREFIX,GATEWAY[,DNS]`
 /// (static) or `net=off`. The kernel does not resolve names: `vibe_rt::net` reads the DNS
-/// servers from `NET_INFO` and resolves in userspace.
+/// servers from `NET_INFO` and resolves in userspace. `NET_CONFIGURE` needs `MANAGE` or
+/// `rights::NET_ADMIN` on a resource; whoever shows the interface follows it with a net watch
+/// (`sys::NET_WATCH`, signalled on link and configuration changes) rather than polling.
 ///
 /// Sockets are ordinary handles: wait on them with `OBJECT_WAIT_MANY` together with anything
 /// else (see [`super::signals`]); every blocking call takes an absolute `deadline`
@@ -938,6 +960,10 @@ pub mod net {
     pub const CONFIG_STATIC: u32 = 2;
     pub const CONFIG_LINK_DOWN: u32 = 3;
     pub const CONFIG_LINK_UP: u32 = 4;
+    /// `NetSocket::flags`: no handle refers to it any more (closing in the background).
+    pub const SOCK_ORPHAN: u32 = 1 << 0;
+    /// `NetSocket::flags`: established by a listener, not accepted yet.
+    pub const SOCK_UNACCEPTED: u32 = 1 << 1;
 }
 
 /// A socket address (32 bytes). IPv4: `family = net::FAMILY_IPV4`, `addr[..4]` in network
@@ -1044,12 +1070,39 @@ pub struct NetInfo {
     /// Outgoing packets dropped (queues full, neighbour unresolved).
     pub tx_dropped: u64,
     pub tcp_connections: u32,
-    pub _reserved: u32,
+    /// Counts link and configuration changes (see `sys::NET_WATCH`).
+    pub generation: u32,
     /// Bytes of socket buffers allocated.
     pub buffer_bytes: u64,
     pub tcp_retransmits: u64,
     /// Monotonic time (ns) the interface got its current address, 0 if none.
     pub configured_ns: u64,
+}
+
+/// `NET_SOCKETS` record (112 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetSocket {
+    /// Stack socket id (stable while it lives).
+    pub id: u32,
+    /// `net::KIND_*`.
+    pub kind: u32,
+    /// `net::TCP_*` (0 for datagram sockets).
+    pub state: u32,
+    /// `net::SOCK_*`.
+    pub flags: u32,
+    pub local: SockAddr,
+    /// Family 0 if none.
+    pub peer: SockAddr,
+    pub recv_queued: u32,
+    pub send_queued: u32,
+    /// Socket buffer bytes allocated to it.
+    pub buffer_bytes: u32,
+    /// Process that created it (0: the kernel, or unknown).
+    pub pid: u32,
+    /// Time since it was created and until its next timer (0: none), ns.
+    pub age_ns: u64,
+    pub timer_ns: u64,
 }
 
 /// `NET_CONFIGURE` request (168 bytes).
@@ -1073,6 +1126,7 @@ const _: () = assert!(
         && core::mem::size_of::<SocketInfo>() == 120
         && core::mem::size_of::<NetInfo>() == 280
         && core::mem::size_of::<NetConfig>() == 168
+        && core::mem::size_of::<NetSocket>() == 112
 );
 
 /// `OBJECT_INFO` / `SYS_INFO` topics.

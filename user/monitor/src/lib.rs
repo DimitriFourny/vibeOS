@@ -1,6 +1,7 @@
 //! The System Monitor's logic, independent of the kernel: CPU load from per-CPU idle time,
-//! timestamped history, the process table (CPU % from CPU-time deltas, sorting, filtering,
-//! stable rows and change detection for minimal repaints) and the graph painter. `no_std` +
+//! network throughput from byte counters, timestamped history, the process table (CPU % from
+//! CPU-time deltas, sorting, filtering, stable rows and change detection for minimal repaints)
+//! and the graph painter. `no_std` +
 //! `alloc`, pure (no syscalls): the app feeds it samples; `cargo test -p monitor` runs it on
 //! the host.
 //!
@@ -16,6 +17,7 @@ extern crate std;
 pub mod cpu;
 pub mod fmt;
 pub mod graph;
+pub mod net;
 pub mod table;
 
 #[cfg(test)]

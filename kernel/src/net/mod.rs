@@ -12,9 +12,14 @@
 //!   `SignalState` (`READABLE` / `WRITABLE` / `PEER_CLOSED`), so sockets work with
 //!   `OBJECT_WAIT_MANY` like everything else. Blocking calls wait on those signals.
 //!
-//! Lock order: stack mutex → socket registry spinlock → signal-state spinlocks. Device
-//! access (receive, transmit) happens only with the stack mutex held; the NIC interrupt
-//! handler touches neither, it only kicks the thread.
+//! * [`watch::NetWatch`] objects (`obj::NET_WATCH`) are told when the interface's link or
+//!   configuration changes: after every step ([`Net::after`], whoever ran it) the visible
+//!   [`Shape`] is compared with the last one; a difference bumps the generation and asserts
+//!   each live watch's `SIGNALED`. Counters are not part of it, so traffic wakes nobody.
+//!
+//! Lock order: stack mutex → socket registry / watch list spinlocks → signal-state
+//! spinlocks. Device access (receive, transmit) happens only with the stack mutex held; the
+//! NIC interrupt handler touches neither, it only kicks the thread.
 //!
 //! Configuration: `net=off` on the kernel command line leaves the NIC alone (loopback
 //! still works); `ip=ADDR/PREFIX,GATEWAY[,DNS]` configures statically; otherwise DHCP runs
@@ -23,11 +28,12 @@
 pub mod socket;
 #[cfg(feature = "selftest")]
 mod tests;
+pub mod watch;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use vibe_net::{Config, Ipv4Addr, Link, Readiness, SocketId, Stack};
 
@@ -37,6 +43,31 @@ use crate::time::{self, Instant};
 use crate::{bootargs, info, sched, warn};
 
 pub use socket::Socket;
+pub use watch::NetWatch;
+
+/// What a net watch reports changes of: everything `NET_INFO` shows except counters and
+/// DHCP timers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    link_up: bool,
+    addr: Option<(Ipv4Addr, u8)>,
+    gateway: Option<Ipv4Addr>,
+    dns: [Option<Ipv4Addr>; vibe_net::dhcp::MAX_DNS],
+    dhcp: bool,
+}
+
+impl Shape {
+    fn of(st: &Stack) -> Shape {
+        let i = st.info();
+        Shape {
+            link_up: i.present && i.link_up,
+            addr: i.addr,
+            gateway: i.gateway,
+            dns: i.dns,
+            dhcp: i.dhcp.is_some(),
+        }
+    }
+}
 
 struct Inner {
     stack: Stack,
@@ -45,17 +76,23 @@ struct Inner {
     /// Address last logged (to report DHCP results once).
     shown_addr: Option<(Ipv4Addr, u8)>,
     shown_link: bool,
+    /// The shape net watches were last told about.
+    shape: Shape,
 }
 
 pub struct Net {
     inner: Mutex<Inner>,
     dev: Option<&'static dyn NetDevice>,
     disabled: bool,
-    sockets: SpinLock<BTreeMap<u32, Weak<Socket>>>,
+    /// Socket objects by stack id, with their creating process.
+    sockets: SpinLock<BTreeMap<u32, (Weak<Socket>, u64)>>,
     closing: SpinLock<Vec<SocketId>>,
     configured_at: AtomicU64,
     /// `NET_CONFIGURE` took the link down.
     admin_down: AtomicBool,
+    watches: SpinLock<Vec<Weak<NetWatch>>>,
+    /// Link/configuration changes so far (`NetInfo::generation`).
+    generation: AtomicU32,
 }
 
 static NET: Once<Net> = Once::new();
@@ -169,6 +206,7 @@ pub fn init() {
             }
         }
     }
+    let shape = Shape::of(&stack);
     let net = Net {
         inner: Mutex::new(Inner {
             stack,
@@ -176,6 +214,7 @@ pub fn init() {
             objs: Vec::new(),
             shown_addr: None,
             shown_link: true,
+            shape,
         }),
         dev,
         disabled,
@@ -183,6 +222,8 @@ pub fn init() {
         closing: SpinLock::new(Vec::new()),
         configured_at: AtomicU64::new(0),
         admin_down: AtomicBool::new(false),
+        watches: SpinLock::new(Vec::new()),
+        generation: AtomicU32::new(0),
     };
     if NET.set(net).is_err() {
         return;
@@ -232,7 +273,7 @@ impl Net {
                 objs.extend(
                     events
                         .drain(..)
-                        .filter_map(|(id, r)| Some((reg.get(&id.0)?.upgrade()?, r))),
+                        .filter_map(|(id, r)| Some((reg.get(&id.0)?.0.upgrade()?, r))),
                 );
             }
             // Outside the registry lock: dropping the last reference of a socket closed
@@ -243,6 +284,11 @@ impl Net {
             g.objs = objs;
         }
         g.events = events;
+        let shape = Shape::of(&g.stack);
+        if shape != g.shape {
+            g.shape = shape;
+            self.changed();
+        }
         if let Some(d) = g.stack.next_deadline()
             && d < ARMED.load(Ordering::Acquire)
         {
@@ -305,10 +351,33 @@ impl Net {
         self.configured_at.load(Ordering::Relaxed)
     }
 
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn add_watch(&self, w: &alloc::sync::Arc<NetWatch>) {
+        let mut ws = self.watches.lock();
+        ws.retain(|w| w.strong_count() > 0);
+        ws.push(alloc::sync::Arc::downgrade(w));
+    }
+
+    /// The link or configuration changed (stack lock held): tell every watch.
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut ws = self.watches.lock();
+        ws.retain(|w| match w.upgrade() {
+            Some(w) => {
+                w.fire();
+                true
+            }
+            None => false,
+        });
+    }
+
     fn register(&self, s: &alloc::sync::Arc<Socket>) {
         self.sockets
             .lock()
-            .insert(s.id().0, alloc::sync::Arc::downgrade(s));
+            .insert(s.id().0, (alloc::sync::Arc::downgrade(s), s.pid()));
     }
 
     /// A socket object went away: its stack socket is closed by the thread (the drop may
@@ -317,6 +386,16 @@ impl Net {
         self.sockets.lock().remove(&id.0);
         self.closing.lock().push(id);
         kick();
+    }
+
+    /// The creating process of each socket object (by stack id).
+    pub fn owners(&self) -> BTreeMap<u32, u64> {
+        // (No upgrade under the lock: dropping a last reference would take it again.)
+        self.sockets
+            .lock()
+            .iter()
+            .map(|(&id, (_, pid))| (id, *pid))
+            .collect()
     }
 
     /// Sockets whose objects exist.

@@ -12,6 +12,8 @@ pub struct Socket {
     id: SocketId,
     kind: Kind,
     signals: SignalState,
+    /// Creating process (0 for kernel threads).
+    pid: u64,
 }
 
 pub fn signal_bits(r: Readiness) -> u32 {
@@ -39,6 +41,7 @@ impl Socket {
             id,
             kind,
             signals: SignalState::new(signal_bits(ready)),
+            pid: crate::proc::current_thread().map_or(0, |t| t.process.pid()),
         });
         if let Some(n) = super::get() {
             n.register(&s);
@@ -48,6 +51,10 @@ impl Socket {
 
     pub fn id(&self) -> SocketId {
         self.id
+    }
+
+    pub fn pid(&self) -> u64 {
+        self.pid
     }
 
     pub fn kind(&self) -> Kind {

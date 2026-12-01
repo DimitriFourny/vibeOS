@@ -913,16 +913,22 @@ impl Compositor {
 
 impl Compositor {
     /// The startup handle `apps.conf` grants `command`, if any: a duplicate of the root
-    /// resource reduced to what the capability needs (never power off).
+    /// resource reduced to what the capabilities need (never power off).
     fn grant(&self, command: &str) -> Option<Handle> {
+        use vibe_rt::abi::rights;
         let g = self.grants.iter().find(|g| g.command == command)?;
         let root = self.root.as_ref()?;
+        let mut r = 0;
         if g.caps & options::caps::PROCESS != 0 {
-            return root
-                .duplicate(vibe_rt::abi::rights::BASIC | vibe_rt::abi::rights::OPEN_PROCESS)
-                .ok();
+            r |= rights::OPEN_PROCESS;
         }
-        None
+        if g.caps & options::caps::NETWORK != 0 {
+            r |= rights::NET_ADMIN;
+        }
+        if r == 0 {
+            return None;
+        }
+        root.duplicate(rights::BASIC | r).ok()
     }
 }
 

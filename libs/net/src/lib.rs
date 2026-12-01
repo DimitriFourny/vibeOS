@@ -46,7 +46,7 @@ pub mod wire;
 pub use addr::{IpAddr, Ipv4Addr, MacAddr, SocketAddr};
 pub use stack::{
     Config, Counters, DatagramMeta, IfaceInfo, Kind, Link, NoLink, Readiness, Shutdown, SocketId,
-    SocketInfo, Stack,
+    SocketInfo, SocketSummary, Stack,
 };
 
 /// Errors of socket and configuration calls.

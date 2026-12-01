@@ -19,6 +19,16 @@ pub fn memory_color(dark: bool) -> Color {
     }
 }
 
+/// Received and sent lines of the network graph (violet and amber, apart from the CPU
+/// teal and the memory blue).
+pub fn network_colors(dark: bool) -> (Color, Color) {
+    if dark {
+        (Color::hex(0xA996F2), Color::hex(0xE9A25E))
+    } else {
+        (Color::hex(0x7357C4), Color::hex(0xC0702A))
+    }
+}
+
 /// What a graph shows and how.
 #[derive(Clone, Copy, Debug)]
 pub struct Style<'a> {
@@ -34,6 +44,8 @@ pub struct Style<'a> {
     pub span_ms: u64,
     /// Consecutive samples further apart than this are not joined.
     pub max_gap_ms: u64,
+    /// The value at the top edge (1 for fractions; a rate scale for throughput).
+    pub max: f32,
 }
 
 /// Reusable scratch (rasterizer cells, path) so repainting does not allocate.
@@ -86,7 +98,8 @@ impl Painter {
         let px = |tm: u64| {
             right - (now_ms.saturating_sub(tm)) as f32 / s.span_ms.max(1) as f32 * (right - left)
         };
-        let py = |v: f32| bottom - v.clamp(0.0, 1.0) * (hgt - 1.0);
+        let max = s.max.max(f32::MIN_POSITIVE);
+        let py = |v: f32| bottom - (v / max).clamp(0.0, 1.0) * (hgt - 1.0);
         let stops = [
             GradientStop::new(0.0, s.color.fade(if t.dark { 110 } else { 80 })),
             GradientStop::new(1.0, s.color.fade(if t.dark { 14 } else { 10 })),
@@ -138,7 +151,80 @@ impl Painter {
                 }
             }
         }
-        // The line on top, one stroke per segment.
+        self.stroke_series(c, r, h, now_ms, s);
+        if let Some(label) = s.top_label {
+            let px = |v: i32| t.px(v);
+            let st = TextStyle::new(t.fonts.ui, t.pxf(11.0), col.text_dim);
+            let w = measure(&st, label) as i32;
+            c.fill_rect(
+                Rect::new(r.x + px(4), r.y + px(3), w + px(6), px(14)),
+                bg.fade(220),
+            );
+            draw_text(c, glyphs, &st, Point::new(r.x + px(7), r.y + px(14)), label);
+        }
+    }
+
+    /// Draws `h` as a line only, over what [`Painter::paint`] drew in `r` (a second series).
+    pub fn line(&mut self, c: &mut Canvas<'_>, r: Rect, h: &History, now_ms: u64, s: &Style<'_>) {
+        if r.w < 4 || r.h < 4 {
+            return;
+        }
+        let saved = c.clip();
+        c.intersect_clip(r);
+        self.stroke_series(c, r, h, now_ms, s);
+        c.set_clip(saved);
+    }
+
+    /// A key in the top-left corner of `r`, where [`Style::top_label`] goes: `lead` (the
+    /// scale), then a short coloured swatch before each name of `items`.
+    pub fn legend(
+        &mut self,
+        c: &mut Canvas<'_>,
+        glyphs: &mut GlyphCache,
+        t: &Theme,
+        r: Rect,
+        lead: &str,
+        items: &[(Color, &str)],
+    ) {
+        let px = |v: i32| t.px(v);
+        let st = TextStyle::new(t.fonts.ui, t.pxf(11.0), t.colors.text_dim);
+        let w = measure(&st, lead) as i32
+            + items
+                .iter()
+                .map(|(_, n)| px(24) + measure(&st, n) as i32)
+                .sum::<i32>();
+        c.fill_rect(
+            Rect::new(r.x + px(4), r.y + px(3), w + px(6), px(14)),
+            t.colors.surface.fade(220),
+        );
+        let base = r.y + px(14);
+        let mut x = r.x + px(7);
+        x += draw_text(c, glyphs, &st, Point::new(x, base), lead) as i32;
+        for (color, name) in items {
+            x += px(10);
+            c.fill_rect(Rect::new(x, r.y + px(9), px(10), px(2)), *color);
+            x += px(14);
+            x += draw_text(c, glyphs, &st, Point::new(x, base), name) as i32;
+        }
+    }
+
+    /// The line of `h` (one stroke per segment of joined samples; a dot for a lone one).
+    fn stroke_series(
+        &mut self,
+        c: &mut Canvas<'_>,
+        r: Rect,
+        h: &History,
+        now_ms: u64,
+        s: &Style<'_>,
+    ) {
+        let (left, right, bottom) = (r.x as f32, r.right() as f32, r.bottom() as f32 - 1.0);
+        let hgt = bottom - r.y as f32;
+        let px = |tm: u64| {
+            right - (now_ms.saturating_sub(tm)) as f32 / s.span_ms.max(1) as f32 * (right - left)
+        };
+        let max = s.max.max(f32::MIN_POSITIVE);
+        let py = |v: f32| bottom - (v / max).clamp(0.0, 1.0) * (hgt - 1.0);
+        let n = h.len();
         let mut i = 0;
         while i < n {
             self.path.clear();
@@ -161,16 +247,6 @@ impl Painter {
                     .stroke_path(c, &self.path, &Transform::IDENTITY, s.line, s.color);
             }
             i = j;
-        }
-        if let Some(label) = s.top_label {
-            let px = |v: i32| t.px(v);
-            let st = TextStyle::new(t.fonts.ui, t.pxf(11.0), col.text_dim);
-            let w = measure(&st, label) as i32;
-            c.fill_rect(
-                Rect::new(r.x + px(4), r.y + px(3), w + px(6), px(14)),
-                bg.fade(220),
-            );
-            draw_text(c, glyphs, &st, Point::new(r.x + px(7), r.y + px(14)), label);
         }
     }
 

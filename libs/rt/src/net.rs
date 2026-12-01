@@ -1,6 +1,7 @@
 //! Networking, std-like: addresses, [`TcpStream`], [`TcpListener`], [`UdpSocket`],
-//! [`PingSocket`] (ICMP echo), name resolution ([`resolve`], [`ToSocketAddrs`]) and the
-//! interface state ([`interface`]).
+//! [`PingSocket`] (ICMP echo), name resolution ([`resolve`], [`ToSocketAddrs`]), the
+//! interface state ([`interface`]), following its changes without polling ([`Watch`]) and
+//! the saved configuration ([`conf`], [`load_conf`], [`save_conf`], [`apply_conf`]).
 //!
 //! Sockets are handles: they close on drop (a TCP connection then finishes in the
 //! background) and can be waited on with [`crate::handle::wait_many`] together with anything
@@ -590,9 +591,13 @@ fn ip_of(s: &SockAddr) -> Option<Ipv4Addr> {
 pub fn interface() -> Result<Interface> {
     let mut n = NetInfo::default();
     sys::net_info(&mut n)?;
+    Ok(decode(n))
+}
+
+fn decode(n: NetInfo) -> Interface {
     let mut mac = [0u8; 6];
     mac.copy_from_slice(&n.mac[..6]);
-    Ok(Interface {
+    Interface {
         present: n.flags & nabi::FLAG_PRESENT != 0,
         link_up: n.flags & nabi::FLAG_LINK_UP != 0,
         disabled: n.flags & nabi::FLAG_DISABLED != 0,
@@ -614,11 +619,81 @@ pub fn interface() -> Result<Interface> {
         lease_secs: n.lease_secs,
         lease_remaining: Duration::from_nanos(n.lease_remaining_ns),
         raw: n,
-    })
+    }
 }
 
-/// Reconfigures the interface (needs a resource handle with `MANAGE`, i.e. the root
-/// resource init holds). `addr: None` with `dhcp` false removes the address.
+/// Every socket the network stack holds (all processes, plus connections closing in the
+/// background and ones waiting to be accepted).
+pub fn sockets() -> Result<Vec<vibe_abi::NetSocket>> {
+    let mut cap = 64;
+    loop {
+        let mut v = vec![vibe_abi::NetSocket::default(); cap];
+        let total = sys::net_sockets(&mut v)?;
+        if total <= cap {
+            v.truncate(total);
+            return Ok(v);
+        }
+        cap = total + 16;
+    }
+}
+
+/// TCP state name (`vibe_abi::net::TCP_*`).
+pub fn tcp_state_name(s: u32) -> &'static str {
+    match s {
+        nabi::TCP_CLOSED => "CLOSED",
+        nabi::TCP_LISTEN => "LISTEN",
+        nabi::TCP_SYN_SENT => "SYN-SENT",
+        nabi::TCP_SYN_RECEIVED => "SYN-RECEIVED",
+        nabi::TCP_ESTABLISHED => "ESTABLISHED",
+        nabi::TCP_FIN_WAIT1 => "FIN-WAIT-1",
+        nabi::TCP_FIN_WAIT2 => "FIN-WAIT-2",
+        nabi::TCP_CLOSE_WAIT => "CLOSE-WAIT",
+        nabi::TCP_CLOSING => "CLOSING",
+        nabi::TCP_LAST_ACK => "LAST-ACK",
+        nabi::TCP_TIME_WAIT => "TIME-WAIT",
+        _ => "?",
+    }
+}
+
+/// Follows the interface: its handle asserts [`Watch::SIGNAL`] when the link or the
+/// configuration changes (DHCP got an address, link down/up, [`configure`] by anyone), and
+/// [`Watch::interface`] reads the state and re-arms it. Nothing fires for traffic, so waiting
+/// on it costs nothing while the network is quiet. Wait on it with
+/// [`crate::handle::wait_many`] or an app's `Context::watch`.
+#[derive(Debug)]
+pub struct Watch {
+    h: Handle,
+}
+
+impl Watch {
+    /// The signal (`signals::SIGNALED`) a change asserts.
+    pub const SIGNAL: u32 = vibe_abi::signals::SIGNALED;
+
+    pub fn new() -> Result<Watch> {
+        let h = sys::net_watch()?;
+        // SAFETY: a fresh handle we own.
+        Ok(Watch {
+            h: unsafe { Handle::from_raw(h) },
+        })
+    }
+
+    /// The current state; clears the signal first, so a change after this read fires again.
+    pub fn interface(&self) -> Result<Interface> {
+        let mut n = NetInfo::default();
+        sys::net_info_watched(&mut n, self.h.raw())?;
+        Ok(decode(n))
+    }
+}
+
+impl AsHandle for Watch {
+    fn as_handle(&self) -> &Handle {
+        &self.h
+    }
+}
+
+/// Reconfigures the interface (needs a resource handle with `MANAGE` — the root resource
+/// init holds — or `NET_ADMIN`, which the launcher gives apps flagged `network`). `addr:
+/// None` with `dhcp` false removes the address.
 pub fn configure(
     resource: &Handle,
     dhcp: bool,
@@ -658,6 +733,62 @@ pub fn set_link(resource: &Handle, up: bool) -> Result<()> {
         ..Default::default()
     };
     sys::net_configure(resource.raw(), &c).map(|_| ())
+}
+
+// ---- saved configuration ------------------------------------------------------------------
+
+/// The `/data/etc/net.conf` format and its field checks (pure: `vibe_http::netconf`).
+pub use vibe_http::netconf as conf;
+
+/// Why [`load_conf`] found no usable configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfError {
+    Read(Error),
+    Invalid(conf::ParseError),
+}
+
+impl fmt::Display for ConfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfError::Read(e) => write!(f, "cannot read it ({})", e.name()),
+            ConfError::Invalid(e) => fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+/// The saved configuration: `Ok(None)` if there is none, `Err` if it is unreadable or
+/// invalid (the caller keeps DHCP).
+pub fn load_conf() -> core::result::Result<Option<conf::NetConf>, ConfError> {
+    match crate::fs::read(conf::PATH) {
+        Ok(b) => conf::parse(&b).map(Some).map_err(ConfError::Invalid),
+        Err(Error::NOT_FOUND) => Ok(None),
+        Err(e) => Err(ConfError::Read(e)),
+    }
+}
+
+/// Saves `c` (atomically and durably). `NOT_FOUND`: no `/data` volume.
+pub fn save_conf(c: &conf::NetConf) -> Result<()> {
+    if !crate::fs::exists("/data") {
+        return Err(Error::NOT_FOUND);
+    }
+    crate::fs::write_atomic(conf::PATH, conf::to_text(c))
+}
+
+/// Applies `c` to the interface (`resource`: see [`configure`]).
+pub fn apply_conf(resource: &Handle, c: &conf::NetConf) -> Result<()> {
+    match c {
+        conf::NetConf::Dhcp => configure(resource, true, None, None, &[]),
+        conf::NetConf::Static(s) => {
+            let dns: Vec<Ipv4Addr> = s.dns.iter().map(|d| Ipv4Addr(*d)).collect();
+            configure(
+                resource,
+                false,
+                Some((Ipv4Addr(s.addr), s.prefix)),
+                s.gateway.map(Ipv4Addr),
+                &dns,
+            )
+        }
+    }
 }
 
 // ---- name resolution --------------------------------------------------------------------

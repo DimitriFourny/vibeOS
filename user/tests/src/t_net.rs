@@ -90,6 +90,18 @@ pub static TESTS: &[Test] = &[
         name: "soak::net",
         f: soak,
     },
+    Test {
+        name: "net::config_capability",
+        f: config_capability,
+    },
+    Test {
+        name: "net::watch_and_configure",
+        f: watch_and_configure,
+    },
+    Test {
+        name: "net::conf_file",
+        f: conf_file,
+    },
 ];
 
 const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -131,17 +143,93 @@ fn pattern(n: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-fn net_sockets() -> u32 {
-    net::interface().map_or(0, |i| i.raw.sockets)
+/// Ids of the sockets the stack holds now (every process, orphans included).
+fn socket_ids() -> Vec<u32> {
+    net::sockets().unwrap().iter().map(|s| s.id).collect()
 }
 
-/// Waits (up to `ms`) for the stack's socket count to drop to `n` (TIME-WAIT is 2 s).
-fn settle_sockets(n: u32, ms: u64) -> u32 {
+/// Prints every socket the stack holds (the evidence when a check fails).
+fn dump_sockets(why: &str) {
+    let all = net::sockets().unwrap_or_default();
+    println!("  {}: {} sockets in the stack", why, all.len());
+    for s in &all {
+        let kind = match s.kind {
+            nabi::KIND_STREAM => net::tcp_state_name(s.state),
+            nabi::KIND_DGRAM => "UDP",
+            _ => "PING",
+        };
+        let addr = |a: &SockAddr| {
+            SocketAddr::from_abi(a).map_or(String::from("-"), |x| alloc::format!("{x}"))
+        };
+        println!(
+            "    #{:08x} {} {} -> {} pid {}{}{} bufs {} rx {} tx {} age {} ms timer {} ms",
+            s.id,
+            kind,
+            addr(&s.local),
+            addr(&s.peer),
+            s.pid,
+            if s.flags & nabi::SOCK_ORPHAN != 0 {
+                " orphan"
+            } else {
+                ""
+            },
+            if s.flags & nabi::SOCK_UNACCEPTED != 0 {
+                " unaccepted"
+            } else {
+                ""
+            },
+            s.buffer_bytes,
+            s.recv_queued,
+            s.send_queued,
+            s.age_ns / 1_000_000,
+            s.timer_ns / 1_000_000,
+        );
+    }
+}
+
+/// No socket holds buffers once nothing transfers data (every connection has finished or
+/// is in a state that needs none). Dumps every socket otherwise.
+fn check_buffers_free(what: &str) {
+    let b = net::interface().unwrap().raw.buffer_bytes;
+    if b != 0 {
+        dump_sockets(what);
+        crate::fail(
+            file!(),
+            line!(),
+            format_args!("{what}: {b} bytes of socket buffers still allocated"),
+        );
+    }
+}
+
+/// Waits (up to `ms`) until every socket created since `before` was taken is gone — or,
+/// with `time_wait_ok`, at least in TIME-WAIT without buffers (it expires on its own timer).
+/// On timeout dumps every socket and fails: whatever is left, with its state, owner, buffers
+/// and age, is the evidence.
+fn settle_new(before: &[u32], ms: u64, time_wait_ok: bool, what: &str) {
     let t0 = Instant::now();
     loop {
-        let s = net_sockets();
-        if s <= n || t0.elapsed() > Duration::from_millis(ms) {
-            return s;
+        let all = net::sockets().unwrap();
+        let left: Vec<&vibe_rt::abi::NetSocket> = all
+            .iter()
+            .filter(|s| !before.contains(&s.id))
+            .filter(|s| !(time_wait_ok && s.state == nabi::TCP_TIME_WAIT && s.buffer_bytes == 0))
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        if t0.elapsed() > Duration::from_millis(ms) {
+            dump_sockets(what);
+            crate::fail(
+                file!(),
+                line!(),
+                format_args!(
+                    "{}: {} sockets created during the test still there after {} ms (first #{:08x})",
+                    what,
+                    left.len(),
+                    ms,
+                    left[0].id
+                ),
+            );
         }
         vibe_rt::time::sleep(Duration::from_millis(20));
     }
@@ -388,19 +476,15 @@ fn churn_no_leak() {
         }
     };
     round(20);
-    let base_sockets = settle_sockets(1, 5000);
+    let before = socket_ids();
     let base = crate::t_soak::baseline();
     let heap0 = sysinfo::system().unwrap().kernel_heap;
     round(300);
-    let left = settle_sockets(base_sockets, 6000);
-    check_eq!(left, base_sockets);
-    let i = net::interface().unwrap();
-    check_eq!(i.raw.buffer_bytes, 0);
+    // TIME-WAIT lasts 2 s.
+    settle_new(&before, 3000, false, "connection churn");
     let heap1 = sysinfo::system().unwrap().kernel_heap;
     println!(
-        "  300 connections: sockets {} -> {}, kernel heap {} -> {} KiB",
-        base_sockets,
-        left,
+        "  300 connections: kernel heap {} -> {} KiB",
         heap0 / 1024,
         heap1 / 1024
     );
@@ -413,7 +497,7 @@ fn churn_no_leak() {
 }
 
 fn killed_process() {
-    let base = net_sockets();
+    let before = socket_ids();
     let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
     let port = alloc::format!("{}", l.local_addr().unwrap().port);
     // The child connects and blocks in recv; we kill it mid-connection.
@@ -433,8 +517,7 @@ fn killed_process() {
     drop(l);
     // What is left is the dead child's TIME-WAIT, if anything (it expires on its own; the
     // churn tests check that).
-    let left = settle_sockets(base + 1, 2000);
-    check!(left <= base + 1, "sockets {} (baseline {})", left, base);
+    settle_new(&before, 500, true, "killed process");
 }
 
 fn hostile() {
@@ -482,7 +565,16 @@ fn hostile() {
         );
         check_eq!(raw(nr::SOCKET_INFO, [h, p, 120, 0, 0, 0]), -err::FAULT);
         check_eq!(raw(nr::NET_INFO, [p, 280, 0, 0, 0, 0]), -err::FAULT);
+        if p != 0 {
+            check_eq!(raw(nr::NET_SOCKETS, [p, 4, 0, 0, 0, 0]), -err::FAULT);
+        }
     }
+    // A zero-capacity listing only counts; a huge one is refused before any copy.
+    check!(raw(nr::NET_SOCKETS, [0, 0, 0, 0, 0, 0]) >= 2);
+    check_eq!(
+        raw(nr::NET_SOCKETS, [bp, u64::MAX, 0, 0, 0, 0]),
+        -err::FAULT
+    );
     // Huge lengths.
     check_eq!(
         raw(nr::SOCKET_SEND, [h, bp, u64::MAX, 0, 0, 0]),
@@ -590,7 +682,9 @@ fn hostile() {
     let pool = [h, th, chh, 0, u64::MAX, ga, bp, 4, 1, 2, 3];
     for _ in 0..20_000 {
         let n = nr::NET_FIRST + next() % (nr::NET_LAST - nr::NET_FIRST + 1);
-        if n == nr::NET_CONFIGURE {
+        // (Reconfiguring needs root; a socket listing into our own stack buffer would
+        // legitimately overwrite it.)
+        if n == nr::NET_CONFIGURE || n == nr::NET_SOCKETS {
             continue;
         }
         let mut a = [0u64; 6];
@@ -610,7 +704,7 @@ fn hostile() {
             _ => {}
         }
         let r = raw(n, a);
-        if (n == nr::SOCKET_CREATE || n == nr::SOCKET_ACCEPT) && r > 0 {
+        if (n == nr::SOCKET_CREATE || n == nr::SOCKET_ACCEPT || n == nr::NET_WATCH) && r > 0 {
             let _ = sys::handle_close(r as u32);
         }
     }
@@ -869,7 +963,7 @@ fn dns_lookups() {
 
 fn fetch_churn() {
     // Earlier tests may leave TIME-WAITs (they only expire) and an orphan in FIN-WAIT-2.
-    let base_sockets = net_sockets();
+    let before = socket_ids();
     let heap0 = sysinfo::system().unwrap().kernel_heap;
     let ext = servers().filter(|_| net::interface().is_ok_and(|i| i.addr.is_some()));
     let n = 200;
@@ -929,13 +1023,8 @@ fn fetch_churn() {
         "  200 loopback connections in {} ms",
         t1.elapsed().as_millis()
     );
-    let left = settle_sockets(base_sockets, 6000);
-    check!(
-        left <= base_sockets,
-        "sockets {} (before: {})",
-        left,
-        base_sockets
-    );
+    settle_new(&before, 3000, false, "fetch churn");
+    check_buffers_free("fetch churn");
     let heap1 = sysinfo::system().unwrap().kernel_heap;
     check!(
         heap1 <= heap0 + 256 * 1024,
@@ -960,12 +1049,14 @@ fn fetch_churn() {
 /// TIME_WAIT on the *host's* loopback for 30 s (macOS: 2 x 15 s MSL) and the host has 16384
 /// ephemeral ports: an unbounded run at release speed used them all, at which point SLIRP
 /// answers a SYN with an ICMP unreachable (seen as `Connect(UNREACHABLE)`) and every other
-/// program on the host fails to connect too. A fixed budget, spent evenly over the run, keeps
-/// the soak independent of how fast the machine is; connection churn comes from loopback.
-const SOAK_HOST_FETCHES: u64 = 3000;
+/// program on the host fails to connect too. A rate, not a total: whatever the machine speed
+/// and the soak length, one host TIME_WAIT window holds at most 30 s x this (1500, < 10 % of
+/// the ports, leaving room for back-to-back runs and the rest of the host). Connection churn
+/// comes from loopback.
+const SOAK_HOST_FETCHES_PER_SEC: u64 = 50;
 
 /// `soak=SECONDS`: four threads fetch from the host (small, chunked and 8 MiB bodies, at most
-/// [`SOAK_HOST_FETCHES`] in all) and churn loopback connections for that long; then sockets,
+/// at most [`SOAK_HOST_FETCHES_PER_SEC`]) and churn loopback connections for that long; then sockets,
 /// kernel heap and free RAM must be back and the idle system must take no wakeups.
 fn soak() {
     let secs = crate::t_soak::soak_secs();
@@ -973,7 +1064,7 @@ fn soak() {
         println!("  soak::net skipped (no soak=SECONDS)");
         return;
     }
-    let base_sockets = net_sockets();
+    let before = socket_ids();
     let base = crate::t_soak::baseline();
     let ext = servers().filter(|_| net::interface().is_ok_and(|i| i.addr.is_some()));
     let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
@@ -998,13 +1089,12 @@ fn soak() {
         workers.push(thread::spawn(move || {
             let (mut fetches, mut conns, mut bytes) = (0u64, 0u64, 0u64);
             while Instant::now() < end {
-                // The share of the budget that the elapsed time allows, claimed atomically.
-                let allowed = SOAK_HOST_FETCHES * start.elapsed().as_millis() as u64
-                    / (secs * 1000)
-                    + 4;
+                // The fetches the elapsed time allows so far, claimed atomically.
+                let allowed =
+                    SOAK_HOST_FETCHES_PER_SEC * start.elapsed().as_millis() as u64 / 1000 + 1;
                 let claimed = HOST_FETCHES
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        (n < allowed.min(SOAK_HOST_FETCHES)).then_some(n + 1)
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < allowed).then_some(n + 1)
                     })
                     .is_ok();
                 if let Some((port, ..)) = ext.filter(|_| claimed) {
@@ -1056,14 +1146,8 @@ fn soak() {
     }
     let accepted = acceptor.unwrap().join().unwrap();
     check_eq!(accepted, c);
-    let left = settle_sockets(base_sockets, 8000);
-    check!(
-        left <= base_sockets,
-        "sockets {} (before: {})",
-        left,
-        base_sockets
-    );
-    check_eq!(net::interface().unwrap().raw.buffer_bytes, 0);
+    settle_new(&before, 3000, false, "soak::net");
+    check_buffers_free("soak::net");
     println!(
         "  soak::net {} s on {} CPUs: {} fetches ({} MiB), {} loopback connections",
         secs,
@@ -1081,4 +1165,290 @@ fn soak() {
         s1.irqs - s0.irqs
     );
     check!(s1.irqs - s0.irqs < 40);
+}
+
+// ---- configuration authority, change notification, net.conf ------------------------------
+
+/// `tests child:netadmin` with an optional resource handle: tries a harmless
+/// `NET_CONFIGURE` (link up, already up) with the startup resource, or with every small
+/// handle number if it was given none. Exit code: 0 = allowed, else the error code.
+pub fn admin_child() -> i32 {
+    match process::take_startup_handle_of_type(vibe_rt::abi::obj::RESOURCE) {
+        Some(r) => match net::set_link(&r, true) {
+            Ok(()) => 0,
+            Err(e) => e.0 as i32,
+        },
+        None => {
+            for h in 1..64u32 {
+                let c = vibe_rt::abi::NetConfig {
+                    op: nabi::CONFIG_LINK_UP,
+                    ..Default::default()
+                };
+                if sys::net_configure(h, &c).is_ok() {
+                    return 0;
+                }
+            }
+            err::ACCESS as i32
+        }
+    }
+}
+
+/// `NET_CONFIGURE` needs `MANAGE` or `NET_ADMIN`; a `NET_ADMIN` handle does nothing else and
+/// cannot be widened.
+fn config_capability() {
+    use vibe_rt::abi::rights;
+    let Some(res) = crate::t_polish::resource() else {
+        check!(false, "init did not lend the suite a resource");
+        return;
+    };
+    let present = net::interface().unwrap().present;
+    let up = |h: &vibe_rt::Handle| net::set_link(h, true);
+    let admin = res.duplicate(rights::BASIC | rights::NET_ADMIN).unwrap();
+    let weak = res.duplicate(rights::BASIC | rights::OPEN_PROCESS).unwrap();
+    if present {
+        check_eq!(up(res), Ok(()));
+        check_eq!(up(&admin), Ok(()));
+    } else {
+        // Allowed, but there is nothing to configure.
+        check_eq!(up(&admin), Err(Error::NET_DOWN));
+    }
+    check_eq!(up(&weak), Err(Error::ACCESS));
+    check_eq!(
+        up(&res.duplicate(rights::BASIC).unwrap()),
+        Err(Error::ACCESS)
+    );
+    // Other object types are not authority.
+    let v = vibe_rt::vmo::Vmo::create(4096).unwrap();
+    let c = vibe_rt::abi::NetConfig {
+        op: nabi::CONFIG_LINK_UP,
+        ..Default::default()
+    };
+    check_eq!(
+        sys::net_configure(v.as_handle().raw(), &c),
+        Err(Error::WRONG_TYPE)
+    );
+    let w = net::Watch::new().unwrap();
+    check_eq!(
+        sys::net_configure(w.as_handle().raw(), &c),
+        Err(Error::WRONG_TYPE)
+    );
+    check_eq!(sys::net_configure(0, &c), Err(Error::BAD_HANDLE));
+    // The reduced handle: no power off, no opening processes, no widening.
+    check_eq!(sys::sys_poweroff(admin.raw(), 0), Err(Error::ACCESS));
+    check_eq!(
+        process::Process::open(&admin, process::pid(), rights::SAME).err(),
+        Some(Error::ACCESS)
+    );
+    for wider in [rights::MANAGE, rights::OPEN_PROCESS, rights::WRITE] {
+        check_eq!(
+            admin
+                .duplicate(rights::BASIC | rights::NET_ADMIN | wider)
+                .err(),
+            Some(Error::INVALID)
+        );
+    }
+    check_eq!(
+        admin.info().unwrap().rights,
+        rights::BASIC | rights::NET_ADMIN
+    );
+    // Other processes: refused without the right (with a weak handle or with none, whatever
+    // handle numbers it tries), allowed with it.
+    let run = |h: Option<vibe_rt::Handle>| {
+        crate::child("netadmin", &[], h.into_iter().collect(), None)
+            .wait()
+            .unwrap()
+    };
+    check_eq!(run(None), err::ACCESS);
+    check_eq!(
+        run(Some(weak.duplicate(rights::SAME).unwrap())),
+        err::ACCESS
+    );
+    let want = if present { 0 } else { err::NET_DOWN };
+    check_eq!(run(Some(admin.duplicate(rights::SAME).unwrap())), want);
+}
+
+/// Waits up to `ms` for the watch; true if it fired.
+fn fired(w: &net::Watch, ms: u64) -> bool {
+    let mut it = [wait_item(w, net::Watch::SIGNAL)];
+    wait_many(&mut it, Some(Instant::after(Duration::from_millis(ms)))).is_ok()
+}
+
+/// Follows the watch (each change re-read) until `ok(interface)` or `ms` passed.
+fn follow(w: &net::Watch, ms: u64, ok: impl Fn(&net::Interface) -> bool) -> net::Interface {
+    let end = Instant::after(Duration::from_millis(ms));
+    let mut i = w.interface().unwrap();
+    while !ok(&i) && Instant::now() < end {
+        let mut it = [wait_item(w, net::Watch::SIGNAL)];
+        let _ = wait_many(&mut it, Some(end));
+        i = w.interface().unwrap();
+    }
+    i
+}
+
+/// A net watch fires on configuration and link changes (each watch on its own), not on
+/// traffic nor while idle; configure → `interface()` shows it → back to DHCP.
+fn watch_and_configure() {
+    let Some(res) = crate::t_polish::resource() else {
+        check!(false, "no resource");
+        return;
+    };
+    let w = net::Watch::new().unwrap();
+    let w2 = net::Watch::new().unwrap();
+    // NET_INFO's watch argument: a watch with READ, nothing else.
+    let mut ni = vibe_rt::abi::NetInfo::default();
+    let v = vibe_rt::vmo::Vmo::create(4096).unwrap();
+    check_eq!(
+        sys::net_info_watched(&mut ni, v.as_handle().raw()),
+        Err(Error::WRONG_TYPE)
+    );
+    check_eq!(
+        sys::net_info_watched(&mut ni, 0x7fff_0001),
+        Err(Error::BAD_HANDLE)
+    );
+    let ro = w
+        .as_handle()
+        .duplicate(vibe_rt::abi::rights::BASIC)
+        .unwrap();
+    check_eq!(sys::net_info_watched(&mut ni, ro.raw()), Err(Error::ACCESS));
+    check_eq!(
+        w.as_handle().info().unwrap().obj_type,
+        vibe_rt::abi::obj::NET_WATCH
+    );
+    let i0 = w.interface().unwrap();
+    let _ = w2.interface().unwrap();
+    // Idle (and loopback traffic): nothing fires, and the waiting thread is not woken early.
+    let s0 = sysinfo::system().unwrap();
+    let t0 = Instant::now();
+    let u = UdpSocket::bind(SocketAddr::v4(LO, 0)).unwrap();
+    let me = u.local_addr().unwrap();
+    for _ in 0..50 {
+        u.send_to(b"traffic", me).unwrap();
+        let mut b = [0u8; 16];
+        u.recv(&mut b).unwrap();
+    }
+    check!(!fired(&w, 300), "a net watch fired with nothing changing");
+    let s1 = sysinfo::system().unwrap();
+    check!(t0.elapsed() >= Duration::from_millis(300));
+    check_eq!(w.interface().unwrap().raw.generation, i0.raw.generation);
+    println!(
+        "  idle 300 ms on a watch: {} interrupts machine-wide",
+        s1.irqs - s0.irqs
+    );
+    if !i0.present {
+        let st = net::conf::NetConf::Static(net::conf::Static {
+            addr: [10, 0, 2, 20],
+            prefix: 24,
+            gateway: None,
+            dns: Vec::new(),
+        });
+        check_eq!(net::apply_conf(res, &st), Err(Error::NET_DOWN));
+        check!(!fired(&w, 50));
+        println!("  skipped the rest: no network device");
+        return;
+    }
+    let dhcp_at_start = i0.dhcp.is_some();
+    // Static: both watches fire; the interface shows it; reading re-arms.
+    let st = net::conf::NetConf::Static(net::conf::Static {
+        addr: [10, 0, 2, 20],
+        prefix: 24,
+        gateway: Some([10, 0, 2, 2]),
+        dns: vec![[10, 0, 2, 3]],
+    });
+    net::apply_conf(res, &st).unwrap();
+    check!(
+        fired(&w, 2000),
+        "no notification for a static configuration"
+    );
+    check!(fired(&w2, 2000));
+    let i = w.interface().unwrap();
+    check_eq!(i.addr, Some((Ipv4Addr::new(10, 0, 2, 20), 24)));
+    check_eq!(i.gateway, Some(HOST));
+    check_eq!(i.dns, vec![Ipv4Addr::new(10, 0, 2, 3)]);
+    check_eq!(i.dhcp, None);
+    check!(i.raw.generation != i0.raw.generation);
+    check!(!fired(&w, 100), "the watch stayed signalled after NET_INFO");
+    check!(fired(&w2, 0), "w2 lost its notification when w was read");
+    // The same configuration again: no change, no notification.
+    let _ = w2.interface();
+    net::apply_conf(res, &st).unwrap();
+    check!(!fired(&w, 200));
+    // The static address works: the host's gateway answers a ping.
+    if servers().is_some() {
+        let p = PingSocket::new().unwrap();
+        p.send_echo(HOST, 1, b"static").unwrap();
+        let r = p.recv_echo(Some(Instant::after(Duration::from_secs(3))));
+        check!(
+            r.is_ok(),
+            "no ping reply from the static address: {:?}",
+            r.err()
+        );
+    }
+    // Link down and up.
+    net::set_link(res, false).unwrap();
+    let i = follow(&w, 2000, |i| !i.link_up);
+    check!(!i.link_up, "link still up");
+    net::set_link(res, true).unwrap();
+    let i = follow(&w, 2000, |i| i.link_up);
+    check!(i.link_up, "link still down");
+    // Back to DHCP: notified as it starts, then again when it binds the lease.
+    net::apply_conf(res, &net::conf::NetConf::Dhcp).unwrap();
+    check!(fired(&w, 2000));
+    let i = follow(&w, 10_000, |i| {
+        i.dhcp == Some("bound") && i.addr == Some((Ipv4Addr::new(10, 0, 2, 15), 24))
+    });
+    check_eq!(i.addr, Some((Ipv4Addr::new(10, 0, 2, 15), 24)));
+    check_eq!(i.dhcp, Some("bound"));
+    check_eq!(i.gateway, Some(HOST));
+    check!(dhcp_at_start);
+    // Settled: idle again. A change that lands between the clear and the read inside
+    // `interface()` is seen by that read and still leaves the watch signalled (one early
+    // wake-up, never a lost one), so read once more before expecting silence; the generation
+    // tells that early wake-up from a change after the lease was bound.
+    let settled = w.interface().unwrap();
+    check!(
+        settled.raw.generation == i.raw.generation,
+        "the interface changed after the lease was bound"
+    );
+    check!(!fired(&w, 200));
+}
+
+/// `net.conf` written by `save_conf` reads back; hostile contents are refused whole.
+fn conf_file() {
+    use net::conf::{self, NetConf, Static};
+    if !vibe_rt::fs::exists("/data") {
+        check_eq!(net::save_conf(&NetConf::Dhcp).err(), Some(Error::NOT_FOUND));
+        println!("  no /data, skipped the rest");
+        return;
+    }
+    let _ = vibe_rt::fs::remove_file(conf::PATH);
+    check_eq!(net::load_conf(), Ok(None));
+    let st = NetConf::Static(Static {
+        addr: [192, 168, 7, 9],
+        prefix: 20,
+        gateway: Some([192, 168, 0, 1]),
+        dns: vec![[1, 1, 1, 1], [9, 9, 9, 9]],
+    });
+    for c in [NetConf::Dhcp, st] {
+        net::save_conf(&c).unwrap();
+        check_eq!(net::load_conf(), Ok(Some(c)));
+        check!(!vibe_rt::fs::exists("/data/etc/net.conf.tmp"));
+    }
+    let hostile: [&[u8]; 5] = [
+        b"\x00\xff\xfe binary",
+        b"mode = static\n",
+        b"mode = static\naddress = 10.0.2.20/24\ngateway = 192.168.0.1\n",
+        b"mode = dhcp\nmode = ???\n",
+        &[b'#'; 5000],
+    ];
+    for h in hostile {
+        vibe_rt::fs::write(conf::PATH, h).unwrap();
+        let r = net::load_conf();
+        check!(
+            r.is_err(),
+            "accepted {:?}: {:?}",
+            String::from_utf8_lossy(h),
+            r
+        );
+    }
+    vibe_rt::fs::remove_file(conf::PATH).unwrap();
 }

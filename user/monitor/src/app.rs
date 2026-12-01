@@ -1,9 +1,10 @@
-//! The System Monitor window: an overview (CPU, memory and per-core graphs, system figures)
-//! and a process table with a detail pane for the selected process.
+//! The System Monitor window: an overview (CPU, memory, per-core and network graphs, system
+//! figures) and a process table with a detail pane for the selected process.
 //!
 //! Sampling is one `every_visible` timer: while the window is minimized there is no wake-up
 //! at all. A sample is two `sys_info` calls (system + process list; plus the thread list
-//! when a process is selected), a few hundred integer operations and text compares; only
+//! when a process is selected) and one `net_info`, a few hundred integer operations and text
+//! compares; only
 //! labels and rows whose text changed are repainted, and graphs only while their page is
 //! shown. Its own cost is shown in the status bar (and printed with `--trace`).
 //!
@@ -19,7 +20,8 @@ use alloc::vec::Vec;
 
 use monitor::cpu::{CpuSampler, History, MAX_CPUS};
 use monitor::fmt;
-use monitor::graph::{Painter, Style, memory_color};
+use monitor::graph::{Painter, Style, memory_color, network_colors};
+use monitor::net::{Rates, peak, scale_for};
 use monitor::table::{Col, ProcSample, Table, ThreadSample, Threads, state_name};
 use vibe_app::{Context, SourceId, WindowOptions};
 use vibe_rt::time::Instant;
@@ -36,6 +38,7 @@ enum Msg {
     Cpu(CanvasEvent),
     Mem(CanvasEvent),
     Cores(CanvasEvent),
+    Net(CanvasEvent),
     Sort(usize),
     Select(usize),
     Filter,
@@ -51,6 +54,15 @@ const SPAN_MS: u64 = 120_000;
 const CORE_ROW_H: i32 = 76;
 
 /// Value labels of the detail pane, in order.
+/// What the network card can show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetState {
+    Unknown,
+    NoAdapter,
+    Off,
+    Up,
+}
+
 const DETAIL_ROWS: [&str; 6] = [
     "State", "Started", "CPU now", "CPU time", "Memory", "Handles",
 ];
@@ -73,6 +85,9 @@ struct Monitor {
     cpu_caption: WidgetId,
     mem_value: WidgetId,
     mem_caption: WidgetId,
+    net_graph: WidgetId,
+    net_rates: WidgetId,
+    net_caption: WidgetId,
     tiles: [WidgetId; 4],
     // Processes.
     table: WidgetId,
@@ -101,6 +116,14 @@ struct Monitor {
     cpu_hist: History,
     core_hist: [History; MAX_CPUS],
     mem_hist: History,
+    net_state: NetState,
+    net: Rates,
+    net_rx: History,
+    net_tx: History,
+    /// Bytes received and sent since boot.
+    net_totals: (u64, u64),
+    /// Too narrow for the rates beside the title: they go in the caption.
+    narrow: bool,
     last_ms: u64,
     last_switches: u64,
     total_ram: u64,
@@ -142,6 +165,9 @@ impl Monitor {
             cpu_caption: WidgetId::NONE,
             mem_value: WidgetId::NONE,
             mem_caption: WidgetId::NONE,
+            net_graph: WidgetId::NONE,
+            net_rates: WidgetId::NONE,
+            net_caption: WidgetId::NONE,
             tiles: [WidgetId::NONE; 4],
             table: WidgetId::NONE,
             filter: WidgetId::NONE,
@@ -164,6 +190,12 @@ impl Monitor {
             cpu_hist: History::new(),
             core_hist: core::array::from_fn(|_| History::new()),
             mem_hist: History::new(),
+            net_state: NetState::Unknown,
+            net: Rates::new(),
+            net_rx: History::new(),
+            net_tx: History::new(),
+            net_totals: (0, 0),
+            narrow: false,
             last_ms: 0,
             last_switches: 0,
             total_ram: si.map_or(0, |s| s.total_ram),
@@ -211,13 +243,32 @@ impl Monitor {
                                     b.caption("").bind(&mut m.mem_caption);
                                 });
                             });
-                        b.card().spacing(8).children(|b| {
-                            b.heading(if ncpu == 1 { "Processor" } else { "Processors" });
-                            b.canvas(Color::TRANSPARENT)
-                                .height(core_rows * CORE_ROW_H - 8)
-                                .on_event(Msg::Cores)
-                                .bind(&mut m.cores);
-                        });
+                        b.row()
+                            .spacing(12)
+                            .align_items(Align::Stretch)
+                            .children(|b| {
+                                b.card().flex(3).spacing(8).children(|b| {
+                                    b.heading(if ncpu == 1 { "Processor" } else { "Processors" });
+                                    b.canvas(Color::TRANSPARENT)
+                                        .height(core_rows * CORE_ROW_H - 8)
+                                        .on_event(Msg::Cores)
+                                        .bind(&mut m.cores);
+                                });
+                                // No taller than the processors card beside it (one row of
+                                // cores): the graph takes whatever height the row has.
+                                b.card().flex(2).spacing(6).children(|b| {
+                                    b.row().spacing(8).align_items(Align::Center).children(|b| {
+                                        b.heading("Network").fill();
+                                        b.label("").small().bind(&mut m.net_rates);
+                                    });
+                                    b.canvas(Color::TRANSPARENT)
+                                        .fill()
+                                        .min_height(40)
+                                        .on_event(Msg::Net)
+                                        .bind(&mut m.net_graph);
+                                    b.caption("").bind(&mut m.net_caption);
+                                });
+                            });
                         b.row().spacing(12).children(|b| {
                             for (k, name) in ["Uptime", "Processes", "Threads", "Switches"]
                                 .iter()
@@ -364,6 +415,7 @@ impl Monitor {
         // A pause (minimized) longer than a few periods: start the deltas afresh.
         if self.last_ms != 0 && now_ms.saturating_sub(self.last_ms) > 3 * self.period {
             self.cpu.reset();
+            self.net.reset();
         }
         let dt_ms = now_ms.saturating_sub(self.last_ms);
         if let Some(load) = self.cpu.sample(si.uptime_ns, &si.idle_ns) {
@@ -376,6 +428,7 @@ impl Monitor {
         self.total_ram = si.total_ram;
         self.mem_hist
             .push(now_ms, used as f32 / si.total_ram.max(1) as f32);
+        self.sample_net(ui, si.uptime_ns, now_ms);
         let procs = sysinfo::processes().unwrap_or_default();
         self.protected.clear();
         let mut up = procs.iter().find(|p| p.pid == self.me).map(|p| p.parent);
@@ -491,7 +544,7 @@ impl Monitor {
                 .and_then(|t| t.find(self.me))
                 .map_or(0, |p| p.mem);
             println!(
-                "monitor: sample {} cost {} us (model {} us, graphs {} us) cpu {} procs {} own {} mem {} KiB top {}",
+                "monitor: sample {} cost {} us (model {} us, graphs {} us) cpu {} procs {} own {} mem {} KiB net {} {} B/s top {}",
                 self.samples,
                 cost / 1000,
                 t_model / 1000,
@@ -500,8 +553,55 @@ impl Monitor {
                 procs.len(),
                 self.text2,
                 own_mem / 1024,
+                self.net_rx.last().map_or(0, |s| s.1 as u64),
+                self.net_tx.last().map_or(0, |s| s.1 as u64),
                 self.top_name(ui)
             );
+        }
+    }
+
+    /// One `net_info`: throughput since the last sample, totals, the card's texts.
+    fn sample_net(&mut self, ui: &mut Ui<Msg>, uptime_ns: u64, now_ms: u64) {
+        let i = vibe_rt::net::interface().ok();
+        let state = match &i {
+            Some(i) if i.present => NetState::Up,
+            Some(i) if i.disabled => NetState::Off,
+            _ => NetState::NoAdapter,
+        };
+        if state != self.net_state {
+            self.net_state = state;
+            self.net.reset();
+            self.net_rx.clear();
+            self.net_tx.clear();
+        }
+        let (rates, caption) = match (state, &i) {
+            (NetState::Up, Some(i)) => {
+                let (rx, tx) = (i.raw.rx_bytes, i.raw.tx_bytes);
+                self.net_totals = (rx, tx);
+                if let Some((r, t)) = self.net.sample(uptime_ns, rx, tx) {
+                    self.net_rx.push(now_ms, r);
+                    self.net_tx.push(now_ms, t);
+                }
+                let (r, t) = (
+                    self.net_rx.last().map_or(0.0, |s| s.1),
+                    self.net_tx.last().map_or(0.0, |s| s.1),
+                );
+                let mut a = String::new();
+                fmt::rate(&mut a, r);
+                fmt::rate(&mut self.text2, t);
+                let rates = format!("{a} in \u{b7} {} out", self.text2);
+                fmt::bytes(&mut a, rx);
+                fmt::bytes(&mut self.text2, tx);
+                (rates, format!("Total {a} in \u{b7} {} out", self.text2))
+            }
+            (NetState::Off, _) => (String::new(), String::from("net=off on the command line")),
+            _ => (String::new(), String::new()),
+        };
+        if self.narrow {
+            ui.set_text(self.net_caption, &rates);
+        } else {
+            ui.set_text(self.net_rates, &rates);
+            ui.set_text(self.net_caption, &caption);
         }
     }
 
@@ -622,6 +722,7 @@ impl Monitor {
             top_label: label,
             span_ms: SPAN_MS,
             max_gap_ms: self.period * 5 / 2,
+            max: 1.0,
         }
     }
 
@@ -629,6 +730,49 @@ impl Monitor {
         self.draw_cpu(ui);
         self.draw_mem(ui);
         self.draw_cores(ui);
+        self.draw_net(ui);
+    }
+
+    /// Received (filled) and sent (line) on one auto-scaled axis, or why there is nothing.
+    fn draw_net(&mut self, ui: &mut Ui<Msg>) {
+        let now = self.now_ms();
+        let (rx_c, tx_c) = network_colors(ui.theme().dark);
+        let top = peak(&self.net_rx, now, SPAN_MS).max(peak(&self.net_tx, now, SPAN_MS));
+        let mut lead = String::new();
+        fmt::scale(&mut lead, scale_for(top));
+        let st = Style {
+            top_label: None,
+            max: scale_for(top) as f32,
+            ..self.style(ui.theme(), rx_c, None)
+        };
+        let empty = match self.net_state {
+            NetState::Up => None,
+            NetState::Off => Some("Networking is off"),
+            _ => Some("No network adapter"),
+        };
+        let (rx, tx, painter) = (&self.net_rx, &self.net_tx, &mut self.painter);
+        ui.draw_canvas(self.net_graph, |d| {
+            let t = *d.theme;
+            let r = Rect::new(0, 0, d.size().w, d.size().h);
+            if let Some(why) = empty {
+                d.canvas.fill_rect(r, t.colors.surface);
+                let st = vibe_gfx::TextStyle::new(t.fonts.ui, t.small_size, t.colors.text_dim);
+                let w = vibe_gfx::measure(&st, why) as i32;
+                let p = Point::new((r.w - w) / 2, r.h / 2 + t.px(4));
+                vibe_gfx::draw_text(&mut d.canvas, d.glyphs, &st, p, why);
+                return;
+            }
+            painter.paint(&mut d.canvas, d.glyphs, &t, r, rx, now, &st);
+            painter.line(&mut d.canvas, r, tx, now, &Style { color: tx_c, ..st });
+            painter.legend(
+                &mut d.canvas,
+                d.glyphs,
+                &t,
+                r,
+                &lead,
+                &[(rx_c, "in"), (tx_c, "out")],
+            );
+        });
     }
 
     fn now_ms(&self) -> u64 {
@@ -735,6 +879,7 @@ impl App for Monitor {
             Msg::Cpu(CanvasEvent::Resized(_)) => self.draw_cpu(ui),
             Msg::Mem(CanvasEvent::Resized(_)) => self.draw_mem(ui),
             Msg::Cores(CanvasEvent::Resized(_)) => self.draw_cores(ui),
+            Msg::Net(CanvasEvent::Resized(_)) => self.draw_net(ui),
             Msg::Width(CanvasEvent::Resized(sz)) => {
                 // The detail pane needs room beside a readable table; the cost figure
                 // gives way to the status text in narrow windows. (Logical widths.)
@@ -747,9 +892,12 @@ impl App for Monitor {
                 let role = if sz.w >= 760 { TextRole::Title } else { TextRole::Heading };
                 ui.set_role(self.cpu_value, role);
                 ui.set_role(self.mem_value, role);
+                // The rates move from beside the network title to its caption.
+                self.narrow = sz.w < 760;
+                ui.set_visible(self.net_rates, !self.narrow);
             }
             Msg::Width(_) => {}
-            Msg::Cpu(_) | Msg::Mem(_) | Msg::Cores(_) => {}
+            Msg::Cpu(_) | Msg::Mem(_) | Msg::Cores(_) | Msg::Net(_) => {}
             Msg::Sort(i) => {
                 let Some(col) = Col::from_index(i) else {
                     return;
