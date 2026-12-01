@@ -630,7 +630,10 @@ fn openssh_client() {
     };
     let o = f3.ssh("id", &["-v"], Some("sleep 3500"), None);
     assert_eq!(o.status, 0, "{}", o.stderr);
-    let probes = o.stderr.matches("rtype keepalive@openssh.com want_reply 1").count();
+    let probes = o
+        .stderr
+        .matches("rtype keepalive@openssh.com want_reply 1")
+        .count();
     assert!(probes >= 2, "{probes} probes seen by the client");
     eprintln!("keep-alive: {probes} probes answered, idle session kept");
 
