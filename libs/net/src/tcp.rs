@@ -148,6 +148,8 @@ pub struct Tcb {
     fin_queued: bool,
     /// Our FIN has been sent (its sequence number is `snd_una + tx.len()` from then on).
     fin_sent: bool,
+    /// ... and acknowledged: nothing is left to send.
+    fin_acked: bool,
     // --- receive side
     irs: u32,
     rcv_nxt: u32,
@@ -221,6 +223,7 @@ impl Tcb {
             tx: Ring::new(p.tx_buf),
             fin_queued: false,
             fin_sent: false,
+            fin_acked: false,
             irs: 0,
             rcv_nxt: 0,
             rcv_wscale: wscale_for(p.rx_buf),
@@ -791,7 +794,7 @@ impl Tcb {
             return None;
         }
         // Our FIN acknowledged?
-        let fin_acked = self.fin_sent && self.snd_una == self.snd_max && self.tx.is_empty();
+        let fin_acked = self.fin_acked;
         match self.state {
             State::FinWait1 if fin_acked => {
                 self.state = State::FinWait2;
@@ -864,6 +867,7 @@ impl Tcb {
         let mut bytes = acked as usize;
         if self.fin_sent && ack == self.snd_max && bytes > self.tx.len() {
             bytes -= 1; // the FIN's sequence number
+            self.fin_acked = true;
         }
         self.tx.consume(bytes);
         self.snd_una = ack;
@@ -1069,9 +1073,10 @@ impl Tcb {
         self.tx.len().saturating_sub(off)
     }
 
-    /// The FIN is at or before `snd_nxt` (sent and not rolled back).
+    /// The FIN is at or before `snd_nxt` (sent and not rolled back), or acknowledged.
     fn fin_pending_sent(&self) -> bool {
-        self.fin_sent && self.snd_nxt.wrapping_sub(self.snd_una) as usize > self.tx.len()
+        self.fin_acked
+            || (self.fin_sent && self.snd_nxt.wrapping_sub(self.snd_una) as usize > self.tx.len())
     }
 
     /// Next segment to send now, if any. Updates send state as if it was sent.
@@ -1127,7 +1132,7 @@ impl Tcb {
         if self.rexmit_one {
             self.rexmit_one = false;
             let len = self.tx.len().min(self.mss as usize);
-            let fin = self.fin_sent && len == self.tx.len();
+            let fin = self.fin_sent && !self.fin_acked && len == self.tx.len();
             if len > 0 || fin {
                 let mut flags = ACK;
                 if fin {

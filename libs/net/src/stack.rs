@@ -295,6 +295,7 @@ pub struct Stack {
     arp_wait: Vec<(Ipv4Addr, u16)>,
     changed: Vec<u16>,
     buffer_used: usize,
+    port_counter: u32,
     // queues
     ctlq: VecDeque<CtlPkt>,
     ctl_bytes: usize,
@@ -331,6 +332,7 @@ impl Stack {
             arp_wait: Vec::new(),
             changed: Vec::new(),
             buffer_used: 0,
+            port_counter: 0,
             ctlq: VecDeque::new(),
             ctl_bytes: 0,
             arp_out: VecDeque::new(),
@@ -793,6 +795,26 @@ impl Stack {
     fn ephemeral(&mut self, kind: Kind) -> Result<u16, Error> {
         let span = (EPHEMERAL.1 - EPHEMERAL.0) as u32 + 1;
         let start = self.rng.below(span as u64) as u32;
+        self.ephemeral_from(kind, start)
+    }
+
+    /// Port for a connection to `remote` (RFC 6056 algorithm 3: a keyed hash of the
+    /// destination plus a counter). Consecutive connections to one server walk through the
+    /// whole range before a port comes back, so a port is never reused while the server
+    /// may still hold the previous connection in TIME-WAIT (a SYN that hits one is
+    /// typically answered with RST: "connection refused").
+    fn ephemeral_for(&mut self, remote: SocketAddr) -> Result<u16, Error> {
+        let mut k = [0u8; 6];
+        k[..4].copy_from_slice(&remote.ip.v4().0);
+        k[4..].copy_from_slice(&remote.port.to_be_bytes());
+        let span = (EPHEMERAL.1 - EPHEMERAL.0) as u32 + 1;
+        self.port_counter = self.port_counter.wrapping_add(1);
+        let start = (self.rng.hash(&k) as u32).wrapping_add(self.port_counter) % span;
+        self.ephemeral_from(Kind::Tcp, start)
+    }
+
+    fn ephemeral_from(&mut self, kind: Kind, start: u32) -> Result<u16, Error> {
+        let span = (EPHEMERAL.1 - EPHEMERAL.0) as u32 + 1;
         for k in 0..span {
             let p = EPHEMERAL.0 + ((start + k) % span) as u16;
             let used = match kind {
@@ -963,7 +985,7 @@ impl Stack {
                 let port = if held {
                     bound.port
                 } else {
-                    let p = self.ephemeral(Kind::Tcp)?;
+                    let p = self.ephemeral_for(remote)?;
                     self.take_tcp_port(p);
                     p
                 };

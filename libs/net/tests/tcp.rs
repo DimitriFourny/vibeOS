@@ -34,7 +34,11 @@ fn handshake_and_both_directions() {
         let t = n.now;
         n.s(1).close(s, t)
     };
+    // The close costs a handful of segments, never a stream of them.
+    n.keep_log = true;
     n.run_for(10 * S);
+    let after = n.log.iter().filter(|(_, _, f)| parse_tcp(f).is_some()).count();
+    assert!(after <= 4, "{after} segments after both sides closed");
     assert_eq!(n.s(0).socket_count(), 0);
     assert_eq!(n.s(1).socket_count(), 1); // the listener
     assert_eq!(n.s(0).buffer_bytes(), 0);
@@ -609,4 +613,23 @@ fn half_close_keeps_other_direction() {
     let data = pattern(100_000, 7);
     let got = n.transfer(1, s, 0, c, &data, true, 10 * S);
     same(&got, &data);
+}
+
+#[test]
+fn active_close_with_idle_peer_is_quiet() {
+    let mut n = Net::new(2, 20);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    n.keep_log = true;
+    {
+        let t = n.now;
+        n.s(0).close(c, t);
+    }
+    // The peer neither reads the FIN nor closes: FIN + ACK, then silence.
+    n.run_for(20 * S);
+    let segs = n.log.iter().filter(|(_, _, f)| parse_tcp(f).is_some()).count();
+    assert!(segs <= 3, "{segs} segments while the peer idles");
+    assert_eq!(state(&mut n, 1, s), Some(State::CloseWait));
+    // FIN-WAIT-2 of an orphan gives up after 30 s.
+    n.run_for(20 * S);
+    assert_eq!(n.s(0).socket_count(), 0);
 }
