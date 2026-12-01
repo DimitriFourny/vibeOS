@@ -9,6 +9,7 @@
 //! * `wget` of the 8 MiB file saves it to `/data`, and `cksum` in the guest prints the CRC
 //!   and size the host computes for the same bytes;
 //! * an endless `ping` is interrupted with Ctrl-C: the summary is printed, the prompt is back;
+//! * `nc` to the host's TCP and UDP echo servers: typed lines come back; Ctrl-D ends TCP;
 //! * `curl` and `wget` of an `https://` URL fail at once with the no-TLS message;
 //! * the log holds no panic.
 //!
@@ -98,13 +99,21 @@ fn run_cmd(
     }
 }
 
+/// The last non-empty row.
+fn last_line(rows: &[String]) -> &str {
+    rows.iter()
+        .rev()
+        .find(|l| !l.is_empty())
+        .map_or("", |l| l.as_str())
+}
+
 fn has(rows: &[String], text: &str) -> bool {
     rows.iter().any(|r| r.contains(text))
 }
 
 pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     let mut r = Report::default();
-    let (http, _tcp, _udp, dns) = *PORTS.get().ok_or("servers not started")?;
+    let (http, tcp, udp, dns) = *PORTS.get().ok_or("servers not started")?;
     sleep(300);
     s.chord(&["alt", "f1"])?;
     sleep(300);
@@ -215,13 +224,43 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
             .any(|l| l.contains("packets transmitted") && l.contains("0% packet loss")),
         || format!("ping Ctrl-C summary: {rows:?}"),
     );
-    r.check(
-        rows.last().is_some_and(|l| l.starts_with("vibe:")) || has(&rows, &prompt),
-        || format!("no prompt after Ctrl-C: {rows:?}"),
-    );
+    r.check(last_line(&rows).starts_with("vibe:"), || {
+        format!("no prompt after Ctrl-C: {rows:?}")
+    });
     shot(s, "net-04-ctrlc", out)?;
 
-    // 7. https fails at once, clearly.
+    // 7. nc both ways: typed lines go to the host's echo servers and come back; Ctrl-D
+    //    half-closes TCP (the echo server then closes, nc exits); UDP ends with Ctrl-C.
+    type_line(s, "clear")?;
+    sleep(150);
+    type_line(s, &format!("nc 10.0.2.2 {tcp}"))?;
+    sleep(800);
+    type_line(s, "echo me over tcp")?;
+    sleep(800);
+    s.chord(&["ctrl", "d"])?;
+    sleep(800);
+    let rows = dump(s)?;
+    let echoed = rows.iter().filter(|l| *l == "echo me over tcp").count();
+    r.check(echoed == 2, || format!("nc tcp (typed + echoed): {rows:?}"));
+    r.check(last_line(&rows).starts_with("vibe:"), || {
+        format!("nc did not exit after Ctrl-D: {rows:?}")
+    });
+    type_line(s, "clear")?;
+    sleep(150);
+    type_line(s, &format!("nc -u 10.0.2.2 {udp}"))?;
+    sleep(800);
+    type_line(s, "datagram")?;
+    sleep(800);
+    s.chord(&["ctrl", "c"])?;
+    sleep(500);
+    let rows = dump(s)?;
+    r.check(
+        rows.iter().filter(|l| *l == "datagram").count() == 2,
+        || format!("nc udp: {rows:?}"),
+    );
+    shot(s, "net-05-nc", out)?;
+
+    // 8. https fails at once, clearly.
     let rows = run_cmd(s, "curl https://example.com/", 10, |rows| {
         has(rows, "curl:")
     })?;
@@ -236,9 +275,9 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         has(&rows, "wget: https is not supported yet (no TLS)"),
         || format!("wget https: {rows:?}"),
     );
-    shot(s, "net-05-https", out)?;
+    shot(s, "net-06-https", out)?;
 
-    // 8. Clean log.
+    // 9. Clean log.
     let log = s.serial_lines();
     let bad: Vec<&String> = log
         .iter()
