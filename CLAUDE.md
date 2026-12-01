@@ -196,14 +196,17 @@ userspace).
   user name. Host key `/data/etc/ssh/host_ed25519_key` (+ `.pub`), made on first start; no entropy
   source, no sshd. `ssh host` gets `/bin/sh` in a pty (Ctrl-C byte -> the Ctrl-C rule, window changes),
   `ssh host CMD` runs `sh -c CMD` on plain streams (`TERM=dumb`) with its exit status; `env` passes `LANG`,
-  `LC_*` and (without a pty) `TERM`. In a pty, Ctrl-C reaches the program after everything typed before
-  it (`vibe_ssh::typed`). Refused: forwarding of any kind, agent/X11, subsystems (no sftp/scp). The shell
+  `LC_*` and (without a pty) `TERM`. In a pty, Ctrl-C is never held back: what the program's input queue
+  already took stays ahead of it, type-ahead still waiting for room is discarded (a tty's INTR;
+  `vibe_ssh::typed`). Refused: forwarding of any kind, agent/X11, subsystems (no sftp/scp). The shell
   gets no root resource (no `poweroff`); ending a session kills `sh`, not what it started. Limits: 6
-  connections, 3 authenticating (a newcomer pushes out the oldest; identification 5 s, key exchange 10 s,
-  login 30 s from the connection's start), 2 sessions each; an idle client is probed every
+  connections, 3 authenticating (when full, a newcomer pushes out a random connection that has not sent
+  its identification yet, else is refused: `vibe_ssh::admit`; identification 5 s, key exchange 10 s, login
+  30 s from the connection's start), 2 sessions each, 4 accepts per loop turn, `authorized_keys` read at
+  the first key offered, lines about unauthenticated connections rate-limited; an idle client is probed every
   `alive_interval` s (sshd.conf, 60) and dropped after `alive_count` (3) unanswered probes. init restarts
-  a crashed sshd (backoff 1..16 s, 5 times), not one that refused to start (exit 2 settings, 3 no
-  entropy/host key/port).
+  a crashed or killed sshd (backoff 1..16 s, 5 times; to stop it, set `enabled = no` first), not one that
+  refused to start (exit 2 settings, 3 no entropy/host key/port).
   From the host: `cargo xtask run --ssh --ssh-key FILE.pub`, then `ssh -p 2222 vibe@127.0.0.1` (OpenSSH 10
   prints a post-quantum warning: `-o WarnWeakCrypto=no`).
 

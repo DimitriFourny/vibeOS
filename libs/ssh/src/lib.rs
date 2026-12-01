@@ -101,4 +101,4 @@ mod tests;
 
 pub use error::{Error, Result};
 pub use keys::{AuthorizedKeys, HostKey};
-pub use server::{Config, Event, Limits, Pty, Server, Signal, WinSize};
+pub use server::{Config, Event, KeySource, Limits, Pty, Server, Signal, WinSize};

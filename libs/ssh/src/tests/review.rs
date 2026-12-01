@@ -80,6 +80,7 @@ fn full_transcript_known_answers() {
         p.c.input(&out).unwrap();
     }
     assert_eq!(p.s.session_id().unwrap().to_vec(), hex(H1));
+    assert_eq!(p.s.last_exchange_hash().unwrap().to_vec(), hex(H1));
     // KEXINIT, KEX_ECDH_REPLY, NEWKEYS in the clear, then EXT_INFO under D1 (sequence 0).
     let ext = open(D1, 0, after_clear(&server_wire, 3));
     assert_eq!(ext[0], EXT_INFO);
@@ -104,8 +105,7 @@ fn full_transcript_known_answers() {
     assert!(p.feed_server(&seal(C2, &m)));
     let reply = p.s.output().to_vec();
     assert_eq!(open(D2, 0, &reply), [REQUEST_FAILURE]);
-    // (H2 itself is not visible from outside; the keys derived from it are checked.)
-    let _ = H2;
+    assert_eq!(p.s.last_exchange_hash().unwrap().to_vec(), hex(H2));
 }
 
 #[test]
@@ -280,4 +280,84 @@ fn errors_of_glue_calls_are_kept() {
     assert_eq!(p.s.channel_room(ch), 0);
     assert!(p.s.channel_eof(ch).is_err());
     assert!(p.s.channel_consumed(ch, 1).is_err());
+}
+
+#[test]
+fn authorized_keys_load_once_and_only_when_authentication_starts() {
+    use crate::keys::AuthorizedKeys;
+    use crate::server::{Config, KeySource, Server};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let loads = Rc::new(Cell::new(0));
+    let l = loads.clone();
+    let cfg = Config {
+        authorized_keys: KeySource::Load(std::boxed::Box::new(move || {
+            l.set(l.get() + 1);
+            AuthorizedKeys::from_keys(vec![*user_key().public()])
+        })),
+        limits: Limits::default(),
+    };
+    let mut p = Pair::new(Limits::default());
+    p.s = Server::new(host_key(), cfg, TestRng(1), 0);
+    // Key exchange, service, a "none" probe: nothing loaded yet.
+    assert!(p.pump());
+    p.c.service_request(b"ssh-userauth").unwrap();
+    p.c.userauth_method("vibe", "none", &[]).unwrap();
+    assert!(p.pump());
+    assert_eq!(loads.get(), 0);
+    // The first public key attempt loads them; later ones reuse them.
+    p.c.userauth_request("vibe", &stranger_key(), true).unwrap();
+    p.c.userauth_request("vibe", &user_key(), false).unwrap();
+    p.c.userauth_request("vibe", &user_key(), true).unwrap();
+    assert!(p.pump());
+    assert_eq!(loads.get(), 1);
+    assert!(p.s.is_authenticated());
+}
+
+/// A client being served slowly (it reads a trickle of a large output backlog, so input
+/// processing stays paused and its packets wait) is alive: bytes moving either way count,
+/// it is not probed to death.
+#[test]
+fn slow_reader_is_not_taken_for_dead() {
+    let l = Limits {
+        alive_interval_ms: 1000,
+        alive_max: 2,
+        ..Limits::default()
+    };
+    let mut p = Pair::new(l);
+    p.login();
+    let ch = p.start(Some("x"));
+    // Requests that each need a reply, while the client does not read: the output grows
+    // past the backlog limit and input processing pauses.
+    p.client_reads = false;
+    for _ in 0..20_000 {
+        p.c.request(ch, "keepalive@openssh.com", true, &[]).unwrap();
+    }
+    let pending = p.c.take_output();
+    let mut at = 0;
+    while p.s.output().len() <= crate::server::OUTPUT_LIMIT {
+        let n = p.s.input_space().len().min(pending.len() - at);
+        assert!(n > 0);
+        p.s.input_space()[..n].copy_from_slice(&pending[at..at + n]);
+        p.s.input_filled(n);
+        at += n;
+        p.poll_server();
+    }
+    assert!(p.s.output().len() > crate::server::OUTPUT_LIMIT);
+    // For 20 intervals the client reads a byte every 400 ms (a link too slow to deliver one
+    // reply per interval) and keeps sending.
+    for i in 1..=50u64 {
+        p.now = i * 400;
+        p.s.output_sent(1);
+        let n = p.s.input_space().len().min(pending.len() - at).min(64);
+        p.s.input_space()[..n].copy_from_slice(&pending[at..at + n]);
+        p.s.input_filled(n);
+        at += n;
+        p.poll_server();
+        assert!(p.err.is_none(), "dropped at {} ms: {:?}", p.now, p.err);
+    }
+    assert!(
+        p.s.output().len() > crate::server::OUTPUT_LIMIT,
+        "input stayed paused"
+    );
 }

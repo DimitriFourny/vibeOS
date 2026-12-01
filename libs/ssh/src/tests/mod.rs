@@ -103,7 +103,7 @@ impl Pair {
 
     pub fn with_seeds(limits: Limits, s: u64, c: u64) -> Pair {
         let cfg = Config {
-            authorized_keys: AuthorizedKeys::from_keys(std::vec![*user_key().public()]),
+            authorized_keys: AuthorizedKeys::from_keys(std::vec![*user_key().public()]).into(),
             limits,
         };
         Pair {

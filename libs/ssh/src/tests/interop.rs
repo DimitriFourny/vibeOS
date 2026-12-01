@@ -214,7 +214,7 @@ fn serve(mut sock: TcpStream, limits: Limits, authorized: AuthorizedKeys) {
         .unwrap();
     let host = Rc::new(HostKey::from_seed(&[0x5a; 32]));
     let cfg = Config {
-        authorized_keys: authorized,
+        authorized_keys: authorized.into(),
         limits,
     };
     let mut s = Server::new(host, cfg, TestRng(u64::from_le_bytes(seed)), now());

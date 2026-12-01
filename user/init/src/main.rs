@@ -28,7 +28,9 @@
 //! defaults < the file < the command line) and exits at once when disabled. If it dies
 //! otherwise than by a clean refusal (exit 0, 2: bad settings, 3: no entropy/host key/port,
 //! each logged by sshd), init restarts it after 1, 2, 4, 8, 16 s; after 5 restarts with no
-//! run of 10 minutes in between it gives up.
+//! run of 10 minutes in between it gives up. A *killed* sshd is restarted too (init cannot
+//! tell a kill from a crash): to stop it for good, set `enabled = no` in sshd.conf (or boot
+//! with `sshd=off`) first; the restarted sshd then reads that and exits.
 //!
 //! A session receives the display, the input queue and a duplicate of the root resource (so
 //! the desktop's power menu can power off / reboot), and as arguments the values of its flag
@@ -423,7 +425,35 @@ fn main() {
         }
         match handle::wait_many(&mut items, sshd.restart_at) {
             Ok(_) => {}
-            Err(_) => continue,
+            Err(vibe_rt::Error::TIMED_OUT) => continue,
+            Err(e) => {
+                // A handle that cannot be waited on would make this loop spin: find it and
+                // stop watching that process (each is checked alone, without blocking).
+                let now = Some(Instant::from_nanos(0));
+                let bad = |p: &Process| {
+                    let mut it = [wait_item(p, signals::TERMINATED)];
+                    !matches!(
+                        handle::wait_many(&mut it, now),
+                        Ok(_) | Err(vibe_rt::Error::TIMED_OUT)
+                    )
+                };
+                println!("init: wait failed ({:?})", e);
+                if sshd.proc.as_ref().is_some_and(bad) {
+                    sshd.proc = None;
+                }
+                if let Some(s) = session.as_mut()
+                    && s.proc.as_ref().is_some_and(bad)
+                {
+                    s.proc = None;
+                }
+                if shell.as_ref().is_some_and(bad) {
+                    println!("init: lost the shell, powering off");
+                    poweroff(root);
+                }
+                // Whatever it was, never retry faster than this.
+                vibe_rt::time::sleep(Duration::from_millis(100));
+                continue;
+            }
         }
         if let Some(sh) = &shell
             && items[0].observed & signals::TERMINATED != 0

@@ -6,14 +6,20 @@
 //! `vibe_rt::session`: delivered to a program that catches it, otherwise the program is
 //! terminated).
 //!
-//! **Order.** Bytes typed before a Ctrl-C are handed to the program's input stream *before*
-//! the interrupt is sent: [`TypedInput::deliver`] splits at each 0x03, and sends the interrupt
-//! only once the sink took everything before it (if the program's input queue is full, the
-//! rest and the interrupt wait together until it has room). What the program does with
-//! input it has not read yet when the interrupt arrives is up to it: the stream and the
-//! control channel are two queues. (A Unix tty would discard such type-ahead; the vibeOS
-//! shell, like under the GUI terminal and the serial console, reads it after handling the
-//! interrupt.)
+//! **The rule (a Unix tty's INTR):** an interrupt is never held back. Bytes typed before a
+//! Ctrl-C that the program's input queue already accepted stay ahead of it; bytes not
+//! delivered yet — held here because the queue was full, or in the session's backlog — are
+//! **discarded** by the Ctrl-C, which is then delivered at once. So a program that does not
+//! read (a busy loop, `sleep`) can always be interrupted, however much was typed ahead, and
+//! the discarded bytes give their window back to the client.
+//!
+//! What the program does with input it has not read yet when the interrupt arrives is up to
+//! it: the stream and the control channel are two queues. (The vibeOS shell, as under the GUI
+//! terminal and the serial console, reads such a line after handling the interrupt.)
+//!
+//! One limit no server can lift: a client whose whole channel window is used by type-ahead
+//! the program does not read cannot send the Ctrl-C byte at all until the window re-opens;
+//! that takes 64 KiB of unread typing (a paste), as with any flow-controlled terminal.
 
 use alloc::vec::Vec;
 
@@ -23,6 +29,8 @@ pub trait Sink {
     fn send(&mut self, bytes: &[u8]);
     /// A backlog is waiting for room in the program's input queue.
     fn blocked(&self) -> bool;
+    /// Drops the backlog (bytes not yet in the program's queue).
+    fn discard(&mut self);
     /// Ctrl-C.
     fn interrupt(&mut self);
 }
@@ -35,41 +43,42 @@ pub struct TypedInput {
 }
 
 impl TypedInput {
-    pub fn push(&mut self, data: &[u8]) {
-        self.held.extend_from_slice(data);
+    /// Takes bytes from the client: what fits goes to the program, a Ctrl-C is applied at
+    /// once (see the module docs), the rest waits for [`TypedInput::deliver`].
+    pub fn push(&mut self, data: &[u8], sink: &mut impl Sink) {
+        let mut rest = data;
+        while let Some(i) = rest.iter().position(|&b| b == 0x03) {
+            self.held.extend_from_slice(&rest[..i]);
+            self.deliver(sink);
+            // Whatever could not be delivered before the Ctrl-C is flushed by it.
+            self.held.clear();
+            if sink.blocked() {
+                sink.discard();
+            }
+            sink.interrupt();
+            rest = &rest[i + 1..];
+        }
+        self.held.extend_from_slice(rest);
+        self.deliver(sink);
     }
 
-    /// Hands what it can to `sink`, in order (see the module docs). Call again when the sink
-    /// is no longer blocked. Returns the number of typed bytes processed (0x03 included).
-    pub fn deliver(&mut self, sink: &mut impl Sink) -> usize {
-        let mut done = 0;
-        while done < self.held.len() && !sink.blocked() {
-            let rest = &self.held[done..];
-            match rest.iter().position(|&b| b == 0x03) {
-                None => {
-                    sink.send(rest);
-                    done = self.held.len();
-                }
-                // Everything before it went to the program and no backlog remains.
-                Some(0) => {
-                    sink.interrupt();
-                    done += 1;
-                }
-                Some(i) => {
-                    sink.send(&rest[..i]);
-                    done += i;
-                }
-            }
+    /// Hands held bytes to `sink` while it is not blocked; call again when it has room.
+    pub fn deliver(&mut self, sink: &mut impl Sink) {
+        if !self.held.is_empty() && !sink.blocked() {
+            sink.send(&self.held);
+            self.held.clear();
         }
-        self.held.drain(..done);
         if self.held.is_empty() && self.held.capacity() > 4096 {
             self.held = Vec::new();
         }
-        done
     }
 
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
     }
 }
 
@@ -93,6 +102,10 @@ mod tests {
 
     impl Sink for Prog {
         fn send(&mut self, b: &[u8]) {
+            if !self.backlog.is_empty() {
+                self.backlog.extend_from_slice(b);
+                return;
+            }
             let n = b.len().min(self.room);
             self.room -= n;
             if n > 0 {
@@ -103,13 +116,25 @@ mod tests {
         fn blocked(&self) -> bool {
             !self.backlog.is_empty()
         }
+        fn discard(&mut self) {
+            self.backlog.clear();
+        }
         fn interrupt(&mut self) {
-            assert!(self.backlog.is_empty(), "interrupt overtook typed bytes");
+            // Never behind bytes it would overtake: the backlog was delivered or dropped.
+            assert!(self.backlog.is_empty(), "interrupt overtook a backlog");
             self.ops.push(Op::Int);
         }
     }
 
     impl Prog {
+        fn new(room: usize) -> Prog {
+            Prog {
+                ops: vec![],
+                room,
+                backlog: vec![],
+            }
+        }
+
         /// The program read everything: the backlog moves into the queue.
         fn drain(&mut self, room: usize) {
             self.room = room;
@@ -119,15 +144,10 @@ mod tests {
     }
 
     #[test]
-    fn bytes_before_ctrl_c_go_first() {
+    fn delivered_bytes_stay_ahead_of_ctrl_c() {
         let mut t = TypedInput::default();
-        let mut p = Prog {
-            ops: vec![],
-            room: 1000,
-            backlog: vec![],
-        };
-        t.push(b"grep never\r\x03echo after\r\x03\x03");
-        assert_eq!(t.deliver(&mut p), 25);
+        let mut p = Prog::new(1000);
+        t.push(b"grep never\r\x03echo after\r\x03\x03", &mut p);
         assert_eq!(
             p.ops,
             [
@@ -142,31 +162,75 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_waits_for_a_full_queue() {
+    fn ctrl_c_flushes_what_was_not_delivered() {
         let mut t = TypedInput::default();
-        let mut p = Prog {
-            ops: vec![],
-            room: 4,
-            backlog: vec![],
-        };
-        t.push(b"abcdefgh\x03xy");
-        t.deliver(&mut p);
-        // Four bytes in the queue, four in the backlog: the interrupt and "xy" wait.
+        let mut p = Prog::new(4);
+        t.push(b"abcdefgh", &mut p);
         assert_eq!(p.ops, [Op::Bytes(b"abcd".to_vec())]);
-        assert!(!t.is_empty());
-        t.push(b"z");
-        assert_eq!(t.deliver(&mut p), 0);
+        // "efgh" waits in the backlog; more typing waits here.
+        t.push(b"ij", &mut p);
+        assert_eq!(t.len(), 2);
+        // Ctrl-C: "abcd" (in the queue) stays ahead; "efgh" and "ij" are dropped.
+        t.push(b"\x03xy", &mut p);
+        assert_eq!(p.ops, [Op::Bytes(b"abcd".to_vec()), Op::Int]);
+        // The queue is still full: "xy" waits in the backlog, and goes when there is room.
+        assert_eq!(p.backlog, b"xy");
+        assert!(t.is_empty());
         p.drain(100);
         t.deliver(&mut p);
-        assert_eq!(
-            p.ops,
-            [
-                Op::Bytes(b"abcd".to_vec()),
-                Op::Bytes(b"efgh".to_vec()),
-                Op::Int,
-                Op::Bytes(b"xyz".to_vec())
-            ]
-        );
+        assert_eq!(p.ops.last(), Some(&Op::Bytes(b"xy".to_vec())));
         assert!(t.is_empty());
+    }
+
+    /// The reviewer's case: a program that never reads, 65 keystrokes of type-ahead (one
+    /// queue message each, 64 fit), then Ctrl-C: delivered at once, nothing kept, and later
+    /// typing still works.
+    #[test]
+    fn ctrl_c_reaches_a_program_that_does_not_read() {
+        struct Stuck {
+            queued_msgs: usize,
+            backlog: Vec<u8>,
+            interrupts: usize,
+        }
+        impl Sink for Stuck {
+            fn send(&mut self, b: &[u8]) {
+                if self.backlog.is_empty() && self.queued_msgs < 64 {
+                    self.queued_msgs += 1;
+                } else {
+                    self.backlog.extend_from_slice(b);
+                }
+            }
+            fn blocked(&self) -> bool {
+                !self.backlog.is_empty()
+            }
+            fn discard(&mut self) {
+                self.backlog.clear();
+            }
+            fn interrupt(&mut self) {
+                self.interrupts += 1;
+            }
+        }
+        let mut t = TypedInput::default();
+        let mut prog = Stuck {
+            queued_msgs: 0,
+            backlog: Vec::new(),
+            interrupts: 0,
+        };
+        for _ in 0..65 {
+            t.push(b"x", &mut prog);
+        }
+        for _ in 0..1000 {
+            t.push(b"y", &mut prog);
+        }
+        assert!(prog.backlog.len() + t.len() <= 1001);
+        t.push(&[0x03], &mut prog);
+        assert_eq!(prog.interrupts, 1);
+        assert!(
+            t.is_empty() && prog.backlog.is_empty(),
+            "type-ahead dropped"
+        );
+        t.push(b"z", &mut prog);
+        t.push(&[0x03], &mut prog);
+        assert_eq!(prog.interrupts, 2);
     }
 }

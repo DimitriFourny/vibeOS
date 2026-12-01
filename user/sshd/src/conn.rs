@@ -7,8 +7,9 @@
 //! * client → program: the SSH channel window ([`vibe_ssh::server::LOCAL_WINDOW`]) is
 //!   re-opened only for bytes the program's input queue took (`Session::send` keeps at most
 //!   `INPUT_MAX` >= the window, so nothing is ever dropped); in a pty, typed bytes go through
-//!   `vibe_ssh::typed::TypedInput`, so a Ctrl-C is applied only after everything typed before
-//!   it is in the program's input queue;
+//!   `vibe_ssh::typed::TypedInput`: what the program's queue accepted stays ahead of a
+//!   Ctrl-C, type-ahead still waiting for room is discarded by it, and the interrupt is
+//!   never held back;
 //! * program → client: output is read from the program only when the client's window and our
 //!   output buffer have room (`read_output` with that budget); the program blocks in its
 //!   `write` otherwise.
@@ -16,6 +17,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::log::Log;
 use vibe_rt::abi::{WaitItem, signals};
 use vibe_rt::handle::wait_item;
 use vibe_rt::net::{SocketAddr, TcpStream};
@@ -50,6 +52,7 @@ struct Chan {
 
 pub struct Conn {
     pub id: u32,
+    peer: SocketAddr,
     sock: TcpStream,
     srv: Server<OsRng>,
     chans: Vec<Option<Chan>>,
@@ -58,7 +61,6 @@ pub struct Conn {
     dead: bool,
     /// The reason it ended was logged.
     logged: bool,
-    accepted_ms: u64,
 }
 
 /// A session as the place typed bytes go.
@@ -70,6 +72,9 @@ impl Sink for SessionSink<'_> {
     }
     fn blocked(&self) -> bool {
         self.0.input_blocked()
+    }
+    fn discard(&mut self) {
+        self.0.discard_pending_input();
     }
     fn interrupt(&mut self) {
         self.0.interrupt();
@@ -106,34 +111,43 @@ impl Conn {
         srv: Server<OsRng>,
         max_channels: usize,
     ) -> Conn {
-        println!("sshd: #{} connection from {}", id, peer);
         Conn {
             id,
+            peer,
             sock,
             srv,
             chans: (0..max_channels).map(|_| None).collect(),
             linger_until: None,
             dead: false,
             logged: false,
-            accepted_ms: now_ms(),
         }
     }
 
     /// What the admission policy needs.
     pub fn slot(&self) -> Slot {
         Slot {
-            authenticated: self.srv.is_authenticated(),
-            since_ms: self.accepted_ms,
+            progress: self.srv.progress(),
         }
     }
 
-    /// Dropped to make room for a newer connection (it was not authenticated).
-    pub fn drop_for_newcomer(&mut self) {
-        println!(
-            "sshd: #{} dropped: too many connections still authenticating",
-            self.id
+    /// A line about this connection: rate-limited while it is not authenticated.
+    fn note(&mut self, log: &mut Log, what: core::fmt::Arguments<'_>) {
+        if !self.logged {
+            self.logged = true;
+            if self.srv.is_authenticated() {
+                println!("sshd: #{} {}", self.id, what);
+            } else {
+                log.preauth(format_args!("sshd: #{} ({}) {}", self.id, self.peer, what));
+            }
+        }
+    }
+
+    /// Dropped to make room for a newer connection (it had made no progress).
+    pub fn drop_for_newcomer(&mut self, log: &mut Log) {
+        self.note(
+            log,
+            format_args!("dropped: too many connections still authenticating"),
         );
-        self.logged = true;
         self.srv.close("too many connections");
         let _ = sys::socket_send(self.sock.raw(), self.srv.output(), 0);
         self.dead = true;
@@ -141,9 +155,8 @@ impl Conn {
     }
 
     /// Ends the connection at once (its handles failed).
-    pub fn fail(&mut self, why: &str) {
-        println!("sshd: #{} closed: {}", self.id, why);
-        self.logged = true;
+    pub fn fail(&mut self, why: &str, log: &mut Log) {
+        self.note(log, format_args!("closed: {}", why));
         self.dead = true;
         self.teardown();
     }
@@ -165,9 +178,9 @@ impl Conn {
     }
 
     /// Does all the work that is ready.
-    pub fn step(&mut self) {
+    pub fn step(&mut self, log: &mut Log) {
         for _ in 0..64 {
-            if self.dead || !self.round() {
+            if self.dead || !self.round(log) {
                 break;
             }
         }
@@ -177,7 +190,7 @@ impl Conn {
     }
 
     /// One pass; returns whether anything moved.
-    fn round(&mut self) -> bool {
+    fn round(&mut self, log: &mut Log) -> bool {
         let mut progress = false;
         // Socket out.
         if !self.srv.output().is_empty() {
@@ -188,7 +201,7 @@ impl Conn {
                 }
                 Err(Error::SHOULD_WAIT) => {}
                 Err(_) => {
-                    self.end("connection lost");
+                    self.end("connection lost", log);
                     return false;
                 }
             }
@@ -196,8 +209,7 @@ impl Conn {
         if let Some(e) = self.srv.error() {
             // An error the server latched from one of our calls (or reported by poll).
             if !self.logged {
-                println!("sshd: #{} disconnected: {}", self.id, e);
-                self.logged = true;
+                self.note(log, format_args!("disconnected: {}", e));
                 self.kill_all();
                 self.linger_until = Some(Instant::after(LINGER));
             }
@@ -212,7 +224,7 @@ impl Conn {
         if !space.is_empty() {
             match self.sock.try_read(space) {
                 Ok(0) => {
-                    self.end("closed by the client");
+                    self.end("closed by the client", log);
                     return false;
                 }
                 Ok(n) => {
@@ -221,22 +233,25 @@ impl Conn {
                 }
                 Err(Error::SHOULD_WAIT) => {}
                 Err(_) => {
-                    self.end("connection lost");
+                    self.end("connection lost", log);
                     return false;
                 }
             }
         }
         // Protocol events.
         loop {
-            let Conn { srv, chans, id, .. } = self;
+            let Conn {
+                srv,
+                chans,
+                id,
+                peer,
+                ..
+            } = self;
             let act = match srv.poll(now_ms()) {
-                Ok(Some(ev)) => deliver(*id, chans, ev),
+                Ok(Some(ev)) => deliver(*id, *peer, chans, ev, log),
                 Ok(None) => break,
                 Err(e) => {
-                    if !self.logged {
-                        println!("sshd: #{} disconnected: {}", self.id, e);
-                        self.logged = true;
-                    }
+                    self.note(log, format_args!("disconnected: {}", e));
                     self.kill_all();
                     self.linger_until = Some(Instant::after(LINGER));
                     return true;
@@ -258,11 +273,8 @@ impl Conn {
         progress
     }
 
-    fn end(&mut self, why: &str) {
-        if !self.logged {
-            println!("sshd: #{} {}", self.id, why);
-            self.logged = true;
-        }
+    fn end(&mut self, why: &str, log: &mut Log) {
+        self.note(log, format_args!("{}", why));
         self.dead = true;
     }
 
@@ -292,9 +304,7 @@ impl Conn {
         // calls are not lost if ignored here: the server keeps any error and the next round
         // reports and ends the connection.
         c.sess.flush();
-        if !c.typed.is_empty() {
-            c.typed.deliver(&mut SessionSink(&mut c.sess));
-        }
+        c.typed.deliver(&mut SessionSink(&mut c.sess));
         if c.unacked > 0 && c.typed.is_empty() && !c.sess.input_blocked() {
             let n = core::mem::take(&mut c.unacked);
             let _ = self.srv.channel_consumed(ch, n);
@@ -397,36 +407,44 @@ enum Act {
 }
 
 /// Applies an event to the programs.
-fn deliver(id: u32, chans: &mut [Option<Chan>], ev: Event<'_>) -> Act {
+fn deliver(
+    id: u32,
+    peer: SocketAddr,
+    chans: &mut [Option<Chan>],
+    ev: Event<'_>,
+    log: &mut Log,
+) -> Act {
     match ev {
         Event::Authenticated { user, key } => {
             println!(
-                "sshd: #{} authenticated '{}' with key {}",
+                "sshd: #{} authenticated '{}' from {} with key {}",
                 id,
                 printable(user),
+                peer,
                 fingerprint(&key)
             );
         }
         Event::AuthRejected { user, key } => match key {
-            Some(k) => println!(
-                "sshd: #{} refused key {} for '{}'",
+            Some(k) => log.preauth(format_args!(
+                "sshd: #{} ({}) refused key {} for '{}'",
                 id,
+                peer,
                 fingerprint(&k),
                 printable(user)
-            ),
-            None => println!(
-                "sshd: #{} refused an unsupported key for '{}'",
+            )),
+            None => log.preauth(format_args!(
+                "sshd: #{} ({}) refused an unsupported key for '{}'",
                 id,
+                peer,
                 printable(user)
-            ),
+            )),
         },
         Event::Data { channel, data } => {
             let n = data.len();
             match chans.get_mut(channel as usize).and_then(|c| c.as_mut()) {
                 Some(c) => {
                     if c.pty {
-                        c.typed.push(data);
-                        c.typed.deliver(&mut SessionSink(&mut c.sess));
+                        c.typed.push(data, &mut SessionSink(&mut c.sess));
                     } else {
                         c.sess.send(data);
                     }

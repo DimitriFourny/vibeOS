@@ -108,8 +108,23 @@ impl Default for Limits {
 }
 
 pub struct Config {
-    pub authorized_keys: AuthorizedKeys,
+    pub authorized_keys: KeySource,
     pub limits: Limits,
+}
+
+/// Where the authorized keys come from.
+pub enum KeySource {
+    Keys(AuthorizedKeys),
+    /// Called once, at the connection's first authentication request (so a connection that
+    /// never gets that far costs no file read or key parsing). The glue does the I/O; this
+    /// library only calls it.
+    Load(alloc::boxed::Box<dyn FnMut() -> AuthorizedKeys>),
+}
+
+impl From<AuthorizedKeys> for KeySource {
+    fn from(k: AuthorizedKeys) -> KeySource {
+        KeySource::Keys(k)
+    }
 }
 
 /// What the glue must act on. Borrowed data is valid until the next call on the server.
@@ -228,6 +243,11 @@ pub struct Server<R: CryptoRng> {
     probes: u32,
     /// Replies the client still owes us (REQUEST_SUCCESS/FAILURE to our probes).
     replies_due: u32,
+    /// Bytes arrived or left since the last poll: the client is alive even while its packets
+    /// wait (input processing pauses when the output backlog is full).
+    traffic: bool,
+    /// The exchange hash of the last key exchange (the first one is the session id).
+    last_h: Option<[u8; 32]>,
     /// Connection-layer messages held during a key exchange: `u32 length || payload`.
     deferred: Vec<u8>,
     pub(crate) channels: Vec<Option<channel::Channel>>,
@@ -265,6 +285,8 @@ impl<R: CryptoRng> Server<R> {
             probe_ms: now_ms,
             probes: 0,
             replies_due: 0,
+            traffic: false,
+            last_h: None,
             deferred: Vec::new(),
             channels,
             no_more_sessions: false,
@@ -293,6 +315,7 @@ impl<R: CryptoRng> Server<R> {
 
     pub fn input_filled(&mut self, n: usize) {
         self.rx.filled(n);
+        self.traffic |= n > 0;
     }
 
     /// Bytes to write to the socket.
@@ -301,6 +324,7 @@ impl<R: CryptoRng> Server<R> {
     }
 
     pub fn output_sent(&mut self, n: usize) {
+        self.traffic |= n > 0;
         self.tx.sent(n);
         self.tx.shrink();
     }
@@ -313,6 +337,20 @@ impl<R: CryptoRng> Server<R> {
 
     pub fn is_authenticated(&self) -> bool {
         self.authenticated
+    }
+
+    /// How far the connection got (for [`crate::admit`]).
+    pub fn progress(&self) -> crate::admit::Progress {
+        use crate::admit::Progress;
+        if self.authenticated {
+            Progress::Authenticated
+        } else if self.initial_done {
+            Progress::Authenticating
+        } else if self.v_c.is_some() {
+            Progress::KeyExchange
+        } else {
+            Progress::Connected
+        }
     }
 
     /// The session identifier (the first exchange hash), once known.
@@ -427,6 +465,10 @@ impl<R: CryptoRng> Server<R> {
     }
 
     fn poll_inner(&mut self, now: u64) -> Result<Option<Ev>> {
+        if core::mem::take(&mut self.traffic) {
+            self.rx_ms = now;
+            self.probes = 0;
+        }
         self.check_time(now)?;
         if self.v_c.is_none() {
             let Some(r) = self.rx.line()? else {
@@ -675,6 +717,7 @@ impl<R: CryptoRng> Server<R> {
         let first = self.session_id.is_none();
         let sig = keys::signature_blob(&self.host.sign(&keys.h));
         self.session_id.get_or_insert(keys.h);
+        self.last_h = Some(keys.h);
         let mut m = Vec::with_capacity(16 + k_s.len() + 32 + sig.len());
         m.push(KEX_ECDH_REPLY);
         put_string(&mut m, &k_s);
@@ -744,7 +787,7 @@ impl<R: CryptoRng> Server<R> {
         let key = (alg == HOST_KEY_ED25519.as_bytes())
             .then(|| keys::parse_public_blob(blob))
             .flatten();
-        let authorized = key.is_some_and(|k| self.cfg.authorized_keys.contains(&k));
+        let authorized = key.is_some_and(|k| self.is_authorized(&k));
         match (authorized, sig) {
             (true, None) => {
                 // The key would be accepted: the client may now sign (RFC 4252 section 7).
@@ -787,6 +830,18 @@ impl<R: CryptoRng> Server<R> {
         }
     }
 
+    /// Whether `key` is authorized; the keys are loaded at the first call.
+    fn is_authorized(&mut self, key: &[u8; 32]) -> bool {
+        if let KeySource::Load(load) = &mut self.cfg.authorized_keys {
+            let keys = load();
+            self.cfg.authorized_keys = KeySource::Keys(keys);
+        }
+        match &self.cfg.authorized_keys {
+            KeySource::Keys(k) => k.contains(key),
+            KeySource::Load(_) => false,
+        }
+    }
+
     /// USERAUTH_FAILURE ("publickey" is the only method), or the end after too many.
     fn auth_failure(&mut self) -> Result<()> {
         if self.auth_failures >= self.cfg.limits.max_auth_failures {
@@ -799,6 +854,11 @@ impl<R: CryptoRng> Server<R> {
         put_string(&mut m, b"publickey");
         put_bool(&mut m, false);
         self.send_conn(&[&m])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_exchange_hash(&self) -> Option<[u8; 32]> {
+        self.last_h
     }
 
     #[cfg(test)]

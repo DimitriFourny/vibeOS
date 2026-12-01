@@ -307,6 +307,18 @@ impl Session {
         n
     }
 
+    /// Drops the input still waiting for room in the program's queue (what a terminal does
+    /// with type-ahead on Ctrl-C); bytes already in the program's queue stay. Returns how
+    /// many were dropped.
+    pub fn discard_pending_input(&mut self) -> usize {
+        let n = self.pending.len();
+        self.pending.clear();
+        if self.close_after {
+            self.input = None;
+        }
+        n
+    }
+
     /// Ends the program's input (end of stream) once everything accepted was sent.
     pub fn close_input(&mut self) {
         self.close_after = true;

@@ -19,10 +19,14 @@
 //! a remote shell.
 //!
 //! Limits: [`MAX_CONNECTIONS`] connections, at most [`MAX_UNAUTHENTICATED`] of them still
-//! authenticating, 2 sessions per connection. Everything queued is accepted; a newcomer
-//! pushes out the oldest unauthenticated connection when those slots are full
-//! (`vibe_ssh::admit`), so silent connections cannot lock the owner out; each phase has a
-//! deadline from the connection's start (identification 5 s, key exchange 10 s, login 30 s).
+//! authenticating, 2 sessions per connection; a few connections accepted per loop turn.
+//! When the slots are full, a newcomer pushes out a random connection that has made no
+//! progress either (no identification line yet), and is refused if all got further
+//! (`vibe_ssh::admit`), so plain connections cannot lock the owner out, however slow its
+//! login; each phase has a deadline from the connection's start (identification 5 s, key
+//! exchange 10 s, login 30 s). `authorized_keys` is read when a connection first offers a
+//! key, not at accept. Lines about connections that never authenticated are rate-limited
+//! (`log`).
 //! An authenticated client that sends nothing for `alive_interval` (sshd.conf, default 60 s)
 //! gets a keep-alive probe; after `alive_count` (3) unanswered ones it is disconnected and
 //! its programs killed.
@@ -37,6 +41,7 @@ extern crate alloc;
 
 mod conn;
 mod hostkey;
+mod log;
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -50,7 +55,7 @@ use vibe_rt::{Error, fs, println, process};
 use vibe_ssh::admit::{Admit, Slot, admit};
 use vibe_ssh::conf::{self, SshdConf};
 use vibe_ssh::keys::AuthorizedKeys;
-use vibe_ssh::{Config, Server};
+use vibe_ssh::{Config, KeySource, Server};
 
 use conn::Conn;
 
@@ -59,6 +64,9 @@ vibe_rt::entry!(main);
 pub const AUTHORIZED_KEYS: &str = "/data/etc/ssh/authorized_keys";
 const MAX_CONNECTIONS: usize = 6;
 const MAX_UNAUTHENTICATED: usize = 3;
+/// Connections accepted per loop turn: a flood cannot keep the loop from serving the
+/// established sessions (the rest wait in the kernel's backlog until the next turn).
+const ACCEPTS_PER_TURN: usize = 4;
 /// Largest `authorized_keys` read.
 const AUTHORIZED_KEYS_MAX: usize = 64 * 1024;
 /// Exit codes: a clean refusal (logged) that a restart would not fix — bad settings, and
@@ -196,38 +204,43 @@ fn main() -> i32 {
     let mut items = Vec::with_capacity(limits::WAIT_MANY_MAX);
     // Where each connection's items are in `items`.
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(MAX_CONNECTIONS);
+    let mut log = log::Log::default();
     loop {
+        log.tick();
         for c in conns.iter_mut() {
-            c.step();
+            c.step(&mut log);
         }
         conns.retain(|c| !c.is_dead());
-        // Accept everything queued; make room by the admission policy.
-        loop {
+        // Accept a few of what is queued; make room by the admission policy.
+        for _ in 0..ACCEPTS_PER_TURN {
             match listener.accept_deadline(Some(Instant::from_nanos(0))) {
                 Ok((sock, peer)) => {
                     let slots: Vec<Slot> = conns.iter().map(|c| c.slot()).collect();
-                    match admit(&slots, MAX_CONNECTIONS, MAX_UNAUTHENTICATED) {
+                    match admit(&slots, MAX_CONNECTIONS, MAX_UNAUTHENTICATED, &mut OsRng) {
                         Admit::Accept => {}
                         Admit::Evict(i) => {
                             let mut old = conns.remove(i);
-                            old.drop_for_newcomer();
+                            old.drop_for_newcomer(&mut log);
                         }
                         Admit::Refuse => {
-                            println!(
+                            log.preauth(format_args!(
                                 "sshd: connection from {} refused: every slot is in use",
                                 peer
-                            );
+                            ));
                             continue;
                         }
                     }
+                    // `authorized_keys` is read when this connection first tries a key.
                     let sc = Config {
-                        authorized_keys: authorized_keys(false),
+                        authorized_keys: KeySource::Load(alloc::boxed::Box::new(|| {
+                            authorized_keys(false)
+                        })),
                         limits,
                     };
                     let srv = Server::new(host.clone(), sc, OsRng, conn::now_ms());
                     let mut c = Conn::new(next_id, sock, peer, srv, limits.max_channels);
                     next_id = next_id.wrapping_add(1);
-                    c.step();
+                    c.step(&mut log);
                     conns.push(c);
                 }
                 Err(Error::SHOULD_WAIT) => break,
@@ -241,7 +254,7 @@ fn main() -> i32 {
         items.clear();
         spans.clear();
         items.push(wait_item(&listener, signals::READABLE));
-        let mut deadline: Option<Instant> = None;
+        let mut deadline: Option<Instant> = log.deadline();
         for c in conns.iter_mut() {
             let at = items.len();
             c.wait_items(&mut items);
@@ -270,7 +283,7 @@ fn main() -> i32 {
                             Ok(_) | Err(Error::TIMED_OUT)
                         )
                     {
-                        c.fail("a wait on its handles failed");
+                        c.fail("a wait on its handles failed", &mut log);
                     }
                 }
             }

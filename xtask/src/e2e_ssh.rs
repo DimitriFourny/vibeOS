@@ -371,15 +371,60 @@ fn wait_count(s: &Session, text: &str, n: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Silent connections (TCP open, nothing sent) do not keep the owner out: newcomers push
-/// the oldest unauthenticated ones out, and each ends at its identification deadline.
+/// Reads from an idle socket until the server closes it (or `limit` passes); returns
+/// whether it closed.
+fn closes_within(c: &mut std::net::TcpStream, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    let mut b = [0u8; 512];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let _ = c.set_read_timeout(Some(left));
+        match c.read(&mut b) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return false;
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Silent connections (TCP open, nothing sent after the server's greeting) do not keep the
+/// owner out: newcomers push out connections that made no progress, the owner's is never
+/// pushed out once it sent its identification, and the silent ones end at their deadline.
 fn idle_connections_do_not_lock_out(h: &Host, s: &Session, r: &mut Report) -> Result<(), String> {
+    let _ = s;
     let mut idle = Vec::new();
     for _ in 0..5 {
-        let n = count(s, "connection from");
-        let c = std::net::TcpStream::connect(("127.0.0.1", h.port)).map_err(|e| e.to_string())?;
-        // One at a time (see the note on QEMU's user networking below).
-        wait_count(s, "connection from", n + 1)?;
+        let mut c =
+            std::net::TcpStream::connect(("127.0.0.1", h.port)).map_err(|e| e.to_string())?;
+        // One at a time (see the note on QEMU's user networking below): the server's
+        // identification line says the guest accepted it.
+        c.set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| e.to_string())?;
+        let mut greeting = Vec::new();
+        let mut b = [0u8; 1];
+        while !greeting.ends_with(b"\r\n") {
+            match c.read(&mut b) {
+                Ok(1) => greeting.push(b[0]),
+                _ => break,
+            }
+        }
+        r.check(greeting.starts_with(b"SSH-2.0-"), || {
+            format!(
+                "idle connection: greeting {:?}",
+                String::from_utf8_lossy(&greeting)
+            )
+        });
         idle.push(c);
     }
     let t = Instant::now();
@@ -398,13 +443,25 @@ fn idle_connections_do_not_lock_out(h: &Host, s: &Session, r: &mut Report) -> Re
             t.elapsed().as_millis()
         )
     });
-    r.check(
-        count(s, "dropped: too many connections still authenticating") >= 3,
-        || "idle connections were not pushed out".into(),
-    );
-    // The survivors end at the identification deadline (5 s from their start).
-    wait_count(s, "no identification line in time", 1)?;
-    drop(idle);
+    // Three were pushed out at once (two by later idle ones, one by the login); the others
+    // end at the identification deadline (5 s from their start).
+    let closed: Vec<bool> = idle
+        .iter_mut()
+        .map(|c| closes_within(c, Duration::from_millis(500)))
+        .collect();
+    let quick = closed.iter().filter(|&&c| c).count();
+    r.check(quick >= 3, || {
+        format!("{quick} idle connections pushed out, want 3")
+    });
+    let mut late = 0;
+    for (c, done) in idle.iter_mut().zip(&closed) {
+        if !done && !closes_within(c, Duration::from_secs(8)) {
+            late += 1;
+        }
+    }
+    r.check(late == 0, || {
+        format!("{late} idle connections left open past their deadline")
+    });
     Ok(())
 }
 
