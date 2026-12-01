@@ -1123,13 +1123,11 @@ fn shortcut(key: Key, m: Modifiers) -> Option<Msg> {
     }
 }
 
-/// `path` made absolute (relative paths are taken from the home folder).
+/// `path` made absolute and normalised. A relative path is taken from the working directory,
+/// like every command-line program does (`editor home/a.txt` typed in `/data` is
+/// `/data/home/a.txt`), not from the home folder.
 fn absolute(p: &str) -> String {
-    if p.starts_with('/') {
-        fs::path::resolve("/", p)
-    } else {
-        fs::path::resolve(&vibe_app::dialogs::home_dir(), p)
-    }
+    fs::path::resolve("/", &vibe_rt::env::absolute(p))
 }
 
 /// The atomic save: temporary file in the same folder, `sync_all`, `rename` over the target,

@@ -127,7 +127,13 @@ fn luma(c: u32) -> u32 {
 /// Serial input can be lost while a TCG guest is busy, so the line is sent again — but only
 /// if the shell never echoed it (a slow echo is waited for, a lost line is not).
 fn launch(s: &mut Session, path: &str) -> Result<(), String> {
-    let cmd = format!("run /bin/editor {path} &");
+    launch_as(s, path, path)
+}
+
+/// The same with the argument as typed (`arg`, possibly relative to the shell's working
+/// directory) and the absolute `path` the editor must report.
+fn launch_as(s: &mut Session, arg: &str, path: &str) -> Result<(), String> {
+    let cmd = format!("run /bin/editor {arg} &");
     for _ in 0..4 {
         let seen = s.serial_lines().len();
         s.serial_line(&cmd)?;
@@ -313,6 +319,12 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     r.check(got == want.as_bytes(), || {
         "Don't Save changed the file".into()
     });
+
+    // A relative path is taken from the working directory (the shell's is `/data`), not
+    // from the home folder: `editor home/unicode.txt` must not look for `home/home/...`.
+    launch_as(s, "home/unicode.txt", "/data/home/unicode.txt")?;
+    s.chord(&["ctrl", "w"])?;
+    wait_exit(s)?;
 
     // 5. `/bin/editor <path>` (the file manager's contract) on the read-only system image:
     //    saving fails with a message, nothing is written.

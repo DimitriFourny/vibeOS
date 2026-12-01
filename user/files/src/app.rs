@@ -286,7 +286,9 @@ impl Files {
         let mut note = None;
         let target = match start {
             Some(p) => {
-                let p = resolve("/", HOME, &p);
+                // A relative path is taken from the working directory, like every
+                // command-line program does (`files home` typed in `/data`).
+                let p = resolve(&vibe_rt::env::current_dir(), HOME, &p);
                 match fs::metadata(&p) {
                     Ok(m) if m.is_dir() => p,
                     Ok(_) => {
