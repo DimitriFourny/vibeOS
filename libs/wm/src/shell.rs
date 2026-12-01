@@ -831,6 +831,9 @@ pub(crate) struct Switcher {
     pub dirty: bool,
     /// Thumbnails must be (re)rendered from the windows' pixels.
     pub thumbs_dirty: bool,
+    /// Tiles (local) to re-render when not `dirty`: selection / hover moves and live
+    /// thumbnails repaint their own tiles only.
+    pub part: Rect,
     pub hover: Option<usize>,
     /// The UI scale its geometry is computed for.
     pub s: Scale,
@@ -851,9 +854,15 @@ impl Switcher {
             cache: Surface::new(0, 0),
             dirty: true,
             thumbs_dirty: true,
+            part: Rect::EMPTY,
             hover: None,
             s: Scale::ONE,
         }
+    }
+
+    /// Tile `k` (local), if it shows a window.
+    pub fn tile(&self, k: usize) -> Option<Rect> {
+        if k < self.order.len() { self.tiles.get(k).copied() } else { None }
     }
 
     pub fn place(&mut self, screen: Size, s: Scale) {
@@ -879,18 +888,28 @@ impl Switcher {
     }
 }
 
+/// Re-renders the switcher cache: all of it when dirty (or resized), else only the tiles in
+/// `s.part` (drawn clipped, so they come out exactly as in a full render).
 pub(crate) fn render_switcher(s: &mut Switcher, wins: &[Window], look: &Look, g: &mut GlyphCache, icons: &mut IconCache) {
-    s.dirty = false;
-    s.thumbs_dirty = false;
     let size = s.rect.size();
+    let mut area = if s.dirty || s.thumbs_dirty { Rect::new(0, 0, size.w, size.h) } else { s.part };
     if s.cache.size() != size {
         s.cache = Surface::new(size.w, size.h);
+        area = Rect::new(0, 0, size.w, size.h);
+    }
+    s.dirty = false;
+    s.thumbs_dirty = false;
+    s.part = Rect::EMPTY;
+    if area.is_empty() {
+        return;
     }
     let colors = look.ui.colors;
     let (sel, hover) = (s.sel, s.hover);
     let tiles = s.tiles.clone();
     let order = s.order.clone();
     let mut c = s.cache.canvas();
+    // Nothing below resets the clip: every operation stays inside `area`.
+    c.set_clip(area);
     c.clear(Color::TRANSPARENT);
     let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
     let lw = look.line;
@@ -898,6 +917,9 @@ pub(crate) fn render_switcher(s: &mut Switcher, wins: &[Window], look: &Look, g:
     c.fill_rounded_rect(full, pxf(20.0), look.popup_bg);
     c.stroke_rounded_rect(full, pxf(20.0), lw as f32, look.popup_border);
     for (k, (id, t)) in order.iter().zip(&tiles).enumerate() {
+        if !t.intersects(&area) {
+            continue;
+        }
         let Some(w) = wins.iter().find(|w| w.id == *id) else { continue };
         let i6 = px(6);
         let cell = t.inset(i6, i6);

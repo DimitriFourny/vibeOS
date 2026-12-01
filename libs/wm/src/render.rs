@@ -282,7 +282,7 @@ impl Engine {
             let st = MenuState { dark: look.dark, layout: self.kbd.layout(), reduce_motion: self.reduce_motion };
             render_menu(&mut self.menu, &st, &look, &mut self.glyphs, &mut self.icons);
         }
-        if self.switcher.open && (self.switcher.dirty || self.switcher.thumbs_dirty) {
+        if self.switcher.open && (self.switcher.dirty || self.switcher.thumbs_dirty || !self.switcher.part.is_empty()) {
             render_switcher(&mut self.switcher, &self.wins, &look, &mut self.glyphs, &mut self.icons);
         }
     }

@@ -177,9 +177,10 @@ impl Engine {
             _ => None,
         };
         if self.switcher.open && self.switcher.hover != sh {
+            for k in [self.switcher.hover, sh].into_iter().flatten() {
+                self.dirty_switcher_tile(k);
+            }
             self.switcher.hover = sh;
-            self.switcher.dirty = true;
-            self.damage.add(self.switcher.rect);
         }
         // Title-bar button highlights.
         let ctl_hover = match (hit, self.grab) {
