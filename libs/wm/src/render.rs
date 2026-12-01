@@ -166,7 +166,7 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
     if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
         let pr = s.panel.rect;
         let pr_rad = px(PANEL_RADIUS) as f32;
-        c.draw_shadow(ctx.shadows.get(pr_rad, px(16)), pr.translate(0, px(4)), look.panel_shadow);
+        c.draw_shadow(ctx.shadows.get_for(pr_rad, px(16), pr.size()), pr.translate(0, px(4)), look.panel_shadow);
         c.fill_rounded_rect(pr, pr_rad, look.panel_bg);
         c.stroke_rounded_rect(pr, pr_rad, look.line as f32, look.panel_border);
         blit_overlay(c, &s.panel.cache, pr.origin(), 255);

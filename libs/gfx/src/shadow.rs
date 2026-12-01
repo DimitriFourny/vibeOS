@@ -21,8 +21,12 @@ use crate::surface::Canvas;
 pub struct ShadowMask {
     radius: i32,
     blur: i32,
-    /// Corner tile size `C`; the mask is `(2C+1)²`.
+    /// Corner tile size `C`; a stretched axis of the mask is `2C+1` long.
     corner: i32,
+    /// Exact rectangle width / height this mask was rendered for (that axis is not
+    /// stretched), or `None`: any length `>= min_size()`.
+    fit_w: Option<i32>,
+    fit_h: Option<i32>,
     mask: Mask,
 }
 
@@ -33,6 +37,20 @@ fn rrect_cov(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f3
     let qy = (py - cy).abs() - ((y1 - y0) * 0.5 - r);
     let d = if qx > 0.0 && qy > 0.0 { sqrt(qx * qx + qy * qy) - r } else { qx.max(qy) - r };
     clamp01(0.5 - d)
+}
+
+/// Integer radius and blur as every mask stores them.
+fn key(radius: f32, blur: i32) -> (i32, i32) {
+    (to_i32(ceil(radius.max(0.0))).min(256), blur.clamp(0, 256))
+}
+
+/// The axes of a `size` rectangle too short for the stretched nine-patch (rendered at their
+/// exact length by [`ShadowMask::for_size`]).
+fn fit_for(radius: f32, blur: i32, size: crate::Size) -> (Option<i32>, Option<i32>) {
+    let (r, b) = key(radius, blur);
+    let min = 2 * (r + b);
+    let fit = |v: i32| (v > 0 && v < min).then_some(v.min(crate::MAX_DIM));
+    (fit(size.w), fit(size.h))
 }
 
 /// Rasterizes a blurred rounded rect of `w × h` (radius `r`) with `blur` px padding on every side.
@@ -56,11 +74,38 @@ impl ShadowMask {
     /// over `blur` pixels on each side (the shadow extends `blur` px beyond the rectangle).
     /// Values are clamped to `0..=256`.
     pub fn new(radius: f32, blur: i32) -> ShadowMask {
-        let radius = to_i32(ceil(radius.max(0.0))).min(256);
-        let blur = blur.clamp(0, 256);
+        Self::build(radius, blur, None, None)
+    }
+
+    /// Like [`ShadowMask::new`], specialized for rectangles of `size`: an axis shorter than
+    /// [`ShadowMask::min_size`] (a thin bar such as a panel) is rendered at exactly that length
+    /// and only the other axis is stretched, so drawing such a rectangle stays a cheap
+    /// stretched copy instead of a full render and blur on every call. The result is
+    /// identical to the exact render; rectangles of another size fall back to it.
+    pub fn for_size(radius: f32, blur: i32, size: crate::Size) -> ShadowMask {
+        let (w, h) = fit_for(radius, blur, size);
+        Self::build(radius, blur, w, h)
+    }
+
+    fn build(radius: f32, blur: i32, fit_w: Option<i32>, fit_h: Option<i32>) -> ShadowMask {
+        let (radius, blur) = key(radius, blur);
         let corner = radius + 2 * blur;
-        let inner = 2 * (radius + blur) + 1; // shape size inside the (2C+1)² mask
-        ShadowMask { radius, blur, corner, mask: render(inner, inner, radius, blur) }
+        // Shape size inside the mask along a stretched axis: its middle column/row then lies
+        // where every column/row is identical (see `draw_shadow_occluded`).
+        let inner = 2 * (radius + blur) + 1;
+        let mask = render(fit_w.unwrap_or(inner), fit_h.unwrap_or(inner), radius, blur);
+        ShadowMask { radius, blur, corner, fit_w, fit_h, mask }
+    }
+
+    /// True if [`Canvas::draw_shadow`] of a `w × h` rectangle uses this mask as is (no exact
+    /// render).
+    fn fits(&self, w: i32, h: i32) -> bool {
+        let min = self.min_size();
+        let ok = |fit: Option<i32>, v: i32| match fit {
+            Some(f) => f == v,
+            None => v >= min,
+        };
+        ok(self.fit_w, w) && ok(self.fit_h, h)
     }
 
     /// The corner radius this mask was built for.
@@ -74,9 +119,15 @@ impl ShadowMask {
     }
 
     /// Smallest rectangle width/height drawn through the fast nine-patch path; smaller
-    /// rectangles are rendered from scratch on every call.
+    /// rectangles are rendered from scratch on every call (unless the mask was made for that
+    /// size with [`ShadowMask::for_size`]).
     pub fn min_size(&self) -> i32 {
         2 * (self.radius + self.blur)
+    }
+
+    /// Bytes of mask data held.
+    pub fn bytes(&self) -> usize {
+        self.mask.data().len()
     }
 }
 
@@ -103,27 +154,40 @@ impl Canvas<'_> {
         if vis.is_empty() {
             return;
         }
-        if r.w < mask.min_size() || r.h < mask.min_size() {
+        if !mask.fits(r.w, r.h) {
             // Slow path: exact mask for this size.
             let m = render(r.w, r.h, mask.radius, mask.blur);
             let at = r.origin().offset(-mask.blur, -mask.blur);
             self.fill_mask(&m, at, color);
             return;
         }
+        // A blurred rounded rect is uniform along its straight edges: every column (row) at
+        // least `C` from both ends of the blurred shape is identical, so a stretched axis
+        // repeats the mask's middle column (row) `C`. The blur is translation invariant and
+        // the input columns depend only on the distance to the nearer edge (exact in f32), so
+        // the stretched result equals an exact render bit for bit.
         let hole = self.to_abs(occluder);
         let c = mask.corner;
-        let n = (2 * c + 1) as usize;
+        let (nx, ny) = (mask.mask.width() as usize, mask.mask.height() as usize);
         let data = mask.mask.data();
         let c64 = c as i64;
-        let map = |o: i64, len: i64| -> usize {
+        let map = |o: i64, len: i64, n: usize| -> usize {
             if o < c64 { o as usize } else if o >= len - c64 { n - (len - o) as usize } else { c as usize }
         };
+        let stretch_x = mask.fit_w.is_none();
         // Column segments in absolute x: [left corner][solid middle][right corner].
         let (lx0, lx1) = (out.x, out.x.saturating_add(c));
         let (rx0, rx1) = (out.right().saturating_sub(c), out.right());
         for y in vis.y..vis.bottom() {
-            let my = map(y as i64 - out.y as i64, (out.bottom() as i64 - out.y as i64).max(2 * c64));
-            let mrow = &data[my * n..my * n + n];
+            let o = y as i64 - out.y as i64;
+            let my = if mask.fit_h.is_some() { o as usize } else { map(o, (out.bottom() as i64 - out.y as i64).max(2 * c64), ny) };
+            let mrow = &data[my * nx..my * nx + nx];
+            if !stretch_x {
+                let (a, b) = (vis.x, vis.right());
+                let m = &mrow[(a - out.x) as usize..(b - out.x) as usize];
+                blend_mask_span(self.row_mut(y, a, b), m, color.0);
+                continue;
+            }
             // Left corner columns.
             let (a, b) = (lx0.max(vis.x), lx1.min(vis.right()));
             if a < b {
@@ -146,7 +210,7 @@ impl Canvas<'_> {
             }
             let (a, b) = (rx0.max(vis.x), rx1.min(vis.right()));
             if a < b {
-                let off = n - (out.right() - a) as usize;
+                let off = nx - (out.right() - a) as usize;
                 let m = &mrow[off..off + (b - a) as usize];
                 blend_mask_span(self.row_mut(y, a, b), m, color.0);
             }
@@ -154,8 +218,9 @@ impl Canvas<'_> {
     }
 }
 
-/// A small LRU cache of [`ShadowMask`]s keyed by (radius, blur), for compositors and toolkits
-/// that draw a handful of shadow styles every frame.
+/// A small LRU cache of [`ShadowMask`]s keyed by (radius, blur) — and, for masks made with
+/// [`ShadowCache::get_for`], the rectangle size — for compositors and toolkits that draw a
+/// handful of shadow styles every frame.
 pub struct ShadowCache {
     entries: Vec<(u64, ShadowMask)>,
     capacity: usize,
@@ -170,14 +235,25 @@ impl ShadowCache {
 
     /// The mask for `(radius, blur)`, computing it on a miss (evicting the least recently used).
     pub fn get(&mut self, radius: f32, blur: i32) -> &ShadowMask {
+        self.lookup(radius, blur, (None, None))
+    }
+
+    /// The mask for drawing the shadow of rectangles of `size`: the same as
+    /// [`ShadowCache::get`] unless a side is shorter than the mask's `min_size`, in which case
+    /// a mask made with [`ShadowMask::for_size`] is cached (drawing stays a stretched copy,
+    /// with exactly the pixels of the slow path).
+    pub fn get_for(&mut self, radius: f32, blur: i32, size: crate::Size) -> &ShadowMask {
+        self.lookup(radius, blur, fit_for(radius, blur, size))
+    }
+
+    fn lookup(&mut self, radius: f32, blur: i32, fit: (Option<i32>, Option<i32>)) -> &ShadowMask {
         self.tick += 1;
-        let r = to_i32(ceil(radius.max(0.0))).min(256);
-        let b = blur.clamp(0, 256);
-        let pos = self.entries.iter().position(|(_, m)| m.radius == r && m.blur == b);
+        let (r, b) = key(radius, blur);
+        let pos = self.entries.iter().position(|(_, m)| m.radius == r && m.blur == b && (m.fit_w, m.fit_h) == fit);
         let i = match pos {
             Some(i) => i,
             None => {
-                let m = ShadowMask::new(r as f32, b);
+                let m = ShadowMask::build(r as f32, b, fit.0, fit.1);
                 if self.entries.len() >= self.capacity {
                     let lru = (0..self.entries.len()).min_by_key(|&i| self.entries[i].0).unwrap_or(0);
                     self.entries.swap_remove(lru);
@@ -198,6 +274,11 @@ impl ShadowCache {
     /// True if nothing is cached.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Bytes of mask data held (the cache's memory bound is `capacity` times the largest mask).
+    pub fn bytes(&self) -> usize {
+        self.entries.iter().map(|(_, m)| m.bytes()).sum()
     }
 }
 
@@ -223,6 +304,65 @@ mod tests {
             }
             assert!(maxdiff <= 2, "rad={rad} blur={blur} diff={maxdiff}");
         }
+    }
+
+    /// Masks made for thin rectangles (one side below `min_size`) give exactly the pixels of
+    /// the exact render, also clipped and over arbitrary backgrounds.
+    #[test]
+    fn sized_masks_are_exact() {
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let cases = [
+            (14.0f32, 16, 1264, 48),
+            (28.0, 32, 2544, 96),
+            (21.0, 24, 1904, 72),
+            (10.0, 6, 200, 7),
+            (0.0, 4, 300, 3),
+            (5.0, 3, 9, 120),
+            (8.0, 9, 13, 11),
+            (3.0, 0, 40, 4),
+            (12.0, 10, 90, 1),
+        ];
+        for &(rad, blur, w, h) in &cases {
+            for color in [Color::rgba(8, 36, 40, 60), Color::BLACK, Color::rgba(200, 10, 40, 255)] {
+                let sm = ShadowMask::for_size(rad, blur, crate::Size::new(w, h));
+                let (sw, shh) = (w + 2 * blur + 12, h + 2 * blur + 12);
+                let bg: alloc::vec::Vec<u32> = (0..sw * shh).map(|_| if rnd() % 3 == 0 { 0 } else { rnd() | 0xFF00_0000 }).collect();
+                let r = Rect::new(blur + 6, blur + 6, w, h);
+                for clip in [Rect::new(0, 0, sw, shh), Rect::new(3, blur + 2, sw / 2, h)] {
+                    let mut a = Surface::new(sw, shh);
+                    a.pixels_mut().copy_from_slice(&bg);
+                    let mut b = Surface::new(sw, shh);
+                    b.pixels_mut().copy_from_slice(&bg);
+                    {
+                        let mut c = a.canvas();
+                        c.set_clip(clip);
+                        c.draw_shadow(&sm, r, color);
+                    }
+                    {
+                        let mut c = b.canvas();
+                        c.set_clip(clip);
+                        let exact = render(w, h, sm.radius, blur);
+                        c.fill_mask(&exact, Point::new(6, 6), color);
+                    }
+                    assert!(a.pixels() == b.pixels(), "rad={rad} blur={blur} {w}x{h} clip={clip:?}");
+                }
+            }
+        }
+        // The cache keys sized masks apart and reuses the plain one for big rectangles.
+        let mut cache = ShadowCache::new(4);
+        let big = cache.get_for(14.0, 16, crate::Size::new(500, 500)).bytes();
+        assert_eq!(big, cache.get(14.0, 16).bytes());
+        assert_eq!(cache.len(), 1);
+        cache.get_for(14.0, 16, crate::Size::new(1264, 48));
+        assert_eq!(cache.len(), 2);
+        cache.get_for(14.0, 16, crate::Size::new(1264, 48));
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]
