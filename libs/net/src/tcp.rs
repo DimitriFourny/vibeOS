@@ -266,8 +266,8 @@ impl Tcb {
     }
 
     /// A connection created by a listener for `syn` (state SYN-RECEIVED; the SYN-ACK goes
-    /// out on the next [`next_segment`](Self::next_segment)). No buffers yet: they are
-    /// allocated when the handshake completes.
+    /// out on the next [`next_segment`](Self::next_segment), which arms the retransmission
+    /// timer). No buffers yet: they are allocated when the handshake completes.
     pub fn accept_syn(
         local: SocketAddr,
         remote: SocketAddr,
@@ -275,7 +275,6 @@ impl Tcb {
         p: Params,
         mss: u32,
         syn: &Segment,
-        now: u64,
     ) -> Tcb {
         let mut t = Tcb::blank(local, remote, iss, p, mss);
         t.state = State::SynReceived;
@@ -283,8 +282,19 @@ impl Tcb {
         t.snd_wnd = syn.window as u32;
         t.snd_wl1 = syn.seq;
         t.snd_wl2 = iss;
-        t.rto_at = Some(now);
         t
+    }
+
+    /// `seg` would complete this passive handshake (SYN-RECEIVED, an ACK of our SYN-ACK):
+    /// what deserves the buffers. Any other segment is handled without them (an
+    /// unacceptable ACK is answered with RST).
+    pub fn completes_handshake(&self, seg: &Segment) -> bool {
+        self.state == State::SynReceived
+            && seg.has(ACK)
+            && !seg.has(RST)
+            && !seg.has(SYN)
+            && seq_gt(seg.ack, self.snd_una)
+            && seq_le(seg.ack, self.snd_max)
     }
 
     /// Allocates the send and receive rings. `false` if memory ran out.
@@ -708,11 +718,11 @@ impl Tcb {
             self.ack_now = true;
             self.advance_rcv_adv();
         } else {
-            // Simultaneous open: answer with SYN-ACK (same ISS).
+            // Simultaneous open: answer with SYN-ACK (same ISS); sending it re-arms the
+            // retransmission timer (a timer due now would count a timeout and back off).
             self.state = State::SynReceived;
             self.snd_wnd = seg.window as u32;
             self.snd_nxt = self.iss;
-            self.rto_at = Some(now);
         }
         None
     }
@@ -791,7 +801,7 @@ impl Tcb {
             return None;
         }
         if self.state == State::SynReceived {
-            if seq_le(seg.ack, self.snd_una) || seq_gt(seg.ack, self.snd_max) {
+            if !self.completes_handshake(seg) {
                 return Some(rst_for(seg, self.local, self.remote));
             }
             if !self.rx.is_allocated() {
