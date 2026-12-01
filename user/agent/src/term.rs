@@ -38,6 +38,11 @@ impl Out {
         }
     }
 
+    /// An escape sequence (colours): written without moving the cursor.
+    pub fn esc(&mut self, s: &str) {
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
     /// Starts a new line unless already at the start of one.
     pub fn line_break(&mut self) {
         if !self.at_line_start {

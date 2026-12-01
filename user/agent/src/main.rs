@@ -141,7 +141,8 @@ fn main() -> i32 {
         }
     };
     let interactive = args.prompt.is_none();
-    let color = input.is_terminal() && !input.is_console();
+    // Colours for a person at a terminal; `-p` output is plain text for scripts.
+    let color = interactive && input.is_terminal() && !input.is_console();
     let mut ui = Ui::new(out, color, interactive);
 
     // Configuration: the file, then the command line.
@@ -311,7 +312,7 @@ fn main() -> i32 {
 
     // Interactive.
     if ui.color {
-        ui.out.str("\x1b]0;agent\x07");
+        ui.out.esc("\x1b]0;agent\x07");
     }
     ui.note(&format!(
         "vibeOS agent: {} / {model} via {}, workspace {root}\nCtrl-C cancels, Ctrl-D quits, /help for commands.",
@@ -321,7 +322,10 @@ fn main() -> i32 {
     loop {
         ui.out.line_break();
         if ui.color {
-            ui.out.str("\x1b[1;32m>\x1b[0m ");
+            ui.out.esc("\x1b[1;32m");
+            ui.out.str(">");
+            ui.out.esc("\x1b[0m");
+            ui.out.str(" ");
         } else {
             ui.out.str("> ");
         }

@@ -147,7 +147,7 @@ pub fn load(text: &str) -> Result<Loaded, String> {
 /// The file name of a session started at `stamp` (`YYYYMMDD-HHMMSS`) by process `pid`:
 /// names sort by time, so the latest is the greatest.
 pub fn file_name(stamp: &str, pid: u64) -> String {
-    format!("{stamp}-{pid}.jsonl")
+    format!("{stamp}-{pid:08}.jsonl")
 }
 
 /// The latest session among `names` (file names in [`DIR`]).

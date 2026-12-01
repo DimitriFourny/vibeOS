@@ -12,6 +12,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent"
+version = "0.1.0"
+dependencies = [
+ "vibe-agent",
+ "vibe-http",
+ "vibe-json",
+ "vibe-rt",
+]
+
+[[package]]
 name = "calc"
 version = "0.1.0"
 dependencies = [
@@ -164,6 +174,14 @@ name = "vibe-abi"
 version = "0.1.0"
 
 [[package]]
+name = "vibe-agent"
+version = "0.1.0"
+dependencies = [
+ "vibe-http",
+ "vibe-json",
+]
+
+[[package]]
 name = "vibe-app"
 version = "0.1.0"
 dependencies = [
@@ -194,6 +212,10 @@ version = "0.1.0"
 
 [[package]]
 name = "vibe-http"
+version = "0.1.0"
+
+[[package]]
+name = "vibe-json"
 version = "0.1.0"
 
 [[package]]
@@ -267,6 +289,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "vibe-abi",
+ "vibe-agent",
  "vibe-fs",
  "vibe-http",
+ "vibe-json",
 ]

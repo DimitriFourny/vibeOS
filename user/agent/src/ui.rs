@@ -63,20 +63,25 @@ impl Ui {
     }
 
     fn paint(&mut self, color: &str, s: &str) {
-        if self.color {
-            self.out.str(color);
-            self.out.str(s);
-            self.out.str(RESET);
-        } else {
-            self.out.str(s);
+        if !self.color {
+            return self.out.str(s);
         }
+        // The reset goes before a final line break, so the next line starts clean.
+        let (body, nl) = match s.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (s, ""),
+        };
+        self.out.esc(color);
+        self.out.str(body);
+        self.out.esc(RESET);
+        self.out.str(nl);
     }
 
     fn end_reasoning(&mut self) {
         if self.in_reasoning {
             self.in_reasoning = false;
             if self.color {
-                self.out.str(RESET);
+                self.out.esc(RESET);
             }
             self.out.line_break();
         }
@@ -93,7 +98,7 @@ impl Ui {
                     self.out.line_break();
                     self.in_reasoning = true;
                     if self.color {
-                        self.out.str(DIM);
+                        self.out.esc(DIM);
                     }
                 }
                 self.out.str(t);

@@ -2,6 +2,7 @@
 
 mod disk;
 mod e2e;
+mod e2e_agent;
 mod e2e_apps;
 mod e2e_desktop;
 mod e2e_display;
@@ -13,6 +14,7 @@ mod e2e_netui;
 mod e2e_settings;
 mod e2e_terminal;
 mod e2e_user;
+mod fakemodel;
 mod fat;
 mod fstest;
 mod gpt;
@@ -20,6 +22,7 @@ mod image;
 mod netserve;
 mod qemu;
 mod qmp;
+mod relay;
 mod screenshot;
 mod uefi;
 mod userland;
@@ -68,6 +71,9 @@ commands:
   fstest                persistent filesystem: persistence across reboot, foreign/no disk,
                         power cuts at random moments + host fsck (`--iterations N`,
                         `--bench` for throughput numbers); scratch images only
+  relay                 the agent's relay to the model providers on 127.0.0.1:8787 (plain HTTP
+                        from the guest, HTTPS upstream through the host's curl; keys from
+                        ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `--port N`, `--upstream URL`)
   disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`
                         tool: ls, cat, put, get, fsck, mkfs, ...; `cargo xtask disk help`)
 
@@ -111,6 +117,7 @@ options:
                         the guest has 10.0.2.15 by DHCP, the host is 10.0.2.2)
   --hostfwd RULE        run: forward a host port to the guest (QEMU syntax, repeatable),
                         e.g. --hostfwd tcp::8080-:80
+  --relay               run: also start the agent's relay (`cargo xtask relay`) on 127.0.0.1:8787
   --timeout SECS        kill QEMU after SECS (test default 60)
   --qemu-log FILE       TCG: log interrupts and guest errors to FILE
   -- ARGS...            extra raw QEMU arguments
@@ -143,6 +150,8 @@ struct Opts {
     bus: Bus,
     /// `run`: QEMU `hostfwd` rules (`tcp::8080-:80`).
     hostfwd: Vec<String>,
+    /// `run`: start the agent's relay alongside QEMU.
+    relay: bool,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -167,6 +176,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         no_net: false,
         bus: Bus::Mmio,
         hostfwd: Vec::new(),
+        relay: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -203,6 +213,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Bus::parse(&v).ok_or_else(|| format!("bad --bus {v} (mmio, pci or mixed)"))?;
             }
             "--hostfwd" => o.hostfwd.push(val("--hostfwd")?),
+            "--relay" => o.relay = true,
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
@@ -495,6 +506,9 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     }
     let o = &o;
     let kernel = build(o)?;
+    if o.relay {
+        start_relay();
+    }
     let display = if o.headless {
         Display::Headless
     } else {
@@ -528,6 +542,25 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     }
 }
 
+/// `run --relay`: the relay in this process, for as long as QEMU runs.
+fn start_relay() {
+    if let Err(e) = relay::check_curl() {
+        eprintln!("xtask: {e}; continuing without the relay");
+        return;
+    }
+    let cfg = relay::Config {
+        anthropic: Some(relay::Route::anthropic(None)),
+        deepseek: Some(relay::Route::deepseek(None)),
+        body_max: 32 << 20,
+        log: true,
+    };
+    relay::announce(&cfg);
+    match relay::start(relay::DEFAULT_PORT, cfg) {
+        Ok(p) => eprintln!("xtask: relay on 127.0.0.1:{p} (the guest's agent uses http://10.0.2.2:{p})"),
+        Err(e) => eprintln!("xtask: {e} (another relay running?); continuing"),
+    }
+}
+
 fn test(o: &Opts) -> Result<ExitCode, String> {
     let kernel = build(o)?;
     // Hermetic peers for the network tests (host loopback only), unless there is no NIC.
@@ -536,10 +569,20 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     } else {
         Some(netserve::Servers::start()?)
     };
+    // The fake model server for the agent's tests (host loopback only).
+    let model = if o.no_net {
+        None
+    } else {
+        Some(fakemodel::FakeModel::start()?)
+    };
     let mut append = String::from("test utest data=vdc");
     if let Some(s) = &servers {
         append.push(' ');
         append.push_str(&s.cmdline());
+    }
+    if let Some(m) = &model {
+        append.push(' ');
+        append.push_str(&m.cmdline());
     }
     let mut cfg = qemu_config(o, kernel, Display::Headless, &append);
     cfg.drives.splice(0..0, disk::test_drives()?);
@@ -648,6 +691,7 @@ fn main() -> ExitCode {
         "fstest" => Some(fstest::main(&args[1..])),
         "disk" => Some(disk::main(&args[1..])),
         "image" => Some(image_cmd(&args[1..])),
+        "relay" => Some(relay::main(&args[1..])),
         _ => None,
     };
     if let Some(r) = own {
