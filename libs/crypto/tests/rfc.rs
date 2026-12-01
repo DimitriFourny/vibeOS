@@ -29,15 +29,15 @@ fn rfc4231_hmac_sha2() {
             let want = r.hex(name);
             assert_eq!(&full[..want.len()], &want[..], "{} {name}", r.name);
         };
-        cmp("HMAC-SHA-256", &HmacSha256::mac(&key, &data));
-        cmp("HMAC-SHA-384", &HmacSha384::mac(&key, &data));
-        cmp("HMAC-SHA-512", &HmacSha512::mac(&key, &data));
+        cmp("HMAC-SHA-256", HmacSha256::mac(&key, &data).as_bytes());
+        cmp("HMAC-SHA-384", HmacSha384::mac(&key, &data).as_bytes());
+        cmp("HMAC-SHA-512", HmacSha512::mac(&key, &data).as_bytes());
         // Streaming, one byte at a time.
         let mut h = HmacSha512::new(&key);
         for b in &data {
             h.update(&[*b]);
         }
-        cmp("HMAC-SHA-512", &h.finalize());
+        cmp("HMAC-SHA-512", h.finalize().as_bytes());
         // verify() accepts full-length tags only.
         if r.hex("HMAC-SHA-256").len() == 32 {
             let mut h = HmacSha256::new(&key);
@@ -92,7 +92,10 @@ fn rfc7748_x25519_vectors() {
             "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
         ),
     ] {
-        assert_eq!(x25519::x25519(&hex_n(k), &hex_n(u)), hex_n::<32>(out));
+        assert_eq!(
+            x25519::x25519_unchecked(&hex_n(k), &hex_n(u)),
+            hex_n::<32>(out)
+        );
     }
 }
 
@@ -100,7 +103,7 @@ fn x25519_iterate(n: u32) -> [u8; 32] {
     let mut k = x25519::BASEPOINT;
     let mut u = x25519::BASEPOINT;
     for _ in 0..n {
-        let r = x25519::x25519(&k, &u);
+        let r = x25519::x25519_unchecked(&k, &u);
         u = k;
         k = r;
     }
@@ -337,7 +340,12 @@ fn rfc8439_a3_poly1305() {
                 (k, r.hex("data"), r.hex("tag"))
             }
         };
-        assert_eq!(Poly1305::mac(&key, &msg).to_vec(), tag, "{}", r.name);
+        assert_eq!(
+            Poly1305::mac(&key, &msg).as_bytes().to_vec(),
+            tag,
+            "{}",
+            r.name
+        );
         n += 1;
     }
     assert_eq!(n, 11);

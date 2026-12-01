@@ -6,9 +6,9 @@
 //! packet with the same key). Verification compares in constant time. Every key-derived
 //! buffer is erased; the hash states erase themselves on drop.
 
-use crate::ct;
 use crate::error::{Error, Result};
 use crate::hash::{ByteArray, Hash, Sha256, Sha384, Sha512};
+use crate::mac::tag::Tag;
 use crate::zeroize::Zeroize;
 
 #[derive(Clone)]
@@ -51,12 +51,13 @@ impl<H: Hash> Hmac<H> {
         self.inner.update(data);
     }
 
-    pub fn finalize(self) -> H::Output {
+    /// The tag (compare it with `==`, which is constant time).
+    pub fn finalize(self) -> Tag<H::Output> {
         let Hmac { inner, mut outer } = self;
         let mut ih = inner.finalize();
         outer.update(ih.as_ref());
         ih.zeroize();
-        outer.finalize()
+        Tag::new(outer.finalize())
     }
 
     /// Checks a full-length tag in constant time.
@@ -64,8 +65,7 @@ impl<H: Hash> Hmac<H> {
         if tag.len() != H::OUTPUT_LEN {
             return Err(Error::InvalidLength);
         }
-        let mine = self.finalize();
-        if ct::eq_bytes(mine.as_ref(), tag).into_bool() {
+        if self.finalize().ct_eq(tag) {
             Ok(())
         } else {
             Err(Error::AuthenticationFailed)
@@ -73,7 +73,7 @@ impl<H: Hash> Hmac<H> {
     }
 
     /// One-shot MAC.
-    pub fn mac(key: &[u8], data: &[u8]) -> H::Output {
+    pub fn mac(key: &[u8], data: &[u8]) -> Tag<H::Output> {
         let mut h = Self::new(key);
         h.update(data);
         h.finalize()

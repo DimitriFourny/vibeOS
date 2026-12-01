@@ -23,7 +23,7 @@ impl<H: Hash> Hkdf<H> {
     /// HMAC's zero padding, as RFC 5869 section 2.2 intends).
     pub fn extract(salt: &[u8], ikm: &[u8]) -> Self {
         Hkdf {
-            prk: Hmac::<H>::mac(salt, ikm),
+            prk: Hmac::<H>::mac(salt, ikm).into_bytes(),
         }
     }
 
@@ -62,7 +62,7 @@ impl<H: Hash> Hkdf<H> {
                 m.update(piece);
             }
             m.update(&[(i + 1) as u8]);
-            t = m.finalize();
+            t = m.finalize().into_bytes();
             chunk.copy_from_slice(&t.as_ref()[..chunk.len()]);
         }
         t.zeroize();

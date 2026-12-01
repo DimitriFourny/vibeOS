@@ -9,8 +9,9 @@
 //! The key must never be reused: one key per message (the AEADs derive it from ChaCha20
 //! block 0).
 
-use crate::ct::{self, Choice, CtSelect};
+use crate::ct::{Choice, CtSelect};
 use crate::error::{Error, Result};
+use crate::mac::tag::Tag16;
 use crate::zeroize::Zeroize;
 
 const M44: u64 = (1 << 44) - 1;
@@ -116,7 +117,8 @@ impl Poly1305 {
         }
     }
 
-    pub fn finalize(mut self) -> [u8; 16] {
+    /// The tag (compare it with `==`, which is constant time).
+    pub fn finalize(mut self) -> Tag16 {
         if self.buf_len > 0 {
             let mut b = [0u8; 16];
             b[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
@@ -153,13 +155,12 @@ impl Poly1305 {
             .wrapping_add((r1 as u128) << 44)
             .wrapping_add((r2 as u128) << 88);
         let tag = v.wrapping_add(u128::from_le_bytes(self.pad));
-        tag.to_le_bytes()
+        Tag16::new(tag.to_le_bytes())
     }
 
     /// Checks `tag` in constant time.
     pub fn verify(self, tag: &[u8; 16]) -> Result<()> {
-        let mine = self.finalize();
-        if ct::eq_bytes(&mine, tag).into_bool() {
+        if self.finalize() == *tag {
             Ok(())
         } else {
             Err(Error::AuthenticationFailed)
@@ -167,7 +168,7 @@ impl Poly1305 {
     }
 
     /// One-shot tag.
-    pub fn mac(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
+    pub fn mac(key: &[u8; 32], data: &[u8]) -> Tag16 {
         let mut p = Poly1305::new(key);
         p.update(data);
         p.finalize()
@@ -229,7 +230,7 @@ mod tests {
                         p.h = [h0, h1, h2];
                         p.pad = s.to_le_bytes();
                         assert_eq!(
-                            p.finalize(),
+                            p.finalize().into_bytes(),
                             expected([h0, h1, h2], s),
                             "{h0} {h1} {h2} {s}"
                         );

@@ -539,7 +539,7 @@ fn x25519_against_reference() {
     for (i, u) in us.iter().enumerate() {
         let k = &ks[i % ks.len()];
         assert_eq!(
-            x25519::x25519(k, u),
+            x25519::x25519_unchecked(k, u),
             x25519_reference(k, u),
             "u {}",
             common::to_hex(u)

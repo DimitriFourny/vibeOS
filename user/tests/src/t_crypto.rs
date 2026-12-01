@@ -111,11 +111,11 @@ fn hmac_hkdf() {
     // RFC 4231 test case 2.
     let data = b"what do ya want for nothing?";
     check_eq!(
-        HmacSha256::mac(b"Jefe", data).to_vec(),
+        HmacSha256::mac(b"Jefe", data).as_bytes().to_vec(),
         hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
     );
     check_eq!(
-        HmacSha512::mac(b"Jefe", data).to_vec(),
+        HmacSha512::mac(b"Jefe", data).as_bytes().to_vec(),
         hex(
             "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
         )
@@ -158,7 +158,7 @@ fn chacha20_poly1305() {
     // RFC 8439 2.5.2: Poly1305.
     let pkey = hex_n::<32>("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
     check_eq!(
-        Poly1305::mac(&pkey, b"Cryptographic Forum Research Group").to_vec(),
+        Poly1305::mac(&pkey, b"Cryptographic Forum Research Group").as_bytes().to_vec(),
         hex("a8061dc1305136c6c22b8baf0c0127a9")
     );
     // RFC 8439 2.8.2: the AEAD.
@@ -177,14 +177,14 @@ fn chacha20_poly1305() {
             "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
         )
     );
-    check_eq!(tag.to_vec(), hex("1ae10b594f09e26a7e902ecbd0600691"));
+    check_eq!(tag.as_bytes().to_vec(), hex("1ae10b594f09e26a7e902ecbd0600691"));
     let mut bad = buf.clone();
     bad[5] ^= 1;
     check!(
-        aead.decrypt_in_place_detached(&nonce, &aad, &mut bad, &tag)
+        aead.decrypt_in_place_detached(&nonce, &aad, &mut bad, &tag.into_bytes())
             .is_err()
     );
-    aead.decrypt_in_place_detached(&nonce, &aad, &mut buf, &tag)
+    aead.decrypt_in_place_detached(&nonce, &aad, &mut buf, &tag.into_bytes())
         .unwrap();
     check_eq!(&buf[..], &pt[..]);
 }
@@ -192,7 +192,7 @@ fn chacha20_poly1305() {
 fn x25519_kat() {
     // RFC 7748 section 5.2, first vector, and one ladder iteration.
     check_eq!(
-        x25519::x25519(
+        x25519::x25519_unchecked(
             &hex_n("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
             &hex_n("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"),
         )
@@ -200,7 +200,7 @@ fn x25519_kat() {
         hex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
     );
     check_eq!(
-        x25519::x25519(&x25519::BASEPOINT, &x25519::BASEPOINT).to_vec(),
+        x25519::x25519_unchecked(&x25519::BASEPOINT, &x25519::BASEPOINT).to_vec(),
         hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079")
     );
     // Section 6.1: Diffie-Hellman.
@@ -456,7 +456,7 @@ fn bench() {
     println!(
         "bench crypto x25519: {} ops/s",
         rate(80, || {
-            core::hint::black_box(x25519::x25519(
+            core::hint::black_box(x25519::x25519_unchecked(
                 core::hint::black_box(&k),
                 &x25519::BASEPOINT,
             ));

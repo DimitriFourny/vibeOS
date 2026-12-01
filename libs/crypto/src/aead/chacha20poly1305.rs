@@ -11,9 +11,9 @@
 //! sequence number into a per-connection IV).
 
 use crate::cipher::chacha20::ChaCha20;
-use crate::ct;
 use crate::error::{Error, Result};
 use crate::mac::poly1305::Poly1305;
+use crate::mac::tag::Tag16;
 use crate::zeroize::Zeroize;
 
 pub const KEY_LEN: usize = 32;
@@ -31,7 +31,7 @@ impl ChaCha20Poly1305 {
         ChaCha20Poly1305 { key: *key }
     }
 
-    fn mac(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    fn mac(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> Tag16 {
         let mut otk = [0u8; 32];
         // Cannot fail: 32 bytes from block 0.
         let _ = ChaCha20::new(&self.key, nonce, 0).apply_keystream(&mut otk);
@@ -60,7 +60,7 @@ impl ChaCha20Poly1305 {
         nonce: &[u8; 12],
         aad: &[u8],
         buf: &mut [u8],
-    ) -> Result<[u8; 16]> {
+    ) -> Result<Tag16> {
         Self::check_len(buf.len())?;
         ChaCha20::new(&self.key, nonce, 1).apply_keystream(buf)?;
         Ok(self.mac(nonce, aad, buf))
@@ -76,8 +76,7 @@ impl ChaCha20Poly1305 {
         tag: &[u8; 16],
     ) -> Result<()> {
         Self::check_len(buf.len())?;
-        let mine = self.mac(nonce, aad, buf);
-        if !ct::eq_bytes(&mine, tag).into_bool() {
+        if self.mac(nonce, aad, buf) != *tag {
             return Err(Error::AuthenticationFailed);
         }
         ChaCha20::new(&self.key, nonce, 1).apply_keystream(buf)
@@ -97,7 +96,7 @@ impl ChaCha20Poly1305 {
         let (c, t) = out.split_at_mut(plaintext.len());
         c.copy_from_slice(plaintext);
         let tag = self.encrypt_in_place_detached(nonce, aad, c)?;
-        t.copy_from_slice(&tag);
+        t.copy_from_slice(tag.as_bytes());
         Ok(())
     }
 

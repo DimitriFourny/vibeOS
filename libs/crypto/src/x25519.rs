@@ -11,8 +11,9 @@
 //! makes the shared secret zero whatever our scalar is. RFC 7748 section 6.1 lets protocols
 //! decide; RFC 8731 (SSH) and RFC 8446 (TLS 1.3) both say to check and abort. So the protocol
 //! API, [`SecretKey::diffie_hellman`], always rejects it with [`Error::ZeroSharedSecret`]
-//! (the check is constant time over the output bytes). The raw function [`x25519`] does not
-//! check: it is the RFC's function, for test vectors and for callers with other rules.
+//! (the check is constant time over the output bytes). The raw RFC function is
+//! [`x25519_unchecked`]: it does not check, and its name says so; it exists for test vectors
+//! and for callers with other rules. Protocol code uses [`SecretKey`].
 
 use crate::ct::{self, Choice};
 use crate::curve25519::field::FieldElement;
@@ -30,8 +31,9 @@ pub const BASEPOINT: [u8; 32] = {
 const A24: u32 = 121665;
 
 /// RFC 7748's `X25519(k, u)`: clamps `k`, decodes `u`, runs the ladder, encodes the result.
-/// Does not reject the all-zero output (see the module docs).
-pub fn x25519(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+/// **Does not reject the all-zero output** (see the module docs): key exchanges go through
+/// [`SecretKey::diffie_hellman`], which does.
+pub fn x25519_unchecked(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     let mut k = *k;
     k[0] &= 248;
     k[31] &= 127;
@@ -96,12 +98,12 @@ impl SecretKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(x25519(&self.0, &BASEPOINT))
+        PublicKey(x25519_unchecked(&self.0, &BASEPOINT))
     }
 
     /// The shared secret with `peer`; fails if it is all zero (small-order peer key).
     pub fn diffie_hellman(&self, peer: &PublicKey) -> Result<SharedSecret> {
-        let s = SharedSecret(x25519(&self.0, &peer.0));
+        let s = SharedSecret(x25519_unchecked(&self.0, &peer.0));
         if ct::is_zero_bytes(&s.0).into_bool() {
             return Err(Error::ZeroSharedSecret);
         }

@@ -96,7 +96,7 @@ fn throughput() {
     println!(
         "bench x25519: {:.0} ops/s",
         rate(d, || {
-            black_box(x25519::x25519(black_box(&k), &x25519::BASEPOINT));
+            black_box(x25519::x25519_unchecked(black_box(&k), &x25519::BASEPOINT));
         })
     );
     let sk = SigningKey::from_seed(&[9; 32]);

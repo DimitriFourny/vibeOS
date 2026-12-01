@@ -32,7 +32,8 @@ fn aead_rejects_every_single_byte_change() {
     let mut ct = pt.clone();
     let tag = aead
         .encrypt_in_place_detached(&nonce, &aad, &mut ct)
-        .unwrap();
+        .unwrap()
+        .into_bytes();
     for flip in [0x01u8, 0x80, 0xff] {
         for i in 0..ct.len() {
             let mut c = ct.clone();
@@ -218,10 +219,10 @@ fn macs_split_at_every_position() {
     assert_eq!(a.finalize(), one);
     let mut b = keyed.clone();
     b.update(&msg);
-    assert_eq!(b.verify(&one), Ok(()));
+    assert_eq!(b.verify(one.as_bytes()), Ok(()));
     let mut c = keyed;
     c.update(&msg);
-    assert_eq!(c.verify(&one[..31]), Err(Error::InvalidLength));
+    assert_eq!(c.verify(&one.as_bytes()[..31]), Err(Error::InvalidLength));
 }
 
 #[test]
@@ -364,7 +365,10 @@ fn x25519_rejects_low_order_peers() {
         a.diffie_hellman(&b.public_key()).unwrap().as_bytes(),
         b.diffie_hellman(&a.public_key()).unwrap().as_bytes()
     );
-    assert_eq!(x25519::x25519(&[0; 32], &x25519::BASEPOINT).len(), 32);
+    assert_eq!(
+        x25519::x25519_unchecked(&[0; 32], &x25519::BASEPOINT).len(),
+        32
+    );
 }
 
 #[test]

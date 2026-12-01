@@ -19,6 +19,9 @@ pub enum Error {
     ZeroSharedSecret,
     /// A stream cipher's block counter would wrap (the key/nonce pair is used up).
     KeystreamExhausted,
+    /// A sealing/opening key's sequence number would wrap (the key is used up), or an opening
+    /// key refuses to continue after a failed open.
+    NonceExhausted,
 }
 
 impl fmt::Display for Error {
@@ -30,6 +33,7 @@ impl fmt::Display for Error {
             Error::InvalidPublicKey => "invalid public key",
             Error::ZeroSharedSecret => "all-zero shared secret",
             Error::KeystreamExhausted => "keystream exhausted",
+            Error::NonceExhausted => "nonce space exhausted or key unusable",
         })
     }
 }

@@ -62,7 +62,11 @@ fn x25519() {
             "invalid",
             "tc {id}: no invalid cases expected in this file"
         );
-        assert_eq!(x25519::x25519(&private, &public), shared, "tc {id}");
+        assert_eq!(
+            x25519::x25519_unchecked(&private, &public),
+            shared,
+            "tc {id}"
+        );
         let dh = SecretKey::from_bytes(&private).diffie_hellman(&PublicKey(public));
         if shared == [0; 32] {
             assert_eq!(dh.unwrap_err(), Error::ZeroSharedSecret, "tc {id}");
@@ -182,7 +186,11 @@ fn chacha20_poly1305() {
                 let got = aead
                     .encrypt_in_place_detached(&nonce, &aad, &mut e)
                     .unwrap();
-                assert_eq!((e, got.to_vec()), (ct.clone(), tag.clone()), "tc {id}");
+                assert_eq!(
+                    (e, got.as_bytes().to_vec()),
+                    (ct.clone(), tag.clone()),
+                    "tc {id}"
+                );
             }
             _ => {
                 assert_eq!(dec, Err(Error::AuthenticationFailed), "tc {id}");
@@ -296,7 +304,7 @@ fn hmac_file<H: Hash>(file: &str, n: usize) {
         let tag_bytes = g.at("tagSize").num() as usize / 8;
         let tag = t.at("tag").hex();
         let full = Hmac::<H>::mac(&t.at("key").hex(), &t.at("msg").hex());
-        let ok = tag.len() == tag_bytes && full.as_ref()[..tag_bytes] == tag[..];
+        let ok = tag.len() == tag_bytes && full.as_bytes()[..tag_bytes] == tag[..];
         assert_eq!(
             ok,
             result(t) == "valid",

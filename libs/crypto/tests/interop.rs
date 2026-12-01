@@ -91,9 +91,9 @@ fn python_hashlib_and_hmac() {
             to_hex(&Sha256::digest(m)),
             to_hex(&Sha384::digest(m)),
             to_hex(&Sha512::digest(m)),
-            to_hex(&HmacSha256::mac(k, m)),
-            to_hex(&HmacSha384::mac(k, m)),
-            to_hex(&HmacSha512::mac(k, m)),
+            to_hex(HmacSha256::mac(k, m).as_bytes()),
+            to_hex(HmacSha384::mac(k, m).as_bytes()),
+            to_hex(HmacSha512::mac(k, m).as_bytes()),
         ]
         .join(" ");
         assert_eq!(mine, line, "len {}", m.len());
