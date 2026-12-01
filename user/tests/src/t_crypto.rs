@@ -59,6 +59,10 @@ pub static TESTS: &[Test] = &[
         f: stack_residue,
     },
     Test {
+        name: "crypto::dit",
+        f: dit,
+    },
+    Test {
         name: "crypto::osrng",
         f: osrng,
     },
@@ -420,6 +424,44 @@ fn stack_residue() {
     copy_dead_stack(&mut dead);
     core::hint::black_box(h);
     check_eq!(found(&dead), 0);
+}
+
+/// `tests child:dit`: 0 if PSTATE.DIT is set in this (user) thread, 1 if clear. Without
+/// FEAT_DIT the read is an undefined instruction and the kernel kills the child.
+pub fn dit_child() -> i32 {
+    let v: u64;
+    // SAFETY: reads PSTATE.DIT (MRS s3_3_c4_c2_5, EL0-accessible with FEAT_DIT); no memory.
+    unsafe {
+        core::arch::asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack));
+    }
+    i32::from(v & (1 << 24) == 0)
+}
+
+/// User threads run with data-independent timing on every CPU when the CPU has FEAT_DIT
+/// (HVF on Apple Silicon; not TCG's cortex-a72), unless booted with `nodit`.
+fn dit() {
+    let off = sysinfo::cmdline().is_ok_and(|c| c.split_whitespace().any(|t| t == "nodit"));
+    for cpu in 0..crate::cpus() {
+        let code = crate::child("dit", &[], Vec::new(), Some(cpu))
+            .wait()
+            .unwrap();
+        match code {
+            0 => check!(!off, "DIT set although booted with nodit"),
+            1 => check!(off, "PSTATE.DIT clear in a user thread on cpu {}", cpu),
+            _ => {
+                println!(
+                    "  no FEAT_DIT on this CPU (exit {}): nothing to check",
+                    code
+                );
+                return;
+            }
+        }
+    }
+    println!(
+        "  PSTATE.DIT {} in user threads on {} CPUs",
+        if off { "clear (nodit)" } else { "set" },
+        crate::cpus()
+    );
 }
 
 /// `tests child:osrng`: makes a key with `OsRng`; exit 0 if that worked.

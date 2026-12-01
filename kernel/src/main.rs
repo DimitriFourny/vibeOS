@@ -77,6 +77,9 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
 
     mm::init(fdt, kernel_pa);
     proc::usercopy::init();
+    if cpu::enable_dit(bootargs::has("nodit")) {
+        info!("cpu: data-independent timing (PSTATE.DIT) on for the kernel and user threads");
+    }
     irq::init(fdt);
     time::timer::init(fdt);
     if !psci::init(fdt) {

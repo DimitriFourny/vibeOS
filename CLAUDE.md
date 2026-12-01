@@ -133,7 +133,11 @@ userspace).
   fast key erasure) seeded from virtio-rng (`drivers/entropy.rs`) on first use and reseeded at most once a
   minute; each request expands a one-use key outside the lock. `RANDOM` (160) fills a user buffer
   (`vibe_rt::random::fill`). It **fails closed**: no entropy source, `UNSUPPORTED`, never weak bytes. Kernel
-  code takes randomness from `random::fill`, not from the entropy driver.
+  code takes randomness from `random::fill`, not from the entropy driver. The network stack gets two separate
+  draws: its ISN/port SipHash key and the seed of the generator for values sent in the clear (`vibe_net::rng`).
+- **Data-independent timing**: on CPUs with FEAT_DIT (Apple Silicon under HVF; not TCG's cortex-a72) every CPU
+  sets PSTATE.DIT at bring-up and every user thread starts with it in its SPSR (`arch::cpu::enable_dit`,
+  `TrapFrame::new_user`); the `nodit` boot argument turns it off for measurements.
 
 ## Graphics and UI
 

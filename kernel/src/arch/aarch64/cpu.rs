@@ -1,9 +1,65 @@
 //! Thin wrappers around CPU registers and instructions.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// DAIF.I — IRQ mask bit.
 const DAIF_I: u64 = 1 << 7;
+
+/// PSTATE.DIT as it appears in SPSR (bit 24).
+pub const PSTATE_DIT: u64 = 1 << 24;
+
+/// FEAT_DIT (ARMv8.4 data-independent timing) implemented? (`ID_AA64PFR0_EL1.DIT`, bits
+/// 51:48.) Apple Silicon has it (HVF passes it through); QEMU's cortex-a72 does not.
+pub fn has_dit() -> bool {
+    let v: u64;
+    // SAFETY: read-only ID register.
+    unsafe {
+        asm!("mrs {0}, id_aa64pfr0_el1", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
+    (v >> 48) & 0xf != 0
+}
+
+/// Sets PSTATE.DIT on this CPU if it has FEAT_DIT: the listed data-processing, multiply and
+/// load/store instructions then take a time independent of their data (on Apple cores it
+/// also stops the data memory-dependent prefetcher). Returns whether it did. The bit is
+/// unchanged by exception entry and restored from SPSR on exception return, so each user
+/// thread carries its own copy (set in its initial SPSR, see `TrapFrame::new_user`).
+///
+/// The boot CPU decides for all (`off`: the `nodit` boot argument, for measurements); later
+/// CPUs and every new user thread follow.
+pub fn enable_dit(off: bool) -> bool {
+    if off || !has_dit() {
+        return false;
+    }
+    DIT_ON.store(true, Ordering::Relaxed);
+    // SAFETY: MSR to DIT (op0=3, op1=3, CRn=4, CRm=2, op2=5), present per the check above;
+    // it changes only the timing contract of later instructions.
+    unsafe {
+        asm!("msr s3_3_c4_c2_5, {0}", in(reg) PSTATE_DIT, options(nomem, nostack, preserves_flags))
+    };
+    true
+}
+
+static DIT_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether DIT was turned on at boot (new user threads get it in their SPSR).
+pub fn dit_on() -> bool {
+    DIT_ON.load(Ordering::Relaxed)
+}
+
+/// The current PSTATE.DIT (only meaningful with FEAT_DIT; reads 0 otherwise).
+pub fn dit() -> bool {
+    if !has_dit() {
+        return false;
+    }
+    let v: u64;
+    // SAFETY: MRS from DIT, present per the check above.
+    unsafe {
+        asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
+    v & PSTATE_DIT != 0
+}
 
 /// Masks IRQs and returns the previous DAIF value.
 #[inline(always)]
@@ -185,3 +241,20 @@ pub fn midr() -> u64 {
     unsafe { asm!("mrs {0}, midr_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v
 }
+
+crate::ktest!(
+    fn dit_set_for_kernel_and_new_user_threads() {
+        let tf = crate::arch::TrapFrame::new_user(0x20_0000, 0x30_0000, 0);
+        if !dit_on() {
+            assert_eq!(tf.spsr & PSTATE_DIT, 0);
+            crate::kprint!("  FEAT_DIT absent or nodit: not used\n");
+            return;
+        }
+        assert!(has_dit() && dit(), "PSTATE.DIT clear on this CPU");
+        assert_ne!(tf.spsr & PSTATE_DIT, 0, "new user threads must start with DIT");
+        // It survives a context switch (another thread runs in between).
+        crate::sched::yield_now();
+        crate::sched::sleep(core::time::Duration::from_millis(1));
+        assert!(dit(), "PSTATE.DIT lost across a context switch");
+    }
+);
