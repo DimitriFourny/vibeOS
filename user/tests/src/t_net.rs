@@ -131,17 +131,93 @@ fn pattern(n: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-fn net_sockets() -> u32 {
-    net::interface().map_or(0, |i| i.raw.sockets)
+/// Ids of the sockets the stack holds now (every process, orphans included).
+fn socket_ids() -> Vec<u32> {
+    net::sockets().unwrap().iter().map(|s| s.id).collect()
 }
 
-/// Waits (up to `ms`) for the stack's socket count to drop to `n` (TIME-WAIT is 2 s).
-fn settle_sockets(n: u32, ms: u64) -> u32 {
+/// Prints every socket the stack holds (the evidence when a check fails).
+fn dump_sockets(why: &str) {
+    let all = net::sockets().unwrap_or_default();
+    println!("  {}: {} sockets in the stack", why, all.len());
+    for s in &all {
+        let kind = match s.kind {
+            nabi::KIND_STREAM => net::tcp_state_name(s.state),
+            nabi::KIND_DGRAM => "UDP",
+            _ => "PING",
+        };
+        let addr = |a: &SockAddr| {
+            SocketAddr::from_abi(a).map_or(String::from("-"), |x| alloc::format!("{x}"))
+        };
+        println!(
+            "    #{:08x} {} {} -> {} pid {}{}{} bufs {} rx {} tx {} age {} ms timer {} ms",
+            s.id,
+            kind,
+            addr(&s.local),
+            addr(&s.peer),
+            s.pid,
+            if s.flags & nabi::SOCK_ORPHAN != 0 {
+                " orphan"
+            } else {
+                ""
+            },
+            if s.flags & nabi::SOCK_UNACCEPTED != 0 {
+                " unaccepted"
+            } else {
+                ""
+            },
+            s.buffer_bytes,
+            s.recv_queued,
+            s.send_queued,
+            s.age_ns / 1_000_000,
+            s.timer_ns / 1_000_000,
+        );
+    }
+}
+
+/// No socket holds buffers once nothing transfers data (every connection has finished or
+/// is in a state that needs none). Dumps every socket otherwise.
+fn check_buffers_free(what: &str) {
+    let b = net::interface().unwrap().raw.buffer_bytes;
+    if b != 0 {
+        dump_sockets(what);
+        crate::fail(
+            file!(),
+            line!(),
+            format_args!("{what}: {b} bytes of socket buffers still allocated"),
+        );
+    }
+}
+
+/// Waits (up to `ms`) until every socket created since `before` was taken is gone — or,
+/// with `time_wait_ok`, at least in TIME-WAIT without buffers (it expires on its own timer).
+/// On timeout dumps every socket and fails: whatever is left, with its state, owner, buffers
+/// and age, is the evidence.
+fn settle_new(before: &[u32], ms: u64, time_wait_ok: bool, what: &str) {
     let t0 = Instant::now();
     loop {
-        let s = net_sockets();
-        if s <= n || t0.elapsed() > Duration::from_millis(ms) {
-            return s;
+        let all = net::sockets().unwrap();
+        let left: Vec<&vibe_rt::abi::NetSocket> = all
+            .iter()
+            .filter(|s| !before.contains(&s.id))
+            .filter(|s| !(time_wait_ok && s.state == nabi::TCP_TIME_WAIT && s.buffer_bytes == 0))
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        if t0.elapsed() > Duration::from_millis(ms) {
+            dump_sockets(what);
+            crate::fail(
+                file!(),
+                line!(),
+                format_args!(
+                    "{}: {} sockets created during the test still there after {} ms (first #{:08x})",
+                    what,
+                    left.len(),
+                    ms,
+                    left[0].id
+                ),
+            );
         }
         vibe_rt::time::sleep(Duration::from_millis(20));
     }
@@ -388,19 +464,15 @@ fn churn_no_leak() {
         }
     };
     round(20);
-    let base_sockets = settle_sockets(1, 5000);
+    let before = socket_ids();
     let base = crate::t_soak::baseline();
     let heap0 = sysinfo::system().unwrap().kernel_heap;
     round(300);
-    let left = settle_sockets(base_sockets, 6000);
-    check_eq!(left, base_sockets);
-    let i = net::interface().unwrap();
-    check_eq!(i.raw.buffer_bytes, 0);
+    // TIME-WAIT lasts 2 s.
+    settle_new(&before, 3000, false, "connection churn");
     let heap1 = sysinfo::system().unwrap().kernel_heap;
     println!(
-        "  300 connections: sockets {} -> {}, kernel heap {} -> {} KiB",
-        base_sockets,
-        left,
+        "  300 connections: kernel heap {} -> {} KiB",
         heap0 / 1024,
         heap1 / 1024
     );
@@ -413,7 +485,7 @@ fn churn_no_leak() {
 }
 
 fn killed_process() {
-    let base = net_sockets();
+    let before = socket_ids();
     let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
     let port = alloc::format!("{}", l.local_addr().unwrap().port);
     // The child connects and blocks in recv; we kill it mid-connection.
@@ -433,8 +505,7 @@ fn killed_process() {
     drop(l);
     // What is left is the dead child's TIME-WAIT, if anything (it expires on its own; the
     // churn tests check that).
-    let left = settle_sockets(base + 1, 2000);
-    check!(left <= base + 1, "sockets {} (baseline {})", left, base);
+    settle_new(&before, 500, true, "killed process");
 }
 
 fn hostile() {
@@ -482,7 +553,16 @@ fn hostile() {
         );
         check_eq!(raw(nr::SOCKET_INFO, [h, p, 120, 0, 0, 0]), -err::FAULT);
         check_eq!(raw(nr::NET_INFO, [p, 280, 0, 0, 0, 0]), -err::FAULT);
+        if p != 0 {
+            check_eq!(raw(nr::NET_SOCKETS, [p, 4, 0, 0, 0, 0]), -err::FAULT);
+        }
     }
+    // A zero-capacity listing only counts; a huge one is refused before any copy.
+    check!(raw(nr::NET_SOCKETS, [0, 0, 0, 0, 0, 0]) >= 2);
+    check_eq!(
+        raw(nr::NET_SOCKETS, [bp, u64::MAX, 0, 0, 0, 0]),
+        -err::FAULT
+    );
     // Huge lengths.
     check_eq!(
         raw(nr::SOCKET_SEND, [h, bp, u64::MAX, 0, 0, 0]),
@@ -590,7 +670,9 @@ fn hostile() {
     let pool = [h, th, chh, 0, u64::MAX, ga, bp, 4, 1, 2, 3];
     for _ in 0..20_000 {
         let n = nr::NET_FIRST + next() % (nr::NET_LAST - nr::NET_FIRST + 1);
-        if n == nr::NET_CONFIGURE {
+        // (Reconfiguring needs root; a socket listing into our own stack buffer would
+        // legitimately overwrite it.)
+        if n == nr::NET_CONFIGURE || n == nr::NET_SOCKETS {
             continue;
         }
         let mut a = [0u64; 6];
@@ -869,7 +951,7 @@ fn dns_lookups() {
 
 fn fetch_churn() {
     // Earlier tests may leave TIME-WAITs (they only expire) and an orphan in FIN-WAIT-2.
-    let base_sockets = net_sockets();
+    let before = socket_ids();
     let heap0 = sysinfo::system().unwrap().kernel_heap;
     let ext = servers().filter(|_| net::interface().is_ok_and(|i| i.addr.is_some()));
     let n = 200;
@@ -929,13 +1011,8 @@ fn fetch_churn() {
         "  200 loopback connections in {} ms",
         t1.elapsed().as_millis()
     );
-    let left = settle_sockets(base_sockets, 6000);
-    check!(
-        left <= base_sockets,
-        "sockets {} (before: {})",
-        left,
-        base_sockets
-    );
+    settle_new(&before, 3000, false, "fetch churn");
+    check_buffers_free("fetch churn");
     let heap1 = sysinfo::system().unwrap().kernel_heap;
     check!(
         heap1 <= heap0 + 256 * 1024,
@@ -960,12 +1037,14 @@ fn fetch_churn() {
 /// TIME_WAIT on the *host's* loopback for 30 s (macOS: 2 x 15 s MSL) and the host has 16384
 /// ephemeral ports: an unbounded run at release speed used them all, at which point SLIRP
 /// answers a SYN with an ICMP unreachable (seen as `Connect(UNREACHABLE)`) and every other
-/// program on the host fails to connect too. A fixed budget, spent evenly over the run, keeps
-/// the soak independent of how fast the machine is; connection churn comes from loopback.
-const SOAK_HOST_FETCHES: u64 = 3000;
+/// program on the host fails to connect too. A rate, not a total: whatever the machine speed
+/// and the soak length, one host TIME_WAIT window holds at most 30 s x this (1500, < 10 % of
+/// the ports, leaving room for back-to-back runs and the rest of the host). Connection churn
+/// comes from loopback.
+const SOAK_HOST_FETCHES_PER_SEC: u64 = 50;
 
 /// `soak=SECONDS`: four threads fetch from the host (small, chunked and 8 MiB bodies, at most
-/// [`SOAK_HOST_FETCHES`] in all) and churn loopback connections for that long; then sockets,
+/// at most [`SOAK_HOST_FETCHES_PER_SEC`]) and churn loopback connections for that long; then sockets,
 /// kernel heap and free RAM must be back and the idle system must take no wakeups.
 fn soak() {
     let secs = crate::t_soak::soak_secs();
@@ -973,7 +1052,7 @@ fn soak() {
         println!("  soak::net skipped (no soak=SECONDS)");
         return;
     }
-    let base_sockets = net_sockets();
+    let before = socket_ids();
     let base = crate::t_soak::baseline();
     let ext = servers().filter(|_| net::interface().is_ok_and(|i| i.addr.is_some()));
     let l = TcpListener::bind(SocketAddr::v4(LO, 0)).unwrap();
@@ -998,13 +1077,12 @@ fn soak() {
         workers.push(thread::spawn(move || {
             let (mut fetches, mut conns, mut bytes) = (0u64, 0u64, 0u64);
             while Instant::now() < end {
-                // The share of the budget that the elapsed time allows, claimed atomically.
-                let allowed = SOAK_HOST_FETCHES * start.elapsed().as_millis() as u64
-                    / (secs * 1000)
-                    + 4;
+                // The fetches the elapsed time allows so far, claimed atomically.
+                let allowed =
+                    SOAK_HOST_FETCHES_PER_SEC * start.elapsed().as_millis() as u64 / 1000 + 1;
                 let claimed = HOST_FETCHES
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        (n < allowed.min(SOAK_HOST_FETCHES)).then_some(n + 1)
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < allowed).then_some(n + 1)
                     })
                     .is_ok();
                 if let Some((port, ..)) = ext.filter(|_| claimed) {
@@ -1056,14 +1134,8 @@ fn soak() {
     }
     let accepted = acceptor.unwrap().join().unwrap();
     check_eq!(accepted, c);
-    let left = settle_sockets(base_sockets, 8000);
-    check!(
-        left <= base_sockets,
-        "sockets {} (before: {})",
-        left,
-        base_sockets
-    );
-    check_eq!(net::interface().unwrap().raw.buffer_bytes, 0);
+    settle_new(&before, 3000, false, "soak::net");
+    check_buffers_free("soak::net");
     println!(
         "  soak::net {} s on {} CPUs: {} fetches ({} MiB), {} loopback connections",
         secs,
