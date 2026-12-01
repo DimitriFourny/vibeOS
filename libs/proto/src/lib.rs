@@ -147,7 +147,7 @@ pub const MIN_LOGICAL_W: u32 = 800;
 /// Smallest logical screen height a scale may leave ([`scale_allowed`]).
 pub const MIN_LOGICAL_H: u32 = 480;
 /// The common display modes offered for [`Setting::Resolution`] (see [`resolution_choices`]).
-pub const MODES: [Resolution; 9] = [
+pub const MODES: [Resolution; 11] = [
     Resolution::new(1024, 768),
     Resolution::new(1280, 720),
     Resolution::new(1280, 800),
@@ -157,10 +157,12 @@ pub const MODES: [Resolution; 9] = [
     Resolution::new(1920, 1200),
     Resolution::new(2560, 1440),
     Resolution::new(2560, 1600),
+    Resolution::new(3440, 1440),
+    Resolution::new(3840, 2160),
 ];
-/// Largest mode area offered or accepted (2560 × 1600; a framebuffer is 16 MiB there, and the
-/// compositor keeps a wallpaper copy of the same size).
-pub const MAX_MODE_PIXELS: u32 = 2560 * 1600;
+/// Largest mode area offered or accepted (3840 × 2160, "4K"; a framebuffer is 32 MiB there, and
+/// the compositor keeps a wallpaper copy of the same size).
+pub const MAX_MODE_PIXELS: u32 = 3840 * 2160;
 /// Largest mode side accepted.
 pub const MAX_MODE_SIDE: u16 = 4096;
 
