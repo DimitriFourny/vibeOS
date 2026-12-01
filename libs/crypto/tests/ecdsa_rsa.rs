@@ -854,7 +854,7 @@ fn differential<const N: usize>(rng: &mut Rng, rounds: usize) {
         );
         let (am, bm) = (md.to_mont(&a), md.to_mont(&b));
         assert_eq!(
-            limbs_to_big(&md.from_mont(&md.mul(&am, &bm))),
+            limbs_to_big(&md.leave_mont(&md.mul(&am, &bm))),
             ab.mul(&bb).rem(&mb),
             "mul {limbs} limbs"
         );
@@ -864,7 +864,7 @@ fn differential<const N: usize>(rng: &mut Rng, rounds: usize) {
         let e = [rng.next() >> rng.below(64), 0];
         let eb = limbs_to_big(&e);
         assert_eq!(
-            limbs_to_big(&md.from_mont(&md.pow_vartime(&am, &e))),
+            limbs_to_big(&md.leave_mont(&md.pow_vartime(&am, &e))),
             ab.pow_mod(&eb, &mb),
             "pow"
         );

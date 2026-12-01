@@ -284,7 +284,7 @@ pub(crate) fn verify<const N: usize>(
     }
     let fp = &c.fp;
     let zinv = fp.pow_vartime(&rp.z, &Curve::minus_two(&params.p));
-    let x = fp.from_mont(&fp.mul(&rp.x, &zinv));
+    let x = fp.leave_mont(&fp.mul(&rp.x, &zinv));
     // x < p < 2n for both curves (Hasse): one subtraction reduces it mod n.
     let x = fnm.reduce_once(&x);
     if x == *r {

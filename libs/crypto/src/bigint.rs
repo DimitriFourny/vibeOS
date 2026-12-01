@@ -302,7 +302,7 @@ impl<const N: usize> Modulus<N> {
     }
 
     /// `a·R^-1 mod m`: out of the Montgomery domain.
-    pub fn from_mont(&self, a: &[u64; N]) -> [u64; N] {
+    pub fn leave_mont(&self, a: &[u64; N]) -> [u64; N] {
         let mut one = [0u64; N];
         one[0] = 1;
         self.mul(a, &one)
@@ -380,9 +380,9 @@ mod tests {
         let m = Modulus::<2>::new(&[97, 0]).unwrap();
         let a = m.to_mont(&[5, 0]);
         let b = m.to_mont(&[30, 0]);
-        assert_eq!(m.from_mont(&m.mul(&a, &b)), [150 % 97, 0]);
+        assert_eq!(m.leave_mont(&m.mul(&a, &b)), [150 % 97, 0]);
         // 5^96 = 1 mod 97 (Fermat).
-        assert_eq!(m.from_mont(&m.pow_vartime(&a, &[96])), [1, 0]);
+        assert_eq!(m.leave_mont(&m.pow_vartime(&a, &[96])), [1, 0]);
         assert_eq!(m.add(&[96, 0], &[5, 0]), [4, 0]);
         assert_eq!(m.sub(&[3, 0], &[5, 0]), [95, 0]);
         assert!(Modulus::<2>::new(&[96, 0]).is_none());
