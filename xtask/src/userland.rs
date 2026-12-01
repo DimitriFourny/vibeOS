@@ -191,7 +191,12 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         eprintln!("xtask: user programs: {}", sizes.join(", "));
     }
     collect_assets(&root.join("assets"), "", &mut files)?;
-    if let Some(roots) = crate::tlsserve::image_roots(root)? {
+    let list = image_path(root, release).with_file_name(if crate::selftest() {
+        "roots-selftest.txt"
+    } else {
+        "roots.txt"
+    });
+    if let Some(roots) = crate::tlsserve::image_roots(root, &list)? {
         files.push(("etc/ssl/roots.bin".into(), roots));
     }
     if crate::selftest() {

@@ -158,21 +158,84 @@ pub fn system_roots() -> Arc<RootStore> {
 }
 
 fn load_roots() -> RootStore {
-    let mut store = crate::fs::map_static(ROOTS_FILE)
-        .ok()
-        .and_then(|b| RootStore::from_static(b).ok())
-        .unwrap_or_default();
+    let mut store = match crate::fs::map_static(ROOTS_FILE) {
+        Ok(b) => match RootStore::from_static(b) {
+            Ok(s) => s,
+            Err(e) => {
+                log(&alloc::format!(
+                    "tls: {ROOTS_FILE} is unusable ({e}): no system trust anchors"
+                ));
+                RootStore::new()
+            }
+        },
+        Err(Error::NOT_FOUND) => RootStore::new(),
+        Err(e) => {
+            log(&alloc::format!(
+                "tls: {ROOTS_FILE} cannot be read ({}): no system trust anchors",
+                e.name()
+            ));
+            RootStore::new()
+        }
+    };
+    // The user's own certificates: a CA (cA=TRUE) may issue; anything else is pinned (accepted
+    // only as the exact certificate a server presents). Whoever can write this directory
+    // controls HTTPS trust: every line is logged.
     if let Ok(dir) = crate::fs::read_dir(USER_ROOTS_DIR) {
         for e in dir.flatten() {
-            if e.name.ends_with(".pem") {
-                let path = alloc::format!("{USER_ROOTS_DIR}/{}", e.name);
-                if let Ok(text) = crate::fs::read(&path) {
-                    store.add_pem(&text);
+            if !e.name.ends_with(".pem") {
+                continue;
+            }
+            let path = alloc::format!("{USER_ROOTS_DIR}/{}", e.name);
+            let Ok(text) = crate::fs::read(&path) else {
+                log(&alloc::format!("tls: {path}: unreadable, ignored"));
+                continue;
+            };
+            let added = store.add_pem(&text);
+            if added.is_empty() {
+                log(&alloc::format!(
+                    "tls: {path}: no certificate in it, ignored"
+                ));
+            }
+            for a in added {
+                let subject = vibe_tls::x509::cert::subject_of(&a.der)
+                    .map(vibe_tls::x509::name::describe)
+                    .unwrap_or_default();
+                let fp = fingerprint(&a.der);
+                match a.outcome {
+                    Ok(kind) => log(&alloc::format!(
+                        "tls: {path}: trusting {} {subject} (SHA-256 {fp})",
+                        match kind {
+                            vibe_tls::roots::UserCert::Ca => "CA",
+                            vibe_tls::roots::UserCert::Pinned => "pinned server certificate",
+                        }
+                    )),
+                    Err(err) => log(&alloc::format!(
+                        "tls: {path}: refused {subject} (SHA-256 {fp}): {err}"
+                    )),
                 }
             }
         }
     }
     store
+}
+
+/// A line in the system log (the console), not in the program's output.
+fn log(line: &str) {
+    let mut b = alloc::vec::Vec::with_capacity(line.len() + 1);
+    b.extend_from_slice(line.as_bytes());
+    b.push(b'\n');
+    let _ = crate::sys::debug_write(&b);
+}
+
+/// `ab:cd:...` SHA-256 of a certificate.
+fn fingerprint(der: &[u8]) -> alloc::string::String {
+    use core::fmt::Write;
+    use vibe_crypto::hash::{Hash, Sha256};
+    let mut s = alloc::string::String::new();
+    for (i, b) in Sha256::digest(der).iter().enumerate() {
+        let _ = write!(s, "{}{b:02x}", if i > 0 { ":" } else { "" });
+    }
+    s
 }
 
 /// A client configuration with the system roots and these ALPN protocols.
@@ -477,6 +540,9 @@ pub struct HttpsConnector {
     pub resolver: Resolver,
     /// The address of the last connection (for `curl -v`).
     pub last_peer: Option<SocketAddr>,
+    /// Each read waits at most this long after the connection is up (an idle timeout, e.g.
+    /// `wget -T`); `None` = only `deadline` bounds it.
+    pub read_timeout: Option<Duration>,
     config: Option<Arc<Config>>,
 }
 
@@ -487,6 +553,7 @@ impl HttpsConnector {
             connect_timeout: Duration::from_secs(60),
             resolver: Resolver::system(),
             last_peer: None,
+            read_timeout: None,
             config: None,
         }
     }
@@ -521,6 +588,7 @@ impl vibe_http::http::Connector for HttpsConnector {
                     self.last_peer = Some(sa);
                     if !https {
                         s.set_deadline(self.deadline);
+                        s.set_read_timeout(self.read_timeout);
                         return Ok(HttpsConn::Plain(s));
                     }
                     s.set_deadline(Some(d));
@@ -530,6 +598,7 @@ impl vibe_http::http::Connector for HttpsConnector {
                         .clone();
                     let mut t = TlsStream::handshake(s, &url.host, cfg).map_err(http_error)?;
                     t.set_deadline(self.deadline);
+                    t.set_read_timeout(self.read_timeout);
                     return Ok(HttpsConn::Tls(alloc::boxed::Box::new(t)));
                 }
                 Err(e) => last = e,

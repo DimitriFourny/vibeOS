@@ -161,9 +161,15 @@ userspace).
   resumption/PSK, 0-RTT, client certificates (a CertificateRequest gets an empty Certificate), revocation (no
   CRL/OCSP), an "insecure" switch. Trust store: `/etc/ssl/roots.bin`, built by xtask at image-build time from the
   build host's CA bundle (`--ca-bundle FILE`; no bundle = no roots, HTTPS fails closed; never committed or
-  downloaded), indexed by subject, mapped zero-copy; plus the user's `/data/etc/ssl/certs/*.pem`. No entropy or no
-  wall clock: fails closed. `curl`/`wget` speak `https://` (curl exit 60 certificate refused, 35 handshake/no TLS
-  1.3/no entropy, 56 truncated; wget 5 verification, 4 network). Programs that only use `net::HttpConnector` do
+  downloaded), indexed by subject, mapped zero-copy; the image inherits whatever the build host's bundle trusts
+  (locally added corporate or development roots too: the list is in `target/vibeos/<profile>/roots*.txt`). Plus
+  the user's `/data/etc/ssl/certs/*.pem`: a certificate with basicConstraints cA=TRUE (and keyCertSign if keyUsage)
+  is a CA for every name; any other is pinned (accepted only as the exact server certificate, host name and
+  validity still checked); each is logged to the console. Anything that can write `/data/etc/ssl/certs` controls
+  HTTPS trust. No revocation, no distrust-after dates. No entropy or no wall clock: fails closed. `curl`/`wget` speak `https://` (curl exit 60 certificate refused, 35 handshake/no TLS
+  1.3/no entropy, 56 truncated; wget 5 verification, 4 network; `wget -T` also bounds reads, 900 s by default; curl
+  `--max-time`, `--connect-timeout`). Redirects follow curl/wget: https -> http is followed (credentials dropped),
+  307/308 resend the body. Programs that only use `net::HttpConnector` do
   not link TLS (`tls::HttpsConnector` does both schemes).
 
 ## Graphics and UI

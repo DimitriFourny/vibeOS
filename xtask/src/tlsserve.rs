@@ -29,7 +29,10 @@ const BUNDLES: [&str; 5] = [
 ];
 
 /// The image's `etc/ssl/roots.bin`, or `None` (with a message) when there is nothing to trust.
-pub fn image_roots(root: &Path) -> Result<Option<Vec<u8>>, String> {
+/// Also writes `list` (one line per root kept: SHA-256 fingerprint and subject), next to the
+/// image: the image trusts whatever the build host's bundle trusts, locally added corporate
+/// or development roots included, and this is where to see it.
+pub fn image_roots(root: &Path, list: &Path) -> Result<Option<Vec<u8>>, String> {
     let bundle = match CA_BUNDLE.get() {
         Some(f) => Some(PathBuf::from(f)),
         None => BUNDLES.iter().map(PathBuf::from).find(|p| p.is_file()),
@@ -60,6 +63,31 @@ pub fn image_roots(root: &Path) -> Result<Option<Vec<u8>>, String> {
         return Ok(None);
     }
     let (file, skipped) = vibe_tls::roots::build_file(&certs);
+    let mut text = format!(
+        "# Trust anchors of the image ({}), from {from}; built {}\n",
+        list.display(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    for (i, der) in certs.iter().enumerate() {
+        let subject = vibe_tls::x509::cert::subject_of(der)
+            .map(vibe_tls::x509::name::describe)
+            .unwrap_or_else(|| "<unparsable>".into());
+        let fp: Vec<String> = sha256(der).iter().map(|b| format!("{b:02x}")).collect();
+        match skipped.iter().find(|(j, _)| *j == i) {
+            None => text.push_str(&format!("{}  {subject}\n", fp.join(":"))),
+            Some((_, e)) => {
+                text.push_str(&format!("# skipped ({e}): {}  {subject}\n", fp.join(":")))
+            }
+        }
+    }
+    if let Some(d) = list.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(list, text).map_err(|e| format!("{}: {e}", list.display()))?;
+    eprintln!("xtask: trust store subjects listed in {}", list.display());
     eprintln!(
         "xtask: trust store: {} roots from {from}{} ({} KiB)",
         certs.len() - skipped.len(),
@@ -74,6 +102,11 @@ pub fn image_roots(root: &Path) -> Result<Option<Vec<u8>>, String> {
         eprintln!("xtask:   skipped certificate #{i}: {e}");
     }
     Ok(Some(file))
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    use vibe_crypto::hash::{Hash, Sha256};
+    Sha256::digest(b)
 }
 
 /// An OpenSSL 3 or later (`s_server -tls1_3`, Ed25519, `-stateless`); LibreSSL will not do.
@@ -139,7 +172,7 @@ pub fn test_certs(root: &Path) -> Option<PathBuf> {
 }
 
 /// The order of the ports in `tlstest=`.
-pub const KINDS: [&str; 9] = [
+pub const KINDS: [&str; 11] = [
     "rsa2048",
     "p256",
     "p384",
@@ -149,7 +182,13 @@ pub const KINDS: [&str; 9] = [
     "untrusted",
     "tls12",
     "hrr",
+    "stall",
+    "truncate",
 ];
+
+/// The `truncate` peer forwards this many bytes of the `rsa2048` server's answer, then
+/// closes the TCP connection: no close_notify, in the middle of a body.
+pub const TRUNCATE_AFTER: usize = 300_000;
 
 /// Appended to the test image's `/etc/hosts`: the names the TLS tests use (the
 /// certificates' SANs are `tls.test`, `*.wild.test`, `localhost`, 127.0.0.1 and 10.0.2.2;
@@ -226,10 +265,18 @@ impl TlsServers {
             children: Vec::new(),
         };
         for kind in KINDS {
+            if kind == "truncate" {
+                let port = truncating_proxy(s.ports[0])?;
+                s.ports.push(port);
+                continue;
+            }
             let (cert, mut extra): (&str, Vec<&str>) = match kind {
                 "rsa2048" => ("rsa2048", vec!["-HTTP", "-http_server_binmode", "-tls1_3"]),
                 "tls12" => ("rsa2048", vec!["-WWW", "-tls1_2"]),
                 "hrr" => ("p256", vec!["-WWW", "-stateless", "-tls1_3"]),
+                // Interactive mode on a stdin pipe that stays open (and empty): it reads the
+                // request and never answers (the clients' timeouts are tested against it).
+                "stall" => ("p256", vec!["-tls1_3"]),
                 k => (k, vec!["-WWW", "-tls1_3"]),
             };
             extra.extend(["-alpn", "http/1.1"]);
@@ -263,6 +310,45 @@ impl Drop for TlsServers {
     }
 }
 
+/// A TCP proxy on 127.0.0.1 to `upstream` that cuts the server's side after
+/// [`TRUNCATE_AFTER`] bytes (a truncation attack, or a crashing server).
+fn truncating_proxy(upstream: u16) -> Result<u16, String> {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = l.local_addr().map_err(|e| e.to_string())?.port();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let Ok(up) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                    return;
+                };
+                let (Ok(mut c_r), Ok(mut up_w)) = (c.try_clone(), up.try_clone()) else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut c_r, &mut up_w);
+                });
+                let (mut up_r, mut c_w) = (up, c);
+                let mut left = TRUNCATE_AFTER;
+                let mut b = vec![0u8; 16384];
+                while left > 0 {
+                    let n = match up_r.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n.min(left),
+                    };
+                    if std::io::Write::write_all(&mut c_w, &b[..n]).is_err() {
+                        break;
+                    }
+                    left -= n;
+                }
+                let _ = c_w.shutdown(Shutdown::Both);
+                let _ = up_r.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    Ok(port)
+}
+
 fn spawn(
     ossl: &str,
     certs: &Path,
@@ -287,7 +373,8 @@ fn spawn(
         .arg("-key")
         .arg(certs.join(format!("{cert}.key")))
         .args(extra)
-        .stdin(Stdio::null())
+        // An open, empty pipe (kept by the child handle): interactive mode never sees EOF.
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

@@ -338,6 +338,7 @@ name = "vibe-tls"
 version = "0.1.0"
 dependencies = [
  "vibe-crypto",
+ "vibe-tls",
 ]
 
 [[package]]
@@ -386,6 +387,7 @@ version = "0.1.0"
 dependencies = [
  "vibe-abi",
  "vibe-agent",
+ "vibe-crypto",
  "vibe-fs",
  "vibe-http",
  "vibe-json",

@@ -4,13 +4,19 @@
 //! FILE), `-O` (to the URL's file name), `-L` (follow redirects), `-I` (HEAD, show headers),
 //! `-i` (include response headers), `-s` (silent: no error messages), `-v` (show the
 //! connection, request and response headers), `-f` (fail with 22 on HTTP errors), `-X
-//! METHOD`, `-H 'Name: value'`, `-d DATA` (POST body), `--max-time SECS`, `-A AGENT`.
+//! METHOD`, `-H 'Name: value'`, `-d DATA` (POST body), `--max-time SECS` (the whole
+//! transfer: connection, TLS handshake, every read and write), `--connect-timeout SECS` (the
+//! TCP connection and TLS handshake; default 60), `-A AGENT`.
 //! Relative output paths are taken from the working directory (the shell's; `/data` by
 //! default).
 //!
 //! HTTPS: TLS 1.3 only, the certificate checked against the system trust store
 //! (`/etc/ssl/roots.bin` + `/data/etc/ssl/certs/*.pem`) and the URL's host; there is no
-//! switch to skip the check.
+//! switch to skip the check, and no revocation check (CRL/OCSP).
+//!
+//! Redirects (`-L`), as curl does: a redirect from `https://` to `http://` is followed (only
+//! `Authorization` and `Cookie` headers are dropped, for another host or a downgrade to
+//! http); 307/308 repeat the request with its body, 301/302 after a POST and 303 become a GET.
 //!
 //! Exit codes follow curl: 1 unsupported protocol, 2 bad usage, 3 malformed URL, 6 could not
 //! resolve the host, 7 could not connect, 8 weird server reply, 18 partial transfer, 22 HTTP
@@ -41,7 +47,7 @@ use vibe_rt::{Error, process};
 vibe_rt::entry!(main);
 
 const USAGE: &str = "usage: curl [-o FILE | -O] [-L] [-I] [-i] [-s] [-v] [-f] [-X METHOD] \
-[-H 'Name: value'] [-d DATA] [-A AGENT] [--max-time SECS] URL\n";
+[-H 'Name: value'] [-d DATA] [-A AGENT] [--max-time SECS] [--connect-timeout SECS] URL\n";
 
 struct Opts {
     url: Option<String>,
@@ -57,6 +63,7 @@ struct Opts {
     headers: Vec<(String, String)>,
     data: Option<Vec<u8>>,
     max_time: Option<Duration>,
+    connect_timeout: Option<Duration>,
     agent: String,
 }
 
@@ -80,6 +87,7 @@ fn parse(args: &[&str]) -> Result<Opts, String> {
         headers: Vec::new(),
         data: None,
         max_time: None,
+        connect_timeout: None,
         agent: String::from("curl/8.0 (vibeOS)"),
     };
     let mut i = 0;
@@ -115,6 +123,13 @@ fn parse(args: &[&str]) -> Result<Opts, String> {
                     v.push(b'&');
                 }
                 v.extend_from_slice(d.as_bytes());
+            }
+            "--connect-timeout" => {
+                let s: f64 = val()?.parse().map_err(|_| "bad --connect-timeout")?;
+                if !(s.is_finite() && s > 0.0) {
+                    return Err(String::from("bad --connect-timeout"));
+                }
+                o.connect_timeout = Some(Duration::from_micros((s * 1e6) as u64));
             }
             "-m" | "--max-time" => {
                 let s: f64 = val()?.parse().map_err(|_| "bad --max-time")?;
@@ -232,6 +247,9 @@ fn main() -> i32 {
     }
     let deadline = o.max_time.map(Instant::after);
     let mut conn = HttpsConnector::new(deadline);
+    if let Some(t) = o.connect_timeout {
+        conn.connect_timeout = t;
+    }
     let opts = Options {
         follow_redirects: o.follow,
         ..Options::default()

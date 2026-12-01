@@ -4,7 +4,10 @@
 //! `wget [-q] [-O FILE] [-T SECS] URL` saves to the URL's file name (`index.html` for a
 //! directory), or FILE (`-O -`: standard output), following redirects. On a terminal a
 //! progress line is updated a few times per second. Relative paths are taken from the
-//! working directory (the shell's; `/data` by default).
+//! working directory (the shell's; `/data` by default). `-T SECS` bounds connecting (TCP and
+//! the TLS handshake) and every read (an idle timeout; 900 s without `-T`, as GNU wget's
+//! read timeout). Redirects from https to http are followed, as GNU wget does. No
+//! revocation check (CRL/OCSP).
 //!
 //! Exit codes follow wget: 1 generic error, 2 bad usage, 3 file I/O error, 4 network failure
 //! (resolve, connect, timeout, reset, truncated, TLS handshake failure), 5 TLS verification
@@ -157,6 +160,9 @@ fn main() -> i32 {
     if let Some(t) = timeout {
         conn.connect_timeout = t;
     }
+    // `-T` bounds every read too (an idle timeout, as wget's --read-timeout, default 900 s):
+    // a server that stops sending cannot stall the download forever.
+    conn.read_timeout = Some(timeout.unwrap_or(Duration::from_secs(900)));
     let opts = Options {
         follow_redirects: true,
         max_redirects: 20,

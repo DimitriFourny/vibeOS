@@ -59,7 +59,7 @@ pub static TESTS: &[Test] = &[
 
 const HELLO: &[u8] = b"hello over TLS 1.3\n";
 /// The order of `tlstest=` (xtask's `tlsserve::KINDS`).
-const KINDS: [&str; 9] = [
+const KINDS: [&str; 11] = [
     "rsa2048",
     "p256",
     "p384",
@@ -69,6 +69,8 @@ const KINDS: [&str; 9] = [
     "untrusted",
     "tls12",
     "hrr",
+    "stall",
+    "truncate",
 ];
 
 fn port(kind: &str) -> Option<u16> {
@@ -105,74 +107,90 @@ fn deadline(secs: u64) -> Option<Instant> {
     Some(Instant::after(Duration::from_secs(secs)))
 }
 
-// ---- the recorded session (same format as libs/tls/src/tests/kat.rs) ----------------------
+// ---- the recorded sessions (format VTLSREC2, see libs/tls/src/tests/kat.rs) ---------------
 
-struct Recording<'a> {
-    now: u64,
-    seed: u8,
-    sections: Vec<&'a [u8]>,
+const RECORDINGS: [(&str, &[u8]); 3] = [
+    (
+        "basic (P-256, ChaCha20)",
+        include_bytes!("../../../libs/tls/tests/data/kat/basic.bin"),
+    ),
+    (
+        "HelloRetryRequest",
+        include_bytes!("../../../libs/tls/tests/data/kat/hrr.bin"),
+    ),
+    (
+        "AES-256-GCM/SHA-384 + KeyUpdates",
+        include_bytes!("../../../libs/tls/tests/data/kat/keyupdate.bin"),
+    ),
+];
+
+struct Rd<'a>(&'a [u8]);
+
+impl<'a> Rd<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        a
+    }
+    fn u8(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_be_bytes(self.take(4).try_into().unwrap())
+    }
+    fn sec(&mut self) -> &'a [u8] {
+        let n = self.u32() as usize;
+        self.take(n)
+    }
 }
 
-fn recording() -> Recording<'static> {
-    let b: &'static [u8] = include_bytes!("../../../libs/tls/tests/data/kat/openssl_session.bin");
-    assert!(b.starts_with(b"VTLSREC1"));
-    let now = u64::from_be_bytes(b[8..16].try_into().unwrap());
-    let seed = b[16];
-    let mut at = 17;
-    let mut sections = Vec::new();
-    while at < b.len() {
-        let n = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-        sections.push(&b[at + 4..at + 4 + n]);
-        at += 4 + n;
+/// Replays one recording exactly: returns (sent, data, key updates received/sent, saw HRR,
+/// peer closed); the expectations come from the file.
+fn replay(file: &[u8]) {
+    let mut r = Rd(file);
+    check!(r.take(8) == b"VTLSREC2");
+    let now = u64::from_be_bytes(r.take(8).try_into().unwrap());
+    let seed = r.u8();
+    let probe = r.u8() & 1 != 0;
+    let suites: Vec<vibe_tls::CipherSuite> = (0..r.u8())
+        .map(|_| {
+            let c = u16::from_be_bytes(r.take(2).try_into().unwrap());
+            vibe_tls::CipherSuite::from_code(c).unwrap()
+        })
+        .collect();
+    let (host, anchor, alpn) = (r.sec(), r.sec(), r.sec());
+    let (client, server, response) = (r.sec(), r.sec(), r.sec());
+    let mut events = Vec::new();
+    for _ in 0..r.u32() {
+        let at = r.u32() as usize;
+        match r.u8() {
+            1 => events.push((at, Some(r.sec()), false)),
+            _ => events.push((at, None, r.u8() == 1)),
+        }
     }
-    Recording {
-        now,
-        seed,
-        sections,
-    }
-}
-
-fn recorded_session() {
-    let rec = recording();
-    let [host, anchor, request, client, server, response] = rec.sections[..] else {
-        panic!("recording sections");
-    };
+    let (ku_r, ku_s) = (r.u32() as u64, r.u32() as u64);
+    let (closed, hrr) = (r.u8() == 1, r.u8() == 1);
     let mut roots = RootStore::new();
     roots.add_der(anchor.to_vec()).unwrap();
     let mut cfg = Config::new(Arc::new(roots));
-    cfg.alpn = vec![b"http/1.1".to_vec()];
-    let cfg = Arc::new(cfg);
+    cfg.alpn = vec![alpn.to_vec()];
+    if !suites.is_empty() {
+        cfg.suites = suites;
+    }
+    cfg.probe_hello_retry = probe;
     let host = core::str::from_utf8(host).unwrap();
-    let t = Instant::now();
-    let mut rounds = 0;
-    // Repeated to get a stable timing; one is enough for correctness.
-    while rounds < 3 || (t.elapsed() < Duration::from_millis(200) && rounds < 50) {
-        let mut c = Client::new(
-            cfg.clone(),
-            host,
-            rec.now,
-            &mut Csprng::new(&[rec.seed; 32]),
-        )
-        .unwrap();
-        let mut sent = c.output().to_vec();
-        c.consume_output(sent.len());
-        let mut data = Vec::new();
-        let mut at = 0;
-        let mut wrote = false;
-        while at < server.len() {
+    let mut c = Client::new(Arc::new(cfg), host, now, &mut Csprng::new(&[seed; 32])).unwrap();
+    let mut sent = Vec::new();
+    let mut data = Vec::new();
+    let mut at = 0;
+    let mut pump = |c: &mut Client, sent: &mut Vec<u8>, data: &mut Vec<u8>, to: usize| {
+        while at < to {
             let space = c.input_space();
             check!(!space.is_empty(), "no input space");
-            let n = space.len().min(server.len() - at);
+            let n = space.len().min(to - at);
             space[..n].copy_from_slice(&server[at..at + n]);
             at += n;
             c.input_filled(n).unwrap();
-            if !c.is_handshaking() && !wrote {
-                wrote = true;
-                c.write(request).unwrap();
-            }
-            let out = c.output().to_vec();
-            c.consume_output(out.len());
-            sent.extend_from_slice(&out);
             let mut b = [0u8; 512];
             loop {
                 let k = c.read(&mut b).unwrap();
@@ -181,20 +199,53 @@ fn recorded_session() {
                 }
                 data.extend_from_slice(&b[..k]);
             }
+            sent.extend_from_slice(c.output());
+            let n = c.output().len();
+            c.consume_output(n);
         }
-        check!(c.peer_closed());
-        check_eq!(c.input_eof(), Ok(()));
-        check_eq!(&data[..], response);
-        check!(
-            sent.starts_with(client),
-            "the client's bytes differ from the recording"
-        );
-        rounds += 1;
+    };
+    sent.extend_from_slice(c.output());
+    let n = c.output().len();
+    c.consume_output(n);
+    for (off, w, req) in events {
+        pump(&mut c, &mut sent, &mut data, off);
+        match w {
+            Some(b) => {
+                c.write(b).unwrap();
+            }
+            None => c.key_update(req).unwrap(),
+        }
+        sent.extend_from_slice(c.output());
+        let n = c.output().len();
+        c.consume_output(n);
     }
-    println!(
-        "  recorded P-256 session replayed: {} us per handshake + request",
-        t.elapsed().as_micros() / rounds
+    pump(&mut c, &mut sent, &mut data, server.len());
+    if closed {
+        check_eq!(c.input_eof(), Ok(()));
+    }
+    check_eq!(&data[..], response);
+    check!(
+        sent == client,
+        "the client's bytes differ from the recording"
     );
+    check_eq!((c.key_updates_received, c.key_updates_sent), (ku_r, ku_s));
+    check_eq!(c.saw_hello_retry_request(), hrr);
+}
+
+fn recorded_session() {
+    for (what, file) in RECORDINGS {
+        let t = Instant::now();
+        let mut rounds = 0u128;
+        // Repeated to get a stable timing; one is enough for correctness.
+        while rounds < 3 || (t.elapsed() < Duration::from_millis(200) && rounds < 50) {
+            replay(file);
+            rounds += 1;
+        }
+        println!(
+            "  recorded {what} session replayed: {} us per handshake + exchange",
+            t.elapsed().as_micros() / rounds
+        );
+    }
 }
 
 fn trust_store() {
@@ -223,7 +274,7 @@ fn handshakes() {
     if !servers() {
         return;
     }
-    for kind in ["rsa2048", "p256", "p384", "ed25519", "hrr"] {
+    for kind in ["rsa2048", "p256", "p384", "ed25519"] {
         let p = port(kind).unwrap();
         let t = Instant::now();
         let mut s = TlsStream::connect("tls.test", p, deadline(30))
@@ -243,6 +294,24 @@ fn handshakes() {
             hs
         );
     }
+    // A real HelloRetryRequest: the client offers no key share (test-only probe), so the
+    // server (a `-stateless` OpenSSL: the retry carries a cookie) must ask for x25519.
+    let tcp = vibe_rt::net::TcpStream::connect_deadline(
+        vibe_rt::net::SocketAddr::v4(
+            vibe_rt::net::Ipv4Addr::new(10, 0, 2, 2),
+            port("hrr").unwrap(),
+        ),
+        deadline(30),
+    )
+    .unwrap();
+    let mut cfg = Config::new(tls::system_roots());
+    cfg.probe_hello_retry = true;
+    let mut s = TlsStream::handshake(tcp, "tls.test", Arc::new(cfg)).unwrap();
+    check!(
+        s.session().saw_hello_retry_request(),
+        "no HelloRetryRequest"
+    );
+    check!(get(&mut s, "/hello", "tls.test").ends_with(HELLO));
     // By address (iPAddress SAN) and through the wildcard SAN.
     let p = port("p256").unwrap();
     for host in ["10.0.2.2", "x.wild.test"] {
@@ -450,6 +519,44 @@ fn tools() {
             text(&c)
         );
     }
+    // A server that never answers: --max-time and -T bound the wait.
+    let c = run(&alloc::format!(
+        "curl --max-time 2 https://tls.test:{}/hello",
+        p("stall")
+    ));
+    check!(c.code == 28, "curl stall: {} {:?}", c.code, text(&c));
+    let c = run(&alloc::format!(
+        "wget -T 2 -O - https://tls.test:{}/hello",
+        p("stall")
+    ));
+    check!(
+        c.code == 4 && text(&c).contains("timed out"),
+        "wget stall: {} {:?}",
+        c.code,
+        text(&c)
+    );
+    // A body cut without close_notify (a truncation attack): an error, never a success.
+    let c = run(&alloc::format!(
+        "curl -o /data/tls-trunc.bin https://tls.test:{}/big.bin",
+        p("truncate")
+    ));
+    check!(
+        c.code == 56 && text(&c).contains("close_notify"),
+        "curl truncated: {} {:?}",
+        c.code,
+        text(&c)
+    );
+    let c = run(&alloc::format!(
+        "wget -O /data/tls-trunc.bin https://tls.test:{}/big.bin",
+        p("truncate")
+    ));
+    check!(
+        c.code == 4 && !text(&c).contains("saved"),
+        "wget truncated: {} {:?}",
+        c.code,
+        text(&c)
+    );
+    let _ = vibe_rt::fs::remove_file("/data/tls-trunc.bin");
     // wget saves the big file; cksum agrees with the host's (checked against the pattern).
     let c = run(&alloc::format!(
         "wget -q -O /data/tls-big.bin https://tls.test:{}/big.bin && wc -c /data/tls-big.bin",
