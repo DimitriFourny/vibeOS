@@ -216,7 +216,10 @@ impl TlsServers {
             let end = "-----END CERTIFICATE-----\n";
             let i = pem.find(end).ok_or("bad PEM")? + end.len();
             w(certs.join(format!("{kind}.leaf.pem")), &pem.as_bytes()[..i])?;
-            w(certs.join(format!("{kind}.chain.pem")), &pem.as_bytes()[i..])?;
+            w(
+                certs.join(format!("{kind}.chain.pem")),
+                &pem.as_bytes()[i..],
+            )?;
         }
         let mut s = TlsServers {
             ports: Vec::new(),

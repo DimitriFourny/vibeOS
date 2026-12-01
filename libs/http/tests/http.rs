@@ -156,7 +156,10 @@ fn redirects_relative_absolute_loops_and_limits() {
         "https://h/".into(),
         page("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure"),
     );
-    assert_eq!(get(&mut s, "http://h/tls").unwrap(), (200, b"secure".to_vec()));
+    assert_eq!(
+        get(&mut s, "http://h/tls").unwrap(),
+        (200, b"secure".to_vec())
+    );
     // Without following, the 3xx comes back.
     let req = Request::get(Url::parse("http://h/r1").unwrap());
     let o = Options {
