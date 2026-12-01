@@ -201,28 +201,82 @@ fn push_attr_type(oid: &[u8], out: &mut String) {
     }
 }
 
+/// Characters a terminal or log viewer would not show as themselves: controls (C0, DEL, C1),
+/// the backslash (the escape character), and the format characters that hide, reorder or
+/// fake text — soft hyphen, Arabic letter mark, Mongolian vowel separator, zero-width and
+/// directional marks, line/paragraph separators and bidi embeddings/overrides
+/// (U+200B..U+200F, U+2028..U+202E), word joiner and invisible operators, bidi isolates
+/// (U+2060..U+206F), the BOM, interlinear annotation marks and the tag characters. An explicit
+/// table (no Unicode database): the characters Unicode classes as Cf that matter for display.
+fn must_escape(c: char) -> bool {
+    c.is_control()
+        || c == '\\'
+        || matches!(
+            c as u32,
+            0xad | 0x61c
+                | 0x180e
+                | 0x200b..=0x200f
+                | 0x2028..=0x202e
+                | 0x2060..=0x206f
+                | 0xfeff
+                | 0xfff9..=0xfffb
+                | 0xe0000..=0xe007f
+        )
+}
+
+/// `c`, or its escape: `\xNN` below U+0100, else `\u{XXXX}`.
+fn push_escaped(c: char, out: &mut String) {
+    use core::fmt::Write;
+    if !must_escape(c) {
+        out.push(c);
+    } else if (c as u32) < 0x100 {
+        let _ = write!(out, "\\x{:02x}", c as u32);
+    } else {
+        let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+    }
+}
+
+/// Untrusted text (a file name, a certificate's subject) made safe to print in a log line:
+/// valid UTF-8 is kept except the characters [`must_escape`] lists (controls, `\`, format,
+/// bidi and zero-width characters), which are escaped (`\xNN`, `\u{XXXX}`); invalid bytes
+/// are `\xNN`. At most `max_chars` characters of output, then `...`.
+pub fn escape_for_log(text: &[u8], max_chars: usize) -> String {
+    use core::fmt::Write;
+    let mut out = String::new();
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            push_escaped(c, &mut out);
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\\x{b:02x}");
+        }
+        if out.len() > 4 * max_chars + 16 {
+            break; // enough to cut below; bounds the work on huge input
+        }
+    }
+    if out.chars().count() > max_chars {
+        out = out.chars().take(max_chars).collect();
+        out.push_str("...");
+    }
+    out
+}
+
 fn push_value(tag: u8, v: &[u8], out: &mut String) {
     use core::fmt::Write;
     const UTF8: u8 = 0x0c;
     const BMP: u8 = 0x1e;
-    // Control characters (all below U+00A0) and the backslash are escaped.
-    let push_char = |c: char, out: &mut String| {
-        if c.is_control() || c == '\\' {
-            let _ = write!(out, "\\x{:02x}", c as u32);
-        } else {
-            out.push(c);
-        }
-    };
     match tag {
-        UTF8 => match core::str::from_utf8(v) {
-            Ok(s) => s.chars().for_each(|c| push_char(c, out)),
-            Err(_) => v.iter().for_each(|&b| {
-                let _ = write!(out, "\\x{b:02x}");
-            }),
-        },
+        UTF8 => {
+            for chunk in v.utf8_chunks() {
+                chunk.valid().chars().for_each(|c| push_escaped(c, out));
+                for b in chunk.invalid() {
+                    let _ = write!(out, "\\x{b:02x}");
+                }
+            }
+        }
         BMP if v.len().is_multiple_of(2) => {
             for u in char::decode_utf16(v.chunks(2).map(|p| u16::from_be_bytes([p[0], p[1]]))) {
-                push_char(u.unwrap_or(char::REPLACEMENT_CHARACTER), out);
+                push_escaped(u.unwrap_or(char::REPLACEMENT_CHARACTER), out);
             }
         }
         _ => v.iter().for_each(|&b| {
@@ -235,8 +289,12 @@ fn push_value(tag: u8, v: &[u8], out: &mut String) {
     }
 }
 
-/// Validates a GeneralNames list: well-formed TLVs; DNS entries printable ASCII without
-/// spaces; IP entries 4 or 16 bytes.
+/// Validates a GeneralNames list: well-formed TLVs, each with the exact tag of a GeneralName
+/// alternative (RFC 5280 4.2.1.6; implicit tagging keeps the underlying type's form:
+/// otherName [0], x400Address [3], directoryName [4] (a CHOICE, so EXPLICIT) and
+/// ediPartyName [5] are constructed; rfc822Name [1], dNSName [2], URI [6], iPAddress [7] and
+/// registeredID [8] primitive — anything else is not a GeneralName, as OpenSSL also says);
+/// DNS entries printable ASCII without spaces; IP entries 4 or 16 bytes.
 pub fn check_general_names(names: &[u8]) -> Result<(), CertError> {
     let mut r = Reader::new(names);
     while !r.is_empty() {
@@ -244,7 +302,8 @@ pub fn check_general_names(names: &[u8]) -> Result<(), CertError> {
         let ok = match t.tag {
             DNS => !t.value.is_empty() && t.value.iter().all(|&c| (0x21..0x7f).contains(&c)),
             IP => t.value.len() == 4 || t.value.len() == 16,
-            _ => true,
+            0xa0 | 0xa3 | 0xa4 | 0xa5 | 0x81 | 0x86 | 0x88 => true,
+            _ => false,
         };
         if !ok {
             return Err(CertError::BadEncoding);

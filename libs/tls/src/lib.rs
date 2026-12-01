@@ -40,17 +40,22 @@
 //! ## Trust
 //!
 //! * **System roots** (`/etc/ssl/roots.bin`, built from the build host's CA bundle): trust
-//!   anchors in RFC 5280's name-and-key sense, v1 roots included (a bundle is a list of CAs);
+//!   anchors in RFC 5280's name-and-key sense, v1 roots included (a bundle is a list of CAs;
+//!   their own extKeyUsage is not enforced, the bundle being the trust decision);
 //!   a root whose basicConstraints says cA=FALSE or whose keyUsage lacks keyCertSign is
 //!   dropped when the file is built. The image trusts whatever the build host's bundle trusts,
 //!   locally added corporate or development roots included (xtask lists them next to the image).
-//! * **User certificates** (`/data/etc/ssl/certs/*.pem`, [`roots::RootStore::add_pem`]): one
-//!   with basicConstraints cA=TRUE (and keyCertSign when keyUsage is present) is a CA and may
-//!   issue for any name; any other is **pinned**: accepted only as the exact certificate a
-//!   server presents, after the host name, validity and the other leaf checks, never as an
-//!   issuer. Anything able to write `/data/etc/ssl/certs` controls HTTPS trust (vibeOS has no
-//!   file permissions yet); `vibe_rt::tls` logs every certificate it loads (subject, CA or
-//!   pinned, SHA-256) and every one it refuses.
+//! * **User certificates** (`/data/etc/ssl/certs/*.pem`, [`roots::RootStore::add_pem`]), each
+//!   classified on its own (a file holding a device's leaf and its private CA trusts that CA
+//!   for every name): one with basicConstraints cA=TRUE, keyCertSign when keyUsage is present
+//!   and serverAuth or anyExtendedKeyUsage when extKeyUsage is present is a CA and may issue
+//!   for any name (a user certificate has no store trust bits: its EKU is its only statement
+//!   of purpose); any other is **pinned**: accepted only as the exact certificate a server
+//!   presents, after the host name, validity and the other leaf checks, never as an issuer.
+//!   Anything able to write `/data/etc/ssl/certs` controls HTTPS trust (vibeOS has no file
+//!   permissions yet); `vibe_rt::tls` logs every certificate it loads (escaped subject and
+//!   file name, CA or pinned and why, SHA-256) and every one it refuses, capped, with a
+//!   summary of the counts.
 //! * No revocation (CRL, OCSP) and no distrust-after dates: a revoked or distrusted certificate
 //!   is accepted until it expires or its root leaves the bundle.
 //!

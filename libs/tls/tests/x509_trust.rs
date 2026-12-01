@@ -648,3 +648,389 @@ fn names_as_text() {
         "CN=subj"
     );
 }
+
+// ---- round 4 ------------------------------------------------------------------------------
+
+fn eku(oids: &[&[u8]]) -> Vec<u8> {
+    let list: Vec<Vec<u8>> = oids.iter().map(|o| tlv(0x06, o)).collect();
+    let refs: Vec<&[u8]> = list.iter().map(|x| x.as_slice()).collect();
+    ext(&[0x55, 0x1d, 0x25], false, &seq(&refs))
+}
+const CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+const SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const EMAIL_PROT: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
+const ANY_EKU: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
+
+fn pem(d: &[u8]) -> String {
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        base64(d)
+    )
+}
+
+/// Second review's PoC: a user adds the CA of their VPN/client certificates (cA TRUE, EKU
+/// clientAuth only). It is pinned, not a CA: its EKU is the only statement of purpose a user
+/// certificate has. Neither directly, nor as a cross-signed intermediate under a trusted
+/// root, nor with both copies around, does it issue server certificates; nor does an
+/// S/MIME-only CA.
+#[test]
+fn client_auth_only_user_ca_is_pinned() {
+    let ck = key(40);
+    let ca = cert(
+        "corp-client-ca",
+        "corp-client-ca",
+        &ck,
+        Some(&[bc(true), eku(&[CLIENT_AUTH])]),
+        &ck,
+    );
+    let mut s = RootStore::new();
+    let added = s.add_pem(pem(&ca).as_bytes());
+    assert_eq!(added[0].outcome, Ok(UserCert::Pinned));
+    assert_eq!(added[0].why, Some("extKeyUsage without serverAuth"));
+    let leaf = cert(
+        "corp-client-ca",
+        "bank",
+        &key(41),
+        Some(&[san_dns("bank.example"), eku(&[SERVER_AUTH])]),
+        &ck,
+    );
+    assert_eq!(
+        check(&[&ca], &[&leaf], "bank.example"),
+        Err(CertError::UnknownIssuer)
+    );
+    // The same CA as an intermediate under another (good) root: EKU chaining refuses it.
+    let rk = key(42);
+    let root = cert("root", "root", &rk, Some(&[bc(true)]), &rk);
+    let inter = cert(
+        "root",
+        "corp-client-ca",
+        &ck,
+        Some(&[bc(true), eku(&[CLIENT_AUTH])]),
+        &rk,
+    );
+    assert_eq!(
+        check(&[&root], &[&leaf, &inter], "bank.example"),
+        Err(CertError::BadExtendedKeyUsage)
+    );
+    // Both: the user copy is no anchor, the cross-sign is refused.
+    assert!(check(&[&root, &ca], &[&leaf, &inter], "bank.example").is_err());
+    // S/MIME-only.
+    let ca_m = cert(
+        "smime",
+        "smime",
+        &ck,
+        Some(&[bc(true), eku(&[EMAIL_PROT])]),
+        &ck,
+    );
+    assert_eq!(RootStore::new().add_der(ca_m.clone()), Ok(UserCert::Pinned));
+    let leaf_m = cert(
+        "smime",
+        "x",
+        &key(43),
+        Some(&[san_dns("bank.example")]),
+        &ck,
+    );
+    assert_eq!(
+        check(&[&ca_m], &[&leaf_m], "bank.example"),
+        Err(CertError::UnknownIssuer)
+    );
+    // An EKU listing serverAuth, or anyExtendedKeyUsage, or none: a CA.
+    for e in [
+        Some(eku(&[CLIENT_AUTH, SERVER_AUTH])),
+        Some(eku(&[ANY_EKU])),
+        None,
+    ] {
+        let mut exts = vec![bc(true)];
+        exts.extend(e);
+        let ca2 = cert("corp-ca", "corp-ca", &ck, Some(&exts), &ck);
+        let mut s = RootStore::new();
+        let added = s.add_pem(pem(&ca2).as_bytes());
+        assert_eq!((added[0].outcome, added[0].why), (Ok(UserCert::Ca), None));
+        let leaf2 = cert(
+            "corp-ca",
+            "bank",
+            &key(44),
+            Some(&[san_dns("bank.example")]),
+            &ck,
+        );
+        assert_eq!(check(&[&ca2], &[&leaf2], "bank.example"), Ok(()));
+    }
+    // The reasons of the other two rules.
+    let no_ca = cert("a", "a", &ck, Some(&[san_dns("a.test")]), &ck);
+    let no_certsign = cert("b", "b", &ck, Some(&[bc(true), ku(&[0])]), &ck);
+    let mut s = RootStore::new();
+    let whys: Vec<_> = [no_ca, no_certsign]
+        .iter()
+        .map(|c| s.add_pem(pem(c).as_bytes())[0].why)
+        .collect();
+    assert_eq!(
+        whys,
+        [
+            Some("no basicConstraints cA=TRUE"),
+            Some("keyUsage without keyCertSign")
+        ]
+    );
+    // A refused certificate has no reason (its outcome says it).
+    let refused = s.add_pem(pem(b"\x30\x03\x02\x01\x00").as_bytes());
+    assert!(refused[0].outcome.is_err() && refused[0].why.is_none());
+}
+
+/// Each certificate of a user file is classified on its own (documented in roots.rs): a
+/// device's fullchain.pem (its certificate, then the private CA that issued it) makes that
+/// CA trusted for every name it signs. This test states the behaviour.
+#[test]
+fn fullchain_file_makes_its_ca_global() {
+    let ck = key(50);
+    let ca = cert("nas-ca", "nas-ca", &ck, Some(&[bc(true)]), &ck);
+    let nas = cert(
+        "nas-ca",
+        "nas",
+        &key(51),
+        Some(&[san_dns("nas.local.test")]),
+        &ck,
+    );
+    let text = format!("{}{}", pem(&nas), pem(&ca));
+    let mut s = RootStore::new();
+    let added = s.add_pem(text.as_bytes());
+    let outcomes: Vec<_> = added.iter().map(|a| a.outcome).collect();
+    assert_eq!(outcomes, [Ok(UserCert::Pinned), Ok(UserCert::Ca)]);
+    let other = cert(
+        "nas-ca",
+        "bank",
+        &key(52),
+        Some(&[san_dns("bank.example")]),
+        &ck,
+    );
+    let r = verify_server_chain(&[&other], &host("bank.example"), NOW, &s).map(|_| ());
+    assert_eq!(r, Ok(()));
+}
+
+/// Pinned leaves still get every leaf check, and never issue.
+#[test]
+fn pinned_leaf_checks() {
+    let k = key(60);
+    let ok = cert("box", "box", &k, Some(&[san_dns("box.test")]), &k);
+    let expired = cert_with(
+        "box",
+        "box",
+        &k,
+        Some(&[san_dns("box.test")]),
+        &k,
+        b"250101000000Z",
+    );
+    let no_ds = cert("box", "box", &k, Some(&[san_dns("box.test"), ku(&[2])]), &k);
+    let crit = cert(
+        "box",
+        "box",
+        &k,
+        Some(&[san_dns("box.test"), ext(&[0x2a, 0x03], true, &[0x05, 0x00])]),
+        &k,
+    );
+    let client_only = cert(
+        "box",
+        "box",
+        &k,
+        Some(&[san_dns("box.test"), eku(&[CLIENT_AUTH])]),
+        &k,
+    );
+    let cases = [
+        (&ok, Ok(())),
+        (&expired, Err(CertError::Expired)),
+        (&no_ds, Err(CertError::BadKeyUsage)),
+        (&crit, Err(CertError::UnknownCriticalExtension)),
+        (&client_only, Err(CertError::BadExtendedKeyUsage)),
+    ];
+    for (i, (c, want)) in cases.into_iter().enumerate() {
+        assert_eq!(check(&[c], &[c], "box.test"), want, "case {i}");
+        assert!(check(&[c], &[c], "other.test").is_err(), "case {i}");
+    }
+    assert_eq!(
+        check(&[&ok], &[&ok], "other.test"),
+        Err(CertError::HostnameMismatch)
+    );
+    // Never an issuer, even presented as the intermediate.
+    let child = cert("box", "child", &key(61), Some(&[san_dns("child.test")]), &k);
+    assert!(check(&[&ok], &[&child, &ok], "child.test").is_err());
+    assert!(check(&[&ok], &[&child], "child.test").is_err());
+    // cA TRUE without keyCertSign: pinned; accepted as its own leaf, issues nothing.
+    let cak = cert(
+        "dev",
+        "dev",
+        &k,
+        Some(&[bc(true), ku(&[0]), san_dns("dev.test")]),
+        &k,
+    );
+    assert_eq!(RootStore::new().add_der(cak.clone()), Ok(UserCert::Pinned));
+    assert_eq!(check(&[&cak], &[&cak], "dev.test"), Ok(()));
+    let c2 = cert("dev", "c", &key(62), Some(&[san_dns("c.test")]), &k);
+    assert_eq!(
+        check(&[&cak], &[&c2], "c.test"),
+        Err(CertError::UnknownIssuer)
+    );
+}
+
+/// A name-constrained CA issuing a *self-issued leaf* (subject = the CA's own name) outside
+/// its constraint: the leaf is always checked (RFC 5280 4.2.1.10 exempts self-issued
+/// *intermediates* only).
+#[test]
+fn nc_self_issued_leaf_is_constrained() {
+    let (rk, lk) = (key(80), key(81));
+    let ncx = ext(
+        &[0x55, 0x1d, 0x1e],
+        true,
+        &seq(&[&tlv(0xa0, &seq(&[&tlv(0x82, b"example.com")]))]),
+    );
+    let root = cert("ca", "ca", &rk, Some(&[bc(true), ncx]), &rk);
+    let mut store = RootStore::new();
+    store.add_der(root).unwrap();
+    let leaf = cert("ca", "ca", &lk, Some(&[san_dns("bank.example")]), &rk);
+    let r = verify_server_chain(&[&leaf], &host("bank.example"), NOW, &store).map(|_| ());
+    assert_eq!(r, Err(CertError::NameConstraintViolation));
+    let inside = cert("ca", "ca", &lk, Some(&[san_dns("www.example.com")]), &rk);
+    let r = verify_server_chain(&[&inside], &host("www.example.com"), NOW, &store).map(|_| ());
+    assert_eq!(r, Ok(()));
+}
+
+/// An IPv4-mapped IPv6 entry (`::ffff:a.b.c.d`) is an IPv6 address: it does not match the
+/// IPv4 host a.b.c.d (only a 4-byte iPAddress does).
+#[test]
+fn ipv4_mapped_san_does_not_match() {
+    let mapped = tlv(
+        0x87,
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 2, 2],
+    );
+    let four = tlv(0x87, &[10, 0, 2, 2]);
+    assert_eq!(
+        name::san_matches(Some(&mapped), &host("10.0.2.2")),
+        Ok(false)
+    );
+    assert_eq!(name::san_matches(Some(&four), &host("10.0.2.2")), Ok(true));
+    let rk = key(63);
+    let root = cert("root", "root", &rk, Some(&[bc(true)]), &rk);
+    let leaf = cert("root", "leaf", &key(64), Some(&[san_ip(&mapped[2..])]), &rk);
+    assert_eq!(
+        check(&[&root], &[&leaf], "10.0.2.2"),
+        Err(CertError::HostnameMismatch)
+    );
+}
+
+/// Every SubjectAltName entry carries the exact tag of a GeneralName alternative.
+#[test]
+fn general_name_tags_have_their_form() {
+    let dns = tlv(0x82, b"a.test");
+    // Accepted forms.
+    for t in [0xa0u8, 0xa3, 0xa4, 0xa5] {
+        let e = tlv(t, &seq(&[]));
+        assert_eq!(
+            name::check_general_names(&[dns.clone(), e].concat()),
+            Ok(()),
+            "{t:#x}"
+        );
+    }
+    for t in [0x81u8, 0x86, 0x88] {
+        let e = tlv(t, b"x");
+        assert_eq!(
+            name::check_general_names(&[dns.clone(), e].concat()),
+            Ok(()),
+            "{t:#x}"
+        );
+    }
+    // The other form of each alternative, other classes, out-of-range numbers: refused.
+    for t in [
+        0x80u8, 0x83, 0x84, 0x85, 0xa1, 0xa2, 0xa6, 0xa7, 0xa8, 0x89, 0xa9, 0x8a, 0x04, 0x0c, 0x30,
+        0x41,
+    ] {
+        let e = tlv(t, b"");
+        assert_eq!(
+            name::check_general_names(&[dns.clone(), e].concat()),
+            Err(CertError::BadEncoding),
+            "{t:#x}"
+        );
+    }
+    // In a certificate: the leaf, and an intermediate (skipped as a candidate: no path).
+    let rk = key(65);
+    let root = cert("root", "root", &rk, Some(&[bc(true)]), &rk);
+    let bad_san = ext(&[0x55, 0x1d, 0x11], false, &seq(&[&dns, &tlv(0x80, b"x")]));
+    let leaf = cert(
+        "root",
+        "leaf",
+        &key(66),
+        Some(std::slice::from_ref(&bad_san)),
+        &rk,
+    );
+    assert_eq!(
+        check(&[&root], &[&leaf], "a.test"),
+        Err(CertError::BadEncoding)
+    );
+    let ik = key(67);
+    let inter = cert("root", "int", &ik, Some(&[bc(true), bad_san]), &rk);
+    let leaf2 = cert("int", "leaf", &key(68), Some(&[san_dns("a.test")]), &ik);
+    assert!(check(&[&root], &[&leaf2, &inter], "a.test").is_err());
+}
+
+/// Log text for hostile subjects and file names: no raw ESC, C1, bidi override or zero-width
+/// character gets through, and the length is bounded.
+#[test]
+fn describe_and_escape_hostile_text() {
+    let atv = |tag: u8, v: &[u8]| seq(&[&[0x06, 0x03, 0x55, 0x04, 0x03], &tlv(tag, v)]);
+    let bad = |s: &str| {
+        s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c as u32,
+                    0xad | 0x61c
+                        | 0x180e
+                        | 0x200b..=0x200f
+                        | 0x2028..=0x202e
+                        | 0x2060..=0x206f
+                        | 0xfeff
+                        | 0xfff9..=0xfffb
+                        | 0xe0000..=0xe007f
+                )
+        })
+    };
+    for v in [
+        atv(0x0c, b"a\x1b[2Jb"),
+        atv(0x0c, "corp\u{202e}lanretni".as_bytes()),
+        atv(0x0c, "ba\u{200b}nk".as_bytes()),
+        atv(0x0c, "x\u{9b}31m".as_bytes()),
+        atv(0x13, b"a\x1bb"),
+        atv(0x1e, &[0x20, 0x2e, 0x00, 0x41]),
+        atv(0x0c, "t\u{e0041}ag\u{feff}\u{ad}\u{2066}".as_bytes()),
+    ] {
+        let d = name::describe(&seq(&[&tlv(0x31, &v)]));
+        assert!(!bad(&d), "{d:?}");
+    }
+    assert_eq!(
+        name::describe(&seq(&[&tlv(0x31, &atv(0x0c, "corp\u{202e}x".as_bytes()))])),
+        "CN=corp\\u{202e}x"
+    );
+    // File names: any bytes.
+    let e = name::escape_for_log(b"\x1b[8mevil\xff\\.pem\xe2\x80\x8b", 100);
+    assert_eq!(e, "\\x1b[8mevil\\xff\\x5c.pem\\u{200b}");
+    for b in 0u8..=255 {
+        let e = name::escape_for_log(&[b'a', b, b'z'], 100);
+        assert!(!bad(&e), "{b:#x}: {e:?}");
+    }
+    for c in [
+        '\u{0085}',
+        '\u{061c}',
+        '\u{180e}',
+        '\u{2028}',
+        '\u{fff9}',
+        '\u{e007f}',
+    ] {
+        let e = name::escape_for_log(c.to_string().as_bytes(), 100);
+        assert!(e.starts_with('\\') && !bad(&e), "{c:?}: {e:?}");
+    }
+    // Ordinary text is kept; length bounded.
+    assert_eq!(
+        name::escape_for_log("Zürich CA.pem".as_bytes(), 100),
+        "Zürich CA.pem"
+    );
+    let long = name::escape_for_log(&[b'x'; 10_000], 64);
+    assert_eq!(long.chars().count(), 64 + 3);
+    assert!(long.ends_with("..."));
+    let long = name::escape_for_log(&[0x1b; 10_000], 64);
+    assert_eq!(long.chars().count(), 64 + 3);
+}

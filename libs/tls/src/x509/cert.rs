@@ -249,9 +249,12 @@ impl<'a> Cert<'a> {
     }
 
     /// Whether this certificate may issue others when a user trusts it: basicConstraints
-    /// with cA TRUE and, if keyUsage is present, keyCertSign (see [`crate::roots`]).
+    /// with cA TRUE, keyCertSign if keyUsage is present, and an extKeyUsage that is absent
+    /// or allows serverAuth (serverAuth or anyExtendedKeyUsage) — see [`crate::roots`].
     pub fn may_issue(&self) -> bool {
-        self.is_ca() && self.key_usage.is_none_or(|k| k & KU_KEY_CERT_SIGN != 0)
+        self.is_ca()
+            && self.key_usage.is_none_or(|k| k & KU_KEY_CERT_SIGN != 0)
+            && (self.eku_server_auth != Some(false) || self.eku_any)
     }
 
     pub fn is_ca(&self) -> bool {

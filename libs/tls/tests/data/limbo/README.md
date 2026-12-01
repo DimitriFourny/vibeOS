@@ -17,3 +17,12 @@ Data only; read by `libs/tls/tests/x509_limbo.rs`. Nothing here is compiled into
   ```
 * Licence: Apache License 2.0 (`LICENSE`, copied from the repository root at that commit).
   The BetterTLS testcases inside limbo come from Netflix's BetterTLS (Apache 2.0).
+* `masked-verdicts.txt` (generated, ours): limbo agrees with us by verdict only, and many
+  agreeing refusals are host-name mismatches that never reach what the testcase is about
+  (most BetterTLS name-constraint cases). `x509_limbo.rs` re-runs each of them with every
+  name of the leaf's own subjectAltName; the live test (`limbo_name_masked_vs_openssl`,
+  `--ignored`) compares those verdicts with `openssl verify -x509_strict -purpose sslserver
+  -verify_hostname/-verify_ip` and, with `RECORD_LIMBO=1`, writes this file (the subset's
+  453 re-runs: 151 accepted, 299 NameConstraintViolation; OpenSSL agreed on all), which the
+  default test `limbo_name_masked_recorded` checks. On the full file: 6,990 re-runs, 2,212
+  accepted, 4,773 NameConstraintViolation, OpenSSL agreeing on every one.

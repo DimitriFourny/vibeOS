@@ -14,6 +14,10 @@
 //! `LIMBO_JSON=/path/to/limbo.json cargo test -p vibe-tls --release --test x509_limbo --
 //! --nocapture` runs the full upstream file instead of the committed subset (its summary is
 //! printed, not asserted against the subset's counts).
+//!
+//! Refusals for a host-name mismatch are also re-run with each name of the leaf's own
+//! subjectAltName (see `masked_cases`), so the rest of the validation is compared too: with
+//! OpenSSL in the live test, with the recorded `masked-verdicts.txt` by default.
 
 use std::collections::BTreeMap;
 
@@ -480,7 +484,7 @@ const DISAGREEMENTS: &[(&str, Kind, &str)] = &[
     (
         "webpki::eku::root-has-eku",
         Kind::Profile,
-        "an anchor's EKU is accepted when it includes serverAuth (EKU chaining applies to anchors too)",
+        "a system root's own EKU is not enforced (the store is the trust decision, as webpki and Mozilla's trust bits; round 3, verify.rs); a user-added CA's EKU is (roots.rs, round 4)",
     ),
     (
         "webpki::malformed-aia",
@@ -668,4 +672,278 @@ fn times() {
     assert_eq!(unix("2024-01-01T00:00:00+00:00"), 1_704_067_200);
     assert_eq!(unix("2000-03-01T12:34:56Z"), 951_914_096);
     let _ = CertError::BadEncoding;
+}
+
+// ---- name-masked refusals -------------------------------------------------------------------
+//
+// Limbo is compared by verdict only. Many agreeing refusals are host-name mismatches: the
+// testcase's peer name is not in the leaf, so the validator never reaches what the case is
+// about (most BetterTLS name-constraint cases). Re-running each of them with every name of
+// the leaf's own subjectAltName exercises the rest of the validation; the live test compares
+// those verdicts with OpenSSL's, and records ours for the default test.
+
+/// One re-run: (testcase id, peer name taken from the leaf's SAN, our verdict).
+struct Masked {
+    id: String,
+    name: String,
+    ours: Result<(), CertError>,
+    /// For the OpenSSL comparison.
+    leaf: Vec<u8>,
+    inter: Vec<Vec<u8>>,
+    anchors: Vec<Vec<u8>>,
+    now: u64,
+}
+
+/// The peer names of a leaf's own subjectAltName: dNSNames (a wildcard `*.rest` as
+/// `x.rest`) and IPv4 iPAddresses; other forms (IPv6, ...) are not peer names here.
+fn san_names(leaf: &[u8]) -> Vec<String> {
+    let Ok(c) = vibe_tls::x509::cert::Cert::parse(leaf) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut r = vibe_tls::der::Reader::new(c.san.unwrap_or(&[]));
+    while let Ok(t) = r.any() {
+        let name = match t.tag {
+            0x82 => {
+                let s = String::from_utf8_lossy(t.value).into_owned();
+                match s.strip_prefix("*.") {
+                    Some(rest) => format!("x.{rest}"),
+                    None => s,
+                }
+            }
+            0x87 if t.value.len() == 4 => {
+                let v = t.value;
+                format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3])
+            }
+            _ => continue,
+        };
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn masked_cases(text: &str) -> Vec<Masked> {
+    let root = Parser::parse(text);
+    let mut out = Vec::new();
+    for t in root.at("testcases").arr() {
+        if skip(t).is_some() || t.at("expected_result").str() != "FAILURE" {
+            continue;
+        }
+        let leaf = der(t.at("peer_certificate").str());
+        let inter: Vec<Vec<u8>> = t
+            .at("untrusted_intermediates")
+            .arr()
+            .iter()
+            .map(|p| der(p.str()))
+            .collect();
+        let anchors: Vec<Vec<u8>> = t
+            .at("trusted_certs")
+            .arr()
+            .iter()
+            .map(|p| der(p.str()))
+            .collect();
+        let (file, _) = build_file(&anchors);
+        let store = RootStore::from_vec(file).expect("root store");
+        let mut chain: Vec<&[u8]> = vec![&leaf];
+        chain.extend(inter.iter().map(|c| c.as_slice()));
+        let vt = t.at("validation_time");
+        let now = if vt.is_null() {
+            unix(LIMBO_NOW)
+        } else {
+            unix(vt.str())
+        };
+        let r = ServerName::parse(t.at("expected_peer_name").at("value").str())
+            .and_then(|n| verify_server_chain(&chain, &n, now, &store));
+        if !matches!(
+            r,
+            Err(CertError::HostnameMismatch) | Err(CertError::BadServerName)
+        ) {
+            continue;
+        }
+        for name in san_names(&leaf) {
+            let Ok(n) = ServerName::parse(&name) else {
+                continue; // not a name a client can ask for (e.g. `_`)
+            };
+            let ours = verify_server_chain(&chain, &n, now, &store).map(|_| ());
+            out.push(Masked {
+                id: t.at("id").str().to_string(),
+                name,
+                ours,
+                leaf: leaf.clone(),
+                inter: inter.clone(),
+                anchors: anchors.clone(),
+                now,
+            });
+        }
+    }
+    out
+}
+
+fn verdict_text(r: &Result<(), CertError>) -> String {
+    match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+const MASKED_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/limbo/masked-verdicts.txt"
+);
+
+fn subset_text() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/limbo/limbo-subset.json"
+    ))
+    .unwrap()
+}
+
+/// Our verdicts on the committed subset's name-masked refusals, against the ones recorded
+/// (and compared with OpenSSL) by `limbo_name_masked_vs_openssl`.
+#[test]
+fn limbo_name_masked_recorded() {
+    let want = std::fs::read_to_string(MASKED_FILE).unwrap();
+    let want: Vec<&str> = want.lines().filter(|l| !l.starts_with('#')).collect();
+    let got: Vec<String> = masked_cases(&subset_text())
+        .iter()
+        .map(|m| format!("{} {} {}", m.id, m.name, verdict_text(&m.ours)))
+        .collect();
+    assert_eq!(got.len(), want.len(), "number of re-runs");
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g, w);
+    }
+    let refused_nc = got
+        .iter()
+        .filter(|g| g.ends_with("NameConstraintViolation"))
+        .count();
+    let ok = got.iter().filter(|g| g.ends_with(" ok")).count();
+    eprintln!(
+        "limbo name-masked re-runs: {} ({ok} accepted, {refused_nc} NameConstraintViolation)",
+        got.len()
+    );
+    assert!(ok > 0 && refused_nc > 0);
+}
+
+/// Where OpenSSL's verdict on a re-run differs from ours, by testcase id, with the reason.
+const MASKED_DIFFERS: &[(&str, &str)] = &[];
+
+/// The live comparison (`--ignored`; OpenSSL 3+ at `$OPENSSL` or /opt/homebrew/bin/openssl):
+/// every re-run through `openssl verify -x509_strict -purpose sslserver -verify_hostname`
+/// (or `-verify_ip`) at the testcase's time. `LIMBO_JSON` runs the full upstream file;
+/// `RECORD_LIMBO=1` (committed subset only) rewrites `masked-verdicts.txt`.
+#[test]
+#[ignore]
+fn limbo_name_masked_vs_openssl() {
+    let openssl = std::env::var("OPENSSL").unwrap_or_else(|_| "/opt/homebrew/bin/openssl".into());
+    let full = std::env::var("LIMBO_JSON").ok();
+    let text = match &full {
+        Some(p) => std::fs::read_to_string(p).unwrap(),
+        None => subset_text(),
+    };
+    let cases = masked_cases(&text);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/limbo-masked");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pem = |certs: &[&Vec<u8>]| {
+        let mut s = String::new();
+        for c in certs {
+            s.push_str("-----BEGIN CERTIFICATE-----\n");
+            let b = b64(c);
+            for l in b.as_bytes().chunks(64) {
+                s.push_str(std::str::from_utf8(l).unwrap());
+                s.push('\n');
+            }
+            s.push_str("-----END CERTIFICATE-----\n");
+        }
+        s
+    };
+    let (mut agree, mut differ, mut refused_nc, mut ok) = (0, Vec::new(), 0, 0);
+    for m in &cases {
+        let leaf = dir.join("leaf.pem");
+        let anchors = dir.join("anchors.pem");
+        let inter = dir.join("inter.pem");
+        std::fs::write(&leaf, pem(&[&m.leaf])).unwrap();
+        std::fs::write(&anchors, pem(&m.anchors.iter().collect::<Vec<_>>())).unwrap();
+        let mut cmd = std::process::Command::new(&openssl);
+        cmd.args(["verify", "-x509_strict", "-purpose", "sslserver", "-attime"])
+            .arg(m.now.to_string());
+        if m.name.parse::<std::net::Ipv4Addr>().is_ok() {
+            cmd.args(["-verify_ip", &m.name]);
+        } else {
+            cmd.args(["-verify_hostname", &m.name]);
+        }
+        cmd.arg("-CAfile").arg(&anchors);
+        if !m.inter.is_empty() {
+            std::fs::write(&inter, pem(&m.inter.iter().collect::<Vec<_>>())).unwrap();
+            cmd.arg("-untrusted").arg(&inter);
+        }
+        let out = cmd.arg(&leaf).output().expect("openssl");
+        let theirs = out.status.success();
+        ok += m.ours.is_ok() as usize;
+        refused_nc += (m.ours == Err(CertError::NameConstraintViolation)) as usize;
+        if theirs == m.ours.is_ok() {
+            agree += 1;
+            continue;
+        }
+        let why = MASKED_DIFFERS
+            .iter()
+            .find(|(id, _)| *id == m.id)
+            .map(|(_, w)| *w);
+        differ.push(format!(
+            "{} as {}: ours {}, OpenSSL {} -- {}",
+            m.id,
+            m.name,
+            verdict_text(&m.ours),
+            if theirs {
+                "ok".to_string()
+            } else {
+                String::from_utf8_lossy(&out.stdout).replace('\n', " ")
+            },
+            why.unwrap_or("UNEXPLAINED")
+        ));
+    }
+    for d in &differ {
+        eprintln!("limbo masked: {d}");
+    }
+    eprintln!(
+        "limbo name-masked re-runs: {} ({ok} accepted, {refused_nc} NameConstraintViolation); OpenSSL agrees on {agree}, differs on {}",
+        cases.len(),
+        differ.len()
+    );
+    assert!(
+        differ.iter().all(|d| !d.ends_with("UNEXPLAINED")),
+        "unexplained differences with OpenSSL"
+    );
+    if full.is_none() && std::env::var("RECORD_LIMBO").is_ok() {
+        let mut f = String::from(
+            "# Our verdicts on the committed limbo subset's name-masked refusals, each re-run with\n\
+             # a name of the leaf's own subjectAltName (x509_limbo.rs, limbo_name_masked_vs_openssl,\n\
+             # RECORD_LIMBO=1; compared with OpenSSL when written). Format: id name verdict\n",
+        );
+        for m in &cases {
+            f.push_str(&format!("{} {} {}\n", m.id, m.name, verdict_text(&m.ours)));
+        }
+        std::fs::write(MASKED_FILE, f).unwrap();
+        eprintln!("wrote {MASKED_FILE}");
+    }
+}
+
+fn b64(d: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in d.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
 }

@@ -33,14 +33,21 @@
 //!   build host's bundle trusts, locally added corporate or development roots included.
 //! * **User certificates** ([`RootStore::add_der`], [`RootStore::add_pem`]; the runtime
 //!   loads `/data/etc/ssl/certs/*.pem`) are classified when added ([`UserCert`]): one with
-//!   basicConstraints cA TRUE (and keyCertSign when keyUsage is present) is a CA anchor and
-//!   may issue for any name; **any other is a pinned end-entity certificate**: trusted only
+//!   basicConstraints cA TRUE, keyCertSign when keyUsage is present, and an extKeyUsage that
+//!   is absent or lists serverAuth or anyExtendedKeyUsage is a CA anchor and may issue for
+//!   any name. (A user certificate carries no store trust bits: its own EKU is the only
+//!   statement of purpose there is, so a clientAuth-only or S/MIME-only company CA is not
+//!   trusted to issue server certificates — unlike a system root, whose EKU is not
+//!   enforced.) **Any other is a pinned end-entity certificate**: trusted only
 //!   when a server presents exactly it (byte for byte) as its own certificate, still
 //!   subject to the host name, validity, critical-extension, keyUsage and key checks of a
 //!   leaf, and never used as an issuer. This is what a user who trusts a device's
 //!   self-signed certificate (a NAS, a printer: typically no basicConstraints, sometimes
 //!   v1) means; without the rule, whoever holds that device's key could issue a
 //!   certificate for any host. (Browsers' "exception for this site" works the same way.)
+//!   Each certificate of a file is classified on its own: a device's `fullchain.pem` (its
+//!   certificate and the private CA that issued it) gives a pinned certificate *and* a CA,
+//!   and that CA then validates every name it signs.
 //!
 //! Anything able to write `/data/etc/ssl/certs` controls HTTPS trust: a CA certificate
 //! dropped there makes every name it signs trusted. vibeOS has no file permissions yet, so
@@ -107,6 +114,24 @@ pub enum UserCert {
 pub struct Added {
     pub der: Vec<u8>,
     pub outcome: Result<UserCert, CertError>,
+    /// Why a certificate was pinned rather than made a CA (for the log); `None` for a CA or
+    /// a refused certificate.
+    pub why: Option<&'static str>,
+}
+
+/// Whether a user certificate may be a CA anchor (module docs; [`Cert::may_issue`] is the
+/// same rule as a boolean); `Err` says why not.
+fn user_ca(c: &Cert<'_>) -> Result<(), &'static str> {
+    if !c.is_ca() {
+        return Err("no basicConstraints cA=TRUE");
+    }
+    if c.key_usage.is_some_and(|k| k & KU_KEY_CERT_SIGN == 0) {
+        return Err("keyUsage without keyCertSign");
+    }
+    if c.eku_server_auth == Some(false) && !c.eku_any {
+        return Err("extKeyUsage without serverAuth");
+    }
+    Ok(())
 }
 
 struct UserEntry {
@@ -238,22 +263,25 @@ impl RootStore {
     /// Adds a user certificate (see the module docs: a CA anchor, or a pinned end-entity
     /// certificate). It must parse and carry a key this library can use.
     pub fn add_der(&mut self, der: Vec<u8>) -> Result<UserCert, CertError> {
-        let (subject, kind) = {
+        self.add_der_why(der).map(|(k, _)| k)
+    }
+
+    fn add_der_why(&mut self, der: Vec<u8>) -> Result<(UserCert, Option<&'static str>), CertError> {
+        let (subject, kind, why) = {
             let c = Cert::parse(&der)?;
             alg::public_key(c.spki)?;
             let start = c.subject.as_ptr() as usize - der.as_ptr() as usize;
-            let kind = if c.may_issue() {
-                UserCert::Ca
-            } else {
-                UserCert::Pinned
+            let (kind, why) = match user_ca(&c) {
+                Ok(()) => (UserCert::Ca, None),
+                Err(why) => (UserCert::Pinned, Some(why)),
             };
-            (start..start + c.subject.len(), kind)
+            (start..start + c.subject.len(), kind, why)
         };
         if self.extra.iter().any(|e| e.der == der) {
             return Err(CertError::DuplicateCertificate);
         }
         self.extra.push(UserEntry { der, subject, kind });
-        Ok(kind)
+        Ok((kind, why))
     }
 
     /// Adds every certificate of a PEM text; one [`Added`] per certificate block, in order
@@ -261,9 +289,17 @@ impl RootStore {
     pub fn add_pem(&mut self, text: &[u8]) -> Vec<Added> {
         pem::certificates(text)
             .into_iter()
-            .map(|der| {
-                let outcome = self.add_der(der.clone());
-                Added { der, outcome }
+            .map(|der| match self.add_der_why(der.clone()) {
+                Ok((kind, why)) => Added {
+                    der,
+                    outcome: Ok(kind),
+                    why,
+                },
+                Err(e) => Added {
+                    der,
+                    outcome: Err(e),
+                    why: None,
+                },
             })
             .collect()
     }
