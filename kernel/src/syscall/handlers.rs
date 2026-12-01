@@ -79,6 +79,7 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::FS_FIRST..=sys::FS_LAST => super::fs::call(nr, a),
         sys::DISPLAY_INFO..=sys::RESERVED_DISPLAY_INPUT_LAST => super::gfx::call(nr, a),
         sys::NET_FIRST..=sys::NET_LAST => super::net::call(nr, a),
+        sys::RANDOM => crate::random::fill_user(usize_arg(a[0]), usize_arg(a[1])).map(|()| a[1]),
         _ => Err(Error::NOSYS),
     }
 }

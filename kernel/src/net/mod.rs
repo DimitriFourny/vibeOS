@@ -174,7 +174,9 @@ pub fn init() {
         ..Config::default()
     };
     let mut seed = [0u8; 8];
-    crate::drivers::entropy::fill(&mut seed);
+    // From the CSPRNG; without an entropy source it stays zero and only the clock varies
+    // it (the stack still runs: ports, ISNs and DHCP ids are just predictable then).
+    let _ = crate::random::fill(&mut seed);
     let seed = u64::from_le_bytes(seed) ^ time::ticks().rotate_left(29);
     let now = time::now_ns();
     let mut stack = Stack::new(cfg, seed, now);

@@ -413,8 +413,17 @@ pub mod sys {
     pub const NET_FIRST: u64 = 140;
     pub const NET_LAST: u64 = 159;
 
+    // ---- randomness -------------------------------------------------------------------------
+    /// `random(buf, len) -> len`. Fills `buf` with cryptographically secure random bytes from
+    /// the kernel CSPRNG (ChaCha20 with fast key erasure, seeded and reseeded at most every
+    /// minute from the machine's entropy source, virtio-rng). The first call after boot may
+    /// wait for the entropy device; after that it never blocks. Fails closed: `UNSUPPORTED`
+    /// if the machine has no entropy source (nothing is written, also for `len == 0`, which
+    /// therefore probes availability). Errors: `FAULT` (a prefix may have been written).
+    pub const RANDOM: u64 = 160;
+
     /// One past the highest syscall number.
-    pub const COUNT: u64 = 160;
+    pub const COUNT: u64 = 161;
 }
 
 /// Error codes. Syscalls return `-(code)`.

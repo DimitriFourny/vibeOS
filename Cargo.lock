@@ -152,6 +152,7 @@ name = "tests"
 version = "0.1.0"
 dependencies = [
  "vibe-app",
+ "vibe-crypto",
  "vibe-gfx",
  "vibe-http",
  "vibe-proto",
@@ -205,6 +206,7 @@ name = "vibe-kernel"
 version = "0.1.0"
 dependencies = [
  "vibe-abi",
+ "vibe-crypto",
  "vibe-fdt",
  "vibe-fs",
  "vibe-net",
