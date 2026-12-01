@@ -1,0 +1,545 @@
+//! agent: the vibeOS coding/operations agent — a small loop around a model and six tools.
+//!
+//! ```text
+//! agent [options]              interactive: a prompt, streamed answers, tool calls shown
+//! agent -p "prompt" [options]  one turn, then exit (status 0 answered, 1 error, 2 usage,
+//!                              3 stopped early, 130 interrupted)
+//! ```
+//!
+//! Options: `--yes` (approve write/edit/run without asking), `--continue` (resume the
+//! latest session), `--workspace DIR` (default `/data`), `--provider anthropic|deepseek`,
+//! `--model M`, `--endpoint URL`, `--max-tokens N`.
+//!
+//! The model is reached through the relay on the host (plain HTTP, the relay holds the API
+//! keys and speaks HTTPS): `cargo xtask relay`. Configuration: `/data/etc/agent.conf`
+//! (`vibe_agent::config`); sessions: `/data/agent/sessions/*.jsonl` (`vibe_agent::session`).
+//! Tools: read, list, search run freely; write, edit, run ask first (yes / no / always);
+//! with `-p` and without `--yes` they are refused. Ctrl-C cancels the current request or
+//! tool and keeps the conversation; Ctrl-D (or `/exit`) quits.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod exec;
+mod net;
+mod term;
+mod tools;
+mod ui;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use vibe_agent::config::{CONF_PATH, Config, DEFAULT_MAX_TOKENS, choose_provider};
+use vibe_agent::tool::{Approvals, Decision, Registry, ToolOutput, refused};
+use vibe_agent::{
+    Agent, Conversation, Outcome, ProviderId, Settings, Step, prompt, provider, session,
+};
+use vibe_json::Value;
+use vibe_rt::fs::{self, File};
+use vibe_rt::process;
+use vibe_rt::time::{DateTime, Duration, Instant};
+
+use net::Endpoint;
+use term::{Line, Wake};
+use tools::{Ctx, Workspace};
+use ui::Ui;
+
+vibe_rt::entry!(main);
+
+const USAGE: &str = "usage: agent [-p PROMPT] [--yes] [--continue] [--workspace DIR] [--provider anthropic|deepseek] [--model M] [--endpoint URL] [--max-tokens N]\n";
+
+struct Args {
+    prompt: Option<String>,
+    yes: bool,
+    cont: bool,
+    workspace: Option<String>,
+    cli: Config,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        prompt: None,
+        yes: false,
+        cont: false,
+        workspace: None,
+        cli: Config::default(),
+    };
+    let argv: Vec<&str> = process::args().skip(1).collect();
+    let mut it = argv.iter();
+    while let Some(&x) = it.next() {
+        let mut val = || {
+            it.next()
+                .map(|s| String::from(*s))
+                .ok_or_else(|| format!("{x} needs a value"))
+        };
+        match x {
+            "-p" | "--print" => a.prompt = Some(val()?),
+            "-y" | "--yes" => a.yes = true,
+            "-c" | "--continue" => a.cont = true,
+            "-C" | "--workspace" => a.workspace = Some(val()?),
+            "--provider" => {
+                let v = val()?;
+                a.cli.provider =
+                    Some(ProviderId::parse(&v).ok_or_else(|| format!("unknown provider '{v}'"))?);
+            }
+            "--model" => a.cli.model = Some(val()?),
+            "--endpoint" => a.cli.endpoint = Some(val()?),
+            "--max-tokens" => {
+                a.cli.max_tokens = Some(val()?.parse().map_err(|_| "bad --max-tokens")?)
+            }
+            "-h" | "--help" => return Err(String::new()),
+            o => return Err(format!("unknown option '{o}'")),
+        }
+    }
+    Ok(a)
+}
+
+fn stamp() -> (String, String) {
+    match DateTime::now_utc() {
+        Ok(d) => (
+            format!(
+                "{:04}{:02}{:02}-{:02}{:02}{:02}",
+                d.year, d.month, d.day, d.hour, d.minute, d.second
+            ),
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                d.year, d.month, d.day, d.hour, d.minute, d.second
+            ),
+        ),
+        Err(_) => (String::from("00000000-000000"), String::from("unknown")),
+    }
+}
+
+fn programs() -> String {
+    let mut v: Vec<String> = fs::read_dir("/bin")
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.name)
+                .filter(|n| !matches!(n.as_str(), "init" | "compositor" | "agent"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v.join(", ")
+}
+
+fn main() -> i32 {
+    let (input, out) = term::open();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            let mut o = out;
+            if !e.is_empty() {
+                o.str(&format!("agent: {e}\n"));
+            }
+            o.str(USAGE);
+            o.flush();
+            return 2;
+        }
+    };
+    let interactive = args.prompt.is_none();
+    let color = input.is_terminal() && !input.is_console();
+    let mut ui = Ui::new(out, color, interactive);
+
+    // Configuration: the file, then the command line.
+    let mut conf = Config::default();
+    if let Ok(text) = fs::read_to_string(CONF_PATH) {
+        let (c, errs) = Config::parse(&text);
+        for e in errs {
+            ui.warn(&format!("{CONF_PATH}: {e}"));
+        }
+        conf = c;
+    }
+    conf.overlay(&args.cli);
+    let ep = match Endpoint::parse(conf.endpoint()) {
+        Ok(e) => e,
+        Err(e) => {
+            ui.error(&e);
+            ui.flush();
+            return 2;
+        }
+    };
+
+    // A session to continue?
+    let mut conv = Conversation::new();
+    let mut log_path = None;
+    if args.cont {
+        match latest_session() {
+            Ok((path, l)) => {
+                if l.dropped_lines > 0 {
+                    ui.warn(&format!(
+                        "{path}: ignored {} damaged line(s) at the end",
+                        l.dropped_lines
+                    ));
+                }
+                if conf.provider.is_none() && conf.model.is_none() {
+                    conf.provider = Some(l.header.provider);
+                    conf.model = Some(l.header.model.clone());
+                }
+                ui.note(&format!(
+                    "continuing {path} ({} messages)",
+                    l.conversation.messages.len()
+                ));
+                conv = l.conversation;
+                log_path = Some(path);
+            }
+            Err(e) => ui.warn(&format!("--continue: {e}; starting a new session")),
+        }
+    }
+
+    // The provider: configured, implied by the model, or what the relay can serve.
+    let status = if conf.provider.is_none()
+        && conf
+            .model
+            .as_deref()
+            .and_then(vibe_agent::config::provider_of_model)
+            .is_none()
+    {
+        match net::status(&ep) {
+            Ok(s) => Some(s),
+            Err(true) => {
+                ui.error(&format!(
+                    "cannot reach the relay at {} (connection refused). Start it on the host: cargo xtask relay",
+                    ep.base
+                ));
+                ui.flush();
+                return 1;
+            }
+            Err(false) => None,
+        }
+    } else {
+        None
+    };
+    let pid = match choose_provider(&conf, status) {
+        Ok(p) => p,
+        Err(e) => {
+            ui.error(&e);
+            ui.flush();
+            return 1;
+        }
+    };
+    let prov = provider::make(pid);
+    let model = conf
+        .model
+        .clone()
+        .unwrap_or_else(|| String::from(prov.default_model()));
+
+    // The workspace.
+    let root = args
+        .workspace
+        .clone()
+        .unwrap_or_else(|| String::from("/data"));
+    let root = vibe_agent::workspace::normalize(&root);
+    if !fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+        ui.error(&format!(
+            "workspace {root} is not a directory (use --workspace DIR)"
+        ));
+        ui.flush();
+        return 2;
+    }
+    let agents_md = fs::read_to_string(&fs::path::join(&root, "AGENTS.md")).ok();
+    let system = prompt::system(&root, &programs(), agents_md.as_deref());
+
+    // The session log.
+    if fs::exists("/data") {
+        let (file_stamp, started) = stamp();
+        let _ = fs::create_dir_all(session::DIR);
+        let (path, new) = match log_path {
+            Some(p) => (p, false),
+            None => (
+                fs::path::join(
+                    session::DIR,
+                    &session::file_name(&file_stamp, process::pid()),
+                ),
+                true,
+            ),
+        };
+        match File::options().append(true).create(true).open(&path) {
+            Ok(f) => {
+                ui.set_log(f, path.clone());
+                if new {
+                    let h = session::Header {
+                        provider: pid,
+                        model: model.clone(),
+                        workspace: root.clone(),
+                        started,
+                    };
+                    ui.log_line(&h.line());
+                }
+            }
+            Err(e) => ui.warn(&format!("cannot open the session log {path}: {e}")),
+        }
+    }
+
+    let settings = Settings {
+        model: model.clone(),
+        max_tokens: conf.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        system,
+        effort: conf.effort.clone(),
+        fallbacks: conf.fallbacks.unwrap_or(true),
+    };
+    let mut tools = tools::registry();
+    let mut agent = Agent::new(prov, settings, tools.specs(), conv, &ep.base);
+    let mut approvals = Approvals::new(args.yes, interactive);
+    let mut cx = Ctx {
+        ws: Workspace { root: root.clone() },
+        input,
+    };
+
+    if let Some(p) = &args.prompt {
+        let o = turn(
+            &mut agent,
+            &mut tools,
+            &mut cx,
+            &mut ui,
+            &mut approvals,
+            &ep,
+            p,
+        );
+        ui.end_turn();
+        ui.flush();
+        return match o {
+            Outcome::Answered => 0,
+            Outcome::Stopped(_) => 3,
+            Outcome::Cancelled => 130,
+            Outcome::Failed(_) => 1,
+        };
+    }
+
+    // Interactive.
+    if ui.color {
+        ui.out.str("\x1b]0;agent\x07");
+    }
+    ui.note(&format!(
+        "vibeOS agent: {} / {model} via {}, workspace {root}\nCtrl-C cancels, Ctrl-D quits, /help for commands.",
+        pid.name(),
+        ep.base
+    ));
+    loop {
+        ui.out.line_break();
+        if ui.color {
+            ui.out.str("\x1b[1;32m>\x1b[0m ");
+        } else {
+            ui.out.str("> ");
+        }
+        let line = match cx.input.read_line(&mut ui.out) {
+            Line::Text(t) => t,
+            Line::Interrupted => continue,
+            Line::Eof => break,
+        };
+        let line = line.trim();
+        match line {
+            "" => continue,
+            "/exit" | "/quit" => break,
+            "/help" => {
+                ui.note("type a request; /usage shows the tokens used, /exit quits (or Ctrl-D).\nCtrl-C cancels a running request or tool.");
+                continue;
+            }
+            "/usage" => {
+                let u = agent.usage();
+                ui.note(&format!(
+                    "{} requests: {} input, {} cache read, {} cache write, {} output tokens",
+                    u.requests, u.input, u.cache_read, u.cache_write, u.output
+                ));
+                continue;
+            }
+            _ => {}
+        }
+        ui.turn = Default::default();
+        turn(
+            &mut agent,
+            &mut tools,
+            &mut cx,
+            &mut ui,
+            &mut approvals,
+            &ep,
+            line,
+        );
+        ui.end_turn();
+        let u = ui.turn;
+        if u.requests > 0 {
+            ui.note(&format!(
+                "[{} in ({} cached), {} out]",
+                ui::tokens(u.input + u.cache_read + u.cache_write),
+                ui::tokens(u.cache_read),
+                ui::tokens(u.output)
+            ));
+        }
+    }
+    ui.end_turn();
+    if let Some(p) = ui.log_path.clone() {
+        ui.note(&format!(
+            "session saved in {p} (agent --continue resumes it)"
+        ));
+    }
+    ui.flush();
+    0
+}
+
+fn latest_session() -> Result<(String, session::Loaded), String> {
+    let rd = fs::read_dir(session::DIR).map_err(|e| format!("{}: {e}", session::DIR))?;
+    let names: Vec<String> = rd.flatten().map(|e| e.name).collect();
+    let name = session::latest(names.iter().map(String::as_str)).ok_or("no saved session")?;
+    let path = fs::path::join(session::DIR, name);
+    let text = fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    let l = session::load(&text).map_err(|e| format!("{path}: {e}"))?;
+    Ok((path, l))
+}
+
+/// What the user approves: the call and, for changes, what will change.
+fn preview(name: &str, v: &Value) -> String {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    let first = |t: &str, sign: &str| {
+        let mut o = String::new();
+        for l in t.lines().take(6) {
+            o.push_str(sign);
+            o.push_str(l);
+            o.push('\n');
+        }
+        if t.lines().count() > 6 {
+            o.push_str(&format!("{sign}... ({} lines)\n", t.lines().count()));
+        }
+        o
+    };
+    match name {
+        "write" => first(s("content"), ""),
+        "edit" => {
+            let mut o = first(s("old_text"), "- ");
+            o.push_str(&first(s("new_text"), "+ "));
+            o
+        }
+        _ => String::new(),
+    }
+}
+
+enum Answer {
+    Yes,
+    No,
+    Cancel,
+}
+
+fn ask(
+    ui: &mut Ui,
+    cx: &mut Ctx,
+    approvals: &mut Approvals,
+    name: &str,
+    summary: &str,
+    input: &Value,
+) -> Answer {
+    ui.ask(&preview(name, input), &format!("allow {summary}?"));
+    loop {
+        match cx.input.read_key(&mut ui.out) {
+            Some(b'y') => {
+                ui.out.str("yes\n");
+                return Answer::Yes;
+            }
+            Some(b'a') => {
+                ui.out.str("always\n");
+                approvals.allow_always(name);
+                return Answer::Yes;
+            }
+            Some(b'n') => {
+                ui.out.str("no\n");
+                return Answer::No;
+            }
+            Some(_) => {}
+            None => {
+                ui.out.str("^C\n");
+                return Answer::Cancel;
+            }
+        }
+    }
+}
+
+/// Runs one prompt to the end of its turn.
+fn turn(
+    agent: &mut Agent,
+    tools: &mut Registry<Ctx>,
+    cx: &mut Ctx,
+    ui: &mut Ui,
+    approvals: &mut Approvals,
+    ep: &Endpoint,
+    text: &str,
+) -> Outcome {
+    agent.reset();
+    agent.prompt(text, &mut |e| ui.event(e));
+    loop {
+        match agent.step() {
+            Step::Send => net::exchange(agent, ep, &mut cx.input, ui),
+            Step::RunTools => run_tools(agent, tools, cx, ui, approvals),
+            Step::Sleep(ms) => match cx
+                .input
+                .wait(&[], Some(Instant::after(Duration::from_millis(ms))))
+            {
+                Wake::Interrupt | Wake::Hangup => agent.cancel(&mut |e| ui.event(e)),
+                _ => agent.retry_now(),
+            },
+            Step::Done(o) => {
+                match &o {
+                    Outcome::Answered => {}
+                    Outcome::Stopped(why) => ui.warn(&format!("stopped: {why}")),
+                    Outcome::Cancelled => ui.warn("cancelled"),
+                    Outcome::Failed(f) => ui.error(&f.message),
+                }
+                let u = agent.usage();
+                let _ = u;
+                if ui.turn.requests > 0 {
+                    let line = session::usage_line(&ui.turn);
+                    ui.log_line(&line);
+                }
+                agent.reset();
+                return o;
+            }
+            Step::Idle | Step::Receive => return Outcome::Answered,
+        }
+    }
+}
+
+fn run_tools(
+    agent: &mut Agent,
+    tools: &mut Registry<Ctx>,
+    cx: &mut Ctx,
+    ui: &mut Ui,
+    approvals: &mut Approvals,
+) {
+    for call in agent.pending_tools() {
+        let summary = tools
+            .get_mut(&call.name)
+            .map_or_else(|| call.name.clone(), |t| t.summary(&call.input));
+        ui.tool_call(&summary);
+        let out: ToolOutput = match tools.check(&call) {
+            Err(e) => e,
+            Ok(t) => match approvals.decide(t.spec()) {
+                Decision::Allow => t.run(&call.input, cx),
+                Decision::Deny => refused(t.spec(), false),
+                Decision::Ask => {
+                    let spec = *t.spec();
+                    match ask(ui, cx, approvals, spec.name, &summary, &call.input) {
+                        Answer::Yes => match tools.get_mut(&call.name) {
+                            Some(t) => t.run(&call.input, cx),
+                            None => ToolOutput::err("tool disappeared"),
+                        },
+                        Answer::No => refused(&spec, true),
+                        Answer::Cancel => {
+                            ui.tool_result("cancelled", true);
+                            agent.cancel(&mut |e| ui.event(e));
+                            return;
+                        }
+                    }
+                }
+            },
+        };
+        ui.tool_result(&out.content, out.is_error);
+        let interrupted =
+            out.is_error && out.content.ends_with("[interrupted by the user (Ctrl-C)]");
+        agent.tool_done(&call.id, out, &mut |e| ui.event(e));
+        if interrupted {
+            // Ctrl-C during a tool stops the turn (the rest of the calls are cancelled).
+            agent.cancel(&mut |e| ui.event(e));
+            return;
+        }
+    }
+}
