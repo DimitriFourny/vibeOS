@@ -80,7 +80,9 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     s.wait_serial("terminal: window shown", Duration::from_secs(10))?;
     let rows = wait_rows(s, "Ctrl-C cancels", 20)?;
     r.check(
-        has(&rows, &format!("vibeOS agent: deepseek / deepseek-flash via http://10.0.2.2:{port}, workspace /data")),
+        rows.iter().any(|l| {
+            *l == format!("vibeOS agent: deepseek / deepseek-flash via http://10.0.2.2:{port}")
+        }) && has(&rows, "workspace /data. Ctrl-C cancels"),
         || format!("banner (provider from the relay's /status): {rows:?}"),
     );
     shot(s, "agent-01-start", out)?;
@@ -128,7 +130,7 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
 
     // 3. The same conversation: a free read (no question), the content comes back.
     type_line(s, "clear")?; // not a command: just text; the script continues anyway
-    let rows = wait_rows(s, "Read back.", 30)?;
+    let rows = wait_rows(s, "result: hi from the agent", 30)?;
     r.check(has(&rows, "* read hello.txt"), || {
         format!("read call: {rows:?}")
     });

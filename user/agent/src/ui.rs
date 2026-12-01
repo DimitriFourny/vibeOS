@@ -58,6 +58,12 @@ impl Ui {
         }
     }
 
+    pub fn sync_log(&mut self) {
+        if let Some(f) = &self.log {
+            let _ = f.sync_all();
+        }
+    }
+
     pub fn flush(&mut self) {
         self.out.flush();
     }

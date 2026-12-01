@@ -315,7 +315,7 @@ fn main() -> i32 {
         ui.out.esc("\x1b]0;agent\x07");
     }
     ui.note(&format!(
-        "vibeOS agent: {} / {model} via {}, workspace {root}\nCtrl-C cancels, Ctrl-D quits, /help for commands.",
+        "vibeOS agent: {} / {model} via {}\nworkspace {root}. Ctrl-C cancels, Ctrl-D quits, /help for commands.",
         pid.name(),
         ep.base
     ));
@@ -494,6 +494,9 @@ fn turn(
                     let line = session::usage_line(&ui.turn);
                     ui.log_line(&line);
                 }
+                // The turn is on the disk before the next prompt (a power cut loses at
+                // most the turn in progress).
+                ui.sync_log();
                 agent.reset();
                 return o;
             }
