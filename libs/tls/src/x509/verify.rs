@@ -2,16 +2,24 @@
 //! webpki/rustls and Go's `crypto/x509` for TLS servers).
 //!
 //! Order of the checks, and why:
-//! 1. Every certificate the server sent must parse ([`Cert::parse`]); at most
-//!    [`MAX_CHAIN_CERTS`]. A malformed one fails the whole chain (simplest to reason about; a
-//!    server has no reason to send garbage).
+//! 1. At most [`MAX_CHAIN_CERTS`] certificates. The leaf must parse ([`Cert::parse`]); any
+//!    other certificate the server sent that does not parse is skipped as a candidate issuer
+//!    (servers send stale or odd extras; webpki and Go ignore what they cannot use), the
+//!    path being built through the rest; its error is reported only if no path exists and
+//!    nothing more specific was met. Certificates that parse but cannot serve (v1
+//!    intermediates, unknown critical extensions, unusable keys...) are refused where the
+//!    path search tries them and the search backtracks past them. Every budget below still
+//!    counts them.
 //! 2. The leaf: the server name against its subjectAltName first (so a wrong-host
 //!    certificate is reported as such, whoever issued it), then its validity at `now`, no
 //!    unknown critical extension, keyUsage (if present) with digitalSignature (TLS 1.3 signs
 //!    the handshake with it: RFC 8446 4.4.2.2), extKeyUsage (if present) with serverAuth,
 //!    not a CA (webpki's `CaUsedAsEndEntity`) and a usable key.
-//! 3. A leaf byte-identical to a trust anchor is accepted there (a self-signed server
-//!    certificate the user added to the store), CA or not.
+//! 3. A leaf byte-identical to a trust anchor, or to a certificate the user pinned
+//!    ([`TrustAnchors::is_pinned`]), is accepted there, after the checks of step 2. A pinned
+//!    certificate is trusted for nothing else: it is never offered as an issuer (see
+//!    [`crate::roots`]: a user-added certificate issues only if it has basicConstraints cA
+//!    TRUE and, with keyUsage, keyCertSign).
 //! 4. Depth-first search from the leaf towards an anchor: candidate issuers are the anchors
 //!    whose subject equals the current certificate's issuer (tried first: shortest paths
 //!    win), then the certificates the server sent with that subject. Backtracking makes
@@ -23,8 +31,9 @@
 //! 5. Each issuer, intermediate or anchor: valid at `now` (anchors too — an expired root is
 //!    not trusted; Go and OpenSSL check root validity as well, RFC 5280 leaves it to the
 //!    implementation), no unknown critical extension, basicConstraints with cA TRUE (a v1
-//!    intermediate has none and is refused; an anchor without basicConstraints — a v1 root
-//!    — is accepted as a bare name and key, RFC 5280 6.1.1(d)), keyUsage (if present) with
+//!    intermediate has none and is refused; a *system* anchor without basicConstraints — a
+//!    v1 root — is accepted as a bare name and key, RFC 5280 6.1.1(d); a *user* certificate
+//!    without cA TRUE is never offered as an anchor at all, see [`crate::roots`]), keyUsage (if present) with
 //!    keyCertSign, extKeyUsage (if present) with serverAuth (EKU chaining, as Go, Mozilla and
 //!    Microsoft do), its pathLenConstraint (if any) at least the number of non-self-issued
 //!    intermediates below it (RFC 5280 4.2.1.9), its nameConstraints (if any) satisfied by
@@ -136,7 +145,14 @@ impl<'c, 'a> Search<'c, 'a> {
             }
         }
         if let Some(nc) = issuer.name_constraints {
-            for c in path {
+            // RFC 5280 4.2.1.10: "Name constraints are not applied to self-issued
+            // certificates (unless the certificate is the final certificate in the path)"
+            // (a CA's key rollover certificate keeps its own names). The leaf, path[0], is
+            // always checked.
+            for (i, c) in path.iter().enumerate() {
+                if i > 0 && c.self_issued() {
+                    continue;
+                }
                 name::check_name_constraints(nc, c.san)?;
             }
         }
@@ -242,10 +258,18 @@ pub fn verify_server_chain(
         return Err(CertError::ChainTooLong);
     }
     let now = i64::try_from(now_unix).map_err(|_| CertError::Expired)?;
-    let certs: Vec<Cert<'_>> = chain
-        .iter()
-        .map(|d| Cert::parse(d))
-        .collect::<Result<_, _>>()?;
+    let mut certs: Vec<Cert<'_>> = Vec::with_capacity(chain.len());
+    certs.push(Cert::parse(chain[0])?);
+    // Extras that do not parse are skipped; the first such error is kept as a last resort.
+    let mut skipped = None;
+    for d in &chain[1..] {
+        match Cert::parse(d) {
+            Ok(c) => certs.push(c),
+            Err(e) => {
+                skipped.get_or_insert(e);
+            }
+        }
+    }
     let leaf = &certs[0];
     if !name::san_matches(leaf.san, name)? {
         return Err(CertError::HostnameMismatch);
@@ -265,11 +289,13 @@ pub fn verify_server_chain(
     }
     let key = ServerKey::from_key(&alg::public_key(leaf.spki)?);
 
-    let mut is_anchor = false;
-    anchors.find(leaf.subject, &mut |der| {
-        is_anchor = der == leaf.der;
-        is_anchor
-    });
+    let mut is_anchor = anchors.is_pinned(leaf.der);
+    if !is_anchor {
+        anchors.find(leaf.subject, &mut |der| {
+            is_anchor = der == leaf.der;
+            is_anchor
+        });
+    }
     if is_anchor {
         return Ok(key);
     }
@@ -298,6 +324,11 @@ pub fn verify_server_chain(
     } else if s.exhausted {
         Err(CertError::ChainTooLong)
     } else {
-        Err(s.err.map_or(CertError::UnknownIssuer, |(e, _)| e))
+        match (s.err, skipped) {
+            // Nothing more specific than "no issuer": the certificate that could not be
+            // read is the likeliest explanation.
+            (None | Some((CertError::UnknownIssuer, _)), Some(e)) => Err(e),
+            (e, _) => Err(e.map_or(CertError::UnknownIssuer, |(e, _)| e)),
+        }
     }
 }

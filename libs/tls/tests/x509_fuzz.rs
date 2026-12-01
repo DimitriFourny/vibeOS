@@ -7,7 +7,7 @@ use std::path::Path;
 
 use vibe_tls::der;
 use vibe_tls::pem;
-use vibe_tls::roots::{self, RootStore, RootsError};
+use vibe_tls::roots::{self, RootStore, RootsError, UserCert};
 use vibe_tls::x509::cert::Cert;
 use vibe_tls::x509::{CertError, ServerName, TrustAnchors, alg, name};
 
@@ -129,8 +129,7 @@ fn deep_nesting_and_huge_lengths() {
 #[test]
 fn der_strictness_on_a_real_certificate() {
     let certs = corpus_certs();
-    let c = &certs[0];
-    assert!(Cert::parse(c).is_ok());
+    let c = certs.iter().find(|c| Cert::parse(c).is_ok()).unwrap();
     // Re-encode the outer length in long form with a leading zero byte: refused.
     let (t, _) = der::split_tlv(c).unwrap();
     let mut v = vec![0x30, 0x83, 0x00];
@@ -203,8 +202,12 @@ fn lookup(store: &dyn TrustAnchors, subject: &[u8]) -> Found {
 #[test]
 fn root_store_build_and_lookup() {
     let certs = corpus_certs();
+    let ca_idx = certs
+        .iter()
+        .position(|c| Cert::parse(c).is_ok_and(|p| p.may_issue()))
+        .unwrap();
     let mut input = certs.clone();
-    input.push(certs[3].clone()); // a duplicate
+    input.push(certs[ca_idx].clone()); // a duplicate
     input.push(b"not a certificate".to_vec());
     let (file, skipped) = roots::build_file(&input);
     let skipped_idx: BTreeSet<usize> = skipped.iter().map(|&(i, _)| i).collect();
@@ -212,6 +215,9 @@ fn root_store_build_and_lookup() {
     assert!(skipped.contains(&(input.len() - 1, CertError::BadEncoding)));
     // The corpus has a 1024-bit key and an oversized certificate: both left out.
     assert!(skipped.iter().any(|&(_, e)| e == CertError::WeakKey));
+    // Certificates that say they cannot issue: cA FALSE, keyUsage without keyCertSign.
+    assert!(skipped.iter().any(|&(_, e)| e == CertError::NotCa));
+    assert!(skipped.iter().any(|&(_, e)| e == CertError::BadKeyUsage));
     let store = RootStore::from_vec(file.clone()).unwrap();
     assert_eq!(store.len() + skipped.len(), input.len());
     for (i, c) in input.iter().enumerate() {
@@ -235,12 +241,9 @@ fn root_store_build_and_lookup() {
     assert_eq!(RootStore::from_static(leaked).unwrap().len(), store.len());
     // User roots next to the file.
     let mut s = RootStore::from_static(leaked).unwrap();
-    let (k, c) = certs
-        .iter()
-        .enumerate()
-        .find(|(i, _)| !skipped_idx.contains(i))
-        .unwrap();
-    s.add_der(c.clone()).unwrap();
+    let (k, c) = (ca_idx, &certs[ca_idx]);
+    assert!(!skipped_idx.contains(&k));
+    assert_eq!(s.add_der(c.clone()), Ok(UserCert::Ca));
     assert_eq!(s.len(), store.len() + 1);
     let subject = Cert::parse(&certs[k]).unwrap().subject;
     assert_eq!(lookup(&s, subject).0.iter().filter(|d| *d == c).count(), 2);
@@ -251,19 +254,24 @@ fn user_roots() {
     let certs = corpus_certs();
     let mut s = RootStore::new();
     assert!(s.is_empty());
-    let mut added = 0;
+    let (mut added, mut pinned) = (0, 0);
     for c in &certs {
-        if s.add_der(c.clone()).is_ok() {
+        if let Ok(kind) = s.add_der(c.clone()) {
             added += 1;
+            pinned += (kind == UserCert::Pinned) as usize;
             assert_eq!(s.add_der(c.clone()), Err(CertError::DuplicateCertificate));
         }
     }
     assert_eq!(s.len(), added);
+    assert!(pinned > 0 && pinned < added);
     for c in &certs {
         if let Ok(p) = Cert::parse(c)
             && alg::public_key(p.spki).is_ok()
         {
-            assert!(lookup(&s, p.subject).0.contains(c));
+            // Only CA certificates are offered as issuers; the others are pinned.
+            let issuing = lookup(&s, p.subject).0.contains(c);
+            assert_eq!(issuing, p.may_issue(), "{}", name::describe(p.subject));
+            assert_eq!(s.is_pinned(c), !p.may_issue());
         }
     }
     assert_eq!(s.add_der(b"junk".to_vec()), Err(CertError::BadEncoding));

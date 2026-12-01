@@ -90,15 +90,36 @@ fn run_corpus(dir: &Path) {
         let list = List(anchors.clone());
         let got = verdict(verify_server_chain(&chain, &name, case.now, &list));
         assert_eq!(got, case.expect, "case {} (list anchors)", case.name);
+        // As system roots (a store file): the file leaves out anchors that say they cannot
+        // issue, and then there is no issuer at all.
         let (file, skipped) = roots::build_file(&anchors);
         assert!(
-            skipped.is_empty(),
+            skipped
+                .iter()
+                .all(|&(_, e)| matches!(e, CertError::NotCa | CertError::BadKeyUsage)),
             "case {}: anchors refused {skipped:?}",
             case.name
         );
         let store = RootStore::from_vec(file).unwrap();
         let got = verdict(verify_server_chain(&chain, &name, case.now, &store));
-        assert_eq!(got, case.expect, "case {} (root store)", case.name);
+        let want = if skipped.is_empty() {
+            case.expect.as_str()
+        } else {
+            "UnknownIssuer"
+        };
+        assert_eq!(got, want, "case {} (root store)", case.name);
+        // As user certificates: only those that may issue are anchors; the others are
+        // pinned and can only ever be the server's own certificate.
+        let mut user = RootStore::new();
+        let all_issue = anchors
+            .iter()
+            .all(|a| user.add_der(a.clone()) == Ok(roots::UserCert::Ca));
+        let got = verdict(verify_server_chain(&chain, &name, case.now, &user));
+        if all_issue {
+            assert_eq!(got, case.expect, "case {} (user anchors)", case.name);
+        } else {
+            assert_ne!(got, "ok", "case {} (user anchors, pinned)", case.name);
+        }
         *seen.entry(case.expect.clone()).or_default() += 1;
     }
     eprintln!("{} cases: {seen:?}", c.cases.len());
@@ -236,6 +257,39 @@ fn chain_mutations() {
         }
     }
     eprintln!("{total} mutated chains, none accepted");
+}
+
+/// Mutations of certificates the path does not need (the extras of a chain): whatever they
+/// become, the path through the others is still found (unreadable ones are skipped, refused
+/// ones backtracked past).
+#[test]
+fn extra_mutations() {
+    let c = load(&data_dir());
+    let case = c
+        .cases
+        .iter()
+        .find(|k| k.name == "good_extras_unordered")
+        .unwrap();
+    let orig: Vec<Vec<u8>> = case.chain.iter().map(|n| c.certs[n].clone()).collect();
+    let anchors = List(case.anchors.iter().map(|n| c.certs[n].clone()).collect());
+    let host = ServerName::parse(&case.host).unwrap();
+    // Positions of the extras: everything but the leaf and the RSA intermediate.
+    let needed = c.certs["int"].clone();
+    let extras: Vec<usize> = (1..orig.len()).filter(|&i| orig[i] != needed).collect();
+    assert_eq!(extras.len(), 2);
+    let mut rng = Rng(0xe47a);
+    for _ in 0..2000 {
+        let mut chain = orig.clone();
+        let which = extras[rng.below(extras.len())];
+        for _ in 0..1 + rng.below(3) {
+            mutate(&mut rng, &mut chain[which]);
+        }
+        let refs: Vec<&[u8]> = chain.iter().map(|v| v.as_slice()).collect();
+        assert!(
+            verify_server_chain(&refs, &host, case.now, &anchors).is_ok(),
+            "a mutated extra broke a valid path"
+        );
+    }
 }
 
 /// Mutations of the anchors: a changed anchor never validates a chain unless unchanged.
@@ -410,10 +464,9 @@ fn server_set_live() {
     }
     let d = out.join("server");
     let mut store = RootStore::new();
-    assert_eq!(
-        store.add_pem(&std::fs::read(d.join("ca.pem")).unwrap()),
-        (1, 0)
-    );
+    let added = store.add_pem(&std::fs::read(d.join("ca.pem")).unwrap());
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].outcome, Ok(vibe_tls::roots::UserCert::Ca));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

@@ -13,13 +13,20 @@
 //!
 //! **Name constraints** (RFC 5280 4.2.1.10): dNSName and iPAddress subtrees, permitted and
 //! excluded, applied to the DNS and IP subjectAltName entries of every certificate below the
-//! constraining CA. A dNSName constraint `example.com` covers `example.com` and any name
+//! constraining CA, except self-issued intermediates (RFC 5280 4.2.1.10: a CA's own rollover
+//! certificate; the leaf is always checked). Under a DNS constraint, a dNSName entry that is
+//! not a host name (`.example.com`, `a..b`, `a_b`; `*.` + host name is the one wildcard form)
+//! cannot be placed in or out of a subtree and fails closed (both found by x509-limbo). A
+//! dNSName constraint `example.com` covers `example.com` and any name
 //! formed by adding labels on the left; `.example.com` (a common extension, also Go's) covers
 //! only proper subdomains; the empty constraint covers everything. A wildcard entry `*.x` is
 //! permitted only where every name it could stand for is, and is excluded if any could be.
 //! An iPAddress constraint is an address and a contiguous mask (8 bytes for IPv4, 32 for
 //! IPv6). If the permitted subtrees name a form (DNS, IP), every entry of that form must fall
-//! in one of them. A constraint of any other form (directoryName, rfc822Name, URI, otherName,
+//! in one of them. A dNSName base must itself be a host name (LDH labels), optionally with a
+//! leading dot, or empty; any other base (`*.example.com`, a trailing dot, `_`, a backslash)
+//! would silently match nothing, so it fails closed with
+//! [`CertError::UnsupportedNameConstraint`], in permitted and excluded subtrees alike. A constraint of any other form (directoryName, rfc822Name, URI, otherName,
 //! ...) or with `minimum`/`maximum` fields makes the chain fail closed with
 //! [`CertError::UnsupportedNameConstraint`]: we cannot check those names, and ignoring a
 //! constraint would accept what the constraining CA was not allowed to issue (Go and webpki
@@ -85,6 +92,137 @@ impl ServerName {
             return Err(CertError::BadServerName);
         }
         Ok(ServerName::Dns(h.to_ascii_lowercase()))
+    }
+}
+
+/// Longest text [`describe`] returns (before the ellipsis).
+const DESCRIBE_MAX: usize = 256;
+
+/// A DER `Name` (whole TLV) as text for logs: `CN=example, O=Org, C=US`, attributes in the
+/// order they appear, well-known types by their short name, others as a dotted OID; string
+/// values shown as they are when printable, other bytes as `\xNN`. Best effort and bounded
+/// (about `DESCRIBE_MAX` characters); never fails: malformed input gives `<malformed
+/// name>` (after what could be read).
+pub fn describe(name: &[u8]) -> String {
+    let mut out = String::new();
+    let ok = describe_into(name, &mut out).is_some();
+    if out.chars().count() > DESCRIBE_MAX {
+        out = out.chars().take(DESCRIBE_MAX).collect();
+        out.push_str("...");
+    }
+    if !ok {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("<malformed name>");
+    }
+    out
+}
+
+fn describe_into(name: &[u8], out: &mut String) -> Option<()> {
+    let mut top = Reader::new(name);
+    let mut rdns = top.sequence().ok()?;
+    top.finish().ok()?;
+    while !rdns.is_empty() {
+        let set = rdns.tlv(der::SET).ok()?;
+        let mut atvs = Reader::new(set.value);
+        while !atvs.is_empty() {
+            let mut atv = atvs.sequence().ok()?;
+            let oid = atv.read(der::OID).ok()?;
+            let value = atv.any().ok()?;
+            atv.finish().ok()?;
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            push_attr_type(oid, out);
+            out.push('=');
+            push_value(value.tag, value.value, out);
+            if out.len() > 4 * DESCRIBE_MAX {
+                return Some(());
+            }
+        }
+    }
+    Some(())
+}
+
+fn push_attr_type(oid: &[u8], out: &mut String) {
+    use core::fmt::Write;
+    let short = match oid {
+        [0x55, 0x04, 0x03] => "CN",
+        [0x55, 0x04, 0x05] => "serialNumber",
+        [0x55, 0x04, 0x06] => "C",
+        [0x55, 0x04, 0x07] => "L",
+        [0x55, 0x04, 0x08] => "ST",
+        [0x55, 0x04, 0x0a] => "O",
+        [0x55, 0x04, 0x0b] => "OU",
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01] => "emailAddress",
+        [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x19] => "DC",
+        _ => "",
+    };
+    if !short.is_empty() {
+        out.push_str(short);
+        return;
+    }
+    // Dotted form (base-128 arcs; the first byte holds the first two arcs).
+    let mut first = true;
+    let mut v: u64 = 0;
+    for &b in oid {
+        if v > (u64::MAX >> 7) {
+            out.push('?');
+            return;
+        }
+        v = (v << 7) | (b & 0x7f) as u64;
+        if b & 0x80 == 0 {
+            if first {
+                let (a, b) = if v < 80 {
+                    (v / 40, v % 40)
+                } else {
+                    (2, v - 80)
+                };
+                let _ = write!(out, "{a}.{b}");
+                first = false;
+            } else {
+                let _ = write!(out, ".{v}");
+            }
+            v = 0;
+        }
+    }
+    if first {
+        out.push('?');
+    }
+}
+
+fn push_value(tag: u8, v: &[u8], out: &mut String) {
+    use core::fmt::Write;
+    const UTF8: u8 = 0x0c;
+    const BMP: u8 = 0x1e;
+    // Control characters (all below U+00A0) and the backslash are escaped.
+    let push_char = |c: char, out: &mut String| {
+        if c.is_control() || c == '\\' {
+            let _ = write!(out, "\\x{:02x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    };
+    match tag {
+        UTF8 => match core::str::from_utf8(v) {
+            Ok(s) => s.chars().for_each(|c| push_char(c, out)),
+            Err(_) => v.iter().for_each(|&b| {
+                let _ = write!(out, "\\x{b:02x}");
+            }),
+        },
+        BMP if v.len().is_multiple_of(2) => {
+            for u in char::decode_utf16(v.chunks(2).map(|p| u16::from_be_bytes([p[0], p[1]]))) {
+                push_char(u.unwrap_or(char::REPLACEMENT_CHARACTER), out);
+            }
+        }
+        _ => v.iter().for_each(|&b| {
+            if (0x20..0x7f).contains(&b) && b != b'\\' {
+                out.push(b as char);
+            } else {
+                let _ = write!(out, "\\x{b:02x}");
+            }
+        }),
     }
 }
 
@@ -209,6 +347,12 @@ fn valid_mask(m: &[u8]) -> bool {
     true
 }
 
+/// A dNSName constraint base this module can apply: empty (every name), or LDH labels
+/// (1..=63 bytes each, 253 in all) with an optional leading dot (proper subdomains only).
+fn valid_dns_base(b: &[u8]) -> bool {
+    b.is_empty() || valid_dns(b.strip_prefix(b".").unwrap_or(b))
+}
+
 /// One GeneralSubtree list (`[0]` permitted or `[1]` excluded contents): calls `f(tag, base)`
 /// for each subtree, refusing forms and fields we do not implement.
 fn subtrees(list: &[u8], mut f: impl FnMut(u8, &[u8])) -> Result<(), CertError> {
@@ -223,13 +367,16 @@ fn subtrees(list: &[u8], mut f: impl FnMut(u8, &[u8])) -> Result<(), CertError> 
             return Err(CertError::UnsupportedNameConstraint); // minimum / maximum
         }
         match base.tag {
-            DNS if base.value.iter().all(|&c| (0x21..0x7f).contains(&c)) => f(DNS, base.value),
+            DNS if valid_dns_base(base.value) => f(DNS, base.value),
+            // A base that is not a host name (`*.x`, `x.`, `x\`, `_x`, ...) would match
+            // nothing, silently: fail closed instead.
+            DNS => return Err(CertError::UnsupportedNameConstraint),
             IP if (base.value.len() == 8 && valid_mask(&base.value[4..]))
                 || (base.value.len() == 32 && valid_mask(&base.value[16..])) =>
             {
                 f(IP, base.value)
             }
-            DNS | IP => return Err(CertError::BadEncoding),
+            IP => return Err(CertError::BadEncoding),
             _ => return Err(CertError::UnsupportedNameConstraint),
         }
     }
@@ -264,12 +411,22 @@ pub fn check_name_constraints(nc: &[u8], san: Option<&[u8]>) -> Result<(), CertE
     let Some(san) = san else {
         return Ok(());
     };
+    let mut excl_dns = false;
+    if let Some(e) = excluded {
+        subtrees(e, |t, _| excl_dns |= t == DNS)?;
+    }
     for_each_name(san, |tag, v| {
         let wildcard = if tag == DNS {
             v.strip_prefix(b"*.")
         } else {
             None
         };
+        // A dNSName that is not a host name (`.example.com`, `a..b`, `x_y`) cannot be
+        // placed in or out of a DNS subtree: under DNS constraints it fails closed (RFC 5280
+        // 4.2.1.10: every name of the form must lie within the permitted subtrees).
+        if tag == DNS && (perm_dns || excl_dns) && !valid_dns(wildcard.unwrap_or(v)) {
+            return Err(CertError::NameConstraintViolation);
+        }
         if let Some(e) = excluded {
             let mut hit = false;
             subtrees(e, |t, c| {

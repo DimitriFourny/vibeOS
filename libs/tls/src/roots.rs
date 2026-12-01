@@ -20,8 +20,31 @@
 //! file is mapped zero-copy. [`build_file`] (run by `xtask` on the host) keeps only
 //! certificates this library parses and whose key it can use, drops duplicates, and sorts.
 //!
-//! User roots ([`RootStore::add_pem`], `/data/etc/ssl/certs/*.pem`) are parsed once when added
-//! and kept in memory beside the file.
+//! # What may issue
+//!
+//! * **System roots** (the file, built from the build host's CA bundle): every entry is an
+//!   anchor, RFC 5280's trust anchor model (a name and a key; section 6.1.1(d)). A bundle is
+//!   by definition a list of CAs, and old ones hold v1 roots (no extensions at all), which
+//!   stay usable — Go and OpenSSL accept them too; webpki has no certificate-level rule
+//!   (its anchors are bare name+key). An entry that *says* it is not a CA — basicConstraints
+//!   with cA FALSE, or a keyUsage without keyCertSign — can never issue, so [`build_file`]
+//!   leaves it out ([`CertError::NotCa`] / [`CertError::BadKeyUsage`]) and the path
+//!   builder refuses it anyway if a file holds one. The image therefore trusts whatever the
+//!   build host's bundle trusts, locally added corporate or development roots included.
+//! * **User certificates** ([`RootStore::add_der`], [`RootStore::add_pem`]; the runtime
+//!   loads `/data/etc/ssl/certs/*.pem`) are classified when added ([`UserCert`]): one with
+//!   basicConstraints cA TRUE (and keyCertSign when keyUsage is present) is a CA anchor and
+//!   may issue for any name; **any other is a pinned end-entity certificate**: trusted only
+//!   when a server presents exactly it (byte for byte) as its own certificate, still
+//!   subject to the host name, validity, critical-extension, keyUsage and key checks of a
+//!   leaf, and never used as an issuer. This is what a user who trusts a device's
+//!   self-signed certificate (a NAS, a printer: typically no basicConstraints, sometimes
+//!   v1) means; without the rule, whoever holds that device's key could issue a
+//!   certificate for any host. (Browsers' "exception for this site" works the same way.)
+//!
+//! Anything able to write `/data/etc/ssl/certs` controls HTTPS trust: a CA certificate
+//! dropped there makes every name it signs trusted. vibeOS has no file permissions yet, so
+//! that is any program.
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -29,7 +52,7 @@ use core::fmt;
 use core::ops::Range;
 
 use crate::pem;
-use crate::x509::cert::{Cert, MAX_CERT_LEN};
+use crate::x509::cert::{Cert, KU_KEY_CERT_SIGN, MAX_CERT_LEN};
 use crate::x509::{CertError, TrustAnchors, alg};
 
 const MAGIC: &[u8; 8] = b"VIBEROOT";
@@ -69,12 +92,36 @@ enum Data {
     Owned(Vec<u8>),
 }
 
+/// What a user-added certificate became (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserCert {
+    /// A CA anchor: may issue for any name.
+    Ca,
+    /// A pinned end-entity certificate: trusted only as the server's own certificate.
+    Pinned,
+}
+
+/// One certificate of [`RootStore::add_pem`]: its DER (as decoded from the PEM text) and
+/// what became of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Added {
+    pub der: Vec<u8>,
+    pub outcome: Result<UserCert, CertError>,
+}
+
+struct UserEntry {
+    der: Vec<u8>,
+    /// The subject's range in `der`.
+    subject: Range<usize>,
+    kind: UserCert,
+}
+
 /// Trust anchors: the store file and the user's additions.
 pub struct RootStore {
     data: Data,
     count: usize,
-    /// User roots: DER and the subject's range in it.
-    extra: Vec<(Vec<u8>, Range<usize>)>,
+    /// User certificates (CA anchors and pinned end-entity certificates).
+    extra: Vec<UserEntry>,
 }
 
 impl Default for RootStore {
@@ -188,34 +235,41 @@ impl RootStore {
         }
     }
 
-    /// Adds a user root. It must parse and carry a key this library can use.
-    pub fn add_der(&mut self, der: Vec<u8>) -> Result<(), CertError> {
-        let subject = {
+    /// Adds a user certificate (see the module docs: a CA anchor, or a pinned end-entity
+    /// certificate). It must parse and carry a key this library can use.
+    pub fn add_der(&mut self, der: Vec<u8>) -> Result<UserCert, CertError> {
+        let (subject, kind) = {
             let c = Cert::parse(&der)?;
             alg::public_key(c.spki)?;
             let start = c.subject.as_ptr() as usize - der.as_ptr() as usize;
-            start..start + c.subject.len()
+            let kind = if c.may_issue() {
+                UserCert::Ca
+            } else {
+                UserCert::Pinned
+            };
+            (start..start + c.subject.len(), kind)
         };
-        if self.extra.iter().any(|(d, _)| *d == der) {
+        if self.extra.iter().any(|e| e.der == der) {
             return Err(CertError::DuplicateCertificate);
         }
-        self.extra.push((der, subject));
-        Ok(())
+        self.extra.push(UserEntry { der, subject, kind });
+        Ok(kind)
     }
 
-    /// Adds every certificate of a PEM text: `(added, rejected)`.
-    pub fn add_pem(&mut self, text: &[u8]) -> (usize, usize) {
-        let (mut ok, mut bad) = (0, 0);
-        for der in pem::certificates(text) {
-            match self.add_der(der) {
-                Ok(()) => ok += 1,
-                Err(_) => bad += 1,
-            }
-        }
-        (ok, bad)
+    /// Adds every certificate of a PEM text; one [`Added`] per certificate block, in order
+    /// (malformed blocks are not certificates and do not appear).
+    pub fn add_pem(&mut self, text: &[u8]) -> Vec<Added> {
+        pem::certificates(text)
+            .into_iter()
+            .map(|der| {
+                let outcome = self.add_der(der.clone());
+                Added { der, outcome }
+            })
+            .collect()
     }
 
-    /// Number of anchors (file and user roots).
+    /// Number of certificates (the file's roots and every user certificate, pinned ones
+    /// included).
     pub fn len(&self) -> usize {
         self.count + self.extra.len()
     }
@@ -247,16 +301,25 @@ impl TrustAnchors for RootStore {
                 return;
             }
         }
-        for (der, s) in &self.extra {
-            if der[s.clone()] == *subject && f(der) {
+        for e in &self.extra {
+            if e.kind == UserCert::Ca && e.der[e.subject.clone()] == *subject && f(&e.der) {
                 return;
             }
         }
     }
+
+    fn is_pinned(&self, der: &[u8]) -> bool {
+        self.extra
+            .iter()
+            .any(|e| e.kind == UserCert::Pinned && e.der == der)
+    }
 }
 
 /// Builds a store file from candidate roots (DER). Returns the file and, for each input that
-/// was left out, its index and why (unparsable, unusable key, duplicate).
+/// was left out, its index and why: unparsable, unusable key, a certificate that says it
+/// cannot issue (basicConstraints cA FALSE: [`CertError::NotCa`]; keyUsage without
+/// keyCertSign: [`CertError::BadKeyUsage`]), duplicate. v1 roots and roots without
+/// basicConstraints are kept (see the module docs).
 pub fn build_file(certs: &[Vec<u8>]) -> (Vec<u8>, Vec<(usize, CertError)>) {
     let mut skipped = Vec::new();
     // (subject range within the cert, input index)
@@ -264,6 +327,12 @@ pub fn build_file(certs: &[Vec<u8>]) -> (Vec<u8>, Vec<(usize, CertError)>) {
     for (i, der) in certs.iter().enumerate() {
         let r = Cert::parse(der).and_then(|c| {
             alg::public_key(c.spki)?;
+            if c.basic_constraints.is_some_and(|b| !b.ca) {
+                return Err(CertError::NotCa);
+            }
+            if c.key_usage.is_some_and(|k| k & KU_KEY_CERT_SIGN == 0) {
+                return Err(CertError::BadKeyUsage);
+            }
             let start = c.subject.as_ptr() as usize - der.as_ptr() as usize;
             Ok(start..start + c.subject.len())
         });

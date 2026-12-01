@@ -378,6 +378,12 @@ OPENSSL_DIFFERS = {
     "ecdsa_alg_with_null": "parameters absent (RFC 5758 3.2)",
     "ed25519_alg_with_params": "parameters absent (RFC 8410 3)",
     "pss_explicit_trailer": "DEFAULT trailerField encoded (X.690 11.5)",
+    "extra_v1": "a refused extra with the issuer's name is skipped and the search backtracks "
+                "(webpki, Go); OpenSSL takes the first match",
+    "extra_v2": "an unparsable extra (v2) is skipped; OpenSSL takes it and fails",
+    "extra_unknown_critical": "a refused extra is skipped (backtracking); OpenSSL takes it",
+    "nc_excluded_wildcard_base": "a constraint base that is not a host name fails closed; "
+                                 "OpenSSL lets it exclude nothing",
 }
 
 
@@ -612,6 +618,13 @@ def corpus(out):
          [under_nc("l_nc_ip_bad", ("tls.test",), ("192.168.1.1",)), nc_ip], [root])
     nc_dir = nc_int("int_nc_dir", nc(permitted=[("dir", "Somebody")]))
     case("nc_dirname", "tls.test", "UnsupportedNameConstraint", [under_nc("l_nc"), nc_dir], [root])
+    # Constraint bases that are not host names exclude or permit nothing we could check.
+    nc_wbase = nc_int("int_nc_wild_base", nc(excluded=[("dns", "*.tls.test")]))
+    case("nc_excluded_wildcard_base", "tls.test", "UnsupportedNameConstraint",
+         [under_nc("l_nc"), nc_wbase], [root])
+    nc_dot = nc_int("int_nc_trailing_dot", nc(permitted=[("dns", "test.")]))
+    case("nc_permitted_trailing_dot", "tls.test", "UnsupportedNameConstraint",
+         [under_nc("l_nc"), nc_dot], [root])
     root_nc = put("root_nc", m.cert("Root CA", rsa_root, exts=CA_EXTS +
                                     (nc(permitted=[("dns", "example.org")]),)))
     case("nc_on_anchor", "tls.test", "NameConstraintViolation", [leaf("l_rsa", k_leaf), int_],
@@ -787,6 +800,24 @@ def corpus(out):
     rollover = put("int1_rollover", m.cert("Int One", i1b, "Int One", i1k, exts=CA_EXTS))
     case("pathlen_self_issued", "tls.test", "ok",
          [leaf("l_under_rollover", k_p256, "Int One", i1b), rollover, i1_pl0], [root])
+    # Extra certificates the server should not have sent: skipped, the path found through
+    # the rest. Unparsable ones (garbage, v2, oversized) never become candidates; parsable
+    # but refused ones (v1 or unknown-critical "intermediates" with the right name) are
+    # tried, refused, and the search backtracks.
+    garbage = put("garbage", seq(integer(1)))
+    case("extra_garbage", "tls.test", "ok", [leaf("l_rsa", k_leaf), garbage, int_], [root])
+    v2 = put("cert_v2", m.cert("Intermediate RSA", int_rsa, "Root CA", rsa_root,
+                               exts=CA_EXTS, version_field=ctx(0, integer(1))))
+    case("extra_v2", "tls.test", "ok", [leaf("l_rsa", k_leaf), v2, int_], [root])
+    case("extra_v1", "tls.test", "ok", [leaf("l_rsa", k_leaf), int_v1, int_], [root])
+    case("extra_unknown_critical", "tls.test", "ok", [leaf("l_rsa", k_leaf), int_unk, int_],
+         [root])
+    case("extra_oversized", "tls.test", "ok", [leaf("l_rsa", k_leaf), "l_big", int_], [root])
+    # ... but when the only candidate is unreadable, that is the answer.
+    case("only_garbage_intermediate", "tls.test", "BadEncoding", [leaf("l_rsa", k_leaf), garbage],
+         [root])
+    case("only_v2_intermediate", "tls.test", "BadEncoding", [leaf("l_rsa", k_leaf), v2], [root])
+
     # Search budgets: many same-name anchors with the wrong key (signature budget), many
     # expired ones (candidate budget). Distinct encodings via distinct serials.
     wrong = [put(f"wrong_anchor{i}", m.cert("Intermediate RSA", m.key("impostor", "rsa2048"),

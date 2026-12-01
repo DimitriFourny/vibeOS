@@ -13,30 +13,33 @@ const END: &[u8] = b"-----END CERTIFICATE-----";
 /// Largest certificate accepted (the X.509 parser's own limit is lower).
 const MAX_DER: usize = 64 * 1024;
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
-/// Every well-formed certificate block of `text`, decoded.
+/// Every well-formed certificate block of `text`, decoded. One pass: the scan looks at each
+/// byte once (a marker is recognised where a `-` starts one), and each block body is decoded
+/// once; a BEGIN inside an open block restarts the block there (the first one had no END).
 pub fn certificates(text: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(b) = find(rest, BEGIN) {
-        let body_start = &rest[b + BEGIN.len()..];
-        let Some(e) = find(body_start, END) else {
-            break;
-        };
-        // A nested BEGIN means the first block has no END: skip to the nested one.
-        if let Some(nb) = find(&body_start[..e], BEGIN) {
-            rest = &body_start[nb..];
+    let mut open: Option<usize> = None; // where the current block's body starts
+    let mut i = 0;
+    while i < text.len() {
+        if text[i] != b'-' {
+            i += 1;
             continue;
         }
-        if let Some(der) = base64_decode(&body_start[..e])
-            && !der.is_empty()
-        {
-            out.push(der);
+        let rest = &text[i..];
+        if rest.starts_with(BEGIN) {
+            i += BEGIN.len();
+            open = Some(i);
+        } else if rest.starts_with(END) {
+            if let Some(start) = open.take()
+                && let Some(der) = base64_decode(&text[start..i])
+                && !der.is_empty()
+            {
+                out.push(der);
+            }
+            i += END.len();
+        } else {
+            i += 1;
         }
-        rest = &body_start[e + END.len()..];
     }
     out
 }

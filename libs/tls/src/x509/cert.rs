@@ -238,6 +238,12 @@ impl<'a> Cert<'a> {
         self.issuer == self.subject
     }
 
+    /// Whether this certificate may issue others when a user trusts it: basicConstraints
+    /// with cA TRUE and, if keyUsage is present, keyCertSign (see [`crate::roots`]).
+    pub fn may_issue(&self) -> bool {
+        self.is_ca() && self.key_usage.is_none_or(|k| k & KU_KEY_CERT_SIGN != 0)
+    }
+
     pub fn is_ca(&self) -> bool {
         matches!(
             self.basic_constraints,
@@ -271,4 +277,9 @@ fn basic_constraints(value: &[u8]) -> Result<BasicConstraints, CertError> {
     };
     r.finish().map_err(bad)?;
     Ok(BasicConstraints { ca, path_len })
+}
+
+/// The subject Name (whole DER TLV) of a certificate, if it parses.
+pub fn subject_of(der: &[u8]) -> Option<&[u8]> {
+    Cert::parse(der).ok().map(|c| c.subject)
 }

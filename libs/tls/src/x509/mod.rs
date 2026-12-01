@@ -22,7 +22,15 @@ pub use verify::verify_server_chain;
 
 /// A source of trust anchors (the root store).
 pub trait TrustAnchors {
-    /// Calls `f` with the DER of each anchor certificate whose subject (the DER `Name`, tag
-    /// and length included) equals `subject`; stops early when `f` returns true.
+    /// Calls `f` with the DER of each *issuing* anchor certificate whose subject (the DER
+    /// `Name`, tag and length included) equals `subject`; stops early when `f` returns true.
+    /// Pinned end-entity certificates are never offered here.
     fn find(&self, subject: &[u8], f: &mut dyn FnMut(&[u8]) -> bool);
+
+    /// Whether `der` is a pinned end-entity certificate: trusted only as the very leaf a
+    /// server sends (byte for byte), never as an issuer (see [`crate::roots`]).
+    fn is_pinned(&self, der: &[u8]) -> bool {
+        let _ = der;
+        false
+    }
 }
