@@ -58,7 +58,9 @@ pub struct SealingKey<A: Aead> {
 }
 
 impl<A: Aead> SealingKey<A> {
-    /// Starts at record `seq` (tests of the exhaustion rule; protocols start at 0).
+    /// Starts at record `seq`: only for tests of the exhaustion rule (the `testing` feature),
+    /// since restarting a sequence would reuse nonces.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn new_at(aead: A, iv: &[u8; 12], seq: u64) -> Self {
         let mut k = Self::new(aead, iv);
@@ -110,7 +112,9 @@ pub struct OpeningKey<A: Aead> {
 }
 
 impl<A: Aead> OpeningKey<A> {
-    /// Starts at record `seq` (tests of the exhaustion rule; protocols start at 0).
+    /// Starts at record `seq`: only for tests of the exhaustion rule (the `testing` feature),
+    /// since restarting a sequence would reuse nonces.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn new_at(aead: A, iv: &[u8; 12], seq: u64) -> Self {
         let mut k = Self::new(aead, iv);
