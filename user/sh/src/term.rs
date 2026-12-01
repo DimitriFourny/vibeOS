@@ -1,51 +1,57 @@
 //! Interactive support: the line editor on the shell's streams, the `vibe_rt::tty` control
-//! channel (window size, Ctrl-C), Tab completion, and running programs with the shell's
-//! streams.
+//! channel (window size, Ctrl-C), Tab completion, and waiting for foreground programs.
 //!
-//! The line editor runs in every mode (it only echoes plain text unless the line is edited,
-//! and typed-ahead input waits in `pending`, so scripted input is never lost). Modes:
-//! * **terminal** (a control channel came with the streams — the GUI terminal): colours,
-//!   window title, window size from WINSIZE, Ctrl-C as INTERRUPT notices;
-//! * otherwise (serial console, tests over channels): plain text only (the serial log must
-//!   stay matchable), 80 columns assumed, Ctrl-C as the `0x03` byte.
+//! The line editor runs in every interactive mode (it only echoes plain text unless the line
+//! is edited, and typed-ahead input waits in `pending`, so scripted input is never lost).
+//! Modes:
+//! * **terminal** (a control channel came with the streams — the GUI terminal, the serial
+//!   console's session): window size from WINSIZE, Ctrl-C as INTERRUPT notices, applied to
+//!   the foreground programs by the rule of `vibe_rt::session`; colours and the window
+//!   title unless `TERM=dumb`;
+//! * otherwise (tests over channels): plain text only, 80 columns assumed, Ctrl-C as the
+//!   `0x03` byte, foreground programs get an empty input.
+//!
+//! `-c` and scripts with a control channel still catch Ctrl-C and pass it on to their
+//! programs (and stop), so an interrupt never leaves an orphan behind.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vibe_rt::abi::{rights, signals};
-use vibe_rt::channel::Channel;
+use vibe_rt::abi::WaitItem;
+use vibe_rt::abi::signals;
+use vibe_rt::env;
 use vibe_rt::fs::{self, path};
 use vibe_rt::handle::{wait_item, wait_many};
-use vibe_rt::process::{Command, Process};
+use vibe_rt::lineedit::{Complete, Editor, Event};
+use vibe_rt::session::{Child, Interrupted};
 use vibe_rt::tty::{Control, Notice, WinSize};
-use vibe_rt::{Error, Result};
 
 use crate::Shell;
-use crate::lineedit::{Complete, Editor, Event};
+use crate::shell::Mode;
 
 pub struct Term {
     /// Control channel from the terminal (terminal mode).
     pub ctl: Option<Control>,
     pub editor: Editor,
     pub size: WinSize,
-    /// Colours (and the window title) on: terminal mode.
+    /// Colours (and the window title) on.
     pub color: bool,
-    /// Control channel of the running foreground job, and whether it catches Ctrl-C.
-    job: Option<Control>,
-    job_catches: bool,
     scratch: Vec<u8>,
 }
 
 impl Term {
-    /// Looks at the startup handles to pick the mode.
-    pub fn new(_input: &vibe_rt::io::Stream) -> Term {
-        let ctl = Control::from_startup();
-        if let Some(c) = &ctl {
-            // Ctrl-C at the prompt cancels the line; it must not kill the shell.
+    /// `ctl`: the control channel the shell was started with.
+    pub fn new(ctl: Option<Control>, mode: Mode) -> Term {
+        let interactive = mode == Mode::Interactive;
+        // A builtin running as a pipeline stage is a plain program: Ctrl-C ends it.
+        if let Some(c) = ctl.as_ref().filter(|_| mode != Mode::Stage) {
+            // Ctrl-C at the prompt cancels the line; while a program runs it goes to the
+            // program. It must not kill the shell.
             let _ = c.send(Notice::CatchInterrupt(true));
         }
+        let dumb = env::var("TERM").is_some_and(|t| t == "dumb");
         Term {
-            color: ctl.is_some(),
+            color: ctl.is_some() && interactive && !dumb,
             ctl,
             editor: Editor::new(80),
             size: WinSize {
@@ -54,8 +60,6 @@ impl Term {
                 width_px: 0,
                 height_px: 0,
             },
-            job: None,
-            job_catches: false,
             scratch: Vec::new(),
         }
     }
@@ -66,11 +70,11 @@ impl Term {
 }
 
 /// Completion of command names (builtins and `/bin`) and paths relative to the cwd.
-struct Completer<'a> {
-    cwd: &'a str,
+struct Completer {
+    cwd: String,
 }
 
-impl Complete for Completer<'_> {
+impl Complete for Completer {
     fn complete(&mut self, before: &str, word: &str) -> Vec<String> {
         let mut out = Vec::new();
         if before.trim().is_empty() && !word.contains('/') {
@@ -93,7 +97,7 @@ impl Complete for Completer<'_> {
             Some(i) => (&word[..i + 1], &word[i + 1..]),
             None => ("", word),
         };
-        let real = path::resolve(self.cwd, if dir.is_empty() { "." } else { dir });
+        let real = path::resolve(&self.cwd, if dir.is_empty() { "." } else { dir });
         if let Ok(rd) = fs::read_dir(&real) {
             for e in rd.flatten() {
                 if e.name.starts_with(base) && (!e.name.starts_with('.') || base.starts_with('.')) {
@@ -119,8 +123,7 @@ impl Shell {
         r
     }
 
-    fn prompt(&self) -> String {
-        let cwd = &self.cwd;
+    fn prompt(&self, cwd: &str) -> String {
         if self.term.color {
             alloc::format!("\x1b[1;32mvibe\x1b[0m:\x1b[1;34m{cwd}\x1b[0m$ ")
         } else {
@@ -131,12 +134,13 @@ impl Shell {
     fn edit(&mut self, ed: &mut Editor) -> Option<String> {
         let mut buf = core::mem::take(&mut self.term.scratch);
         buf.clear();
-        if self.term.ctl.is_some() {
+        let cwd = env::current_dir();
+        if self.term.color {
             // The window title, and zsh's trick for output that did not end its line: a
             // marker, then spaces up to the margin; at column 0 they end exactly there and
             // the prompt overwrites them, otherwise they wrap and the marker stays.
             buf.extend_from_slice(b"\x1b]0;sh: ");
-            buf.extend_from_slice(self.cwd.as_bytes());
+            buf.extend_from_slice(cwd.as_bytes());
             buf.extend_from_slice(b"\x07\x1b[2;7m%\x1b[0m");
             buf.resize(buf.len() + self.term.cols() - 1, b' ');
             buf.extend_from_slice(b"\r\x1b[K");
@@ -144,10 +148,10 @@ impl Shell {
             buf.push(b'\n');
         }
         ed.set_cols(self.term.cols(), &mut buf);
-        ed.start(&self.prompt(), &mut buf);
+        ed.start(&self.prompt(&cwd), &mut buf);
+        let mut c = Completer { cwd };
         let result = loop {
             if !self.pending.is_empty() {
-                let mut c = Completer { cwd: &self.cwd };
                 let (ev, used) = ed.feed_bytes(&self.pending, &mut buf, &mut c);
                 self.pending.drain(..used);
                 match ev {
@@ -191,7 +195,7 @@ impl Shell {
                     self.pending.extend_from_slice(&b[..k]);
                     return Input::Bytes;
                 }
-                Err(Error::SHOULD_WAIT) => {}
+                Err(vibe_rt::Error::SHOULD_WAIT) => {}
                 Err(_) => return Input::Eof,
             }
             let mut items = [
@@ -211,7 +215,7 @@ impl Shell {
         }
     }
 
-    /// Reads the terminal's notices; returns what the editor must react to.
+    /// Reads the terminal's notices; returns what the shell must react to.
     fn control(&mut self) -> Option<Input> {
         let mut r = None;
         loop {
@@ -227,9 +231,6 @@ impl Shell {
             match n {
                 Notice::WinSize(ws) => {
                     self.term.size = ws;
-                    if let Some(j) = &self.term.job {
-                        let _ = j.send(n);
-                    }
                     r = r.or(Some(Input::Resized));
                 }
                 Notice::Interrupt => r = Some(Input::Interrupt),
@@ -238,134 +239,99 @@ impl Shell {
         }
     }
 
-    /// Starts a program with the terminal's streams: a foreground job gets the input, the
-    /// output and (in terminal mode) a control channel of its own; a background job gets
-    /// the output and an empty input.
-    pub fn spawn_job(&mut self, path: &str, args: &[&str], background: bool) -> Result<Process> {
+    /// Waits until every started child has exited, filling `codes`. Ctrl-C is applied to
+    /// each running child (delivered if it catches it, otherwise it is terminated); window
+    /// sizes are forwarded; the terminal hanging up terminates them all.
+    pub fn wait_children(&mut self, kids: &mut [Option<Child>], codes: &mut [Option<i64>]) {
         let _ = self.out.flush();
-        let out = self.out.stream().handle().duplicate(rights::SAME)?;
-        let input = if !background && self.term.ctl.is_some() {
-            self.input.handle().duplicate(rights::SAME)?
-        } else {
-            // End of file at once.
-            Channel::create()?.0.into_handle()
-        };
-        let mut cmd = Command::new(path)
-            .args(args.iter().copied())
-            .handle(input)
-            .handle(out);
-        self.term.job = None;
-        self.term.job_catches = false;
-        if !background && self.term.ctl.is_some() {
-            let (c, h) = Control::pair()?;
-            let _ = c.send(Notice::WinSize(self.term.size));
-            cmd = cmd.handle(h);
-            self.term.job = Some(c);
-        }
-        let p = cmd.spawn();
-        if p.is_err() {
-            self.term.job = None;
-        }
-        p
-    }
-
-    /// Waits for the foreground job; Ctrl-C terminates it (or is delivered to it if it
-    /// catches interrupts).
-    pub fn wait_job(&mut self, p: &Process, pid: u64) {
-        let _ = self.out.flush();
+        // In plain interactive mode the programs have no input of their own: the shell
+        // reads its input for 0x03. Scripts never read it (their programs do).
+        let plain_ctrl_c = self.term.ctl.is_none() && self.mode == Mode::Interactive;
+        let mut items: Vec<WaitItem> = Vec::with_capacity(2 * kids.len() + 1);
         loop {
-            let mut items = [
-                wait_item(p, signals::TERMINATED),
-                wait_item(p, 0),
-                wait_item(p, 0),
-            ];
-            let mut n = 1;
-            if let Some(c) = &self.term.ctl {
-                items[n] = wait_item(c, Control::SIGNALS);
-                n += 1;
-            } else {
-                items[n] = wait_item(&self.input, signals::READABLE);
-                n += 1;
-            }
-            let job_item = self.term.job.as_ref().map(|j| {
-                items[n] = wait_item(j, Control::SIGNALS);
-                n += 1;
-                n - 1
-            });
-            if wait_many(&mut items[..n], None).is_err() {
-                vibe_rt::time::sleep(vibe_rt::time::Duration::from_millis(10));
-            }
-            if items[0].observed & signals::TERMINATED != 0 {
-                let code = p.wait().unwrap_or(0);
-                if code != 0 {
-                    out!(self, "[{}] exited with {}\n", pid, code);
-                }
-                break;
-            }
-            if let Some(k) = job_item
-                && items[k].observed != 0
-            {
-                self.job_control();
-            }
-            let mut hangup = false;
-            let interrupted = if self.term.ctl.is_some() {
-                match (items[1].observed != 0).then(|| self.control()).flatten() {
-                    Some(Input::Interrupt) => true,
-                    Some(Input::Eof) => {
-                        hangup = true;
-                        false
-                    }
-                    _ => false,
-                }
-            } else if items[1].observed & signals::READABLE != 0 {
-                let mut buf = [0u8; 64];
-                match self.input.try_read(&mut buf) {
-                    Ok(n) if buf[..n].contains(&0x03) => true,
-                    Ok(n) => {
-                        self.pending.extend_from_slice(&buf[..n]);
-                        false
-                    }
-                    Err(_) => false,
-                }
-            } else {
-                false
-            };
-            if hangup {
-                // The terminal is gone: so is the job (like SIGHUP).
-                let _ = p.kill();
-                let _ = p.wait();
-                break;
-            }
-            if interrupted {
-                if self.term.job_catches
-                    && let Some(j) = &self.term.job
-                    && j.send(Notice::Interrupt).is_ok()
-                {
+            items.clear();
+            for (k, c) in kids.iter_mut().zip(codes.iter_mut()) {
+                let Some(k) = k else { continue };
+                if c.is_some() {
                     continue;
                 }
-                let _ = p.kill();
-                let _ = p.wait();
-                out!(self, "^C\n");
-                break;
-            }
-        }
-        self.term.job = None;
-        let _ = self.out.flush();
-    }
-
-    fn job_control(&mut self) {
-        loop {
-            match self.term.job.as_mut().map(|j| j.try_recv()) {
-                Some(Ok(Some(Notice::CatchInterrupt(on)))) => self.term.job_catches = on,
-                Some(Ok(Some(_))) => {}
-                Some(Ok(None)) => return,
-                _ => {
-                    // The job closed it (or exited): stop waiting on it.
-                    self.term.job = None;
-                    return;
+                if let Some(s) = k.try_status() {
+                    *c = Some(s);
+                    continue;
+                }
+                k.flush();
+                items.push(wait_item(k.process(), signals::TERMINATED));
+                if let Some(ctl) = k.control()
+                    && !k.control_closed()
+                {
+                    items.push(wait_item(ctl, Control::SIGNALS));
                 }
             }
+            if items.is_empty() {
+                break;
+            }
+            let t = items.len();
+            if let Some(c) = &self.term.ctl {
+                items.push(wait_item(c, Control::SIGNALS));
+            } else if plain_ctrl_c {
+                items.push(wait_item(&self.input, signals::READABLE));
+            }
+            if wait_many(&mut items, None).is_err() {
+                vibe_rt::time::sleep(vibe_rt::time::Duration::from_millis(10));
+                continue;
+            }
+            for k in kids.iter_mut().flatten() {
+                k.read_control();
+            }
+            if items.len() == t || items[t].observed == 0 {
+                continue;
+            }
+            let ev = if self.term.ctl.is_some() {
+                self.control()
+            } else {
+                let mut buf = [0u8; 64];
+                match self.input.try_read(&mut buf) {
+                    Ok(n) if buf[..n].contains(&0x03) => Some(Input::Interrupt),
+                    Ok(n) => {
+                        self.pending.extend_from_slice(&buf[..n]);
+                        None
+                    }
+                    Err(_) => None,
+                }
+            };
+            let live = kids
+                .iter_mut()
+                .zip(codes.iter())
+                .filter(|(_, c)| c.is_none())
+                .filter_map(|(k, _)| k.as_mut());
+            match ev {
+                Some(Input::Interrupt) => {
+                    let mut killed = false;
+                    for k in live {
+                        killed |= k.interrupt() == Interrupted::Killed;
+                    }
+                    if killed && !self.interrupted {
+                        self.interrupted = true;
+                        out!(self, "^C\n");
+                        let _ = self.out.flush();
+                    }
+                }
+                Some(Input::Resized) => {
+                    for k in live {
+                        k.set_size(self.term.size);
+                    }
+                }
+                Some(Input::Eof) => {
+                    // The terminal is gone: so are the programs (like SIGHUP).
+                    for k in live {
+                        k.kill();
+                    }
+                    self.interrupted = true;
+                }
+                Some(Input::Bytes) | None => {}
+            }
         }
+        let _ = self.out.flush();
     }
 }
 

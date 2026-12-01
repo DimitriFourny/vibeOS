@@ -43,8 +43,14 @@ pub fn pid() -> u64 {
     startup().map_or(0, |s| s.pid)
 }
 
-/// The raw argument blob (NUL separated).
+/// The raw argument blob (NUL separated), without the inherited environment that may follow
+/// the arguments (see [`crate::env`]).
 pub fn args_blob() -> &'static [u8] {
+    crate::env::split_blob(args_blob_all()).0
+}
+
+/// The whole startup blob: arguments, then the environment if the parent passed one.
+pub(crate) fn args_blob_all() -> &'static [u8] {
     match startup() {
         // SAFETY: the kernel wrote `args_len` bytes at `args` inside the startup block.
         Some(s) if s.args_len > 0 => unsafe {

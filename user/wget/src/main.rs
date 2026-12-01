@@ -2,8 +2,8 @@
 //!
 //! `wget [-q] [-O FILE] [-T SECS] URL` saves to the URL's file name (`index.html` for a
 //! directory), or FILE (`-O -`: standard output), following redirects. On a terminal a
-//! progress line is updated a few times per second. Relative paths are taken from `/data`
-//! (the shell's home) when it exists.
+//! progress line is updated a few times per second. Relative paths are taken from the
+//! working directory (the shell's; `/data` by default).
 //!
 //! Exit codes follow wget: 1 generic error, 2 bad usage, 3 file I/O error, 4 network failure
 //! (resolve, connect, timeout, reset, truncated), 5 `https://` (there is no TLS), 7 protocol
@@ -22,7 +22,7 @@ use core::fmt::Write;
 use vibe_http::http::{self, Error as HErr, Options, Request};
 use vibe_http::url::{Scheme, Url};
 use vibe_rt::cli::Io;
-use vibe_rt::fs::{self, File};
+use vibe_rt::fs::File;
 use vibe_rt::net::{self, HttpConnector, HttpNetError};
 use vibe_rt::process;
 use vibe_rt::time::{Duration, Instant};
@@ -31,16 +31,9 @@ vibe_rt::entry!(main);
 
 const USAGE: &str = "usage: wget [-q] [-O FILE] [-T SECS] URL\n";
 
+/// `p` against the working directory (inherited from the shell; `/data` by default).
 fn home_path(p: &str) -> String {
-    if p.starts_with('/') {
-        return String::from(p);
-    }
-    let home = if fs::metadata("/data").is_ok_and(|m| m.is_dir()) {
-        "/data"
-    } else {
-        "/"
-    };
-    fs::path::resolve(home, p)
+    vibe_rt::env::absolute(p).into_owned()
 }
 
 struct Size(u64);

@@ -10,7 +10,11 @@
 //! * Ctrl-C interrupts a running foreground job and the prompt comes back;
 //! * a burst of several MB of output is absorbed while the pointer keeps moving, and the
 //!   prompt is back afterwards;
+//! * a pipeline of builtins prints through; after `cd`, a child process writes a file by a
+//!   relative path into the new working directory (the environment is inherited);
 //! * `exit` closes the window and the program exits with 0;
+//! * on the serial console, Ctrl-C (the byte 0x03) follows the terminal's rule: delivered
+//!   to a program that catches it, the end of one that does not (status 130);
 //! * the log holds no panic, protocol error or kernel warning.
 //!
 //! Screenshots: `target/e2e/term-*.png`.
@@ -48,6 +52,14 @@ fn find_window(lines: &[String], title_prefix: &str) -> Option<(R, bool)> {
         },
         f.contains(&"focused"),
     ))
+}
+
+/// A fresh scratch data disk (`/data`) for the phase.
+pub fn prepare_disk(out: &Path) -> Result<String, String> {
+    let p = out.join("terminal-disk.img");
+    let mut fs = vibe_fs::host::create_image(&p, 32 << 20)?;
+    fs.sync().map_err(|e| e.to_string())?;
+    Ok(p.display().to_string())
 }
 
 fn sleep(ms: u64) {
@@ -250,6 +262,26 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     );
     shot(s, "term-06-burst", out)?;
 
+    // 7b. Pipelines, and the working directory reaching children.
+    for l in [
+        "echo pipe ok | cat | cat",
+        "mkdir -p e2e-cwd; cd e2e-cwd",
+        "tests child:shell.write rel.txt written",
+        "cat ../e2e-cwd/rel.txt; echo",
+        "pwd | cat",
+    ] {
+        type_line(s, l)?;
+        sleep(150);
+    }
+    sleep(400);
+    let rows5 = dump(s)?;
+    r.check(has(&rows5, "pipe ok"), || format!("pipeline: {rows5:?}"));
+    r.check(
+        has(&rows5, "written") && has(&rows5, "/data/e2e-cwd"),
+        || format!("cd then a child writing a relative file: {rows5:?}"),
+    );
+    shot(s, "term-06b-pipeline", out)?;
+
     // 8. exit closes the window.
     type_line(s, "exit")?;
     s.wait_serial("terminal: program exited with 0", Duration::from_secs(5))?;
@@ -278,6 +310,27 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     r.check(diff < 200, || {
         format!("{diff} sampled pixels differ from the empty desktop after closing")
     });
+
+    // 8b. The serial console: Ctrl-C is delivered to a program that catches it...
+    s.serial_line("tests child:tty")?;
+    s.wait_serial("tty winsize 80x24", Duration::from_secs(10))?;
+    s.serial_bytes(b"\x03")?;
+    let caught = s.wait_serial("tty interrupt", Duration::from_secs(5));
+    r.check(caught.is_ok(), || {
+        "serial Ctrl-C was not delivered to a program that catches it".into()
+    });
+    // ... and ends one that does not.
+    s.serial_line("tests child:block")?;
+    sleep(500);
+    s.serial_bytes(b"\x03")?;
+    sleep(300);
+    s.serial_line("echo serial-status $?")?;
+    let st = s.wait_serial("serial-status 1", Duration::from_secs(10));
+    r.check(
+        st.as_deref()
+            .is_ok_and(|l| l.ends_with("serial-status 130")),
+        || format!("serial Ctrl-C on a blocked program: {st:?}"),
+    );
 
     // 9. Clean log.
     let log = s.serial_lines();

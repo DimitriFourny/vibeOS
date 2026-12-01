@@ -384,7 +384,13 @@ fn long_names() {
     check_eq!(File::open(&too_long).err(), Some(Error::NAME_TOO_LONG));
     // Invalid names and paths.
     check_eq!(fs::write(&path::join(&d, "a\0b"), "x"), Err(Error::INVALID));
-    check_eq!(fs::write("relative/x", "x"), Err(Error::INVALID));
+    // The kernel refuses relative paths (vibe_rt resolves them against the working
+    // directory before they get there).
+    let rel = b"relative/x";
+    check_eq!(
+        raw(nr::FS_MKDIR, [rel.as_ptr() as u64, rel.len() as u64, 0, 0, 0, 0]),
+        err(E::INVALID)
+    );
     check_eq!(fs::create_dir(""), Err(Error::INVALID));
     let bad: &[u8] = b"/data/\xff\xfe";
     check_eq!(

@@ -16,11 +16,7 @@ use vibe_rt::{AsHandle, println};
 use vibe_term::{Config, Terminal};
 
 use crate::{Test, check, check_eq};
-
-#[path = "../../sh/src/lineedit.rs"]
-mod lineedit;
-
-use lineedit::{Complete, Editor, Event, NoComplete};
+use vibe_rt::lineedit::{Complete, Editor, Event, NoComplete};
 
 pub static TESTS: &[Test] = &[
     Test {

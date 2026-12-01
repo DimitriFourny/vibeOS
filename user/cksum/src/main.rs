@@ -1,7 +1,7 @@
 //! cksum: POSIX `cksum` checksums (CRC-32, polynomial 0x04C11DB7, length appended) — the
 //! same numbers as the host's `cksum`, so a downloaded file can be checked against the
 //! original. `cksum FILE...` prints `CRC SIZE FILE` per file; relative paths are taken from
-//! `/data` (the shell's home) when it exists.
+//! the working directory (the shell's; `/data` by default).
 
 #![no_std]
 #![no_main]
@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use vibe_rt::cli::Io;
-use vibe_rt::fs::{self, File};
+use vibe_rt::fs::File;
 use vibe_rt::process;
 
 vibe_rt::entry!(main);
@@ -35,16 +35,9 @@ fn table() -> [u32; 256] {
     t
 }
 
+/// `p` against the working directory (inherited from the shell; `/data` by default).
 fn home_path(p: &str) -> String {
-    if p.starts_with('/') {
-        return String::from(p);
-    }
-    let home = if fs::metadata("/data").is_ok_and(|m| m.is_dir()) {
-        "/data"
-    } else {
-        "/"
-    };
-    fs::path::resolve(home, p)
+    vibe_rt::env::absolute(p).into_owned()
 }
 
 fn main() -> i32 {
