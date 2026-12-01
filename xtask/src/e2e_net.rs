@@ -47,6 +47,10 @@ pub fn prepare_disk(out: &Path) -> Result<String, String> {
             std::fs::read_to_string(certs.join("wronghost.pem")).map_err(|e| e.to_string())?;
         let end = "-----END CERTIFICATE-----\n";
         let leaf = &wrong[..wrong.find(end).ok_or("bad PEM")? + end.len()];
+        // The untrusted server's issuing CA (the second block of its chain file).
+        let untrusted =
+            std::fs::read_to_string(certs.join("untrusted.pem")).map_err(|e| e.to_string())?;
+        let other_ca = &untrusted[untrusted.find(end).ok_or("bad PEM")? + end.len()..];
         let mut der = std::fs::read(certs.join("ca.der")).map_err(|e| e.to_string())?;
         der.truncate(der.len() - 10);
         let broken = format!(
@@ -55,6 +59,8 @@ pub fn prepare_disk(out: &Path) -> Result<String, String> {
         );
         for (name, text) in [
             ("user-ca.pem", ca.as_str()),
+            // A name that would hide its own log line on a terminal (ESC [8m: invisible).
+            ("evil\x1b[8m.pem", other_ca),
             ("pinned.pem", leaf),
             ("broken.pem", &broken),
         ] {
@@ -328,6 +334,8 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
                 "tls: /data/etc/ssl/certs/user-ca.pem: trusting CA ",
                 "tls: /data/etc/ssl/certs/pinned.pem: trusting pinned server certificate ",
                 "tls: /data/etc/ssl/certs/broken.pem: refused ",
+                "tls: /data/etc/ssl/certs/evil\\x1b[8m.pem: trusting CA ",
+                "tls: user certificates: 2 CA, 1 pinned, 1 refused",
             ] {
                 r.check(log.iter().any(|l| l.contains(want)), || {
                     format!("no log line {want:?}")

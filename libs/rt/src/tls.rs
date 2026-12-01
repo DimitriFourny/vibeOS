@@ -177,44 +177,86 @@ fn load_roots() -> RootStore {
             RootStore::new()
         }
     };
-    // The user's own certificates: a CA (cA=TRUE) may issue; anything else is pinned (accepted
-    // only as the exact certificate a server presents). Whoever can write this directory
-    // controls HTTPS trust: every line is logged.
+    // The user's own certificates: a CA (cA=TRUE, keyCertSign if keyUsage, serverAuth or
+    // anyExtendedKeyUsage if extKeyUsage) may issue; anything else is pinned (accepted only as
+    // the exact certificate a server presents). Whoever can write this directory controls
+    // HTTPS trust: every certificate is logged, file names and subjects escaped (no terminal
+    // control, bidi or zero-width characters), at most PER_FILE lines per file and TOTAL in
+    // all, then a summary line with every count.
+    const PER_FILE: usize = 16;
+    const TOTAL: usize = 64;
+    const NAME_MAX: usize = 120;
+    let (mut ca, mut pinned, mut refused, mut shown, mut hidden) = (0, 0, 0, 0usize, 0usize);
+    let mut line = |shown_here: &mut usize, text: alloc::string::String| {
+        if *shown_here < PER_FILE && shown < TOTAL {
+            *shown_here += 1;
+            shown += 1;
+            log(&text);
+        } else {
+            hidden += 1;
+        }
+    };
     if let Ok(dir) = crate::fs::read_dir(USER_ROOTS_DIR) {
         for e in dir.flatten() {
             if !e.name.ends_with(".pem") {
                 continue;
             }
             let path = alloc::format!("{USER_ROOTS_DIR}/{}", e.name);
+            let shown_path = alloc::format!(
+                "{USER_ROOTS_DIR}/{}",
+                vibe_tls::x509::name::escape_for_log(e.name.as_bytes(), NAME_MAX)
+            );
+            let mut here = 0;
             let Ok(text) = crate::fs::read(&path) else {
-                log(&alloc::format!("tls: {path}: unreadable, ignored"));
+                line(
+                    &mut here,
+                    alloc::format!("tls: {shown_path}: unreadable, ignored"),
+                );
                 continue;
             };
             let added = store.add_pem(&text);
             if added.is_empty() {
-                log(&alloc::format!(
-                    "tls: {path}: no certificate in it, ignored"
-                ));
+                line(
+                    &mut here,
+                    alloc::format!("tls: {shown_path}: no certificate in it, ignored"),
+                );
             }
             for a in added {
                 let subject = vibe_tls::x509::cert::subject_of(&a.der)
                     .map(vibe_tls::x509::name::describe)
                     .unwrap_or_else(|| alloc::string::String::from("<unreadable subject>"));
                 let fp = fingerprint(&a.der);
-                match a.outcome {
-                    Ok(kind) => log(&alloc::format!(
-                        "tls: {path}: trusting {} {subject} (SHA-256 {fp})",
-                        match kind {
-                            vibe_tls::roots::UserCert::Ca => "CA",
-                            vibe_tls::roots::UserCert::Pinned => "pinned server certificate",
-                        }
-                    )),
-                    Err(err) => log(&alloc::format!(
-                        "tls: {path}: refused {subject} (SHA-256 {fp}): {err}"
-                    )),
-                }
+                let text = match a.outcome {
+                    Ok(vibe_tls::roots::UserCert::Ca) => {
+                        ca += 1;
+                        alloc::format!("tls: {shown_path}: trusting CA {subject} (SHA-256 {fp})")
+                    }
+                    Ok(vibe_tls::roots::UserCert::Pinned) => {
+                        pinned += 1;
+                        alloc::format!(
+                            "tls: {shown_path}: trusting pinned server certificate {subject} \
+                             (SHA-256 {fp}; not a CA: {})",
+                            a.why.unwrap_or("-")
+                        )
+                    }
+                    Err(err) => {
+                        refused += 1;
+                        alloc::format!("tls: {shown_path}: refused {subject} (SHA-256 {fp}): {err}")
+                    }
+                };
+                line(&mut here, text);
             }
         }
+    }
+    if ca + pinned + refused > 0 || hidden > 0 {
+        log(&alloc::format!(
+            "tls: user certificates: {ca} CA, {pinned} pinned, {refused} refused{}",
+            if hidden > 0 {
+                alloc::format!(" ({hidden} more lines not shown)")
+            } else {
+                alloc::string::String::new()
+            }
+        ));
     }
     store
 }
