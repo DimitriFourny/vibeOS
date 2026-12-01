@@ -33,11 +33,13 @@
 //!
 //! 10. Several boots on a scratch disk: settings persistence (see `e2e_settings.rs`).
 //!
-//! 11. Boots the desktop with a scratch disk and the hermetic host servers and uses the
+//! 11. Several boots: resolution and UI scale, live and persistent (see `e2e_display.rs`).
+//!
+//! 12. Boots the desktop with a scratch disk and the hermetic host servers and uses the
 //!     network tools in the Terminal: ifconfig, ping, curl, host, wget + cksum, Ctrl-C on
 //!     ping, https refused (see `e2e_net.rs`). Skipped with `--no-net`.
 //!
-//! `--only kernel|user|desktop|terminal|apps|files|editor|settings|net` runs one phase. PNG
+//! `--only kernel|user|desktop|terminal|apps|files|editor|settings|display|net` runs one phase. PNG
 //! copies of the screenshots go to `target/e2e/`, serial logs to
 //! `target/e2e/serial-<phase>.log`.
 
@@ -287,9 +289,10 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
     if let Some(o) = &only
         && !phases.iter().any(|p| p.0 == o)
         && o != "settings"
+        && o != "display"
     {
         return Err(format!(
-            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings or net, not '{o}'"
+            "--only takes kernel, user, desktop, terminal, apps, files, editor, settings, display or net, not '{o}'"
         ));
     }
     let out: PathBuf = crate::root().join("target").join("e2e");
@@ -365,6 +368,18 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         let (r, b) = crate::e2e_settings::run(&rest, quiet, &out)?;
         eprintln!(
             "xtask: e2e settings: {} checks, {} failed, {b} warning/error log lines",
+            r.checks,
+            r.failures.len()
+        );
+        checks += r.checks;
+        failures += r.failures.len();
+        bad += b;
+    }
+    // Resolution and UI scale: several boots (its own sessions).
+    if only.as_deref().is_none_or(|o| o == "display") {
+        let (r, b) = crate::e2e_display::run(&rest, quiet, &out)?;
+        eprintln!(
+            "xtask: e2e display: {} checks, {} failed, {b} warning/error log lines",
             r.checks,
             r.failures.len()
         );

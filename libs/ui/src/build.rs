@@ -157,7 +157,7 @@ impl<'a, M: Clone + 'static> Builder<'a, M> {
         self.add(Kind::Label(l))
     }
 
-    /// A vector icon.
+    /// A vector icon, `size` logical units square (rasterized at the scaled size).
     pub fn icon(&mut self, icon: Icon, size: i32) -> WidgetRef<'_, M, marker::Plain> {
         self.add(Kind::Icon(IconView { icon, size, tone: Tone::Normal }))
     }
@@ -282,7 +282,7 @@ impl<'a, M: Clone + 'static, K> WidgetRef<'a, M, K> {
         self
     }
 
-    /// Fixed width in pixels.
+    /// Fixed width (logical units, like every size given to the builder: see [`Scale`](crate::Scale)).
     pub fn width(mut self, w: i32) -> Self {
         self.lp().width = Some(w);
         self
@@ -372,7 +372,7 @@ impl<'a, M: Clone + 'static> WidgetRef<'a, M, marker::Container> {
         }
     }
 
-    /// Gap between children in pixels.
+    /// Gap between children (logical units).
     pub fn spacing(mut self, px: i32) -> Self {
         self.panel().spacing = px;
         self
@@ -736,7 +736,7 @@ impl<'a, M: Clone + 'static> WidgetRef<'a, M, marker::List> {
         self
     }
 
-    /// Row height in pixels (default: the theme's `row_height`).
+    /// Row height in logical units (default: the theme's `row_height`).
     pub fn row_height(mut self, h: i32) -> Self {
         self.list().row_h = h.max(1);
         self

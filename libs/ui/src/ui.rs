@@ -53,7 +53,8 @@ pub trait App {
 }
 
 /// Drawing access to a [`canvas`](crate::Builder::canvas) widget's pixels, handed to the
-/// closure of [`Ui::draw_canvas`].
+/// closure of [`Ui::draw_canvas`]. The canvas is in physical pixels: scale the app's own
+/// lengths with [`CanvasDraw::px`] (theme fonts and icon sizes are already scaled).
 pub struct CanvasDraw<'a> {
     /// The canvas' own pixels (local coordinates, `(0, 0)` = top-left of the widget).
     pub canvas: Canvas<'a>,
@@ -69,6 +70,16 @@ impl CanvasDraw<'_> {
     /// Size of the canvas in pixels.
     pub fn size(&self) -> Size {
         self.canvas.size()
+    }
+
+    /// Logical units to pixels at the theme's scale ([`Theme::px`]).
+    pub fn px(&self, v: i32) -> i32 {
+        self.theme.px(v)
+    }
+
+    /// Fractional logical lengths to pixels ([`Theme::pxf`]).
+    pub fn pxf(&self, v: f32) -> f32 {
+        self.theme.pxf(v)
     }
 
     /// Draws `text` in a theme text role with its baseline at `baseline`; returns the width.
@@ -319,8 +330,27 @@ impl<M: Clone + 'static> Ui<M> {
         &self.core.theme
     }
 
-    /// Switches theme: everything is re-measured and repainted.
+    /// Switches theme: everything is re-measured and repainted. A theme with another
+    /// [`Theme::scale`] also drops the glyph, icon and shadow caches (sized for the old scale),
+    /// closes popups and tooltips, and keeps scroll positions proportionally.
     pub fn set_theme(&mut self, theme: Theme) {
+        let (old, new) = (self.core.theme.scale, theme.scale);
+        if old != new {
+            self.core.glyphs = GlyphCache::new(crate::core::glyph_budget(new));
+            self.core.icons = IconCache::new();
+            self.core.shadows = vibe_gfx::ShadowCache::new(4);
+            self.core.close_popup(false);
+            self.core.hide_tooltip();
+            let k = |v: i32| (v as i64 * new.percent() as i64 / old.percent() as i64) as i32;
+            for n in self.core.nodes.iter_mut().filter(|n| n.alive) {
+                match &mut n.kind {
+                    Kind::Scroll(sv) => sv.bar.offset = k(sv.bar.offset),
+                    Kind::List(l) => l.bar.offset = k(l.bar.offset),
+                    Kind::TextArea(a) => a.rescale_offsets(k),
+                    _ => {}
+                }
+            }
+        }
         self.core.theme = theme;
         for i in 0..self.core.nodes.len() {
             let n = &mut self.core.nodes[i];
@@ -340,6 +370,25 @@ impl<M: Clone + 'static> Ui<M> {
             }
         }
         self.core.full = true;
+    }
+
+    /// The UI scale in use ([`Theme::scale`]).
+    pub fn scale(&self) -> crate::Scale {
+        self.core.theme.scale
+    }
+
+    /// Switches to the same theme at another UI scale (see [`Ui::set_theme`]); no effect if
+    /// it is the current one.
+    pub fn set_scale(&mut self, scale: crate::Scale) {
+        if scale != self.core.theme.scale {
+            let t = self.core.theme.scaled(scale);
+            self.set_theme(t);
+        }
+    }
+
+    /// Logical units to pixels at the current scale (e.g. for sizes computed by the app).
+    pub fn px(&self, v: i32) -> i32 {
+        self.core.theme.px(v)
     }
 
     /// Asks the host to set the window title.
@@ -602,7 +651,7 @@ impl<M: Clone + 'static> Ui<M> {
         }
         l.set_selection(rows);
         if let Some(k) = l.selected {
-            let rh = if l.row_h > 0 { l.row_h } else { t.row_height };
+            let rh = if l.row_h > 0 { t.px(l.row_h) } else { t.row_height };
             l.bar.reveal(k as i32 * rh, (k as i32 + 1) * rh);
         }
         self.core.rearrange(i);
@@ -692,6 +741,20 @@ impl<M: Clone + 'static> Ui<M> {
         }
         self.core.mark_dirty_up(i);
         self.core.repaint(i);
+    }
+
+    /// Enables or disables single entries of a segmented control or tab bar
+    /// (`enabled[k]` for entry `k`; missing entries are enabled). A disabled entry is greyed
+    /// out and cannot be picked by pointer or arrow keys; [`Ui::set_selected`] still works.
+    pub fn set_items_enabled(&mut self, id: WidgetId, enabled: &[bool]) {
+        let Some(i) = self.core.index(id) else { return };
+        if let Kind::Segmented(s) = &mut self.core.nodes[i].kind {
+            let mask = enabled.iter().take(64).enumerate().filter(|(_, on)| !**on).fold(0u64, |m, (k, _)| m | 1 << k);
+            if mask != s.disabled {
+                s.disabled = mask;
+                self.core.repaint(i);
+            }
+        }
     }
 
     /// Enables or disables a widget (and its subtree).

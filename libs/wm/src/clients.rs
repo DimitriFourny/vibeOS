@@ -139,6 +139,26 @@ impl Engine {
                 }
                 self.configure(i, false);
             }
+            Request::SetSize { window, width, height } => {
+                let Some(i) = self.idx_of(client, window) else {
+                    return self.protocol_error(client, ErrorCode::BadWindow, window);
+                };
+                if self.wins[i].mode == Mode::Normal {
+                    let d = self.wins[i].decor(&self.look);
+                    let cs = self.wins[i].clamp_content(Size::new(dim(width), dim(height)));
+                    let fs = crate::window::frame_for(cs, d);
+                    let f = self.wins[i].frame;
+                    // Grows from the centre, kept inside the work area.
+                    let nf = self.fit(Rect::new(f.x + (f.w - fs.w) / 2, f.y + (f.h - fs.h) / 2, fs.w, fs.h));
+                    if nf != f {
+                        self.damage_win(i);
+                        self.wins[i].frame = nf;
+                        self.wins[i].title_dirty = true;
+                        self.damage_win(i);
+                    }
+                }
+                self.configure(i, true);
+            }
             Request::SetCursor { window, shape } => {
                 let Some(i) = self.idx_of(client, window) else {
                     return self.protocol_error(client, ErrorCode::BadWindow, window);
@@ -203,9 +223,15 @@ impl Engine {
                 self.send(client, Event::Clipboard { text });
             }
             Request::GetSettings => {
-                self.clients[ci].settings_sub = true;
+                let c = &mut self.clients[ci];
+                c.settings_sub = c.settings_sub.max(1);
                 let settings = self.settings();
-                self.send(client, Event::Settings { settings });
+                self.send_settings(client, settings);
+            }
+            Request::GetFullSettings => {
+                self.clients[ci].settings_sub = 2;
+                let settings = self.settings();
+                self.send_settings(client, settings);
             }
             Request::SetSetting { setting } => {
                 // Any greeted client may change the desktop settings (there is no per-app
@@ -267,6 +293,7 @@ impl Engine {
             hover: None,
             pressed: None,
             title_cache: Surface::new(0, 0),
+            reach: self.look.reach,
             title_dirty: true,
             snap: None,
             scaled: None,

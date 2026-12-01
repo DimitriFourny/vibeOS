@@ -316,7 +316,7 @@ fn render(kind: CursorKind, size: i32, raster: &mut Rasterizer) -> CursorImage {
     CursorImage {
         width: size,
         height: size,
-        hotspot: Point::new((hx * k) as i32, (hy * k) as i32),
+        hotspot: Point::new((hx * k + 0.5) as i32, (hy * k + 0.5) as i32),
         pixels: s.pixels().to_vec(),
     }
 }

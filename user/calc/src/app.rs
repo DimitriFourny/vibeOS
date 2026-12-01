@@ -150,11 +150,12 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(size: Size, sci: bool) -> Layout {
+    /// The keypad of a `size` pixel canvas; `gap` is [`GAP`] at the UI scale.
+    fn new(size: Size, sci: bool, gap: i32) -> Layout {
         let (cols, rows) = (if sci { 7 } else { 4 }, 5);
-        let extra = if sci { GAP } else { 0 }; // wider gap between the two blocks
-        let kw = (size.w - GAP * (cols - 1) - extra) / cols;
-        let kh = (size.h - GAP * (rows - 1)) / rows;
+        let extra = if sci { gap } else { 0 }; // wider gap between the two blocks
+        let kw = (size.w - gap * (cols - 1) - extra) / cols;
+        let kh = (size.h - gap * (rows - 1)) / rows;
         let mut keys = Vec::with_capacity(35);
         for r in 0..rows {
             for c in 0..cols {
@@ -164,8 +165,8 @@ impl Layout {
                     let mc = if sci { c - 3 } else { c };
                     (MAIN[(r * 4 + mc) as usize], c)
                 };
-                let x = mc * (kw + GAP) + if sci && c >= 3 { extra } else { 0 };
-                keys.push((def, Rect::new(x, r * (kh + GAP), kw, kh)));
+                let x = mc * (kw + gap) + if sci && c >= 3 { extra } else { 0 };
+                keys.push((def, Rect::new(x, r * (kh + gap), kw, kh)));
             }
         }
         Layout { keys }
@@ -208,8 +209,9 @@ impl ListModel for Tape {
         let e = &self.items[index];
         let t = cx.theme;
         let r = cx.rect;
-        let right = r.right() - 16;
-        let avail = (r.w - 32) as f32;
+        let px = |v: i32| t.px(v);
+        let right = r.right() - px(16);
+        let avail = (r.w - px(32)) as f32;
         let small = TextStyle::new(t.fonts.ui, t.small_size, t.colors.text_dim);
         let expr = format!("{} =", e.expr);
         let el = vibe_gfx::elide(&small, &expr, avail);
@@ -221,29 +223,36 @@ impl ListModel for Tape {
                 0.0
             };
         let mut x = right - ceil(w);
-        x += draw_text(cx.canvas, cx.glyphs, &small, Point::new(x, r.y + 20), shown) as i32;
+        x += draw_text(
+            cx.canvas,
+            cx.glyphs,
+            &small,
+            Point::new(x, r.y + px(20)),
+            shown,
+        ) as i32;
         if el.ellipsis {
             draw_text(
                 cx.canvas,
                 cx.glyphs,
                 &small,
-                Point::new(x, r.y + 20),
+                Point::new(x, r.y + px(20)),
                 "\u{2026}",
             );
         }
         if index + 1 < self.items.len() {
+            let l = t.line();
             cx.canvas.fill_rect(
-                Rect::new(r.x + 16, r.bottom() - 1, r.w - 32, 1),
+                Rect::new(r.x + px(16), r.bottom() - l, r.w - px(32), l),
                 t.colors.border,
             );
         }
-        let big = TextStyle::new(t.fonts.ui, 17.0, t.colors.text);
+        let big = TextStyle::new(t.fonts.ui, t.pxf(17.0), t.colors.text);
         let w = measure(&big, &e.result).min(avail);
         draw_text(
             cx.canvas,
             cx.glyphs,
             &big,
-            Point::new(right - ceil(w), r.y + 42),
+            Point::new(right - ceil(w), r.y + px(42)),
             &e.result,
         );
         true
@@ -719,8 +728,9 @@ impl Calc {
             let r = Rect::new(0, 0, size.w, size.h);
             d.canvas.fill_rounded_rect(r, t.radius_large, c.surface);
             d.canvas
-                .stroke_rounded_rect(r, t.radius_large, 1.0, c.border);
-            let pad = 16;
+                .stroke_rounded_rect(r, t.radius_large, t.line() as f32, c.border);
+            let (px, pxf) = (|v: i32| t.px(v), |v: f32| t.pxf(v));
+            let pad = px(16);
             let avail = (size.w - 2 * pad) as f32;
             // Status line: angle unit and transient notes, top left.
             let small = TextStyle::new(t.fonts.ui, t.small_size, c.text_dim);
@@ -731,20 +741,20 @@ impl Calc {
                 } else {
                     "RAD"
                 };
-                x +=
-                    draw_text(&mut d.canvas, d.glyphs, &small, Point::new(x, 22), unit) as i32 + 12;
+                x += draw_text(&mut d.canvas, d.glyphs, &small, Point::new(x, px(22)), unit) as i32
+                    + px(12);
             }
             if let Some(m) = toast {
                 draw_text(
                     &mut d.canvas,
                     d.glyphs,
                     &small.with_color(c.accent),
-                    Point::new(x, 22),
+                    Point::new(x, px(22)),
                     m,
                 );
             }
             // Expression line.
-            let es = (size.h as f32 * 0.19).clamp(15.0, 22.0);
+            let es = (size.h as f32 * 0.19).clamp(pxf(15.0), pxf(22.0));
             let (ecol, etext) = match shown {
                 Shown::Result(_) => (c.text_dim, format!("{expr} =")),
                 _ => (c.text, expr.clone()),
@@ -763,7 +773,7 @@ impl Calc {
             };
             let saved = d.canvas.clip();
             d.canvas
-                .set_clip(Rect::new(pad - 2, 0, size.w - 2 * pad + 4, size.h));
+                .set_clip(Rect::new(pad - px(2), 0, size.w - 2 * pad + px(4), size.h));
             draw_text(
                 &mut d.canvas,
                 d.glyphs,
@@ -776,7 +786,7 @@ impl Calc {
                 let cx = round(origin + caret_x);
                 let top = base - ceil(lm.ascent);
                 d.canvas.fill_rect(
-                    Rect::new(cx, top, 2, ceil(lm.ascent + lm.descent)),
+                    Rect::new(cx, top, px(2), ceil(lm.ascent + lm.descent)),
                     c.accent,
                 );
             }
@@ -792,7 +802,7 @@ impl Calc {
                     None => (String::new(), c.text_dim, 32.0),
                 },
             };
-            let mut rs = (size.h as f32 * 0.42).min(max);
+            let mut rs = (size.h as f32 * 0.42).min(pxf(max));
             let font = if matches!(shown, Shown::Error(_)) {
                 t.fonts.ui
             } else {
@@ -800,8 +810,8 @@ impl Calc {
             };
             let mut st = TextStyle::new(font, rs, color);
             let mut w = measure(&st, &text);
-            while w > avail && rs > 14.0 {
-                rs -= 2.0;
+            while w > avail && rs > pxf(14.0) {
+                rs -= pxf(2.0);
                 st = TextStyle::new(font, rs, color);
                 w = measure(&st, &text);
             }
@@ -817,7 +827,7 @@ impl Calc {
 
     fn redraw_keypad(&mut self, ui: &mut Ui<Msg>) {
         let rect = ui.rect(self.keypad);
-        self.layout = Layout::new(rect.size(), self.sci);
+        self.layout = Layout::new(rect.size(), self.sci, ui.px(GAP));
         let (hover, pressed, flash, angle) = (self.hover, self.pressed, self.flash, self.angle);
         let keys = &self.layout.keys;
         ui.draw_canvas(self.keypad, |d| {
@@ -903,7 +913,7 @@ impl Calc {
 
     /// History beside the keypad when there is room and the user wants it.
     fn fit_history(&mut self, ui: &mut Ui<Msg>) {
-        let room = ui.size().w >= if self.sci { 700 } else { 540 };
+        let room = ui.scale().logical(ui.size().w) >= if self.sci { 700 } else { 540 };
         let show = self.history_wanted && room;
         if ui.is_visible(self.tape_panel) != show {
             ui.set_visible(self.tape_panel, show);
@@ -938,14 +948,17 @@ fn paint_key(d: &mut CanvasDraw<'_>, def: &KeyDef, r: Rect, s: KeyState, angle: 
     } else {
         base
     };
-    d.canvas.fill_rounded_rect(r, t.radius + 2.0, bg);
+    let pxf = |v: f32| t.pxf(v);
+    d.canvas.fill_rounded_rect(r, t.radius + pxf(2.0), bg);
     if def.look == Look::Digit && !s.pressed && !s.hover {
         d.canvas
-            .stroke_rounded_rect(r, t.radius + 2.0, 1.0, c.border);
+            .stroke_rounded_rect(r, t.radius + pxf(2.0), t.line() as f32, c.border);
     }
-    let size = (r.h as f32 * 0.36).min(r.w as f32 * 0.32).clamp(13.0, 26.0);
+    let size = (r.h as f32 * 0.36)
+        .min(r.w as f32 * 0.32)
+        .clamp(pxf(13.0), pxf(26.0));
     let size = match def.look {
-        Look::Func => (size * 0.8).max(12.0),
+        Look::Func => (size * 0.8).max(pxf(12.0)),
         // Lato's operator glyphs are small next to its digits.
         Look::Op | Look::Equals
             if matches!(def.label, "\u{f7}" | "\u{d7}" | "\u{2212}" | "+" | "=") =>
@@ -955,7 +968,7 @@ fn paint_key(d: &mut CanvasDraw<'_>, def: &KeyDef, r: Rect, s: KeyState, angle: 
         _ => size,
     };
     if def.act == Act::Back {
-        paint_backspace(d, r, size, fg);
+        paint_backspace(d, r, size, fg, t.pxf(1.4));
         return;
     }
     let label = match def.act {
@@ -968,7 +981,7 @@ fn paint_key(d: &mut CanvasDraw<'_>, def: &KeyDef, r: Rect, s: KeyState, angle: 
         + if def.sup.is_empty() {
             0.0
         } else {
-            measure(&sup, def.sup) + 1.0
+            measure(&sup, def.sup) + pxf(1.0)
         };
     let lm = st.line_metrics();
     let base = r.y + round(r.h as f32 * 0.5 + lm.ascent * 0.36);
@@ -980,14 +993,14 @@ fn paint_key(d: &mut CanvasDraw<'_>, def: &KeyDef, r: Rect, s: KeyState, angle: 
             &mut d.canvas,
             d.glyphs,
             &sup,
-            Point::new(x + adv as i32 + 1, sb),
+            Point::new(x + adv as i32 + t.px(1), sb),
             def.sup,
         );
     }
 }
 
 /// A backspace key glyph: a left-pointing tag with a cross.
-fn paint_backspace(d: &mut CanvasDraw<'_>, r: Rect, size: f32, color: Color) {
+fn paint_backspace(d: &mut CanvasDraw<'_>, r: Rect, size: f32, color: Color, min_lw: f32) {
     let (cx, cy) = (r.x as f32 + r.w as f32 * 0.5, r.y as f32 + r.h as f32 * 0.5);
     let w = size * 1.15;
     let h = size * 0.78;
@@ -999,7 +1012,7 @@ fn paint_backspace(d: &mut CanvasDraw<'_>, r: Rect, size: f32, color: Color) {
         .line_to(rt, bot)
         .line_to(l + h * 0.5, bot)
         .close();
-    let lw = (size / 13.0).max(1.4);
+    let lw = (size / 13.0).max(min_lw);
     d.canvas.stroke_path(&p, lw, color);
     let (xc, xs) = (cx + h * 0.22, h * 0.2);
     d.canvas.draw_line(

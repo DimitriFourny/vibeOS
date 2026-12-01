@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vibe_app::Settings;
+use vibe_app::{Resolution, Settings};
 use vibe_rt::sysinfo;
 use vibe_ui::*;
 
@@ -37,6 +37,19 @@ pub struct Ids {
     pub usage_text: WidgetId,
     pub free_text: WidgetId,
     pub prefs_text: WidgetId,
+    pub resolution: WidgetId,
+    pub scale: WidgetId,
+    pub looks_like: WidgetId,
+    pub scale_note: WidgetId,
+    pub display_error: WidgetId,
+}
+
+/// The UI scales offered, as on the segmented control.
+pub const SCALES: [u16; 5] = Scale::STEPS;
+
+/// "1920 × 1200".
+pub fn res_text(r: Resolution) -> String {
+    format!("{} \u{d7} {}", r.width, r.height)
 }
 
 /// A "title + hint ........ control" row inside a card.
@@ -118,6 +131,8 @@ pub fn build(ui: &mut Ui<Msg>, s: &Settings) -> Ids {
                 b.stack().fill().style(PanelStyle::Window).children(|b| {
                     let p = appearance(b, &mut ids, s);
                     ids.pages.push(p);
+                    let p = display(b, &mut ids, s);
+                    ids.pages.push(p);
                     let p = keyboard(b, &mut ids);
                     ids.pages.push(p);
                     let p = date_time(b, &mut ids, s);
@@ -182,6 +197,54 @@ fn appearance(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId
                             .bind(&mut ids.motion);
                     },
                 );
+            });
+        },
+    )
+}
+
+fn display(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId {
+    let choices: Vec<String> = s.resolution_choices().into_iter().map(res_text).collect();
+    let refs: Vec<&str> = choices.iter().map(String::as_str).collect();
+    let labels = SCALES.map(|p| format!("{p} %"));
+    let scale_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let current = SCALES.iter().position(|&p| p == s.scale).unwrap_or(0);
+    page(
+        b,
+        "Display",
+        "Screen resolution and the size of everything on it. Changes apply at once.",
+        |b| {
+            b.card().children(|b| {
+                b.heading("Resolution");
+                setting_row(
+                    b,
+                    "Screen resolution",
+                    "More pixels: sharper text at a larger scale, or more room at 100 %.",
+                    |b| {
+                        b.dropdown(&refs, 0)
+                            .width(190)
+                            .on_select(Msg::Resolution)
+                            .bind(&mut ids.resolution);
+                    },
+                );
+                b.label("")
+                    .tone(Tone::Danger)
+                    .small()
+                    .wrap()
+                    .visible(false)
+                    .bind(&mut ids.display_error);
+            });
+            b.card().spacing(10).children(|b| {
+                b.heading("Scale");
+                b.caption("Makes text, controls and windows larger without blurring them.")
+                    .wrap();
+                b.segmented(&scale_refs, current)
+                    .on_select(Msg::Scale)
+                    .bind(&mut ids.scale);
+                b.label("").bind(&mut ids.looks_like);
+                b.caption("")
+                    .wrap()
+                    .visible(false)
+                    .bind(&mut ids.scale_note);
             });
         },
     )

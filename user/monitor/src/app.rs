@@ -612,10 +612,11 @@ impl Monitor {
         ui.list_rows_changed(self.threads, self.changed.iter().copied());
     }
 
-    fn style(&self, color: Color, label: Option<&'static str>) -> Style<'static> {
+    /// The graph style; `t` scales the line width.
+    fn style(&self, t: &Theme, color: Color, label: Option<&'static str>) -> Style<'static> {
         Style {
             color,
-            line: 1.75,
+            line: t.pxf(1.75),
             grid: true,
             grid_ms: 20_000,
             top_label: label,
@@ -636,7 +637,7 @@ impl Monitor {
 
     fn draw_cpu(&mut self, ui: &mut Ui<Msg>) {
         let (h, now) = (&self.cpu_hist, self.now_ms());
-        let st = self.style(ui.theme().colors.accent, Some("100 %"));
+        let st = self.style(ui.theme(), ui.theme().colors.accent, Some("100 %"));
         let painter = &mut self.painter;
         ui.draw_canvas(self.cpu_graph, |d| {
             let r = Rect::new(0, 0, d.size().w, d.size().h);
@@ -646,7 +647,7 @@ impl Monitor {
 
     fn draw_mem(&mut self, ui: &mut Ui<Msg>) {
         let (h, now) = (&self.mem_hist, self.now_ms());
-        let st = self.style(memory_color(ui.theme().dark), None);
+        let st = self.style(ui.theme(), memory_color(ui.theme().dark), None);
         let painter = &mut self.painter;
         ui.draw_canvas(self.mem_graph, |d| {
             let r = Rect::new(0, 0, d.size().w, d.size().h);
@@ -658,8 +659,8 @@ impl Monitor {
         let now = self.now_ms();
         let st = Style {
             grid: false,
-            line: 1.5,
-            ..self.style(ui.theme().colors.accent, None)
+            line: ui.theme().pxf(1.5),
+            ..self.style(ui.theme(), ui.theme().colors.accent, None)
         };
         let (n, hist, painter) = (self.ncpu, &self.core_hist, &mut self.painter);
         ui.draw_canvas(self.cores, |d| {
@@ -667,8 +668,9 @@ impl Monitor {
             let size = d.size();
             d.canvas
                 .fill_rect(Rect::new(0, 0, size.w, size.h), t.colors.surface);
+            let px = |v: i32| t.px(v);
             let cols = n.min(4) as i32;
-            let gap = 16;
+            let gap = px(16);
             let w = (size.w - gap * (cols - 1)) / cols;
             let small = vibe_gfx::TextStyle::new(t.fonts.ui, t.small_size, t.colors.text_dim);
             let strong = vibe_gfx::TextStyle::new(t.fonts.ui, t.small_size, t.colors.text);
@@ -676,13 +678,13 @@ impl Monitor {
             for (c, h) in hist.iter().enumerate().take(n) {
                 let (col, row) = ((c % 4) as i32, (c / 4) as i32);
                 let x = col * (w + gap);
-                let y = row * CORE_ROW_H;
+                let y = row * px(CORE_ROW_H);
                 let label = format!("CPU {c}");
                 vibe_gfx::draw_text(
                     &mut d.canvas,
                     d.glyphs,
                     &small,
-                    Point::new(x, y + 12),
+                    Point::new(x, y + px(12)),
                     &label,
                 );
                 let v = h.last().map_or(0.0, |s| s.1);
@@ -692,13 +694,14 @@ impl Monitor {
                     &mut d.canvas,
                     d.glyphs,
                     &strong,
-                    Point::new(x + w - vw, y + 12),
+                    Point::new(x + w - vw, y + px(12)),
                     &s,
                 );
-                let g = Rect::new(x, y + 20, w, CORE_ROW_H - 30);
+                let g = Rect::new(x, y + px(20), w, px(CORE_ROW_H - 30));
                 painter.paint(&mut d.canvas, d.glyphs, &t, g, h, now, &st);
+                let l = t.line();
                 d.canvas
-                    .stroke_rounded_rect(g.outset(1), 3.0, 1.0, t.colors.border);
+                    .stroke_rounded_rect(g.outset(l), t.pxf(3.0), l as f32, t.colors.border);
             }
         });
     }
@@ -734,7 +737,8 @@ impl App for Monitor {
             Msg::Cores(CanvasEvent::Resized(_)) => self.draw_cores(ui),
             Msg::Width(CanvasEvent::Resized(sz)) => {
                 // The detail pane needs room beside a readable table; the cost figure
-                // gives way to the status text in narrow windows.
+                // gives way to the status text in narrow windows. (Logical widths.)
+                let sz = Size::new(ui.scale().logical(sz.w), ui.scale().logical(sz.h));
                 let wide = sz.w >= 820;
                 for id in self.side {
                     ui.set_visible(id, wide);

@@ -118,6 +118,7 @@ fn dev_err(e: DisplayError) -> Error {
         DisplayError::InvalidArgument => Error::INVALID,
         DisplayError::NoMemory => Error::NO_MEMORY,
         DisplayError::Device => Error::IO,
+        DisplayError::Unsupported => Error::UNSUPPORTED,
     }
 }
 
@@ -224,6 +225,15 @@ impl Display {
         if self.track_sub.lock().is_some() {
             flags |= dabi::FLAG_CURSOR_TRACKING;
         }
+        if !self.dev.has_hw_cursor() {
+            flags |= dabi::FLAG_NO_HW_CURSOR;
+        }
+        if self.dev.fixed_mode() {
+            flags |= dabi::FLAG_FIXED_MODE;
+        }
+        if self.dev.direct_scanout() {
+            flags |= dabi::FLAG_DIRECT_SCANOUT;
+        }
         DisplayInfo {
             width: m.width,
             height: m.height,
@@ -249,13 +259,15 @@ impl Display {
     /// A VMO over the current framebuffer pages (kept alive by the VMO). `cache`:
     /// `vibe_abi::display::CACHE_*`.
     pub fn framebuffer_vmo(&self, cache: u32) -> KResult<Arc<Vmo>> {
+        let fb = self.dev.framebuffer();
         let flags = match cache {
+            // Framebuffer memory outside RAM (a firmware one) is never mapped cacheable.
+            dabi::CACHE_DEFAULT if fb.uncached() => MapFlags::UNCACHED,
             dabi::CACHE_DEFAULT => MapFlags::READ,
             dabi::CACHE_WRITE_COMBINE => MapFlags::UNCACHED,
             dabi::CACHE_DEVICE => MapFlags::DEVICE,
             _ => return Err(Error::INVALID),
         };
-        let fb = self.dev.framebuffer();
         let (base, size) = (fb.phys_base(), fb.page_count() * PAGE_SIZE);
         let owner: PageOwner = fb;
         Ok(Vmo::new_physical_owned(base, size, flags, Some(owner)))
@@ -282,6 +294,9 @@ impl Display {
             || hot_y >= CURSOR_SIZE
         {
             return Err(Error::INVALID);
+        }
+        if !self.dev.has_hw_cursor() {
+            return Err(Error::UNSUPPORTED);
         }
         let _owner = self.owner_ctl.lock();
         // Position the cursor where the kernel believes it is before showing it.
@@ -333,12 +348,16 @@ impl Display {
         self.track_sub.lock().is_some()
     }
 
-    /// `DISPLAY_TRACK_CURSOR` on behalf of `pid`; returns the previous state.
-    pub fn track(&self, on: bool, pid: u64) -> bool {
+    /// `DISPLAY_TRACK_CURSOR` on behalf of `pid`; returns the previous state. Without a
+    /// hardware cursor there is nothing to move: enabling fails with `UNSUPPORTED`.
+    pub fn track(&self, on: bool, pid: u64) -> KResult<bool> {
+        if on && !self.dev.has_hw_cursor() {
+            return Err(Error::UNSUPPORTED);
+        }
         let _owner = self.owner_ctl.lock();
         let was = self.set_tracking(on);
         self.claim(pid);
-        was
+        Ok(was)
     }
 
     fn set_tracking(&self, on: bool) -> bool {
@@ -418,6 +437,9 @@ impl Display {
     pub fn set_mode(&self, width: u32, height: u32) -> KResult<ModeInfo> {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return Err(Error::INVALID);
+        }
+        if self.dev.fixed_mode() {
+            return Err(Error::UNSUPPORTED);
         }
         let m = self.dev.set_mode(width, height).map_err(dev_err)?;
         self.mode_serial.fetch_add(1, Ordering::AcqRel);

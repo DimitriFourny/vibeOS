@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdin, ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::qemu::{Display, SCREEN};
+use crate::qemu::Display;
 use crate::qmp::{Qmp, quote};
 
 pub const HELP: &str = "\
@@ -23,7 +23,8 @@ stdout (unless --quiet) and saved with --serial FILE. Common options (--release,
 the whole session (default 60 s). Use `--append gfxdemo` for the kernel test card,
 `--append ugfx --ready \"ugfx: ready\"` for the userspace demo (`ugfx=bench`: benchmarks).
 
-Script: commands separated by ';' or newlines; coordinates are screen pixels.
+Script: commands separated by ';' or newlines; coordinates are physical screen pixels (at
+any --res / --scale; the PNG has the screen's current size, also after a mode switch).
   move X Y        move the pointer (virtio tablet, absolute) to X,Y
   click [BTN]     press and release BTN: left (default), right, middle, wheel-up, wheel-down
   down [BTN]      press BTN          up [BTN]     release BTN
@@ -42,6 +43,9 @@ Examples:
   cargo xtask screenshot target/demo.png --append gfxdemo --ready \"gfxdemo: ready\" \\
       --script \"move 640 400; click; key a; type Hi!; wait gfxdemo: key 23; sleep 100\"
 ";
+
+/// Kernel display drivers, as they prefix their `display WxH` / `mode set to WxH` log lines.
+const DRIVERS: [&str; 3] = ["virtio-gpu", "ramfb", "simplefb"];
 
 /// Serial console capture shared with the reader thread.
 #[derive(Default)]
@@ -119,6 +123,9 @@ fn crate_value_opt(a: &str) -> bool {
             | "--kbd"
             | "--theme"
             | "--tz"
+            | "--res"
+            | "--scale"
+            | "--gpu"
     )
 }
 
@@ -190,7 +197,7 @@ impl Session {
             serial,
             sock,
             cursor: 0,
-            screen: SCREEN,
+            screen: o.screen,
             pointer: (0, 0),
             deadline,
         };
@@ -198,20 +205,47 @@ impl Session {
             s.kill();
             return Err(e);
         }
-        if let Some(m) = s.find_serial("virtio-gpu: display ") {
-            // "... virtio-gpu: display 1280x800 (stride ..."
-            let dims = m.split("virtio-gpu: display ").nth(1).unwrap_or("");
-            let dims = dims.split_whitespace().next().unwrap_or("");
-            if let Some((w, h)) = dims.split_once('x')
-                && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
-            {
-                s.screen = (w, h);
-            }
+        // "... virtio-gpu: display 1280x800 (stride ..." (or ramfb:, simplefb:)
+        let found = DRIVERS.iter().find_map(|d| {
+            let key = format!("{d}: display ");
+            let m = s.find_serial(&key)?;
+            let dims = m.split(key.as_str()).nth(1)?.split_whitespace().next()?;
+            let (w, h) = dims.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        });
+        if let Some(wh) = found {
+            s.screen = wh;
         }
         Ok(s)
     }
 
-    fn find_serial(&self, text: &str) -> Option<String> {
+    /// Follows runtime mode switches (`virtio-gpu: mode set to WxH`, `ramfb: ...`): pointer
+    /// coordinates map to the current mode.
+    pub fn refresh_screen(&mut self) {
+        let last = self
+            .serial
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|l| {
+                DRIVERS
+                    .iter()
+                    .any(|d| l.contains(&format!("{d}: mode set to ")))
+            })
+            .cloned();
+        if let Some(l) = last {
+            let dims = l.split("mode set to ").nth(1).unwrap_or("");
+            if let Some((w, h)) = dims.trim().split_once('x')
+                && let (Ok(w), Ok(h)) = (w.trim().parse(), h.trim().parse())
+            {
+                self.screen = (w, h);
+            }
+        }
+    }
+
+    pub(crate) fn find_serial(&self, text: &str) -> Option<String> {
         self.serial
             .lines
             .lock()
@@ -219,6 +253,17 @@ impl Session {
             .iter()
             .find(|l| l.contains(text))
             .cloned()
+    }
+
+    /// Where the next [`Session::wait_serial`] starts looking.
+    pub(crate) fn position(&self) -> usize {
+        self.cursor
+    }
+
+    /// Makes the next [`Session::wait_serial`] look from an earlier [`Session::position`]
+    /// (for lines whose order with others is not fixed).
+    pub(crate) fn rewind(&mut self, to: usize) {
+        self.cursor = self.cursor.min(to);
     }
 
     /// All serial lines so far.
@@ -260,6 +305,7 @@ impl Session {
     /// Pointer to pixel (x, y): QEMU's absolute axes are 0..=0x7fff over the screen, encoded the
     /// way QEMU's own UIs do it (`x * 0x7fff / width`).
     pub fn move_to(&mut self, x: u32, y: u32) -> Result<(), String> {
+        self.refresh_screen();
         let ax = x as u64 * 0x7fff / self.screen.0.max(1) as u64;
         let ay = y as u64 * 0x7fff / self.screen.1.max(1) as u64;
         self.pointer = (x, y);
@@ -424,6 +470,15 @@ impl Session {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.sock);
+    }
+}
+
+/// A session dropped on an error path still stops its QEMU (no orphan keeps the console).
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.kill();
+        }
     }
 }
 

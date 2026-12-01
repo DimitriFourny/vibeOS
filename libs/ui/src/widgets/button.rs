@@ -33,10 +33,10 @@ impl Button {
         }
         let mut w = ceil(TextRole::Body.measure(t, &self.text)) as i32 + 2 * t.control_padding;
         if self.icon.is_some() {
-            w += t.icon_size + ICON_GAP - 4;
+            w += t.icon_size + t.px(ICON_GAP - 4);
         }
         if self.style != ButtonStyle::Flat {
-            w = w.max(80);
+            w = w.max(t.px(80));
         }
         Size::new(w, h)
     }
@@ -70,7 +70,7 @@ impl Button {
             }
         } else {
             let tw = TextRole::Body.measure(p.t, &self.text);
-            let iw = if self.icon.is_some() { isz + ICON_GAP } else { 0 };
+            let iw = if self.icon.is_some() { isz + p.t.px(ICON_GAP) } else { 0 };
             let total = tw + iw as f32;
             let mut x = r.x + iround((r.w as f32 - total) * 0.5).max(p.t.control_padding / 2);
             if let Some(i) = self.icon {
@@ -78,7 +78,7 @@ impl Button {
                 x += iw;
             }
             let b = TextRole::Body.baseline_in(p.t, r.y, r.h);
-            p.text_elided(TextRole::Body, x, b, &self.text, r.right() - x - 4, fg);
+            p.text_elided(TextRole::Body, x, b, &self.text, r.right() - x - p.t.px(4), fg);
         }
         if s.focused && s.ring {
             p.focus_ring(r, rad);
@@ -121,18 +121,18 @@ impl Check {
         Check { text: String::from(text), checked, switch, anim: Anim::new(if checked { 255 } else { 0 }) }
     }
 
-    fn indicator(&self) -> Size {
-        if self.switch { Size::new(TRACK_W, TRACK_H) } else { Size::new(BOX, BOX) }
+    fn indicator(&self, t: &Theme) -> Size {
+        if self.switch { Size::new(t.px(TRACK_W), t.px(TRACK_H)) } else { Size::new(t.px(BOX), t.px(BOX)) }
     }
 
     pub fn measure(&self, t: &Theme) -> Size {
-        let ind = self.indicator();
+        let ind = self.indicator(t);
         let lh = TextRole::Body.line_height(t);
-        let h = ind.h.max(lh).max(24);
+        let h = ind.h.max(lh).max(t.px(24));
         if self.text.is_empty() {
             return Size::new(ind.w, h);
         }
-        Size::new(ind.w + 9 + ceil(TextRole::Body.measure(t, &self.text)) as i32, h)
+        Size::new(ind.w + t.px(9) + ceil(TextRole::Body.measure(t, &self.text)) as i32, h)
     }
 
     pub fn set(&mut self, on: bool, now: u64) -> bool {
@@ -144,10 +144,11 @@ impl Check {
     }
 
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect, s: State) {
-        let ind = self.indicator();
+        let ind = self.indicator(p.t);
         let ir = Rect::new(r.x, r.y + (r.h - ind.h) / 2, ind.w, ind.h);
         let t = self.anim.value(p.now);
         let c = p.t.colors;
+        let th = ind.h;
         if self.switch {
             let off = if p.t.dark { c.control_hover } else { c.border_strong };
             let on = if s.hover > 0 && s.enabled { hover_mix(c.accent, c.accent_hover, s.hover) } else { c.accent };
@@ -155,32 +156,33 @@ impl Check {
             if !s.enabled {
                 track = track.fade(110);
             }
-            p.c.fill_rounded_rect(ir, TRACK_H as f32 * 0.5, track);
-            let x0 = (ir.x + TRACK_H / 2) as f32;
-            let x1 = (ir.right() - TRACK_H / 2) as f32;
+            p.c.fill_rounded_rect(ir, th as f32 * 0.5, track);
+            let x0 = (ir.x + th / 2) as f32;
+            let x1 = (ir.right() - th / 2) as f32;
             let kx = x0 + (x1 - x0) * t as f32 / 255.0;
-            let ky = ir.y as f32 + TRACK_H as f32 * 0.5;
+            let ky = ir.y as f32 + th as f32 * 0.5;
             let knob = if p.t.dark { Color::hex(0xF2F6F6) } else { Color::WHITE };
-            p.c.fill_circle(kx, ky + 0.6, 8.2, Color::rgba(0, 0, 0, 40));
-            p.c.fill_circle(kx, ky, 7.5, if s.enabled { knob } else { knob.fade(200) });
+            let f = |v: f32| p.t.pxf(v);
+            p.c.fill_circle(kx, ky + f(0.6), f(8.2), Color::rgba(0, 0, 0, 40));
+            p.c.fill_circle(kx, ky, f(7.5), if s.enabled { knob } else { knob.fade(200) });
             if s.focused && s.ring {
-                p.focus_ring(ir, TRACK_H as f32 * 0.5);
+                p.focus_ring(ir, th as f32 * 0.5);
             }
         } else {
-            let rad = 4.5;
+            let rad = p.t.pxf(4.5);
             let border = if s.enabled { hover_mix(c.border_strong, c.accent, s.hover / 2) } else { c.border };
             p.panel(ir, rad, c.input, border);
             if t > 0 {
                 let fill = if s.enabled { hover_mix(c.accent, c.accent_hover, s.hover) } else { c.text_disabled };
                 p.c.fill_rounded_rect(ir, rad, fill.fade(t));
-                p.icon(Icon::Check, ir, 14, c.on_accent.fade(t));
+                p.icon(Icon::Check, ir, p.t.px(14), c.on_accent.fade(t));
             }
             if s.focused && s.ring {
                 p.focus_ring(ir, rad);
             }
         }
         if !self.text.is_empty() {
-            let x = ir.right() + 9;
+            let x = ir.right() + p.t.px(9);
             let col = if s.enabled { c.text } else { c.text_disabled };
             let b = TextRole::Body.baseline_in(p.t, r.y, r.h);
             p.text_elided(TextRole::Body, x, b, &self.text, r.right() - x, col);

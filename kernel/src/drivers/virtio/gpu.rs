@@ -157,6 +157,10 @@ fn rect(b: &DmaBuf, off: usize, r: Rect) {
 }
 
 fn probe(mut t: Transport) -> Result<(), VirtioError> {
+    if !display::wanted("virtio") {
+        info!("virtio-gpu: not used (display= names another driver)");
+        return Ok(());
+    }
     t.negotiate(feature::RING_EVENT_IDX | feature::RING_INDIRECT_DESC)?;
     let scanouts = t.config_read32(CFG_NUM_SCANOUTS);
     let ctrlq = t.setup_queue(0, 256)?;
@@ -557,6 +561,10 @@ impl VirtioGpu {
 }
 
 impl DisplayDevice for VirtioGpu {
+    fn name(&self) -> &'static str {
+        "virtio-gpu"
+    }
+
     fn mode(&self) -> ModeInfo {
         self.fb.lock().mode()
     }

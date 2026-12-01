@@ -155,8 +155,16 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         let (s, e) = page_out(is, ie);
         reserved.push(s, e);
     }
-    for (b, sz) in fdt.mem_reservations().chain(fdt.reserved_memory()) {
-        let (s, e) = page_out(b, b + sz);
+    // Firmware framebuffers too: they may sit in RAM without a reservation of their own.
+    let fbs = fdt
+        .find_compatible("simple-framebuffer")
+        .flat_map(|n| n.reg().take(1));
+    for (b, sz) in fdt
+        .mem_reservations()
+        .chain(fdt.reserved_memory())
+        .chain(fbs)
+    {
+        let (s, e) = page_out(b, b.saturating_add(sz));
         reserved.push(s, e);
     }
     reserved.sort();

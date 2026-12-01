@@ -115,7 +115,7 @@ fn display_track_cursor(h: u32, enable: u64) -> SysResult {
         1 => true,
         _ => return Err(Error::INVALID),
     };
-    Ok(d.track(on, proc::current().pid()) as u64)
+    Ok(d.track(on, proc::current().pid())? as u64)
 }
 
 fn display_set_mode(h: u32, w: u64, hgt: u64) -> SysResult {

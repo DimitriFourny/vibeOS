@@ -17,6 +17,7 @@
 //! click position.
 
 use alloc::vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 use core::time::Duration;
 
 use crate::drivers::display::{self, CURSOR_SIZE, DisplayDevice, Framebuffer, Rect};
@@ -125,7 +126,29 @@ fn arrow_cursor() -> vec::Vec<u32> {
     img
 }
 
+/// 0: display not chosen yet, 1: `start` asked before that, 2: display chosen.
+static STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Starts the demo, or defers it until the `display` stage has chosen a display (virtio-gpu
+/// registers during the `virtio` stage, the framebuffer drivers only after it).
 pub fn start() {
+    if STATE
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        return;
+    }
+    start_now();
+}
+
+/// Called by the `display` stage once the display (or its absence) is final.
+pub fn display_ready() {
+    if STATE.swap(2, Ordering::AcqRel) == 1 {
+        start_now();
+    }
+}
+
+fn start_now() {
     let Some(d) = display::get() else {
         warn!("gfxdemo: no display");
         return;
@@ -145,7 +168,9 @@ pub fn start() {
         draw_us,
         t.elapsed().as_micros()
     );
-    if let Err(e) = d.set_cursor(&arrow_cursor(), 0, 0) {
+    if d.has_hw_cursor()
+        && let Err(e) = d.set_cursor(&arrow_cursor(), 0, 0)
+    {
         warn!("gfxdemo: set_cursor: {:?}", e);
     }
     let _ = d.move_cursor(m.width / 2, m.height / 2);

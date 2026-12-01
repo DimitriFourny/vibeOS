@@ -91,7 +91,22 @@
 //! after opting in with a new request, so older clients are unaffected. A newer client talking
 //! to an older compositor gets [`ErrorCode::Malformed`] for a request it does not know.
 //! Additions since version 1 shipped: `GetSettings` (request 16), `SetSetting` (request 17),
-//! `Settings` (event 16).
+//! `Settings` (event 16); then the display settings: `GetFullSettings` (request 18) answered
+//! by `FullSettings` (event 17, every [`Settings`] field including the UI scale and the
+//! screen resolution), and the [`Setting::Scale`] / [`Setting::Resolution`] values (tags 5 and
+//! 6 of `SetSetting`). A client subscribed with `GetFullSettings` gets `FullSettings` (never
+//! `Settings`) after every change; `Settings` keeps its version-1 encoding. `SetSize`
+//! (request 19) lets a client resize its own window.
+//!
+//! ## Display: resolution and UI scale
+//!
+//! Everything on the wire is in physical pixels. The UI scale ([`Settings::scale`], one of
+//! [`SCALES`]) tells clients how big to draw: a client lays out in logical units and
+//! multiplies by `scale / 100` (vibe-app and vibe-ui do this). When the scale changes the
+//! compositor resizes every window to keep its logical size (a `Configure` follows the
+//! `FullSettings` event). The rule that keeps the desktop usable is [`scale_allowed`]: the
+//! logical screen (`resolution × 100 / scale`) must be at least [`MIN_LOGICAL_W`] ×
+//! [`MIN_LOGICAL_H`]. [`resolution_choices`] lists the modes the Settings app offers.
 #![no_std]
 #![warn(missing_docs)]
 
@@ -125,6 +140,81 @@ pub const MAX_LAYOUT_NAME: usize = 16;
 pub const TZ_MIN_MINUTES: i32 = -12 * 60;
 /// Largest time zone offset accepted by [`Setting::TzMinutes`] (UTC+14:00).
 pub const TZ_MAX_MINUTES: i32 = 14 * 60;
+/// The UI scales (percent) accepted by [`Setting::Scale`].
+pub const SCALES: [u16; 5] = [100, 125, 150, 175, 200];
+/// Smallest logical screen width a scale may leave ([`scale_allowed`]).
+pub const MIN_LOGICAL_W: u32 = 800;
+/// Smallest logical screen height a scale may leave ([`scale_allowed`]).
+pub const MIN_LOGICAL_H: u32 = 480;
+/// The common display modes offered for [`Setting::Resolution`] (see [`resolution_choices`]).
+pub const MODES: [Resolution; 11] = [
+    Resolution::new(1024, 768),
+    Resolution::new(1280, 720),
+    Resolution::new(1280, 800),
+    Resolution::new(1440, 900),
+    Resolution::new(1680, 1050),
+    Resolution::new(1920, 1080),
+    Resolution::new(1920, 1200),
+    Resolution::new(2560, 1440),
+    Resolution::new(2560, 1600),
+    Resolution::new(3440, 1440),
+    Resolution::new(3840, 2160),
+];
+/// Largest mode area offered or accepted (3840 × 2160, "4K"; a framebuffer is 32 MiB there, and
+/// the compositor keeps a wallpaper copy of the same size).
+pub const MAX_MODE_PIXELS: u32 = 3840 * 2160;
+/// Largest mode side accepted.
+pub const MAX_MODE_SIDE: u16 = 4096;
+
+/// True if `scale` (percent) is one of [`SCALES`] and leaves a logical screen of at least
+/// [`MIN_LOGICAL_W`] × [`MIN_LOGICAL_H`] on a `res` screen. 100 % is always allowed.
+pub fn scale_allowed(res: Resolution, scale: u16) -> bool {
+    if !SCALES.contains(&scale) {
+        return false;
+    }
+    scale == 100
+        || (res.width as u32 * 100 >= MIN_LOGICAL_W * scale as u32
+            && res.height as u32 * 100 >= MIN_LOGICAL_H * scale as u32)
+}
+
+/// The largest allowed scale at or below `scale` on a `res` screen (100 at worst).
+pub fn clamp_scale(res: Resolution, scale: u16) -> u16 {
+    SCALES
+        .iter()
+        .rev()
+        .copied()
+        .find(|&s| s <= scale && scale_allowed(res, s))
+        .unwrap_or(100)
+}
+
+/// The modes the Settings app offers: [`MODES`] within [`MAX_MODE_PIXELS`], plus `current`
+/// and `boot` (the mode the display started in), sorted by area then width, no duplicates.
+pub fn resolution_choices(current: Resolution, boot: Resolution) -> Vec<Resolution> {
+    let mut v: Vec<Resolution> = MODES
+        .iter()
+        .copied()
+        .filter(|m| m.pixels() <= MAX_MODE_PIXELS)
+        .collect();
+    for m in [current, boot] {
+        if m.width > 0 && m.height > 0 && !v.contains(&m) {
+            v.push(m);
+        }
+    }
+    v.sort_by_key(|m| (m.pixels(), m.width));
+    v
+}
+
+/// True if `res` may be requested with [`Setting::Resolution`]: one of [`MODES`] or the
+/// current or boot mode, and within the size limits.
+pub fn resolution_allowed(res: Resolution, current: Resolution, boot: Resolution) -> bool {
+    res.width >= 320
+        && res.height >= 240
+        && res.width <= MAX_MODE_SIDE
+        && res.height <= MAX_MODE_SIDE
+        && (res == current
+            || res == boot
+            || (MODES.contains(&res) && res.pixels() <= MAX_MODE_PIXELS))
+}
 
 // ---------------------------------------------------------------------------------------------
 // Small value types
@@ -511,7 +601,50 @@ impl ErrorCode {
     ];
 }
 
-/// The desktop preferences, as reported by [`Event::Settings`].
+/// A screen mode in pixels (`0 × 0`: unknown).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Resolution {
+    /// Width in pixels.
+    pub width: u16,
+    /// Height in pixels.
+    pub height: u16,
+}
+
+impl Resolution {
+    /// `width × height`.
+    pub const fn new(width: u16, height: u16) -> Resolution {
+        Resolution { width, height }
+    }
+
+    /// Number of pixels.
+    pub const fn pixels(self) -> u32 {
+        self.width as u32 * self.height as u32
+    }
+
+    /// Parses `"1920x1200"` (also `X` or `×`).
+    pub fn parse(s: &str) -> Option<Resolution> {
+        let s = s.trim();
+        let (w, h) = s.split_once(['x', 'X']).or_else(|| s.split_once('×'))?;
+        let num = |t: &str| -> Option<u16> {
+            let t = t.trim();
+            if t.is_empty() || t.len() > 5 || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            t.parse().ok()
+        };
+        let (w, h) = (num(w)?, num(h)?);
+        (w > 0 && h > 0).then_some(Resolution::new(w, h))
+    }
+}
+
+impl core::fmt::Display for Resolution {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
+/// The desktop preferences, as reported by [`Event::Settings`] (the version-1 fields) and
+/// [`Event::FullSettings`] (all of them).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
     /// Dark theme.
@@ -524,12 +657,32 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// The panel clock shows 24-hour time (`false`: 12-hour with AM/PM).
     pub clock_24h: bool,
+    /// UI scale in percent (one of [`SCALES`]).
+    pub scale: u16,
+    /// The current screen mode (`0 × 0` in a preferences file: keep the boot mode).
+    pub resolution: Resolution,
+    /// The mode the display started in (always offered by [`resolution_choices`]).
+    pub boot_resolution: Resolution,
+    /// The display cannot change mode (a firmware framebuffer): only the current resolution
+    /// is offered, and [`Setting::Resolution`] accepts nothing else.
+    pub fixed_resolution: bool,
 }
 
 impl Default for Settings {
-    /// The built-in defaults: light, US layout, UTC, animations on, 24-hour clock.
+    /// The built-in defaults: light, US layout, UTC, animations on, 24-hour clock, 100 %,
+    /// resolution unknown.
     fn default() -> Self {
-        Settings { dark: false, layout: String::from("us"), tz_minutes: 0, reduce_motion: false, clock_24h: true }
+        Settings {
+            dark: false,
+            layout: String::from("us"),
+            tz_minutes: 0,
+            reduce_motion: false,
+            clock_24h: true,
+            scale: 100,
+            resolution: Resolution::default(),
+            boot_resolution: Resolution::default(),
+            fixed_resolution: false,
+        }
     }
 }
 
@@ -542,7 +695,17 @@ impl Settings {
             Setting::TzMinutes(v) => self.tz_minutes = *v,
             Setting::ReduceMotion(v) => self.reduce_motion = *v,
             Setting::Clock24h(v) => self.clock_24h = *v,
+            Setting::Scale(v) => self.scale = *v,
+            Setting::Resolution { w, h } => self.resolution = Resolution::new(*w, *h),
         }
+    }
+
+    /// The resolution choices for these settings ([`resolution_choices`]).
+    pub fn resolution_choices(&self) -> Vec<Resolution> {
+        if self.fixed_resolution {
+            return alloc::vec![self.resolution];
+        }
+        resolution_choices(self.resolution, self.boot_resolution)
     }
 }
 
@@ -559,6 +722,18 @@ pub enum Setting {
     ReduceMotion(bool),
     /// 24-hour (`true`) or 12-hour clock.
     Clock24h(bool),
+    /// UI scale in percent: one of [`SCALES`] allowed on the current screen
+    /// ([`scale_allowed`]); others are rejected.
+    Scale(u16),
+    /// Screen mode in pixels, one allowed by [`resolution_allowed`]. If the current scale
+    /// is not allowed on the new mode it is lowered to [`clamp_scale`]. If the mode switch
+    /// fails the desktop stays in its old mode and reports it in the next settings event.
+    Resolution {
+        /// Width.
+        w: u16,
+        /// Height.
+        h: u16,
+    },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -707,6 +882,20 @@ pub enum Request {
         /// The setting and its new value.
         setting: Setting,
     },
+    /// Like [`Request::GetSettings`] for every field (UI scale, resolution, ...): answered by
+    /// [`Event::FullSettings`], and every later change is sent as another `FullSettings`.
+    GetFullSettings,
+    /// Asks for a new content size (pixels; clamped to the window's limits and the screen),
+    /// e.g. a terminal keeping its grid across a UI scale change. Only windows in the normal
+    /// (not maximized, tiled or fullscreen) state are resized; a `Configure` answers.
+    SetSize {
+        /// Window id.
+        window: u32,
+        /// Content width.
+        width: u32,
+        /// Content height.
+        height: u32,
+    },
 }
 
 /// Compositor → client messages.
@@ -841,7 +1030,14 @@ pub enum Event {
         window: u32,
     },
     /// The desktop settings: answer to [`Request::GetSettings`], then after every change.
+    /// Carries only the version-1 fields (the others decode as their defaults).
     Settings {
+        /// Current values.
+        settings: Settings,
+    },
+    /// Every desktop setting: answer to [`Request::GetFullSettings`], then after every
+    /// change.
+    FullSettings {
         /// Current values.
         settings: Settings,
     },
@@ -1090,6 +1286,15 @@ impl Setting {
                 w.u8(4);
                 w.bool(*v);
             }
+            Setting::Scale(v) => {
+                w.u8(5);
+                w.u16(*v);
+            }
+            Setting::Resolution { w: width, h } => {
+                w.u8(6);
+                w.u16(*width);
+                w.u16(*h);
+            }
         }
         Ok(())
     }
@@ -1101,6 +1306,8 @@ impl Setting {
             2 => Setting::TzMinutes(r.i32()?),
             3 => Setting::ReduceMotion(r.bool()?),
             4 => Setting::Clock24h(r.bool()?),
+            5 => Setting::Scale(r.u16()?),
+            6 => Setting::Resolution { w: r.u16()?, h: r.u16()? },
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1230,6 +1437,13 @@ impl Request {
                 w.u8(17);
                 setting.encode(&mut w)?;
             }
+            Request::GetFullSettings => w.u8(18),
+            Request::SetSize { window, width, height } => {
+                w.u8(19);
+                w.u32(*window);
+                w.u32(*width);
+                w.u32(*height);
+            }
         }
         Ok(())
     }
@@ -1318,6 +1532,8 @@ impl Request {
             15 => Request::GetClipboard,
             16 => Request::GetSettings,
             17 => Request::SetSetting { setting: Setting::decode(&mut r)? },
+            18 => Request::GetFullSettings,
+            19 => Request::SetSize { window: r.u32()?, width: r.u32()?, height: r.u32()? },
             op => return Err(DecodeError::UnknownOpcode(op)),
         };
         r.end()?;
@@ -1444,6 +1660,20 @@ impl Event {
                 w.bool(settings.reduce_motion);
                 w.bool(settings.clock_24h);
             }
+            Event::FullSettings { settings } => {
+                w.u8(17);
+                w.bool(settings.dark);
+                w.str(&settings.layout, MAX_LAYOUT_NAME)?;
+                w.i32(settings.tz_minutes);
+                w.bool(settings.reduce_motion);
+                w.bool(settings.clock_24h);
+                w.u16(settings.scale);
+                w.u16(settings.resolution.width);
+                w.u16(settings.resolution.height);
+                w.u16(settings.boot_resolution.width);
+                w.u16(settings.boot_resolution.height);
+                w.bool(settings.fixed_resolution);
+            }
         }
         Ok(())
     }
@@ -1499,6 +1729,20 @@ impl Event {
                     tz_minutes: r.i32()?,
                     reduce_motion: r.bool()?,
                     clock_24h: r.bool()?,
+                    ..Settings::default()
+                },
+            },
+            17 => Event::FullSettings {
+                settings: Settings {
+                    dark: r.bool()?,
+                    layout: r.str(MAX_LAYOUT_NAME)?,
+                    tz_minutes: r.i32()?,
+                    reduce_motion: r.bool()?,
+                    clock_24h: r.bool()?,
+                    scale: r.u16()?,
+                    resolution: Resolution::new(r.u16()?, r.u16()?),
+                    boot_resolution: Resolution::new(r.u16()?, r.u16()?),
+                    fixed_resolution: r.bool()?,
                 },
             },
             op => return Err(DecodeError::UnknownOpcode(op)),

@@ -128,8 +128,8 @@
 //! ## Desktop settings
 //!
 //! [`Context::watch_settings`] subscribes to the desktop [`Settings`] (theme, keyboard layout,
-//! time zone, reduce motion, 12/24-hour clock): a message on the first answer and after every
-//! change. [`Context::set_setting`] changes one ([`Setting`]); the compositor validates,
+//! time zone, reduce motion, 12/24-hour clock, UI scale, resolution): a message on the first
+//! answer and after every change. [`Context::set_setting`] changes one ([`Setting`]); the compositor validates,
 //! applies and persists it. The toolkit theme follows the desktop by itself either way.
 //!
 //! ```ignore
@@ -142,6 +142,18 @@
 //! Msg::Settings(s) => ui.set_checked(self.dark, s.dark),
 //! Msg::Dark(on) => self.cx.set_setting(Setting::Dark(on)),
 //! ```
+//!
+//! ## UI scale
+//!
+//! [`run`] learns the desktop's UI scale before it creates the window and follows changes
+//! live. Window sizes in [`WindowOptions`] (initial, min, max) are **logical units**, like
+//! every size given to the `vibe_ui` builder (`width`, `padding`, `spacing`, icon sizes,
+//! columns): the toolkit and `run` multiply them by the scale, so an app written for 100 %
+//! needs no change. What stays physical: the window and canvas sizes the app is told
+//! (`ui.size()`, `CanvasEvent::Resized`), pointer positions and anything the app measures
+//! itself (text widths). A canvas paints with `d.px(..)` / `d.theme` (fonts and icon sizes
+//! already scaled) and redraws on `CanvasEvent::Resized`, which also comes after a scale
+//! change; `ui.scale()` / [`Context::scale`] give the current scale.
 //!
 //! ## Dialogs
 //!
@@ -193,7 +205,7 @@ mod run;
 pub use conn::{Connection, Window, WindowOptions};
 pub use context::{Context, MAX_WATCHES, SourceId};
 pub use run::{EXIT_DISCONNECTED, run};
-pub use vibe_proto::{Event, Request, Setting, Settings, WindowKind, WindowStates};
+pub use vibe_proto::{Event, Request, Resolution, Setting, Settings, WindowKind, WindowStates};
 
 use vibe_rt::sync::Once;
 use vibe_rt::{Error, Result};

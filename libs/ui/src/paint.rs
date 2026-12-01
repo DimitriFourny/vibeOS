@@ -105,26 +105,28 @@ impl Painter<'_, '_> {
         self.icons.draw_centered(self.c, icon, r, size, color);
     }
 
-    /// The focus indicator: a 2 px accent ring separated from the control by a 1 px gap.
+    /// The focus indicator: a 2-unit accent ring separated from the control by a 1-unit gap.
     pub fn focus_ring(&mut self, r: Rect, radius: f32) {
-        let ring = r.outset(3);
+        let o = self.t.px(3);
+        let ring = r.outset(o);
         let col = self.t.colors.accent.fade(if self.t.dark { 200 } else { 170 });
-        self.c.stroke_rounded_rect(ring, Radii::all(radius + 3.0), 2.0, col);
+        self.c.stroke_rounded_rect(ring, Radii::all(radius + o as f32), self.t.px(2) as f32, col);
     }
 
-    /// A filled rounded rectangle with a 1 px border drawn inside it.
+    /// A filled rounded rectangle with a hairline border ([`Theme::line`]) drawn inside it.
     pub fn panel(&mut self, r: Rect, radius: f32, fill: Color, border: Color) {
         if border.0 == 0 || border == fill {
             self.c.fill_rounded_rect(r, radius, fill);
             return;
         }
+        let l = self.t.line();
         if fill.is_opaque() {
-            // Border colour underneath, fill inset by one pixel: crisper than a stroke.
+            // Border colour underneath, fill inset by the line width: crisper than a stroke.
             self.c.fill_rounded_rect(r, radius, border);
-            self.c.fill_rounded_rect(r.inset(1, 1), (radius - 1.0).max(0.0), fill);
+            self.c.fill_rounded_rect(r.inset(l, l), (radius - l as f32).max(0.0), fill);
         } else {
             self.c.fill_rounded_rect(r, radius, fill);
-            self.c.stroke_rounded_rect(r, radius, 1.0, border);
+            self.c.stroke_rounded_rect(r, radius, l as f32, border);
         }
     }
 }

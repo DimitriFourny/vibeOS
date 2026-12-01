@@ -30,14 +30,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use vibe_gfx::{Canvas, Region, Size};
-use vibe_proto::{Damage, Event, Request, WindowFlags, WindowKind, WindowStates};
+use vibe_proto::{Damage, Event, Request, Settings, WindowFlags, WindowKind, WindowStates};
 use vibe_rt::abi::{WaitItem, rights, signals};
 use vibe_rt::channel::Channel;
 use vibe_rt::handle::{AsHandle, wait_item, wait_many};
 use vibe_rt::time::{Duration, Instant};
 use vibe_rt::vmo::{self, Mapping, Vmo};
 use vibe_rt::{Error, Handle, Result, service};
-use vibe_ui::Icon;
+use vibe_ui::{Icon, Scale};
 
 /// How long [`Connection::connect`] retries while the compositor is not up yet.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,7 +47,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct WindowOptions {
     /// Window title.
     pub title: String,
-    /// Initial content size in pixels (decorations are added by the compositor).
+    /// Initial content size (decorations are added by the compositor). Window sizes are
+    /// logical units for [`crate::run`] (which scales them by the desktop's UI scale) and
+    /// physical pixels for [`Connection::create_window`].
     pub width: u32,
     pub height: u32,
     /// Minimum content size.
@@ -136,6 +138,11 @@ pub struct Connection {
     pub screen: Size,
     /// Desktop theme (`Welcome`, then [`Event::ThemeChanged`]).
     pub dark: bool,
+    /// The desktop's UI scale (100 % until [`Connection::fetch_settings`], then kept up to
+    /// date by [`Event::FullSettings`]).
+    pub scale: Scale,
+    /// The desktop settings, once [`Connection::fetch_settings`] subscribed to them.
+    pub settings: Option<Settings>,
     /// Events read while waiting for a specific answer, delivered first by [`Connection::poll`].
     pending: VecDeque<Event>,
     rbuf: Vec<u8>,
@@ -162,6 +169,8 @@ impl Connection {
             ch,
             screen: Size::new(0, 0),
             dark: false,
+            scale: Scale::ONE,
+            settings: None,
             pending: VecDeque::new(),
             rbuf: Vec::with_capacity(256),
             rhandles: Vec::new(),
@@ -205,6 +214,29 @@ impl Connection {
         }
     }
 
+    /// Subscribes to every desktop setting ([`Request::GetFullSettings`]) and waits for the
+    /// first answer, which sets [`Connection::scale`] and [`Connection::settings`] (other
+    /// events read meanwhile are kept for [`Connection::poll`]); every later change arrives as
+    /// [`Event::FullSettings`]. A compositor that does not know the request (it answers an
+    /// error) leaves the scale at 100 %.
+    pub fn fetch_settings(&mut self) -> Result<Option<Settings>> {
+        self.send(&Request::GetFullSettings)?;
+        let deadline = Instant::after(CONNECT_TIMEOUT);
+        let mut held = VecDeque::new();
+        let r = loop {
+            match self.recv(Some(deadline)) {
+                Ok(Event::FullSettings { .. }) => break Ok(self.settings.clone()),
+                Ok(Event::Error { window: 0, .. }) => break Ok(None),
+                Ok(other) => held.push_back(other),
+                Err(e) => break Err(e),
+            }
+        };
+        while let Some(e) = held.pop_back() {
+            self.pending.push_front(e);
+        }
+        r
+    }
+
     /// The channel (to wait on it together with other handles; see [`Connection::wait`]).
     pub fn channel(&self) -> &Channel {
         &self.ch
@@ -243,6 +275,15 @@ impl Connection {
                         Ok(Event::ThemeChanged { dark }) => {
                             self.dark = dark;
                             return Ok(Some(Event::ThemeChanged { dark }));
+                        }
+                        Ok(Event::FullSettings { settings }) => {
+                            self.scale = Scale::new(settings.scale).unwrap_or(Scale::ONE);
+                            self.screen = Size::new(
+                                settings.resolution.width as i32,
+                                settings.resolution.height as i32,
+                            );
+                            self.settings = Some(settings.clone());
+                            return Ok(Some(Event::FullSettings { settings }));
                         }
                         Ok(e) => return Ok(Some(e)),
                         Err(_) => continue,

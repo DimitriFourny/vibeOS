@@ -38,7 +38,7 @@ impl CanvasWidget {
         let mode = if self.background.is_opaque() { BlitMode::Copy } else { BlitMode::Over };
         p.c.blit(&self.surface.view(), self.surface.bounds(), r.origin(), mode);
         if s.focused && s.ring {
-            p.focus_ring(r, 2.0);
+            p.focus_ring(r, p.t.pxf(2.0));
         }
     }
 

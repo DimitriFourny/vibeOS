@@ -275,7 +275,8 @@ pub mod sys {
     pub const DISPLAY_PRESENT: u64 = 102;
     /// `display_set_cursor(h, image: *const u32, hot_x, hot_y) -> 0`. Needs `WRITE`. Defines
     /// and shows the hardware cursor: `display::CURSOR_SIZE`² premultiplied `0xAARRGGBB`
-    /// pixels, row-major, hotspot `(hot_x, hot_y) < CURSOR_SIZE`. Errors: `INVALID`, `IO`.
+    /// pixels, row-major, hotspot `(hot_x, hot_y) < CURSOR_SIZE`. Errors: `INVALID`, `IO`,
+    /// `UNSUPPORTED` (`display::FLAG_NO_HW_CURSOR`).
     pub const DISPLAY_SET_CURSOR: u64 = 103;
     /// `display_move_cursor(h, x, y) -> 0`. Needs `WRITE`. Puts the cursor hotspot at screen
     /// pixel `(x, y)` (clamped to the screen; also the new origin for cursor tracking). Never
@@ -291,7 +292,7 @@ pub mod sys {
     /// `display_set_mode(h, width, height) -> 0`. Needs `MANAGE`. Switches to a new, zeroed
     /// framebuffer of that size (map it again: `DISPLAY_FRAMEBUFFER`); asserts `MODE_CHANGED`
     /// and bumps `DisplayInfo::mode_serial`. Errors: `INVALID` (0 or > 8192), `NO_MEMORY`,
-    /// `IO`.
+    /// `IO`, `UNSUPPORTED` (`display::FLAG_FIXED_MODE`).
     pub const DISPLAY_SET_MODE: u64 = 107;
 
     // ---- input (`obj::INPUT_QUEUE`) --------------------------------------------------------
@@ -636,6 +637,17 @@ pub mod display {
     pub const FLAG_CURSOR_VISIBLE: u32 = 1 << 0;
     /// `DisplayInfo::flags`: the kernel moves the cursor from pointer input.
     pub const FLAG_CURSOR_TRACKING: u32 = 1 << 1;
+    /// `DisplayInfo::flags`: the display has no hardware cursor (a firmware or `ramfb`
+    /// framebuffer): `DISPLAY_SET_CURSOR` and enabling `DISPLAY_TRACK_CURSOR` fail with
+    /// `UNSUPPORTED`; `DISPLAY_MOVE_CURSOR` only records the position and `DISPLAY_HIDE_CURSOR`
+    /// does nothing. Draw the pointer into the framebuffer.
+    pub const FLAG_NO_HW_CURSOR: u32 = 1 << 2;
+    /// `DisplayInfo::flags`: the mode is fixed (set up by firmware): `DISPLAY_SET_MODE` fails
+    /// with `UNSUPPORTED`.
+    pub const FLAG_FIXED_MODE: u32 = 1 << 3;
+    /// `DisplayInfo::flags`: the framebuffer is scanned out directly (no copy at present):
+    /// writes may become visible before `DISPLAY_PRESENT`, and presents complete at once.
+    pub const FLAG_DIRECT_SCANOUT: u32 = 1 << 4;
     /// `DISPLAY_FRAMEBUFFER` cache modes. Default: normal write-back cacheable memory — what
     /// the host reads (coherent with the guest's caches on HVF/KVM, irrelevant under TCG) and
     /// by far the fastest to draw into.

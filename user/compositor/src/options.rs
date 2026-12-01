@@ -13,7 +13,7 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 
 /// Desktop options. Unknown tokens are ignored (init forwards the whole kernel command line).
 /// The desktop *settings* tokens (`kbd=`, `theme=`, `tz=`, `hosttz=`, `reducemotion`,
-/// `clock=`) are read by [`vibe_wm::prefs::Overrides`]: they override the preferences file
+/// `clock=`, `scale=`, `res=`) are read by [`vibe_wm::prefs::Overrides`]: they override the preferences file
 /// for this boot (see `prefs.rs`).
 ///
 /// | token | effect |

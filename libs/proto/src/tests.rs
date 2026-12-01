@@ -44,6 +44,11 @@ fn requests() -> Vec<Request> {
         Request::SetSetting { setting: Setting::TzMinutes(i32::MIN) },
         Request::SetSetting { setting: Setting::ReduceMotion(false) },
         Request::SetSetting { setting: Setting::Clock24h(true) },
+        Request::SetSetting { setting: Setting::Scale(150) },
+        Request::SetSetting { setting: Setting::Scale(u16::MAX) },
+        Request::SetSetting { setting: Setting::Resolution { w: 1920, h: 1200 } },
+        Request::GetFullSettings,
+        Request::SetSize { window: 2, width: 1104, height: 708 },
     ]
 }
 
@@ -69,7 +74,21 @@ fn events() -> Vec<Event> {
         Event::Error { code: ErrorCode::NoBuffer, window: 9 },
         Event::Settings { settings: Settings::default() },
         Event::Settings {
-            settings: Settings { dark: true, layout: "fr".to_string(), tz_minutes: 330, reduce_motion: true, clock_24h: false },
+            settings: Settings { dark: true, layout: "fr".to_string(), tz_minutes: 330, reduce_motion: true, clock_24h: false, ..Settings::default() },
+        },
+        Event::FullSettings { settings: Settings::default() },
+        Event::FullSettings {
+            settings: Settings {
+                dark: true,
+                layout: "fr".to_string(),
+                tz_minutes: -330,
+                reduce_motion: true,
+                clock_24h: false,
+                scale: 175,
+                resolution: Resolution::new(2560, 1600),
+                boot_resolution: Resolution::new(1280, 800),
+                fixed_resolution: true,
+            },
         },
     ]
 }
@@ -255,7 +274,7 @@ fn settings_messages() {
     Request::GetSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [16]);
     // Unknown setting tag, bad bool, over-long layout name.
-    assert_eq!(Request::decode(&[17, 5, 0], &[]), Err(DecodeError::BadValue));
+    assert_eq!(Request::decode(&[17, 7, 0], &[]), Err(DecodeError::BadValue));
     assert_eq!(Request::decode(&[17, 0, 2], &[]), Err(DecodeError::BadValue));
     let long = Request::SetSetting { setting: Setting::Layout("x".repeat(MAX_LAYOUT_NAME + 1)) };
     assert_eq!(long.encode(&mut b, &mut h), Err(EncodeError::TooLong));
@@ -267,10 +286,96 @@ fn settings_messages() {
     assert_eq!(Request::decode(&[16], &[3]), Err(DecodeError::HandleCount));
     // Settings::apply mirrors every Setting.
     let mut s = Settings::default();
-    for c in [Setting::Dark(true), Setting::Layout("fr".to_string()), Setting::TzMinutes(-300), Setting::ReduceMotion(true), Setting::Clock24h(false)] {
+    for c in [
+        Setting::Dark(true),
+        Setting::Layout("fr".to_string()),
+        Setting::TzMinutes(-300),
+        Setting::ReduceMotion(true),
+        Setting::Clock24h(false),
+        Setting::Scale(125),
+        Setting::Resolution { w: 1440, h: 900 },
+    ] {
         s.apply(&c);
     }
-    assert_eq!(s, Settings { dark: true, layout: "fr".to_string(), tz_minutes: -300, reduce_motion: true, clock_24h: false });
+    assert_eq!(
+        s,
+        Settings {
+            dark: true,
+            layout: "fr".to_string(),
+            tz_minutes: -300,
+            reduce_motion: true,
+            clock_24h: false,
+            scale: 125,
+            resolution: Resolution::new(1440, 900),
+            boot_resolution: Resolution::default(),
+            fixed_resolution: false,
+        }
+    );
     // Settings events are not about a window.
     assert_eq!(Event::Settings { settings: s }.window(), None);
+}
+
+#[test]
+fn display_settings() {
+    let (mut b, mut h) = (Vec::new(), Vec::new());
+    // Wire layouts: SetSetting(Scale(150)) and Resolution, GetFullSettings.
+    Request::SetSetting { setting: Setting::Scale(150) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 5, 150, 0]);
+    Request::SetSetting { setting: Setting::Resolution { w: 1920, h: 1200 } }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 6, 0x80, 0x07, 0xB0, 0x04]);
+    Request::GetFullSettings.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [18]);
+    // The version-1 event keeps its exact encoding and drops the new fields.
+    let s = Settings { scale: 200, resolution: Resolution::new(2560, 1600), ..Settings::default() };
+    Event::Settings { settings: s.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b.len(), 1 + 1 + 2 + 2 + 4 + 1 + 1);
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::Settings { settings: Settings::default() }));
+    Event::FullSettings { settings: s.clone() }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(Event::decode(&b, &[]), Ok(Event::FullSettings { settings: s.clone() }));
+    // Truncated FullSettings.
+    assert!(Event::decode(&b[..b.len() - 1], &[]).is_err());
+    // A fixed-mode display offers only its current resolution.
+    let f = Settings { fixed_resolution: true, ..s.clone() };
+    assert_eq!(f.resolution_choices(), [Resolution::new(2560, 1600)]);
+    assert!(s.resolution_choices().len() > 1);
+}
+
+#[test]
+fn scale_and_resolution_rules() {
+    let r = Resolution::new;
+    // Logical screen at least 800 x 480.
+    assert!(scale_allowed(r(1280, 800), 150));
+    assert!(!scale_allowed(r(1280, 800), 175));
+    assert!(!scale_allowed(r(1280, 800), 200));
+    assert!(scale_allowed(r(1280, 720), 150));
+    assert!(scale_allowed(r(1024, 768), 125));
+    assert!(!scale_allowed(r(1024, 768), 150));
+    assert!(scale_allowed(r(1920, 1200), 200));
+    assert!(scale_allowed(r(2560, 1600), 200));
+    assert!(scale_allowed(r(640, 480), 100), "100 % is always allowed");
+    assert!(!scale_allowed(r(2560, 1600), 110), "not a step");
+    assert_eq!(clamp_scale(r(1280, 800), 200), 150);
+    assert_eq!(clamp_scale(r(1024, 768), 200), 125);
+    assert_eq!(clamp_scale(r(2560, 1600), 175), 175);
+    assert_eq!(clamp_scale(r(800, 600), 150), 100);
+    // Choices: the fixed list plus the current and boot modes, sorted, no duplicates.
+    let c = resolution_choices(r(1280, 800), r(1280, 800));
+    assert_eq!(c, MODES.to_vec());
+    let c = resolution_choices(r(1600, 1000), r(1366, 768));
+    assert_eq!(c.len(), MODES.len() + 2);
+    assert!(c.windows(2).all(|w| (w[0].pixels(), w[0].width) < (w[1].pixels(), w[1].width)));
+    assert!(c.contains(&r(1600, 1000)) && c.contains(&r(1366, 768)));
+    assert!(resolution_allowed(r(1920, 1200), r(1280, 800), r(1280, 800)));
+    assert!(resolution_allowed(r(1366, 768), r(1280, 800), r(1366, 768)));
+    assert!(!resolution_allowed(r(1366, 768), r(1280, 800), r(1280, 800)));
+    assert!(!resolution_allowed(r(0, 0), r(0, 0), r(0, 0)));
+    assert!(!resolution_allowed(r(8000, 8000), r(8000, 8000), r(1, 1)));
+    // Parsing.
+    assert_eq!(Resolution::parse("1920x1200"), Some(r(1920, 1200)));
+    assert_eq!(Resolution::parse(" 2560X1600 "), Some(r(2560, 1600)));
+    assert_eq!(Resolution::parse("1280×800"), Some(r(1280, 800)));
+    for bad in ["", "x", "1920", "1920x", "0x10", "-1x5", "99999x1", "12a4x5"] {
+        assert_eq!(Resolution::parse(bad), None, "{bad}");
+    }
+    assert_eq!(alloc::format!("{}", r(1440, 900)), "1440x900");
 }

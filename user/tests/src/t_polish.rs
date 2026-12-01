@@ -911,6 +911,10 @@ fn display_controller_race() {
     let Some(d) = crate::t_display::display() else {
         return;
     };
+    if d.info().unwrap().flags & vibe_rt::abi::display::FLAG_NO_HW_CURSOR != 0 {
+        vibe_rt::println!("  (no hardware cursor: skipped)");
+        return;
+    }
     let img = [0xff00_00ffu32; 64 * 64];
     let all = rights::BASIC | rights::READ | rights::WRITE | rights::MAP | rights::MANAGE;
     let mut rng = crate::t_soak::Rng(0x0dd5_eed5);

@@ -274,6 +274,17 @@
 //!    dispatch [`Event::Tick`]. `None` means "sleep until input": with no animation, no caret
 //!    blinking (it stops after 10 s of inactivity) and no timer, a window costs nothing.
 //!
+//! ## UI scale
+//!
+//! Every size an app gives the toolkit — builder `width`/`height`/`min_*`/`max_*`,
+//! `spacing`, `padding`/`insets`, icon sizes, list column widths and row heights, a text
+//! area's font size — is in **logical units**. [`Theme::scaled`] (or [`Ui::set_scale`])
+//! picks a [`Scale`] (100, 125, 150, 175 or 200 %) and the toolkit converts at layout and
+//! paint time; layout, hit-testing, damage and painting stay in integer physical pixels and
+//! text and icons are rasterized natively at the scaled size. A [`canvas`](Builder::canvas)
+//! is physical: its paint closure scales its own lengths with [`CanvasDraw::px`] and its size
+//! comes in pixels. At 100 % the output is exactly the unscaled one.
+//!
 //! ## Theme and icons
 //!
 //! [`Theme::light`] and [`Theme::dark`] are the vibeOS looks: calm grey-green neutrals, one
@@ -328,7 +339,7 @@ pub use crate::icons::{icon_ops, rasterize_icon, Icon, IconCache, IconOp};
 pub use crate::node::{Align, Insets, Justify, WidgetId};
 pub use crate::paint::TextRole;
 pub use crate::popup::MenuItem;
-pub use crate::theme::{leak_font, Fonts, Palette, Theme, ACCENT_DARK, ACCENT_LIGHT};
+pub use crate::theme::{leak_font, Fonts, Palette, Scale, Theme, ACCENT_DARK, ACCENT_LIGHT};
 pub use crate::ui::{App, CanvasDraw, KeyHook, Ui};
 pub use crate::widgets::list::{Column, ListItem, ListModel, Row, RowPaint, VecModel, MAX_CELLS};
 pub use crate::widgets::textarea::{TextAreaOptions, TextPosition, TextStats};

@@ -113,7 +113,7 @@ impl ListModel for Vec<String> {
 pub struct Column {
     /// Header title.
     pub title: String,
-    /// Fixed width in pixels (used when `flex == 0`).
+    /// Fixed width in logical units (used when `flex == 0`).
     pub width: i32,
     /// Share of the remaining width.
     pub flex: u16,
@@ -167,6 +167,8 @@ pub(crate) struct ListView {
     len: usize,
     rect: Rect,
     spans: Vec<(i32, i32)>,
+    /// The UI scale of the last layout (geometry helpers without a theme use it).
+    scale: crate::Scale,
 }
 
 impl ListView {
@@ -190,19 +192,24 @@ impl ListView {
             len,
             rect: Rect::EMPTY,
             spans: Vec::new(),
+            scale: crate::Scale::ONE,
         }
     }
 
     pub fn measure(&self, t: &Theme) -> Size {
-        Size::new(240, 6 * self.rh(t) + if self.header { HEADER_H } else { 0 })
+        Size::new(t.px(240), 6 * self.rh(t) + if self.header { t.px(HEADER_H) } else { 0 })
     }
 
     fn rh(&self, t: &Theme) -> i32 {
-        if self.row_h > 0 { self.row_h } else { t.row_height }
+        if self.row_h > 0 { t.px(self.row_h) } else { t.row_height }
+    }
+
+    fn header_h(&self) -> i32 {
+        self.scale.px(HEADER_H)
     }
 
     fn body(&self) -> Rect {
-        let h = if self.header { HEADER_H } else { 0 };
+        let h = if self.header { self.header_h() } else { 0 };
         Rect::new(self.rect.x, self.rect.y + h, self.rect.w, (self.rect.h - h).max(0))
     }
 
@@ -219,17 +226,19 @@ impl ListView {
 
     pub fn arranged(&mut self, t: &Theme, r: Rect) {
         self.rect = r;
+        self.scale = t.scale;
+        self.bar.scale = t.scale;
         self.model_changed(t);
         // Column spans over the body width minus room for the scrollbar.
-        let w = r.w - 8;
-        let fixed: i32 = self.columns.iter().filter(|c| c.flex == 0).map(|c| c.width).sum();
+        let w = r.w - t.px(8);
+        let fixed: i32 = self.columns.iter().filter(|c| c.flex == 0).map(|c| t.px(c.width)).sum();
         let flex: i32 = self.columns.iter().map(|c| c.flex as i32).sum();
         let free = (w - fixed).max(0);
         self.spans.clear();
         let (mut x, mut acc) = (0, 0);
         for c in &self.columns {
             let cw = if c.flex == 0 {
-                c.width
+                t.px(c.width)
             } else {
                 let prev = acc * free / flex.max(1);
                 acc += c.flex as i32;
@@ -261,21 +270,23 @@ impl ListView {
         if self.background {
             p.c.fill_rect(r, c.surface);
         }
+        let px = |v: i32| t.px(v);
+        let (l, cp) = (t.line(), px(CELL_PAD));
         if self.header {
-            let hr = Rect::new(r.x, r.y, r.w, HEADER_H);
-            p.c.fill_rect(Rect::new(hr.x, hr.bottom() - 1, hr.w, 1), c.border);
+            let hr = Rect::new(r.x, r.y, r.w, px(HEADER_H));
+            p.c.fill_rect(Rect::new(hr.x, hr.bottom() - l, hr.w, l), c.border);
             for (k, col) in self.columns.iter().enumerate() {
                 let Some(&(a, b)) = self.spans.get(k) else { break };
                 if self.hovered_header == Some(k) && s.enabled {
-                    p.c.fill_rect(Rect::new(r.x + a, hr.y, b - a, hr.h - 1), c.hover);
+                    p.c.fill_rect(Rect::new(r.x + a, hr.y, b - a, hr.h - l), c.hover);
                 }
-                let mut cr = Rect::new(r.x + a + CELL_PAD, hr.y, b - a - 2 * CELL_PAD, hr.h - 1);
+                let mut cr = Rect::new(r.x + a + cp, hr.y, b - a - 2 * cp, hr.h - l);
                 let sorted = self.sort.filter(|&(sk, _)| sk == k);
                 let color = if sorted.is_some() { c.text } else { c.text_dim };
                 if let Some((_, desc)) = sorted {
                     // The arrow sits on the side the cells are aligned to, the title next to it.
                     let icon = if desc { Icon::ChevronDown } else { Icon::ChevronUp };
-                    let (iw, gap) = (12, 4);
+                    let (iw, gap) = (px(12), px(4));
                     let tw = ceil(TextRole::Small.measure(t, &col.title)) as i32;
                     let ix = if col.align == TextAlign::Right {
                         let x = cr.right() - iw;
@@ -302,12 +313,13 @@ impl ListView {
             let hov = self.hovered == Some(i) && s.enabled;
             if sel {
                 p.c.fill_rect(rr, c.accent_soft);
-                p.c.fill_rounded_rect(Rect::new(rr.x + 3, rr.y + 6, 3, rr.h - 12), 1.5, c.accent);
+                let (three, six) = (px(3), px(6));
+                p.c.fill_rounded_rect(Rect::new(rr.x + three, rr.y + six, three, rr.h - 2 * six), three as f32 * 0.5, c.accent);
             } else if hov {
                 p.c.fill_rect(rr, c.hover);
             }
             if self.selected == Some(i) && s.focused && s.ring {
-                p.c.stroke_rounded_rect(rr.inset(1, 1), 3.0, 1.5, c.accent);
+                p.c.stroke_rounded_rect(rr.inset(l, l), t.pxf(3.0), t.pxf(1.5), c.accent);
             }
             let mut rp = RowPaint { canvas: p.c, rect: rr, selected: sel, hovered: hov, theme: t, glyphs: p.glyphs, icons: p.icons };
             if self.model.paint_row(i, &mut rp) {
@@ -317,13 +329,14 @@ impl ListView {
             self.model.row(i, &mut row);
             for k in 0..row.n.min(self.spans.len()) {
                 let (a, b) = self.spans[k];
-                let mut cr = Rect::new(rr.x + a + CELL_PAD, rr.y, b - a - 2 * CELL_PAD, rr.h);
+                let mut cr = Rect::new(rr.x + a + cp, rr.y, b - a - 2 * cp, rr.h);
                 if k == 0
                     && let Some((icon, tone)) = row.icon
                 {
                     let col = if s.enabled { tone.color(t) } else { c.text_disabled };
                     p.icon(icon, Rect::new(cr.x, cr.y, t.icon_size, cr.h), t.icon_size, col);
-                    cr = Rect::new(cr.x + t.icon_size + 9, cr.y, cr.w - t.icon_size - 9, cr.h);
+                    let g = t.icon_size + px(9);
+                    cr = Rect::new(cr.x + g, cr.y, cr.w - g, cr.h);
                 }
                 let (text, tone) = row.cells[k];
                 let col = if s.enabled { tone.color(t) } else { c.text_disabled };
@@ -336,7 +349,7 @@ impl ListView {
 
     /// The header cell under `p`, if titles are clickable.
     fn header_at(&self, p: Point) -> Option<usize> {
-        let hr = Rect::new(self.rect.x, self.rect.y, self.rect.w, HEADER_H);
+        let hr = Rect::new(self.rect.x, self.rect.y, self.rect.w, self.header_h());
         if !self.header || !self.header_clicks || !hr.contains(p) {
             return None;
         }
@@ -344,14 +357,14 @@ impl ListView {
     }
 
     fn damage_header(&self, cx: &mut WCx<'_>) {
-        cx.damage(Rect::new(self.rect.x, self.rect.y, self.rect.w, HEADER_H));
+        cx.damage(Rect::new(self.rect.x, self.rect.y, self.rect.w, self.header_h()));
     }
 
     /// On-screen rectangle of row `i` (clipped to the body), for damage.
     pub(crate) fn row_damage(&self, t: &Theme, i: usize) -> Rect {
         let r = self.row_rect(t, i).intersect(&self.body());
         // Off screen: nothing (an empty rect grown by one pixel is not empty).
-        if r.is_empty() { Rect::EMPTY } else { r.outset(1) }
+        if r.is_empty() { Rect::EMPTY } else { r.outset(t.line()) }
     }
 
     /// Selects `index` without a message. Returns the damage: both rows, or `None` when
@@ -385,7 +398,7 @@ impl ListView {
     fn damage_row(&self, cx: &mut WCx<'_>, i: Option<usize>) {
         if let Some(i) = i {
             let r = self.row_rect(cx.t, i).intersect(&self.body());
-            cx.damage(r.outset(1));
+            cx.damage(r.outset(cx.t.line()));
         }
     }
 

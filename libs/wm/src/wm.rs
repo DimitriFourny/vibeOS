@@ -7,7 +7,7 @@ use vibe_gfx::{Point, Rect, Size};
 use vibe_proto::{Event, WindowKind, WindowStates};
 
 use crate::engine::{Engine, Grab};
-use crate::look::{ease_out, lerp_rect, progress, scale_rect, SHADOW_REACH};
+use crate::look::{ease_out, lerp_rect, progress, scale_rect};
 use crate::shell::L_ANIM_MS;
 use crate::window::{decor_for, frame_for, Anim, AnimKind, GeoAnim, Mode, Window};
 use crate::ClientId;
@@ -89,7 +89,8 @@ impl Engine {
     pub(crate) fn constrain(&self, f: Rect) -> Rect {
         let work = self.work_area();
         let title = self.look.title_h;
-        let x = f.x.clamp(KEEP_VISIBLE - f.w, self.screen.w - KEEP_VISIBLE);
+        let keep = self.look.px(KEEP_VISIBLE);
+        let x = f.x.clamp(keep - f.w, self.screen.w - keep);
         let y = f.y.clamp(work.y, (work.bottom() - title).max(work.y));
         Rect::new(x, y, f.w, f.h)
     }
@@ -136,23 +137,24 @@ impl Engine {
     pub(crate) fn place(&self, content: Size, kind: WindowKind, parent: Option<u32>, centered: bool) -> Rect {
         let work = self.work_area();
         let d = decor_for(Mode::Normal, &self.look);
+        let px = |v: i32| self.look.px(v);
         let fs = frame_for(content, d);
-        let fs = Size::new(fs.w.min(work.w - 16).max(1), fs.h.min(work.h - 16).max(1));
+        let fs = Size::new(fs.w.min(work.w - px(16)).max(1), fs.h.min(work.h - px(16)).max(1));
         let parent_frame = parent.and_then(|p| self.idx(p)).map(|i| self.wins[i].frame);
         let normals = self.wins.iter().filter(|w| w.interactive() && w.kind == WindowKind::Normal && w.mode == Mode::Normal).count() as i32;
         let r = match parent_frame {
             Some(pf) if kind == WindowKind::Dialog => crate::look::center_in(fs, pf),
             _ if centered || normals == 0 => {
                 let mut r = crate::look::center_in(fs, work);
-                r.y = (r.y - work.h / 24).max(work.y + 8);
+                r.y = (r.y - work.h / 24).max(work.y + px(8));
                 r
             }
             _ => {
                 let k = normals % 6;
                 let base = crate::look::center_in(fs, work);
-                let x0 = (work.x + 40).max(base.x - 120);
-                let y0 = (work.y + 24).max(base.y - 80);
-                Rect::new(x0 + 36 * k, y0 + 32 * k, fs.w, fs.h)
+                let x0 = (work.x + px(40)).max(base.x - px(120));
+                let y0 = (work.y + px(24)).max(base.y - px(80));
+                Rect::new(x0 + px(36) * k, y0 + px(32) * k, fs.w, fs.h)
             }
         };
         // Fully inside the work area when it fits.
@@ -303,11 +305,12 @@ impl Engine {
     }
 
     fn minimize_target(&self, id: u32) -> Rect {
+        let px = |v: i32| self.look.px(v);
         let r = self.panel.task_rect(id).unwrap_or_else(|| {
             let p = self.panel.rect;
-            Rect::new(p.x + p.w / 2 - 40, p.y, 80, p.h)
+            Rect::new(p.x + p.w / 2 - px(40), p.y, px(80), p.h)
         });
-        let w = r.w.max(64);
+        let w = r.w.max(px(64));
         Rect::new(r.x + (r.w - w) / 2, r.y, w, r.h)
     }
 
@@ -427,7 +430,7 @@ impl Engine {
             } else {
                 self.switcher.sel = self.switcher.sel.min(self.switcher.order.len() - 1);
                 self.damage.add(self.switcher.rect);
-                self.switcher.place(self.screen);
+                self.switcher.place(self.screen, self.look.s);
                 self.damage.add(self.switcher.rect);
             }
         }
@@ -477,7 +480,7 @@ impl Engine {
                 let old = self.wins[i].anim_rect;
                 self.damage.add(old);
                 if let Some((r, _)) = Engine::anim_geom(&self.wins[i], now) {
-                    let vis = r.outset(SHADOW_REACH + 2);
+                    let vis = r.outset(self.look.reach);
                     self.damage.add(vis);
                     self.wins[i].anim_rect = vis;
                 }
@@ -499,7 +502,7 @@ impl Engine {
             }
         }
         if let Some((start, opening)) = self.launcher.anim {
-            self.damage.add(self.launcher.rect.outset(crate::render::OVERLAY_REACH));
+            self.damage.add(self.launcher.rect.outset(self.overlay_reach()));
             if progress(start, L_ANIM_MS, now) >= 1.0 {
                 self.launcher.anim = None;
                 if !opening {
@@ -539,11 +542,11 @@ impl Engine {
         self.launcher.query.clear();
         self.launcher.sel = 0;
         self.launcher.hover = None;
-        self.launcher.place(self.panel.rect);
+        self.launcher.place(self.panel.rect, self.look.s);
         self.launcher.filter(&self.apps);
         let dur = self.anim_dur(L_ANIM_MS);
         self.launcher.anim = if dur > 0 { Some((self.now, true)) } else { None };
-        self.damage.add(self.launcher.rect.outset(crate::render::OVERLAY_REACH));
+        self.damage.add(self.launcher.rect.outset(self.overlay_reach()));
         self.dirty_panel();
         self.refresh_pointer();
     }
@@ -557,7 +560,7 @@ impl Engine {
         } else {
             self.launcher.open = false;
         }
-        self.damage.add(self.launcher.rect.outset(crate::render::OVERLAY_REACH));
+        self.damage.add(self.launcher.rect.outset(self.overlay_reach()));
         self.dirty_panel();
         self.refresh_pointer();
     }
@@ -571,9 +574,9 @@ impl Engine {
         self.menu.open = true;
         self.menu.hover = None;
         self.menu.sel = None;
-        self.menu.place(anchor, self.screen);
+        self.menu.place(anchor, self.screen, self.look.s);
         self.menu.dirty = true;
-        self.damage.add(self.menu.rect.outset(crate::render::OVERLAY_REACH));
+        self.damage.add(self.menu.rect.outset(self.overlay_reach()));
         self.dirty_panel();
         self.refresh_pointer();
     }
@@ -581,7 +584,7 @@ impl Engine {
     pub(crate) fn close_menu(&mut self) {
         if self.menu.open {
             self.menu.open = false;
-            self.damage.add(self.menu.rect.outset(crate::render::OVERLAY_REACH));
+            self.damage.add(self.menu.rect.outset(self.overlay_reach()));
             self.dirty_panel();
         }
     }
@@ -604,8 +607,8 @@ impl Engine {
         self.switcher.order = order;
         self.switcher.open = true;
         self.switcher.hover = None;
-        self.switcher.place(self.screen);
-        self.damage.add(self.switcher.rect.outset(crate::render::OVERLAY_REACH));
+        self.switcher.place(self.screen, self.look.s);
+        self.damage.add(self.switcher.rect.outset(self.overlay_reach()));
     }
 
     pub(crate) fn close_switcher(&mut self, commit: bool) {
@@ -613,7 +616,7 @@ impl Engine {
             return;
         }
         self.switcher.open = false;
-        self.damage.add(self.switcher.rect.outset(crate::render::OVERLAY_REACH));
+        self.damage.add(self.switcher.rect.outset(self.overlay_reach()));
         if commit
             && let Some(&id) = self.switcher.order.get(self.switcher.sel) {
                 self.activate(id);
@@ -634,6 +637,11 @@ impl Engine {
     /// The top-most drawn window is fullscreen: the panel hides.
     pub(crate) fn panel_hidden(&self) -> bool {
         self.wins.iter().rev().find(|w| w.drawn() && !w.dying).is_some_and(|w| w.mode == Mode::Fullscreen && !w.minimized)
+    }
+
+    /// How far overlay shadows reach beyond their rectangle, in pixels.
+    pub(crate) fn overlay_reach(&self) -> i32 {
+        self.look.px(crate::render::OVERLAY_REACH)
     }
 
     pub(crate) fn content_origin(&self, i: usize) -> Point {

@@ -13,6 +13,13 @@
 //!   [`DisplayDevice::move_cursor`] (no recomposition, no wait).
 //!
 //! Pixels are `u32` `0xAARRGGBB` (little-endian B,G,R,A bytes). The scanout ignores alpha.
+//!
+//! Drivers, in order of preference ([`init`], late-init stage `display`, after virtio): virtio-gpu
+//! (registers itself while virtio devices are probed), a firmware `simple-framebuffer` from the
+//! device tree, QEMU `ramfb` (through fw_cfg), else headless. `display=virtio|simplefb|ramfb|none`
+//! on the kernel command line forces one (or none). The two framebuffer drivers
+//! ([`super::lfb`]) have no hardware cursor ([`DisplayDevice::has_hw_cursor`]) and the firmware
+//! one cannot change mode ([`DisplayDevice::fixed_mode`]).
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +27,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::mm::PhysAddr;
 use crate::mm::frame::{PAGE_SIZE, PhysPages};
 use crate::sync::Once;
+use crate::{bootargs, info, warn};
 
 pub use super::observer::Observer;
 
@@ -102,16 +110,32 @@ pub enum DisplayError {
     NoMemory,
     /// The device rejected a command.
     Device,
+    /// The device cannot do this (no hardware cursor, fixed mode).
+    Unsupported,
 }
 
 /// Cursor images are `CURSOR_SIZE x CURSOR_SIZE` `0xAARRGGBB` premultiplied pixels.
 pub const CURSOR_SIZE: u32 = 64;
 
+/// Where a framebuffer's pages come from.
+enum Backing {
+    /// Allocated by the kernel (virtio-gpu, ramfb), freed with the framebuffer.
+    Owned(PhysPages),
+    /// Set up by firmware (`simple-framebuffer`): never freed. `va` is the kernel mapping
+    /// (the direct map when the pages are RAM, else a write-combining vmap mapping).
+    Fixed {
+        pa: PhysAddr,
+        count: usize,
+        va: usize,
+        uncached: bool,
+    },
+}
+
 /// A scanout framebuffer: physically contiguous, page aligned, `mode.stride * mode.height`
 /// bytes (rounded up to whole pages). Kept alive by `Arc`: after a mode change the old buffer
 /// lives on until its last user (e.g. a userspace mapping) drops it.
 pub struct Framebuffer {
-    pages: PhysPages,
+    backing: Backing,
     mode: ModeInfo,
 }
 
@@ -122,7 +146,7 @@ impl Framebuffer {
         let bytes = (stride as usize).checked_mul(height as usize)?;
         let pages = PhysPages::zeroed(bytes.div_ceil(PAGE_SIZE).max(1))?;
         Some(Self {
-            pages,
+            backing: Backing::Owned(pages),
             mode: ModeInfo {
                 width,
                 height,
@@ -132,18 +156,61 @@ impl Framebuffer {
         })
     }
 
+    /// A framebuffer the firmware set up at `pa` (page aligned, `mode.stride * mode.height`
+    /// bytes). RAM is reached through the direct map (the range must be excluded from the frame
+    /// allocator, which `mm::init` does for `simple-framebuffer` nodes); anything else is
+    /// mapped write-combining (normal non-cacheable).
+    pub fn firmware(pa: u64, mode: ModeInfo, in_ram: bool) -> Result<Self, DisplayError> {
+        let bytes = mode.stride as usize * mode.height as usize;
+        if !(pa as usize).is_multiple_of(PAGE_SIZE) || bytes == 0 {
+            return Err(DisplayError::InvalidArgument);
+        }
+        let count = bytes.div_ceil(PAGE_SIZE);
+        let pa = PhysAddr::new(pa as usize);
+        let va = if in_ram {
+            pa.to_virt().as_usize()
+        } else {
+            use crate::mm::{MapFlags, kernel_space, vm};
+            let va = vm::vmap_reserve(count * PAGE_SIZE).ok_or(DisplayError::NoMemory)?;
+            kernel_space()
+                .map(va, pa, count * PAGE_SIZE, MapFlags::RW | MapFlags::UNCACHED)
+                .map_err(|_| DisplayError::NoMemory)?;
+            va.as_usize()
+        };
+        Ok(Self {
+            backing: Backing::Fixed {
+                pa,
+                count,
+                va,
+                uncached: !in_ram,
+            },
+            mode,
+        })
+    }
+
     pub fn mode(&self) -> ModeInfo {
         self.mode
     }
 
     /// Physical address of the first pixel (page aligned).
     pub fn phys_base(&self) -> PhysAddr {
-        self.pages.pa()
+        match &self.backing {
+            Backing::Owned(p) => p.pa(),
+            Backing::Fixed { pa, .. } => *pa,
+        }
     }
 
     /// Number of 4 KiB pages backing the framebuffer (contiguous from `phys_base`).
     pub fn page_count(&self) -> usize {
-        self.pages.count()
+        match &self.backing {
+            Backing::Owned(p) => p.count(),
+            Backing::Fixed { count, .. } => *count,
+        }
+    }
+
+    /// The pages are not RAM and must be mapped non-cacheable everywhere.
+    pub fn uncached(&self) -> bool {
+        matches!(self.backing, Backing::Fixed { uncached: true, .. })
     }
 
     /// Bytes of pixel data (`stride * height`).
@@ -153,7 +220,10 @@ impl Framebuffer {
 
     /// Kernel virtual address of the first pixel (direct map).
     pub fn as_ptr(&self) -> *mut u32 {
-        self.pages.as_mut_ptr() as *mut u32
+        match &self.backing {
+            Backing::Owned(p) => p.as_mut_ptr() as *mut u32,
+            Backing::Fixed { va, .. } => *va as *mut u32,
+        }
     }
 
     /// The pixels as a mutable slice (`stride / 4` pixels per row).
@@ -194,8 +264,28 @@ impl Framebuffer {
     }
 }
 
-/// A display device (implemented by virtio-gpu).
+/// A display device (implemented by virtio-gpu and the linear framebuffers in `lfb`).
 pub trait DisplayDevice: Send + Sync {
+    /// Driver name for logs (`virtio-gpu`, `simplefb`, `ramfb`).
+    fn name(&self) -> &'static str;
+
+    /// The device composes a hardware cursor (otherwise cursor images fail with
+    /// [`DisplayError::Unsupported`] and moves only record the position).
+    fn has_hw_cursor(&self) -> bool {
+        true
+    }
+
+    /// The mode cannot be changed ([`set_mode`](Self::set_mode) fails with
+    /// [`DisplayError::Unsupported`]).
+    fn fixed_mode(&self) -> bool {
+        false
+    }
+
+    /// The framebuffer is scanned out directly: presents complete before they return.
+    fn direct_scanout(&self) -> bool {
+        false
+    }
+
     /// Current mode of the framebuffer.
     fn mode(&self) -> ModeInfo;
 
@@ -272,4 +362,57 @@ pub fn screen_size() -> Option<(u32, u32)> {
 
 pub(crate) fn update_screen_size(m: ModeInfo) {
     SCREEN.store((m.width as u64) << 32 | m.height as u64, Ordering::Relaxed);
+}
+
+/// Display drivers `display=` may name.
+const KINDS: [&str; 4] = ["virtio", "simplefb", "ramfb", "none"];
+
+/// May the driver of kind `kind` (`virtio`, `simplefb`, `ramfb`) take the display? Yes unless
+/// `display=` names another (an unknown value is ignored, with a warning from [`init`]).
+pub fn wanted(kind: &str) -> bool {
+    match bootargs::value("display") {
+        Some(k) if KINDS.contains(&k) => k == kind,
+        _ => true,
+    }
+}
+
+/// Late-init stage `display` (after `virtio`, which registers virtio-gpu): falls back to a
+/// firmware framebuffer, then to ramfb; logs the result. Headless is fine: the system still
+/// boots to the serial shell.
+pub fn init() {
+    if let Some(k) = bootargs::value("display")
+        && !KINDS.contains(&k)
+    {
+        warn!(
+            "display: unknown display={} ignored (virtio, simplefb, ramfb or none)",
+            k
+        );
+    }
+    if get().is_none() && wanted("simplefb") {
+        super::lfb::probe_simplefb();
+    }
+    if get().is_none() && wanted("ramfb") {
+        super::lfb::probe_ramfb();
+    }
+    match get() {
+        Some(d) => {
+            let m = d.mode();
+            info!(
+                "display: {} {}x{} (stride {}){}{}",
+                d.name(),
+                m.width,
+                m.height,
+                m.stride,
+                if d.has_hw_cursor() {
+                    ""
+                } else {
+                    ", no hardware cursor"
+                },
+                if d.fixed_mode() { ", fixed mode" } else { "" }
+            );
+        }
+        None => info!("display: none, headless"),
+    }
+    #[cfg(feature = "selftest")]
+    super::gfxdemo::display_ready();
 }

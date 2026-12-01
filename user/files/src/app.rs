@@ -692,6 +692,9 @@ impl Files {
     /// Adapts to the window size: the sidebar goes below 640 px, columns drop as the list
     /// narrows, secondary toolbar buttons hide on small windows.
     fn adapt(&mut self, ui: &mut Ui<Msg>, size: Size) {
+        // Thresholds and column widths are logical, like every builder size.
+        let k = ui.scale();
+        let size = Size::new(k.logical(size.w), k.logical(size.h));
         self.sidebar = size.w >= 640;
         ui.set_visible(self.w.sidebar, self.sidebar);
         let small = size.w < 600;

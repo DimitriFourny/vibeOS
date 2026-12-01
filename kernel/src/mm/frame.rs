@@ -147,6 +147,15 @@ pub struct FrameStats {
     pub managed_pages: usize,
 }
 
+/// Calls `f(first_pfn, pages)` for every free block, under the allocator lock (`f` must not
+/// allocate). Self-tests only.
+#[cfg(feature = "selftest")]
+pub fn for_each_free_block(f: impl FnMut(usize, usize)) {
+    if let Some(b) = FRAMES.lock().as_ref() {
+        b.for_each_free(f);
+    }
+}
+
 /// Free and managed page counts (lock-free snapshot; zero before the allocator exists).
 pub fn stats() -> FrameStats {
     FrameStats {

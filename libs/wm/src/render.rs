@@ -15,7 +15,7 @@ use crate::shell::{
 };
 use crate::window::{content_of, Window};
 
-/// How far overlay shadows reach beyond their rectangle.
+/// How far overlay shadows reach beyond their rectangle (logical units).
 pub(crate) const OVERLAY_REACH: i32 = 48;
 
 struct Ctx<'a> {
@@ -99,7 +99,7 @@ fn draw_body(c: &mut Canvas<'_>, w: &Window, at: Point, look: &Look, corner: &[u
     }
     if d.border > 0 {
         c.set_clip(clip.intersect(&Rect::new(f.x, f.y + d.title, f.w, f.h - d.title)));
-        c.stroke_rounded_rect(f, d.radius as f32, 1.0, look.border);
+        c.stroke_rounded_rect(f, d.radius as f32, d.border as f32, look.border);
         c.set_clip(clip);
     }
 }
@@ -110,10 +110,10 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
             return;
         }
         let d = w.decor(ctx.look);
-        let blur = SHADOW_BLUR_IDLE;
+        let blur = ctx.look.px(SHADOW_BLUR_IDLE);
         let mask = ctx.shadows.get(d.radius as f32, blur);
         if dst.w >= mask.min_size() && dst.h >= mask.min_size() && w.mode != crate::Mode::Fullscreen {
-            c.draw_shadow(mask, dst.translate(0, SHADOW_OFF_IDLE), ctx.look.shadow_idle.fade(op));
+            c.draw_shadow(mask, dst.translate(0, ctx.look.px(SHADOW_OFF_IDLE)), ctx.look.shadow_idle.fade(op));
         }
         let src = if dst.size() == w.frame.size() { w.snap.as_ref() } else { w.scaled.as_ref() };
         if let Some(s) = src {
@@ -130,6 +130,7 @@ fn draw_window(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, w: &Window, clip: Rect) {
         } else {
             (SHADOW_BLUR_IDLE, SHADOW_OFF_IDLE, ctx.look.shadow_idle)
         };
+        let (blur, off) = (ctx.look.px(blur), ctx.look.px(off));
         let mask = ctx.shadows.get(d.radius as f32, blur);
         let f = w.frame;
         c.draw_shadow_occluded(mask, f.translate(0, off), col, f.inset(d.radius, d.radius));
@@ -154,39 +155,42 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
         }
     }
     let look = ctx.look;
+    let (px, pxf) = (|v: i32| look.px(v), |v: f32| look.pxf(v));
+    let reach = px(OVERLAY_REACH);
     let accent = look.ui.colors.accent;
     if let Some(sr) = s.snap
         && sr.intersects(&r) {
-            c.fill_rounded_rect(sr, 14.0, accent.fade(40));
-            c.stroke_rounded_rect(sr, 14.0, 2.0, accent.fade(160));
+            c.fill_rounded_rect(sr, pxf(14.0), accent.fade(40));
+            c.stroke_rounded_rect(sr, pxf(14.0), px(2) as f32, accent.fade(160));
         }
-    if !s.panel_hidden && s.panel.rect.outset(OVERLAY_REACH).intersects(&r) {
+    if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
         let pr = s.panel.rect;
-        c.draw_shadow(ctx.shadows.get(PANEL_RADIUS as f32, 16), pr.translate(0, 4), look.panel_shadow);
-        c.fill_rounded_rect(pr, PANEL_RADIUS as f32, look.panel_bg);
-        c.stroke_rounded_rect(pr, PANEL_RADIUS as f32, 1.0, look.panel_border);
+        let pr_rad = px(PANEL_RADIUS) as f32;
+        c.draw_shadow(ctx.shadows.get(pr_rad, px(16)), pr.translate(0, px(4)), look.panel_shadow);
+        c.fill_rounded_rect(pr, pr_rad, look.panel_bg);
+        c.stroke_rounded_rect(pr, pr_rad, look.line as f32, look.panel_border);
         blit_overlay(c, &s.panel.cache, pr.origin(), 255);
     }
-    if s.launcher.open && s.launcher.rect.outset(OVERLAY_REACH).intersects(&r) {
+    if s.launcher.open && s.launcher.rect.outset(reach).intersects(&r) {
         let (op, dy) = match s.launcher.anim {
             Some((start, opening)) => {
                 let p = ease_out(progress(start, L_ANIM_MS, ctx.now));
                 let t = if opening { p } else { 1.0 - p };
-                ((t * 255.0) as u8, ((1.0 - t) * 10.0) as i32)
+                ((t * 255.0) as u8, ((1.0 - t) * pxf(10.0)) as i32)
             }
             None => (255, 0),
         };
         let at = s.launcher.rect.origin().offset(0, dy);
         let rr = Rect::new(at.x, at.y, s.launcher.rect.w, s.launcher.rect.h);
-        c.draw_shadow(ctx.shadows.get(18.0, 28), rr.translate(0, 8), look.popup_shadow.fade(op));
+        c.draw_shadow(ctx.shadows.get(pxf(18.0), px(28)), rr.translate(0, px(8)), look.popup_shadow.fade(op));
         blit_overlay(c, &s.launcher.cache, at, op);
     }
-    if s.menu.open && s.menu.rect.outset(OVERLAY_REACH).intersects(&r) {
-        c.draw_shadow(ctx.shadows.get(14.0, 24), s.menu.rect.translate(0, 6), look.popup_shadow);
+    if s.menu.open && s.menu.rect.outset(reach).intersects(&r) {
+        c.draw_shadow(ctx.shadows.get(pxf(14.0), px(24)), s.menu.rect.translate(0, px(6)), look.popup_shadow);
         blit_overlay(c, &s.menu.cache, s.menu.rect.origin(), 255);
     }
-    if s.switcher.open && s.switcher.rect.outset(OVERLAY_REACH).intersects(&r) {
-        c.draw_shadow(ctx.shadows.get(20.0, 30), s.switcher.rect.translate(0, 10), look.popup_shadow);
+    if s.switcher.open && s.switcher.rect.outset(reach).intersects(&r) {
+        c.draw_shadow(ctx.shadows.get(pxf(20.0), px(30)), s.switcher.rect.translate(0, px(10)), look.popup_shadow);
         blit_overlay(c, &s.switcher.cache, s.switcher.rect.origin(), 255);
     }
     if let Some((img, p)) = s.cursor {

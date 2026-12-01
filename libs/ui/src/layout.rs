@@ -49,7 +49,7 @@ impl Core {
             return s;
         }
         self.stats.measured += 1;
-        let lp = self.nodes[i].lp;
+        let lp = self.lp(i);
         let inner = lp.content_avail(avail);
         let s = match &self.nodes[i].kind {
             Kind::Panel(p) => {
@@ -70,6 +70,12 @@ impl Core {
         s
     }
 
+    /// Layout properties of node `i` in pixels.
+    #[inline]
+    pub(crate) fn lp(&self, i: usize) -> crate::node::LayoutProps {
+        self.nodes[i].lp.scaled(self.theme.scale)
+    }
+
     fn child_align(&self, c: usize, p: &Panel) -> Align {
         if matches!(self.nodes[c].kind, Kind::Separator) {
             return Align::Stretch;
@@ -82,6 +88,7 @@ impl Core {
     }
 
     fn measure_panel(&mut self, i: usize, p: &Panel, avail: i32) -> Size {
+        let p = &p.scaled(self.theme.scale);
         let inner = (avail - p.padding.h()).max(0);
         let n = self.visible_children(i);
         let gaps = p.spacing * (n as i32 - 1).max(0);
@@ -178,7 +185,7 @@ impl Core {
                 let end = acc * free_now / flex_now;
                 let share = (end - prev) as i32;
                 prev = end;
-                let lp = &self.nodes[c].lp;
+                let lp = self.lp(c);
                 let (lo, hi) = if row { (lp.min.w, lp.max.w) } else { (lp.min.h, lp.max.h) };
                 let clamped = share.max(lo).min(hi);
                 self.scratch[o + 1] = clamped;
@@ -197,7 +204,7 @@ impl Core {
                 if f == 0 || self.scratch[o + 3] != 0 {
                     continue;
                 }
-                let lp = &self.nodes[c].lp;
+                let lp = self.lp(c);
                 let (lo, hi) = if row { (lp.min.w, lp.max.w) } else { (lp.min.h, lp.max.h) };
                 let v = self.scratch[o + 1];
                 if v == lo || v == hi {
@@ -230,7 +237,8 @@ impl Core {
         n.rect = rect;
         n.clip = clip;
         n.flags &= !(flag::DIRTY | flag::FRESH);
-        let own = n.paint_rect();
+        let od = crate::node::overdraw(&self.theme);
+        let own = n.paint_rect(od);
         if moved {
             self.damage(own);
         }
@@ -245,6 +253,7 @@ impl Core {
                 let content = self.measure_panel(i, &p, rect.w).h;
                 let (off, bar_changed) = match &mut self.nodes[i].kind {
                     Kind::Scroll(sv) => {
+                        sv.bar.scale = self.theme.scale;
                         let before = (sv.bar.content, sv.bar.viewport, sv.bar.offset);
                         sv.bar.set_sizes(content, rect.h);
                         (sv.bar.offset, before != (sv.bar.content, sv.bar.viewport, sv.bar.offset))
@@ -253,7 +262,11 @@ impl Core {
                 };
                 if bar_changed {
                     // The overlay scrollbar may sit outside every child's paint area.
-                    self.damage(crate::widgets::ScrollBar::track(rect).outset(2).intersect(&clip));
+                    let tr = match &self.nodes[i].kind {
+                        Kind::Scroll(sv) => sv.bar.track(rect),
+                        _ => Rect::EMPTY,
+                    };
+                    self.damage(tr.outset(self.theme.px(2)).intersect(&clip));
                 }
                 let inner_clip = rect.intersect(&clip);
                 let content_rect = Rect::new(rect.x, rect.y - off, rect.w, content.max(rect.h));
@@ -265,14 +278,14 @@ impl Core {
             }
         }
         // Subtree paint bounds.
-        let mut b = self.nodes[i].paint_rect();
+        let mut b = self.nodes[i].paint_rect(od);
         for k in 0..self.nodes[i].children.len() {
             let c = &self.nodes[self.nodes[i].children[k] as usize];
             if c.has(flag::VISIBLE) {
                 b = b.union(&c.bounds);
             }
         }
-        self.nodes[i].bounds = b.intersect(&clip.outset(crate::node::OVERDRAW));
+        self.nodes[i].bounds = b.intersect(&clip.outset(od));
         if moved && self.nodes[i].bounds != own {
             let b = self.nodes[i].bounds;
             self.damage(b);
@@ -280,6 +293,7 @@ impl Core {
     }
 
     fn arrange_panel(&mut self, i: usize, p: &Panel, rect: Rect, clip: Rect) {
+        let p = &p.scaled(self.theme.scale);
         let inner = p.padding.shrink(rect);
         let n = self.visible_children(i);
         if n == 0 {
@@ -326,7 +340,7 @@ impl Core {
                     let (c, cw) = (self.scratch[o] as usize, self.scratch[o + 1]);
                     let al = self.child_align(c, p);
                     let ch = if al == Align::Stretch {
-                        self.nodes[c].lp.constrain(Size::new(cw, inner.h)).h
+                        self.lp(c).constrain(Size::new(cw, inner.h)).h
                     } else {
                         self.measure(c, cw).h.min(inner.h.max(0))
                     };
@@ -343,7 +357,7 @@ impl Core {
                     }
                     let al = self.nodes[c].lp.align.unwrap_or(Align::Stretch);
                     let r = if al == Align::Stretch {
-                        let s = self.nodes[c].lp.constrain(inner.size());
+                        let s = self.lp(c).constrain(inner.size());
                         Rect::new(inner.x, inner.y, s.w, s.h)
                     } else {
                         let s = self.measure(c, inner.w);
@@ -364,7 +378,7 @@ impl Core {
     /// Cross-axis size of child `c` in a column of inner width `avail`.
     fn cross_size(&mut self, c: usize, p: &Panel, avail: i32) -> i32 {
         if self.child_align(c, p) == Align::Stretch {
-            self.nodes[c].lp.constrain(Size::new(avail, 0)).w
+            self.lp(c).constrain(Size::new(avail, 0)).w
         } else {
             self.measure(c, avail).w.min(avail.max(0))
         }

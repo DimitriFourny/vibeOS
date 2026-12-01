@@ -34,7 +34,7 @@ pub(crate) enum Hit {
 
 /// Double-click on a title bar: two presses within this time and distance.
 const DOUBLE_CLICK_MS: u64 = 400;
-const DOUBLE_CLICK_DIST2: i64 = 16;
+const DOUBLE_CLICK_DIST: i32 = 4;
 /// Smallest content size an interactive resize can produce.
 const MIN_CONTENT: (i32, i32) = (120, 48);
 /// Characters accepted in the launcher search field.
@@ -357,8 +357,9 @@ impl Engine {
                     }
                     Zone::Title if left => {
                         let now = self.now;
+                        let slop = self.look.px(DOUBLE_CLICK_DIST) as i64;
                         let double = self.last_title_click.is_some_and(|(t, q, w)| {
-                            w == id && now.saturating_sub(t) <= DOUBLE_CLICK_MS && dist2(q, p) <= DOUBLE_CLICK_DIST2
+                            w == id && now.saturating_sub(t) <= DOUBLE_CLICK_MS && dist2(q, p) <= slop * slop
                         });
                         if double {
                             self.last_title_click = None;
@@ -463,7 +464,8 @@ impl Engine {
     fn drag_move(&mut self) {
         let Grab::Move { win, off, start, moved } = self.grab else { return };
         let p = self.pointer;
-        if !moved && dist2(p, start) < 16 {
+        let slop = self.look.px(4) as i64;
+        if !moved && dist2(p, start) < slop * slop {
             return;
         }
         let Some(i) = self.idx(win) else {
@@ -514,7 +516,8 @@ impl Engine {
         } else {
             None
         };
-        let s = snap.map(|m| (m, self.mode_frame(win, m).inset(8, 8)));
+        let g = self.look.px(8);
+        let s = snap.map(|m| (m, self.mode_frame(win, m).inset(g, g)));
         self.snap_preview(s);
     }
 
@@ -542,8 +545,8 @@ impl Engine {
         let d = self.wins[i].decor(&self.look);
         let want = vibe_gfx::Size::new(r - l - 2 * d.border, b - t - d.title - d.border);
         let mut c = self.wins[i].clamp_content(want);
-        c.w = c.w.clamp(MIN_CONTENT.0, crate::MAX_WINDOW_DIM);
-        c.h = c.h.clamp(MIN_CONTENT.1, crate::MAX_WINDOW_DIM);
+        c.w = c.w.clamp(self.look.px(MIN_CONTENT.0), crate::MAX_WINDOW_DIM);
+        c.h = c.h.clamp(self.look.px(MIN_CONTENT.1), crate::MAX_WINDOW_DIM);
         let fs = crate::window::frame_for(c, d);
         if edges & Edges::LEFT != 0 {
             l = r - fs.w;
@@ -602,7 +605,8 @@ impl Engine {
             ShellTarget::Launcher(LauncherHit::App(k)) => self.launch(k),
             ShellTarget::Launcher(LauncherHit::Power) => {
                 let l = self.launcher.rect;
-                let anchor = Rect::new(l.right() - 60, l.bottom() - 52, 48, 40);
+                let px = |v: i32| self.look.px(v);
+                let anchor = Rect::new(l.right() - px(60), l.bottom() - px(52), px(48), px(40));
                 self.open_menu(anchor);
             }
             ShellTarget::Launcher(LauncherHit::Inside) => {}

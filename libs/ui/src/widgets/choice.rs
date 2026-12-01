@@ -38,26 +38,28 @@ impl Radio {
     }
 
     fn item_w(&self, t: &Theme, k: usize) -> i32 {
-        DOT + 9 + text_w(t, &self.items[k])
+        t.px(DOT + 9) + text_w(t, &self.items[k])
     }
 
     pub fn measure(&self, t: &Theme) -> Size {
         let n = self.items.len() as i32;
+        let rh = t.px(RADIO_H);
         if self.horizontal {
-            let w: i32 = (0..self.items.len()).map(|k| self.item_w(t, k)).sum::<i32>() + 20 * (n - 1).max(0);
-            Size::new(w, RADIO_H)
+            let w: i32 = (0..self.items.len()).map(|k| self.item_w(t, k)).sum::<i32>() + t.px(20) * (n - 1).max(0);
+            Size::new(w, rh)
         } else {
             let w = (0..self.items.len()).map(|k| self.item_w(t, k)).max().unwrap_or(0);
-            Size::new(w, n * RADIO_H + (n - 1).max(0) * 2)
+            Size::new(w, n * rh + (n - 1).max(0) * t.px(2))
         }
     }
 
     fn item_rect(&self, t: &Theme, r: Rect, k: usize) -> Rect {
         if self.horizontal {
-            let x: i32 = (0..k).map(|j| self.item_w(t, j) + 20).sum();
+            let x: i32 = (0..k).map(|j| self.item_w(t, j) + t.px(20)).sum();
             Rect::new(r.x + x, r.y, self.item_w(t, k), r.h)
         } else {
-            Rect::new(r.x, r.y + k as i32 * (RADIO_H + 2), r.w, RADIO_H)
+            let rh = t.px(RADIO_H);
+            Rect::new(r.x, r.y + k as i32 * (rh + t.px(2)), r.w, rh)
         }
     }
 
@@ -67,27 +69,29 @@ impl Radio {
 
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect, s: State) {
         let c = p.t.colors;
+        let (d, f) = (p.t.px(DOT), |v: f32| p.t.pxf(v));
         for k in 0..self.items.len() {
             let ir = self.item_rect(p.t, r, k);
-            let dot = Rect::new(ir.x, ir.y + (ir.h - DOT) / 2, DOT, DOT);
-            let (cx, cy) = (dot.x as f32 + 9.0, dot.y as f32 + 9.0);
+            let dot = Rect::new(ir.x, ir.y + (ir.h - d) / 2, d, d);
+            let (cx, cy) = (dot.x as f32 + d as f32 * 0.5, dot.y as f32 + d as f32 * 0.5);
             let on = self.selected == Some(k);
             let hov = s.enabled && self.hovered == Some(k);
             if on {
                 let fill = if !s.enabled { c.text_disabled } else if hov { c.accent_hover } else { c.accent };
-                p.c.fill_circle(cx, cy, 9.0, fill);
-                p.c.fill_circle(cx, cy, 3.6, c.on_accent);
+                p.c.fill_circle(cx, cy, d as f32 * 0.5, fill);
+                p.c.fill_circle(cx, cy, f(3.6), c.on_accent);
             } else {
                 let border = if hov { hover_mix(c.border_strong, c.accent, 128) } else if s.enabled { c.border_strong } else { c.border };
-                p.c.fill_circle(cx, cy, 9.0, border);
-                p.c.fill_circle(cx, cy, 8.0, c.input);
+                p.c.fill_circle(cx, cy, d as f32 * 0.5, border);
+                p.c.fill_circle(cx, cy, d as f32 * 0.5 - p.t.line() as f32, c.input);
             }
             if s.focused && s.ring && k == self.cursor {
-                p.focus_ring(dot, 9.0);
+                p.focus_ring(dot, d as f32 * 0.5);
             }
             let col = if s.enabled { c.text } else { c.text_disabled };
             let b = TextRole::Body.baseline_in(p.t, ir.y, ir.h);
-            p.text_elided(TextRole::Body, dot.right() + 9, b, &self.items[k], ir.right() - dot.right() - 9, col);
+            let g = p.t.px(9);
+            p.text_elided(TextRole::Body, dot.right() + g, b, &self.items[k], ir.right() - dot.right() - g, col);
         }
     }
 
@@ -156,6 +160,11 @@ pub(crate) struct Segmented {
     pub anim: Anim,
     /// Item x ranges relative to the widget (computed at arrange time).
     spans: Vec<(i32, i32)>,
+    /// Pill inset and tab indicator height in pixels (set at arrange time).
+    inset: i32,
+    bar: i32,
+    /// Bit `k` set: item `k` is disabled (greyed out, cannot be picked).
+    pub disabled: u64,
 }
 
 const SEG_PAD: i32 = 16;
@@ -163,22 +172,24 @@ const TAB_PAD: i32 = 14;
 
 impl Segmented {
     pub fn new(items: Vec<String>, selected: usize, tabs: bool) -> Segmented {
-        Segmented { items, selected, tabs, prev: selected, hovered: None, anim: Anim::new(255), spans: Vec::new() }
+        Segmented { items, selected, tabs, prev: selected, hovered: None, anim: Anim::new(255), spans: Vec::new(), inset: 2, bar: 3, disabled: 0 }
     }
 
     pub fn measure(&self, t: &Theme) -> Size {
         let n = self.items.len() as i32;
         if self.tabs {
-            let w: i32 = self.items.iter().map(|s| text_w(t, s) + 2 * TAB_PAD).sum();
-            Size::new(w, t.control_height + 4)
+            let w: i32 = self.items.iter().map(|s| text_w(t, s) + 2 * t.px(TAB_PAD)).sum();
+            Size::new(w, t.control_height + t.px(4))
         } else {
-            let m = self.items.iter().map(|s| text_w(t, s)).max().unwrap_or(0) + 2 * SEG_PAD;
-            Size::new(n * m + 4, t.control_height)
+            let m = self.items.iter().map(|s| text_w(t, s)).max().unwrap_or(0) + 2 * t.px(SEG_PAD);
+            Size::new(n * m + 2 * t.px(2), t.control_height)
         }
     }
 
     pub fn arranged(&mut self, t: &Theme, r: Rect) {
         self.spans.clear();
+        self.inset = t.px(2);
+        self.bar = t.px(3);
         let n = self.items.len() as i32;
         if n == 0 {
             return;
@@ -186,21 +197,23 @@ impl Segmented {
         if self.tabs {
             let mut x = 0;
             for s in &self.items {
-                let w = text_w(t, s) + 2 * TAB_PAD;
+                let w = text_w(t, s) + 2 * t.px(TAB_PAD);
                 self.spans.push((x, x + w));
                 x += w;
             }
         } else {
-            let inner = r.w - 4;
+            let i = self.inset;
+            let inner = r.w - 2 * i;
             for k in 0..n {
-                self.spans.push((2 + inner * k / n, 2 + inner * (k + 1) / n));
+                self.spans.push((i + inner * k / n, i + inner * (k + 1) / n));
             }
         }
     }
 
     fn item_rect(&self, r: Rect, k: usize) -> Rect {
         let (a, b) = self.spans.get(k).copied().unwrap_or((0, 0));
-        if self.tabs { Rect::new(r.x + a, r.y, b - a, r.h) } else { Rect::new(r.x + a, r.y + 2, b - a, r.h - 4) }
+        let i = self.inset;
+        if self.tabs { Rect::new(r.x + a, r.y, b - a, r.h) } else { Rect::new(r.x + a, r.y + i, b - a, r.h - 2 * i) }
     }
 
     fn item_at(&self, r: Rect, pos: vibe_gfx::Point) -> Option<usize> {
@@ -216,39 +229,59 @@ impl Segmented {
         let (a, b) = (self.item_rect(r, self.prev), self.item_rect(r, self.selected));
         let lerp = |x: i32, y: i32| x + (y - x) * t / 255;
         let pill = Rect::new(lerp(a.x, b.x), lerp(a.y, b.y), lerp(a.w, b.w), lerp(a.h, b.h));
+        let bar = self.bar;
         if self.tabs {
-            p.c.fill_rect(Rect::new(r.x, r.bottom() - 1, r.w, 1), c.border);
+            let l = p.t.line();
+            p.c.fill_rect(Rect::new(r.x, r.bottom() - l, r.w, l), c.border);
             let ind = if s.enabled { c.accent } else { c.text_disabled };
-            p.c.fill_rounded_rect(Rect::new(pill.x + 8, r.bottom() - 3, pill.w - 16, 3), 1.5, ind);
+            let m = p.t.px(8);
+            p.c.fill_rounded_rect(Rect::new(pill.x + m, r.bottom() - bar, pill.w - 2 * m, bar), bar as f32 * 0.5, ind);
         } else {
             let track = if p.t.dark { c.input } else { c.control };
             p.c.fill_rounded_rect(r, p.t.radius, track);
             let knob = if p.t.dark { c.control_hover } else { c.surface };
+            let rad = p.t.radius - p.t.pxf(1.5);
             if !p.t.dark {
-                p.c.fill_rounded_rect(pill.translate(0, 1), p.t.radius - 1.5, Color::rgba(0, 30, 30, 22));
+                p.c.fill_rounded_rect(pill.translate(0, p.t.line()), rad, Color::rgba(0, 30, 30, 22));
             }
-            p.c.fill_rounded_rect(pill, p.t.radius - 1.5, knob);
+            p.c.fill_rounded_rect(pill, rad, knob);
         }
         for (k, item) in self.items.iter().enumerate() {
             let ir = self.item_rect(r, k);
             let sel = k == self.selected;
-            let col = if !s.enabled {
+            let col = if !s.enabled || self.is_disabled(k) {
                 c.text_disabled
             } else if sel || self.hovered == Some(k) {
                 c.text
             } else {
                 c.text_dim
             };
-            let tr = if self.tabs { Rect::new(ir.x, ir.y, ir.w, ir.h - 3) } else { ir };
+            let tr = if self.tabs { Rect::new(ir.x, ir.y, ir.w, ir.h - bar) } else { ir };
             p.text_centered(TextRole::Body, tr, item, col);
         }
         if s.focused && s.ring {
             if self.tabs {
-                p.focus_ring(self.item_rect(r, self.selected).inset(2, 4), p.t.radius);
+                p.focus_ring(self.item_rect(r, self.selected).inset(p.t.px(2), p.t.px(4)), p.t.radius);
             } else {
                 p.focus_ring(r, p.t.radius);
             }
         }
+    }
+
+    pub fn is_disabled(&self, k: usize) -> bool {
+        k < 64 && self.disabled & (1 << k) != 0
+    }
+
+    /// The nearest enabled item from `k` in direction `d` (-1 / +1), if any.
+    fn step_from(&self, k: usize, d: isize) -> Option<usize> {
+        let mut i = k as isize + d;
+        while i >= 0 && (i as usize) < self.items.len() {
+            if !self.is_disabled(i as usize) {
+                return Some(i as usize);
+            }
+            i += d;
+        }
+        None
     }
 
     pub fn select(&mut self, k: usize, now: u64) -> bool {
@@ -262,6 +295,9 @@ impl Segmented {
     }
 
     fn pick(&mut self, k: usize, cx: &mut WCx<'_>) {
+        if self.is_disabled(k) {
+            return;
+        }
         if self.select(k, cx.now) {
             cx.animate();
             cx.action(Action::Select(k));
@@ -293,11 +329,15 @@ impl Segmented {
                 true
             }
             WEvent::Key { key: Key::Left, .. } if n > 0 => {
-                self.pick(self.selected.saturating_sub(1), cx);
+                if let Some(k) = self.step_from(self.selected, -1) {
+                    self.pick(k, cx);
+                }
                 true
             }
             WEvent::Key { key: Key::Right, .. } if n > 0 => {
-                self.pick((self.selected + 1).min(n - 1), cx);
+                if let Some(k) = self.step_from(self.selected, 1) {
+                    self.pick(k, cx);
+                }
                 true
             }
             _ => false,
@@ -317,7 +357,7 @@ pub(crate) struct Dropdown {
 impl Dropdown {
     pub fn measure(&self, t: &Theme) -> Size {
         let m = self.items.iter().map(|s| text_w(t, s)).max().unwrap_or(0);
-        Size::new((m + 2 * 12 + 22).max(120), t.control_height)
+        Size::new((m + t.px(2 * 12 + 22)).max(t.px(120)), t.control_height)
     }
 
     pub fn paint(&self, p: &mut Painter<'_, '_>, r: Rect, s: State) {
@@ -334,10 +374,10 @@ impl Dropdown {
         let col = if s.enabled { c.text } else { c.text_disabled };
         if let Some(text) = self.items.get(self.selected) {
             let b = TextRole::Body.baseline_in(p.t, r.y, r.h);
-            p.text_elided(TextRole::Body, r.x + 12, b, text, r.w - 12 - 30, col);
+            p.text_elided(TextRole::Body, r.x + p.t.px(12), b, text, r.w - p.t.px(12 + 30), col);
         }
-        let chev = Rect::new(r.right() - 30, r.y, 22, r.h);
-        p.icon(Icon::ChevronDown, chev, 16, if s.enabled { c.text_dim } else { c.text_disabled });
+        let chev = Rect::new(r.right() - p.t.px(30), r.y, p.t.px(22), r.h);
+        p.icon(Icon::ChevronDown, chev, p.t.px(16), if s.enabled { c.text_dim } else { c.text_disabled });
         if s.focused && s.ring && !self.open {
             p.focus_ring(r, p.t.radius);
         }

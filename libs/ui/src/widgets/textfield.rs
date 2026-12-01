@@ -47,6 +47,8 @@ pub(crate) struct TextField {
     drag: bool,
     pub role: TextRole,
     valid: bool,
+    /// Caret width in pixels (set at arrange time).
+    caret_w: i32,
 }
 
 impl TextField {
@@ -63,11 +65,12 @@ impl TextField {
             drag: false,
             role: if mono { TextRole::Mono } else { TextRole::Body },
             valid: false,
+            caret_w: 2,
         }
     }
 
     pub fn measure(&self, t: &Theme) -> Size {
-        Size::new(200, t.control_height)
+        Size::new(t.px(200), t.control_height)
     }
 
     /// Recomputes glyph boundaries after the text changed.
@@ -79,7 +82,8 @@ impl TextField {
     }
 
     pub fn arranged(&mut self, t: &Theme, r: Rect) {
-        self.inner_w = (r.w - 2 * PAD).max(0);
+        self.inner_w = (r.w - 2 * t.px(PAD)).max(0);
+        self.caret_w = t.px(2);
         if !self.valid {
             self.text_changed(t);
         }
@@ -114,7 +118,7 @@ impl TextField {
     fn reveal_caret(&mut self) {
         let cx = iround(self.x_of(self.buf.caret()));
         let total = ceil(self.xs.last().copied().unwrap_or(0.0)) as i32;
-        let w = self.inner_w - 2;
+        let w = self.inner_w - self.caret_w;
         if cx - self.scroll_x > w {
             self.scroll_x = cx - w;
         }
@@ -131,16 +135,18 @@ impl TextField {
         let c = p.t.colors;
         let rad = p.t.radius;
         let active = s.focused && s.active;
+        let two = p.t.px(2);
         if active {
             p.c.fill_rounded_rect(r, rad, c.accent);
-            p.c.fill_rounded_rect(r.inset(2, 2), rad - 1.5, c.input);
+            p.c.fill_rounded_rect(r.inset(two, two), rad - p.t.pxf(1.5), c.input);
         } else {
             let border = if s.enabled { hover_mix(c.border_strong, c.text_dim, s.hover) } else { c.border };
             p.panel(r, rad, if s.enabled { c.input } else { c.bg }, border);
         }
         let saved = p.c.clip();
-        p.c.intersect_clip(r.inset(3, 2));
-        let x0 = r.x + PAD - self.scroll_x;
+        p.c.intersect_clip(r.inset(p.t.px(3), two));
+        let pad = p.t.px(PAD);
+        let x0 = r.x + pad - self.scroll_x;
         let role = self.role;
         let b = role.baseline_in(p.t, r.y, r.h);
         let lh = role.line_height(p.t);
@@ -153,7 +159,7 @@ impl TextField {
         }
         if self.buf.text().is_empty() {
             if !self.placeholder.is_empty() {
-                p.text(role, r.x + PAD, b, &self.placeholder, c.text_dim);
+                p.text(role, r.x + pad, b, &self.placeholder, c.text_dim);
             }
         } else {
             let col = if s.enabled { c.text } else { c.text_disabled };
@@ -161,7 +167,7 @@ impl TextField {
         }
         if active && blink_on(self.blink_start, p.now) {
             let x = x0 + iround(self.x_of(self.buf.caret()));
-            p.c.fill_rect(Rect::new(x, ty, 2, lh), c.accent);
+            p.c.fill_rect(Rect::new(x, ty, two, lh), c.accent);
         }
         p.c.set_clip(saved);
     }
@@ -219,7 +225,7 @@ impl TextField {
     }
 
     pub fn event(&mut self, e: &WEvent<'_>, cx: &mut WCx<'_>) -> bool {
-        let x0 = cx.rect.x + PAD - self.scroll_x;
+        let x0 = cx.rect.x + cx.t.px(PAD) - self.scroll_x;
         match *e {
             WEvent::Down { pos, button: MouseButton::Left, mods, clicks } => {
                 let i = self.index_at((pos.x - x0) as f32);

@@ -25,6 +25,8 @@ fix one of them in the same change.
 
 ```
 kernel/        vibe-kernel   the kernel (target aarch64-unknown-none-softfloat, no FP in kernel)
+boot/efi/      vibe-efi      UEFI loader BOOTAA64.EFI (target aarch64-unknown-uefi) + its pure, host-tested
+                             half (device-tree patching, memory map -> reservations, placement)
 libs/abi/      vibe-abi      kernel<->user ABI: syscall numbers, error codes, shared structs (no_std)
 libs/gfx/      vibe-gfx      2D graphics: surfaces, blitting, shapes, TrueType text (no_std + alloc, host-testable)
 libs/ui/       vibe-ui       widget toolkit on top of vibe-gfx (retained tree, typed messages, "Lagoon" theme)
@@ -32,6 +34,7 @@ libs/proto/    vibe-proto    client <-> compositor wire protocol (no deps)
 libs/wm/       vibe-wm       compositor engine + desktop shell as a pure library (host-testable)
 libs/term/     vibe-term     terminal emulator core: VT parser, screen model, renderer (host-testable)
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
+libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pure library)
@@ -69,6 +72,16 @@ only on context switch between user threads.
 - Devices: PL011 UART (serial console / log), GIC (v2 and/or v3, whatever HVF + TCG require), ARM generic
   timer, PSCI (power off, reset, secondary CPUs), virtio-mmio transport with virtio-gpu, virtio-input
   (keyboard + tablet), virtio-blk, virtio-rng, virtio-net, PL031 RTC. Later: virtio-sound.
+- Displays (`kernel/src/drivers/display.rs`): virtio-gpu, else a firmware `simple-framebuffer` node, else
+  QEMU `ramfb` (through `fw_cfg`), else headless; `display=virtio|simplefb|ramfb|none` forces one. The
+  plain framebuffers have no hardware cursor (`DisplayInfo` flags say so; the compositor draws it) and a
+  firmware one has a fixed mode.
+- Two boot paths, one kernel entry (arm64 `Image` protocol: MMU off, `x0` = DTB, EL1 or EL2): QEMU
+  `-kernel`/`-initrd` (default), or UEFI (`--uefi`): EDK2 runs `EFI/BOOT/BOOTAA64.EFI` from the GPT disk
+  image, which loads `vibeos/kernel` + `vibeos/system.img` from the ESP and passes everything (bootargs from
+  `vibeos/cmdline.txt`, initrd, GOP framebuffer, UEFI reservations) in the device tree. EDK2 must expose
+  the DT (`-machine virt,acpi=off`); the kernel never parses ACPI. A GPT partition of type vibeOS data
+  (`kernel/src/drivers/partition.rs`) is a data disk like any other.
 
 ## Kernel architecture
 
@@ -108,24 +121,32 @@ userspace).
 - The **compositor is a userspace process**. Clients render into shared `Vmo` surfaces and talk to the
   compositor over a `Channel`. Damage-tracked: only changed rectangles are composited and flushed.
 - `vibe-gfx` is pure computation (no syscalls, no globals) so it is unit-tested and benchmarked on the host.
+- **UI scale** (100/125/150/175/200 %, a desktop setting like the resolution): sizes given to the toolkit
+  (builder widths, paddings, icon sizes, `WindowOptions`) are *logical* units; `vibe_ui::Scale::px` turns
+  them into physical pixels (the rounding and hairline rule lives there), so layout, damage and drawing stay in
+  integer pixels and text/icons are rasterized at the scaled size. The wire protocol and the compositor are
+  physical; custom canvases scale their own lengths with `CanvasDraw::px`. At 100 % output is unchanged.
 
 ## Build, run, test
 
 ```sh
 cargo xtask build            # build kernel (+ userland + image when they exist)
 cargo xtask run              # boot to the desktop in a QEMU window (--kbd fr, --theme dark, --tz MIN,
+                             # --res 1920x1200, --scale 150,
                              # --no-net, --hostfwd tcp::8080-:80)
 cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail
 cargo xtask fstest           # persistence across reboot + power-cut tests on scratch disk images
 cargo xtask disk ls /        # inspect the persistent disk image (target/vibeos/disk.img) from the host
+cargo xtask image --check    # UEFI-bootable GPT disk image target/vibeos/<profile>/vibeos.img, re-read + host tools
 cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-http)
 ```
 
-`cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile.
+`cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile; `--uefi` boots
+through EDK2 from the disk image; `--gpu virtio|ramfb|none` picks the display device.
 `run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
 Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless

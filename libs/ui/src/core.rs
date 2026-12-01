@@ -28,6 +28,12 @@ pub struct Stats {
 }
 
 const DOUBLE_CLICK_MS: u64 = 400;
+
+/// Glyph cache budget: 256 KiB at 100 %, growing with the glyph area (scale²).
+pub(crate) fn glyph_budget(s: crate::Scale) -> usize {
+    let p = s.percent() as usize;
+    256 * 1024 * p * p / 10_000
+}
 const TOOLTIP_MS: u64 = 650;
 const HOVER_IN_MS: u16 = 110;
 const HOVER_OUT_MS: u16 = 180;
@@ -103,7 +109,7 @@ impl Core {
             pending: Vec::new(),
             animating: Vec::new(),
             blink_next: None,
-            glyphs: GlyphCache::new(256 * 1024),
+            glyphs: GlyphCache::new(glyph_budget(theme.scale)),
             icons: IconCache::new(),
             shadows: ShadowCache::new(4),
             out: Out::default(),
@@ -282,7 +288,7 @@ impl Core {
         if n.has(flag::FRESH) || !n.alive {
             return;
         }
-        let r = n.paint_rect();
+        let r = n.paint_rect(crate::node::overdraw(&self.theme));
         self.damage(r);
     }
 
@@ -594,7 +600,7 @@ impl Core {
         self.set_hover(NIL);
     }
 
-    fn hide_tooltip(&mut self) {
+    pub(crate) fn hide_tooltip(&mut self) {
         self.tip_pending = None;
         if let Some(t) = self.tooltip.take() {
             self.damage(t.paint_bounds());
@@ -658,7 +664,8 @@ impl Core {
     fn pointer_down(&mut self, pos: Point, button: MouseButton, mods: Modifiers) {
         self.hide_tooltip();
         let (t0, p0, n0, b0) = self.last_down;
-        let near = (pos.x - p0.x).abs() <= 4 && (pos.y - p0.y).abs() <= 4;
+        let slop = self.theme.px(4);
+        let near = (pos.x - p0.x).abs() <= slop && (pos.y - p0.y).abs() <= slop;
         let clicks = if b0 == Some(button) && near && self.now.saturating_sub(t0) <= DOUBLE_CLICK_MS { n0.saturating_add(1) } else { 1 };
         self.last_down = (self.now, pos, clicks, Some(button));
         if let Some(pop) = &self.popup {
@@ -847,7 +854,8 @@ impl Core {
             let rect = self.nodes[kk].rect;
             if let Kind::Scroll(sv) = &mut self.nodes[kk].kind {
                 let top = r.y - rect.y + sv.bar.offset;
-                if sv.bar.reveal(top - 8, top + r.h + 8) {
+                let m = self.theme.px(8);
+                if sv.bar.reveal(top - m, top + r.h + m) {
                     self.rearrange(kk);
                 }
             }

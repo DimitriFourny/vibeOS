@@ -118,9 +118,10 @@ impl Painter {
             } else {
                 col.border.fade(150)
             };
+            let l = t.line();
             for q in 1..4 {
                 let y = r.y + (r.h * q) / 4;
-                c.fill_rect(Rect::new(r.x, y, r.w, 1), line);
+                c.fill_rect(Rect::new(r.x, y, r.w, l), line);
             }
             if s.grid_ms > 0 {
                 let mut tm = now_ms - now_ms % s.grid_ms;
@@ -129,7 +130,7 @@ impl Painter {
                     if x < left {
                         break;
                     }
-                    c.fill_rect(Rect::new(x as i32, r.y, 1, r.h), line.fade(140));
+                    c.fill_rect(Rect::new(x as i32, r.y, l, r.h), line.fade(140));
                     if tm < s.grid_ms {
                         break;
                     }
@@ -162,10 +163,14 @@ impl Painter {
             i = j;
         }
         if let Some(label) = s.top_label {
-            let st = TextStyle::new(t.fonts.ui, 11.0, col.text_dim);
+            let px = |v: i32| t.px(v);
+            let st = TextStyle::new(t.fonts.ui, t.pxf(11.0), col.text_dim);
             let w = measure(&st, label) as i32;
-            c.fill_rect(Rect::new(r.x + 4, r.y + 3, w + 6, 14), bg.fade(220));
-            draw_text(c, glyphs, &st, Point::new(r.x + 7, r.y + 14), label);
+            c.fill_rect(
+                Rect::new(r.x + px(4), r.y + px(3), w + px(6), px(14)),
+                bg.fade(220),
+            );
+            draw_text(c, glyphs, &st, Point::new(r.x + px(7), r.y + px(14)), label);
         }
     }
 

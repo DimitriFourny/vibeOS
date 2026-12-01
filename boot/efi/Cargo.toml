@@ -1,0 +1,19 @@
+[package]
+name = "vibe-efi"
+version.workspace = true
+edition.workspace = true
+
+# The pure part (boot info -> device tree patching, memory map conversion, placement) is a
+# library tested on the host; the UEFI application is the binary, built for
+# aarch64-unknown-uefi by `cargo xtask image` (EFI/BOOT/BOOTAA64.EFI).
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vibe-efi"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+vibe-fdt = { workspace = true }
