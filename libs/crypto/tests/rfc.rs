@@ -170,18 +170,19 @@ fn rfc8032_ed25519() {
         assert_eq!(sk.verifying_key().as_bytes(), &pk, "{}", r.name);
         assert_eq!(sk.sign(&msg).to_bytes(), sig, "{}", r.name);
         let vk = VerifyingKey::from_bytes(&pk).unwrap();
-        vk.verify(&msg, &Signature::from_bytes(&sig)).unwrap();
+        vk.verify_vartime(&msg, &Signature::from_bytes(&sig))
+            .unwrap();
         // Any single-bit change in the message or signature must fail.
         if !msg.is_empty() {
             let mut m = msg.clone();
             m[0] ^= 1;
-            assert!(vk.verify(&m, &Signature(sig)).is_err());
+            assert!(vk.verify_vartime(&m, &Signature(sig)).is_err());
         }
         for bit in [0, 7, 255, 256, 300, 511] {
             let mut s = sig;
             s[bit / 8] ^= 1 << (bit % 8);
             assert!(
-                vk.verify(&msg, &Signature(s)).is_err(),
+                vk.verify_vartime(&msg, &Signature(s)).is_err(),
                 "{} bit {bit}",
                 r.name
             );

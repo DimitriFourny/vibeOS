@@ -31,7 +31,7 @@ fn verdict(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         return false;
     };
     match VerifyingKey::from_bytes(&pk) {
-        Ok(k) => k.verify(msg, &Signature(sig)).is_ok(),
+        Ok(k) => k.verify_vartime(msg, &Signature(sig)).is_ok(),
         Err(_) => false,
     }
 }

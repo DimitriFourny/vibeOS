@@ -358,13 +358,13 @@ fn we_verify_openssh_signatures() {
         assert_eq!(spk, pk);
         let data = sshsig_signed_data(ns, &msg);
         let vk = VerifyingKey::from_bytes(&pk).unwrap();
-        vk.verify(&data, &Signature(sig))
+        vk.verify_vartime(&data, &Signature(sig))
             .unwrap_or_else(|_| panic!("case {i}"));
         // Deterministic signatures: ours are byte-identical.
         assert_eq!(ours.sign(&data).to_bytes(), sig, "case {i}");
         let mut bad = data.clone();
         bad[10] ^= 1;
-        assert!(vk.verify(&bad, &Signature(sig)).is_err());
+        assert!(vk.verify_vartime(&bad, &Signature(sig)).is_err());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

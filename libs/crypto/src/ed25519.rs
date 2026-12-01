@@ -8,7 +8,7 @@
 //! * Verify (variable time; every input is public).
 //!
 //! ## Verification strictness
-//! [`VerifyingKey::verify`] accepts a signature only if **all** of these hold:
+//! [`VerifyingKey::verify_vartime`] accepts a signature only if **all** of these hold:
 //! 1. `S < L` (canonical) — mandatory in RFC 8032, and what stops signature malleability.
 //! 2. `A` and `R` decode under RFC 8032 section 5.1.3: canonical `y < p`, a square root
 //!    exists, and `x = 0` with the sign bit set is rejected.
@@ -155,7 +155,7 @@ impl VerifyingKey {
 
     /// Strict verification (see the module docs). Variable time: key, message and signature
     /// are public.
-    pub fn verify(&self, msg: &[u8], sig: &Signature) -> Result<()> {
+    pub fn verify_vartime(&self, msg: &[u8], sig: &Signature) -> Result<()> {
         let r_bytes: &[u8; 32] = sig.0[..32].try_into().unwrap();
         let s_bytes: &[u8; 32] = sig.0[32..].try_into().unwrap();
         let s = Scalar::from_canonical_bytes(s_bytes).ok_or(Error::InvalidSignature)?;
@@ -198,7 +198,7 @@ impl core::fmt::Debug for VerifyingKey {
     }
 }
 
-/// `R || S`. Parsing does not validate; [`VerifyingKey::verify`] does.
+/// `R || S`. Parsing does not validate; [`VerifyingKey::verify_vartime`] does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Signature(pub [u8; 64]);
 

@@ -377,7 +377,7 @@ fn ed25519_misuse() {
         let sig = sk.sign(&msg);
         let vk = VerifyingKey::from_bytes(sk.verifying_key().as_bytes()).unwrap();
         assert_eq!(&vk, sk.verifying_key());
-        vk.verify(&msg, &sig).unwrap();
+        vk.verify_vartime(&msg, &sig).unwrap();
         // Deterministic.
         assert_eq!(sk.sign(&msg), sig);
         // S + L (same residue, non-canonical) is rejected: no malleability.
@@ -388,10 +388,13 @@ fn ed25519_misuse() {
             s[32 + i] = v as u8;
             carry = v >> 8;
         }
-        assert_eq!(vk.verify(&msg, &Signature(s)), Err(Error::InvalidSignature));
+        assert_eq!(
+            vk.verify_vartime(&msg, &Signature(s)),
+            Err(Error::InvalidSignature)
+        );
         // Another key does not verify it.
         let other = SigningKey::from_seed(&rng.bytes());
-        assert!(other.verifying_key().verify(&msg, &sig).is_err());
+        assert!(other.verifying_key().verify_vartime(&msg, &sig).is_err());
         // Secrets never show up in Debug output.
         let dbg = format!("{sk:?}");
         let seed_hex = common::to_hex(sk.seed());

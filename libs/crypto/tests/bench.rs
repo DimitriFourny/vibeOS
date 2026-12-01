@@ -117,7 +117,9 @@ fn throughput() {
     println!(
         "bench ed25519 verify: {:.0} ops/s",
         rate(d, || {
-            sk.verifying_key().verify(black_box(&msg), &sig).unwrap();
+            sk.verifying_key()
+                .verify_vartime(black_box(&msg), &sig)
+                .unwrap();
         })
     );
 }

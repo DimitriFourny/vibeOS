@@ -101,7 +101,7 @@ fn ed25519() {
         }
         let key = key.unwrap_or_else(|_| panic!("tc {id}: key rejected"));
         let accepted = match <[u8; 64]>::try_from(sig.as_slice()) {
-            Ok(s) => key.verify(&msg, &Signature(s)).is_ok(),
+            Ok(s) => key.verify_vartime(&msg, &Signature(s)).is_ok(),
             Err(_) => false, // wrong length: not even a signature
         };
         match result(t) {
