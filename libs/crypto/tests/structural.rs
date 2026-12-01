@@ -358,6 +358,17 @@ fn x25519_rejects_low_order_peers() {
             assert!(sk.diffie_hellman(&PublicKey(v)).is_err());
         }
     }
+    // agree() lends the same secret as diffie_hellman() and refuses the all-zero one.
+    let a = SecretKey::from_bytes(&rng.bytes());
+    let b = SecretKey::from_bytes(&rng.bytes());
+    let lent = a.agree(&b.public_key(), |s| *s).unwrap();
+    assert_eq!(&lent, a.diffie_hellman(&b.public_key()).unwrap().as_bytes());
+    let mut called = false;
+    assert_eq!(
+        a.agree(&PublicKey([0; 32]), |_| called = true),
+        Err(Error::ZeroSharedSecret)
+    );
+    assert!(!called, "the kdf must not see an all-zero secret");
     // A normal exchange agrees both ways.
     let a = SecretKey::from_bytes(&rng.bytes());
     let b = SecretKey::from_bytes(&rng.bytes());

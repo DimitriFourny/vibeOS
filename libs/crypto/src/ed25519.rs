@@ -47,7 +47,15 @@ pub struct SigningKey {
 }
 
 impl SigningKey {
+    /// Derives the key from the RFC 8032 private key. Scrubs its dead stack afterwards.
     pub fn from_seed(seed: &[u8; 32]) -> SigningKey {
+        let k = SigningKey::derive(seed);
+        crate::zeroize::scrub_stack();
+        k
+    }
+
+    #[inline(never)]
+    pub(crate) fn derive(seed: &[u8; 32]) -> SigningKey {
         let mut h = Sha512::digest(seed);
         let mut sb = [0u8; 32];
         sb.copy_from_slice(&h[..32]);
@@ -90,7 +98,16 @@ impl SigningKey {
         &self.public
     }
 
+    /// Signs `msg` (deterministic). Scrubs its dead stack afterwards: the nonce `r`, which
+    /// together with the public signature would give the key, must not linger.
     pub fn sign(&self, msg: &[u8]) -> Signature {
+        let s = self.sign_inner(msg);
+        crate::zeroize::scrub_stack();
+        s
+    }
+
+    #[inline(never)]
+    pub(crate) fn sign_inner(&self, msg: &[u8]) -> Signature {
         let mut h = Sha512::new();
         h.update(&self.prefix);
         h.update(msg);

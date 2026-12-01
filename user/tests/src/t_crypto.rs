@@ -55,6 +55,10 @@ pub static TESTS: &[Test] = &[
         f: random_syscall,
     },
     Test {
+        name: "crypto::stack_residue",
+        f: stack_residue,
+    },
+    Test {
         name: "crypto::osrng",
         f: osrng,
     },
@@ -162,7 +166,9 @@ fn chacha20_poly1305() {
     // RFC 8439 2.5.2: Poly1305.
     let pkey = hex_n::<32>("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
     check_eq!(
-        Poly1305::mac(&pkey, b"Cryptographic Forum Research Group").as_bytes().to_vec(),
+        Poly1305::mac(&pkey, b"Cryptographic Forum Research Group")
+            .as_bytes()
+            .to_vec(),
         hex("a8061dc1305136c6c22b8baf0c0127a9")
     );
     // RFC 8439 2.8.2: the AEAD.
@@ -181,7 +187,10 @@ fn chacha20_poly1305() {
             "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
         )
     );
-    check_eq!(tag.as_bytes().to_vec(), hex("1ae10b594f09e26a7e902ecbd0600691"));
+    check_eq!(
+        tag.as_bytes().to_vec(),
+        hex("1ae10b594f09e26a7e902ecbd0600691")
+    );
     let mut bad = buf.clone();
     bad[5] ^= 1;
     check!(
@@ -344,6 +353,75 @@ fn random_syscall() {
     check!(blocks.windows(2).all(|w| w[0] != w[1]));
 }
 
+/// No secret survives in dead stack after signing or an X25519 agreement, on the target's
+/// own code generation (the host test `tests/stack_residue.rs`, here on aarch64-unknown-none).
+fn stack_residue() {
+    use vibe_crypto::testing::{copy_dead_stack, paint_stack};
+    const REGION: usize = 64 * 1024;
+    #[inline(never)]
+    fn needles() -> Vec<Vec<u8>> {
+        let h = Sha512::digest(&[0x42; 32]);
+        let mut hh = Sha512::new();
+        hh.update(&h[32..]);
+        hh.update(b"probe");
+        let rh = hh.finalize();
+        let r = vibe_crypto::curve25519::Scalar::from_bytes_mod_order_wide(&rh).to_bytes();
+        let mut sb: [u8; 32] = h[..32].try_into().unwrap();
+        sb[0] &= 248;
+        sb[31] &= 127;
+        sb[31] |= 64;
+        let s = vibe_crypto::curve25519::Scalar::from_bytes_mod_order(&sb).to_bytes();
+        let limb = |b: &[u8; 32]| {
+            (u64::from_le_bytes(b[..8].try_into().unwrap()) & ((1 << 52) - 1))
+                .to_le_bytes()
+                .to_vec()
+        };
+        let pb = *SecretKey::from_bytes(&[0x29; 32]).public_key().as_bytes();
+        let shared = x25519::x25519_unchecked(&[0x17; 32], &pb);
+        vec![
+            vec![0x42; 16],
+            h[..16].to_vec(),
+            h[32..48].to_vec(),
+            rh[..16].to_vec(),
+            r[..16].to_vec(),
+            s[..16].to_vec(),
+            limb(&r),
+            limb(&s),
+            vec![0x17; 16],
+            shared[..16].to_vec(),
+        ]
+    }
+    #[inline(never)]
+    fn sign() -> [u8; 64] {
+        SigningKey::from_seed(&[0x42; 32]).sign(b"probe").to_bytes()
+    }
+    #[inline(never)]
+    fn agree(pb: &[u8; 32]) -> [u8; 32] {
+        SecretKey::from_bytes(&[0x17; 32])
+            .agree(&PublicKey(*pb), |s| Sha256::digest(s))
+            .unwrap()
+    }
+    let needles = needles();
+    let pb = *SecretKey::from_bytes(&[0x29; 32]).public_key().as_bytes();
+    let mut dead = vec![0u8; REGION];
+    let found = |dead: &[u8]| {
+        needles
+            .iter()
+            .filter(|n| dead.windows(n.len()).any(|w| w == &n[..]))
+            .count()
+    };
+    paint_stack::<REGION>(0);
+    let sig = sign();
+    copy_dead_stack(&mut dead);
+    core::hint::black_box(sig);
+    check_eq!(found(&dead), 0);
+    paint_stack::<REGION>(0);
+    let h = agree(&pb);
+    copy_dead_stack(&mut dead);
+    core::hint::black_box(h);
+    check_eq!(found(&dead), 0);
+}
+
 /// `tests child:osrng`: makes a key with `OsRng`; exit 0 if that worked.
 pub fn osrng_child() -> i32 {
     let k = SigningKey::generate(&mut random::OsRng);
@@ -361,7 +439,11 @@ fn osrng() {
         check!(a != b && a != [0; 32]);
     }
     let code = crate::child("osrng", &[], Vec::new(), None).wait().unwrap();
-    let want = if no_rng() { vibe_rt::abi::EXIT_PANIC } else { 0 };
+    let want = if no_rng() {
+        vibe_rt::abi::EXIT_PANIC
+    } else {
+        0
+    };
     check_eq!(code, want);
 }
 

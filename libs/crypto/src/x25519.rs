@@ -34,6 +34,14 @@ const A24: u32 = 121665;
 /// **Does not reject the all-zero output** (see the module docs): key exchanges go through
 /// [`SecretKey::diffie_hellman`], which does.
 pub fn x25519_unchecked(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+    let out = ladder(k, u);
+    crate::zeroize::scrub_stack();
+    out
+}
+
+/// The ladder itself, out of line so [`x25519_unchecked`] can scrub its dead stack frames.
+#[inline(never)]
+pub(crate) fn ladder(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     let mut k = *k;
     k[0] &= 248;
     k[31] &= 127;
@@ -101,9 +109,45 @@ impl SecretKey {
         PublicKey(x25519_unchecked(&self.0, &BASEPOINT))
     }
 
-    /// The shared secret with `peer`; fails if it is all zero (small-order peer key).
+    /// The shared secret with `peer`, lent to `kdf` (which derives what the protocol needs
+    /// from it); fails if it is all zero (small-order peer key). The secret is never returned:
+    /// it lives in one buffer, erased after `kdf` returns, and the dead stack of the whole
+    /// computation — `kdf`'s frames included — is scrubbed. This is the shape of ring's
+    /// `agree_ephemeral`, and the way to use X25519 when no copy of the secret may linger.
+    pub fn agree<R>(&self, peer: &PublicKey, kdf: impl FnOnce(&[u8; 32]) -> R) -> Result<R> {
+        let r = self.agree_inner(peer, kdf);
+        crate::zeroize::scrub_stack();
+        r
+    }
+
+    #[inline(never)]
+    fn agree_inner<R>(&self, peer: &PublicKey, kdf: impl FnOnce(&[u8; 32]) -> R) -> Result<R> {
+        let mut s = ladder(&self.0, &peer.0);
+        let r = if ct::is_zero_bytes(&s).into_bool() {
+            Err(Error::ZeroSharedSecret)
+        } else {
+            Ok(kdf(&s))
+        };
+        s.zeroize();
+        r
+    }
+
+    /// The shared secret with `peer` as a value; fails if it is all zero (small-order peer
+    /// key). The computation's dead stack is scrubbed, but the secret itself is handed out by
+    /// value: moving it (in particular in unoptimized builds) can leave copies in the frames it
+    /// passes through, outside this library's reach. Prefer [`agree`](Self::agree).
     pub fn diffie_hellman(&self, peer: &PublicKey) -> Result<SharedSecret> {
-        let s = SharedSecret(x25519_unchecked(&self.0, &peer.0));
+        let r = self.diffie_hellman_inner(peer);
+        crate::zeroize::scrub_stack();
+        r
+    }
+
+    /// The whole exchange, result included, below [`diffie_hellman`](Self::diffie_hellman)'s
+    /// frame: every intermediate copy of the secret is in the region the scrub covers.
+    #[inline(never)]
+    fn diffie_hellman_inner(&self, peer: &PublicKey) -> Result<SharedSecret> {
+        let mut s = SharedSecret([0; 32]);
+        s.0 = ladder(&self.0, &peer.0);
         if ct::is_zero_bytes(&s.0).into_bool() {
             return Err(Error::ZeroSharedSecret);
         }

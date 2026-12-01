@@ -18,7 +18,7 @@
 //! | [`curve25519`] | field (radix 2^51), scalars mod L (Montgomery, radix 2^52), Edwards points | donna-c64 / ref10 / dalek representations |
 //! | [`rand`] | `Csprng`: ChaCha20 fast-key-erasure generator, fed entropy | Bernstein 2017, arc4random |
 //! | [`ct`] | constant-time equality, select, swap | `subtle` / BearSSL masking + barrier |
-//! | [`zeroize`] | volatile erasure of secrets on drop | `zeroize` crate |
+//! | [`zeroize`] | volatile erasure on drop; stack scrubbing after secret computations | `zeroize` crate, libsodium `sodium_stackzero` |
 //!
 //! ## Rules this crate keeps
 //! * **Constant time on secrets.** No branch, table index, early exit, division or
@@ -33,7 +33,10 @@
 //!   `cargo rustc -p vibe-crypto --release --target aarch64-unknown-none -- --emit asm`.
 //! * **Misuse-resistant types.** Keys, nonces and tags are fixed-size arrays. Secret types
 //!   (`x25519::SecretKey`, `ed25519::SigningKey`, `Scalar`, AEAD and MAC states, the CSPRNG)
-//!   are not `Copy`, print as `..`, and erase themselves when dropped. AEAD decryption
+//!   are not `Copy`, print as `..`, and erase themselves when dropped; the curve operations
+//!   scrub their dead stack. Exactly what is and is not erased: [`zeroize`]. MAC tags compare
+//!   in constant time with `==` ([`mac::Tag`]); [`aead::SealingKey`]/[`aead::OpeningKey`] own
+//!   the nonce sequence; the unchecked X25519 function says so in its name. AEAD decryption
 //!   releases no plaintext when the tag is wrong.
 //! * **Errors are values** ([`Error`]), deliberately uninformative about *why* a MAC or
 //!   signature failed.
@@ -62,6 +65,8 @@ pub mod hash;
 pub mod kdf;
 pub mod mac;
 pub mod rand;
+#[doc(hidden)]
+pub mod testing;
 pub mod x25519;
 pub mod zeroize;
 

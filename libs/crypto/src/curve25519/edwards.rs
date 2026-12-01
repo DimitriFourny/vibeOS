@@ -280,7 +280,22 @@ impl EdwardsPoint {
             }
             q = q.add_niels(&select_signed(&table, digits[i])).to_extended();
         }
+        // Every entry and the running multiple are secret multiples of the point when the
+        // scalar is secret.
         crate::zeroize::Zeroize::zeroize(&mut digits);
+        for e in table.iter_mut() {
+            for f in [&mut e.y_plus_x, &mut e.y_minus_x, &mut e.z, &mut e.t2d] {
+                crate::zeroize::Zeroize::zeroize(&mut f.0);
+            }
+        }
+        for f in [
+            &mut multiple.x,
+            &mut multiple.y,
+            &mut multiple.z,
+            &mut multiple.t,
+        ] {
+            crate::zeroize::Zeroize::zeroize(&mut f.0);
+        }
         q
     }
 
