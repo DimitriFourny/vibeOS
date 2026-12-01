@@ -444,20 +444,37 @@ impl Big {
         self.add(self)
     }
 
-    /// `self mod m` by binary long division: one shift and at most one subtraction per bit.
+    /// `self mod m` by binary long division: for each bit from the top, `r = 2r + bit`, then
+    /// subtract `m` once if `r >= m`. In place on fixed-width limbs, no allocation per bit.
     pub fn rem(&self, m: &Big) -> Big {
         assert!(!m.is_zero());
-        let mut r = Big::zero();
+        let n = m.0.len() + 1;
+        let mut r = vec![0u32; n];
+        let mut mm = m.0.clone();
+        mm.resize(n, 0);
         for i in (0..self.bits()).rev() {
-            r = r.shl1();
-            if self.bit(i) {
-                r = r.add(&Big::from_u64(1));
+            // r = 2r + bit (r < m, so 2r + 1 < 2m fits in n limbs)
+            let mut carry = self.bit(i) as u32;
+            for x in r.iter_mut() {
+                let v = (*x as u64) << 1 | carry as u64;
+                *x = v as u32;
+                carry = (v >> 32) as u32;
             }
-            if r >= *m {
-                r = r.sub(m);
+            // if r >= m { r -= m }
+            if r.iter().rev().cmp(mm.iter().rev()) != Ordering::Less {
+                let mut borrow = 0i64;
+                for (x, y) in r.iter_mut().zip(&mm) {
+                    let mut d = *x as i64 - *y as i64 - borrow;
+                    borrow = 0;
+                    if d < 0 {
+                        d += 1 << 32;
+                        borrow = 1;
+                    }
+                    *x = d as u32;
+                }
             }
         }
-        r
+        Big(r).norm()
     }
 
     pub fn pow_mod(&self, e: &Big, m: &Big) -> Big {

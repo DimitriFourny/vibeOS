@@ -145,6 +145,14 @@ impl FieldElement {
         self.0
     }
 
+    /// An element with arbitrary limbs, for tests that push the operations to the input
+    /// bound they are proved for (`< 2^54`), beyond the `< 2^52` invariant.
+    #[doc(hidden)]
+    pub fn from_limbs(l: [u64; 5]) -> FieldElement {
+        assert!(l.iter().all(|&x| x < 1 << 54), "limb above 2^54");
+        FieldElement(l)
+    }
+
     pub fn add(&self, b: &FieldElement) -> FieldElement {
         let a = &self.0;
         let b = &b.0;
