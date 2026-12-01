@@ -44,7 +44,7 @@ pub(crate) fn block(input: &[u32; 16], out: &mut [u8; 64]) {
         quarter_round(&mut x, 2, 7, 8, 13);
         quarter_round(&mut x, 3, 4, 9, 14);
     }
-    for (i, o) in out.chunks_exact_mut(4).enumerate() {
+    for (i, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         o.copy_from_slice(&x[i].wrapping_add(input[i]).to_le_bytes());
     }
     x.zeroize();
@@ -52,8 +52,8 @@ pub(crate) fn block(input: &[u32; 16], out: &mut [u8; 64]) {
 
 fn key_words(key: &[u8; 32], state: &mut [u32; 16]) {
     state[..4].copy_from_slice(&SIGMA);
-    for (i, c) in key.chunks_exact(4).enumerate() {
-        state[4 + i] = u32::from_le_bytes(c.try_into().unwrap());
+    for (i, c) in key.as_chunks::<4>().0.iter().enumerate() {
+        state[4 + i] = u32::from_le_bytes(*c);
     }
 }
 
@@ -112,15 +112,14 @@ impl Core {
             data = &mut data[n..];
         }
         let mut ks = [0u8; 64];
-        let mut blocks = data.chunks_exact_mut(64);
-        for b in &mut blocks {
+        let (blocks, rest) = data.as_chunks_mut::<64>();
+        for b in blocks {
             self.next_block(&mut ks);
             for (d, k) in b.iter_mut().zip(&ks) {
                 *d ^= k;
             }
         }
         ks.zeroize();
-        let rest = blocks.into_remainder();
         if !rest.is_empty() {
             let mut ks = [0u8; 64];
             self.next_block(&mut ks);
@@ -155,8 +154,8 @@ impl ChaCha20 {
         let mut state = [0u32; 16];
         key_words(key, &mut state);
         state[12] = counter;
-        for (i, c) in nonce.chunks_exact(4).enumerate() {
-            state[13 + i] = u32::from_le_bytes(c.try_into().unwrap());
+        for (i, c) in nonce.as_chunks::<4>().0.iter().enumerate() {
+            state[13 + i] = u32::from_le_bytes(*c);
         }
         ChaCha20(Core {
             state,

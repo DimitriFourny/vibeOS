@@ -19,7 +19,7 @@ pub fn read(rel: &str) -> String {
 
 pub fn hex(s: &str) -> Vec<u8> {
     let s = s.trim();
-    assert!(s.len() % 2 == 0, "odd hex length: {s}");
+    assert!(s.len().is_multiple_of(2), "odd hex length: {s}");
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or_else(|_| panic!("bad hex {s}")))
@@ -408,8 +408,8 @@ impl Big {
         assert!(*self >= *o, "negative subtraction");
         let mut r = Vec::with_capacity(self.0.len());
         let mut borrow = 0i64;
-        for i in 0..self.0.len() {
-            let mut d = self.0[i] as i64 - *o.0.get(i).unwrap_or(&0) as i64 - borrow;
+        for (i, x) in self.0.iter().enumerate() {
+            let mut d = *x as i64 - *o.0.get(i).unwrap_or(&0) as i64 - borrow;
             borrow = 0;
             if d < 0 {
                 d += 1 << 32;

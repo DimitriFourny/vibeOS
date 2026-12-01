@@ -63,11 +63,10 @@ pub(crate) fn absorb<const B: usize>(
         }
         compress(buf);
     }
-    let mut blocks = data.chunks_exact(B);
-    for b in &mut blocks {
-        compress(b.try_into().unwrap());
+    let (blocks, rest) = data.as_chunks::<B>();
+    for b in blocks {
+        compress(b);
     }
-    let rest = blocks.remainder();
     buf[..rest.len()].copy_from_slice(rest);
     rest.len()
 }

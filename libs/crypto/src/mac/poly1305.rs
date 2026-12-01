@@ -100,11 +100,10 @@ impl Poly1305 {
             self.block(&b, 1 << 40);
             self.buf_len = 0;
         }
-        let mut blocks = data.chunks_exact(16);
-        for b in &mut blocks {
-            self.block(b.try_into().unwrap(), 1 << 40);
+        let (blocks, rest) = data.as_chunks::<16>();
+        for b in blocks {
+            self.block(b, 1 << 40);
         }
-        let rest = blocks.remainder();
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();
     }

@@ -64,6 +64,8 @@ pub fn x25519(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
         x2 = aa.mul(&bb);
         z2 = e.mul(&aa.add(&e.mul_small(A24)));
     }
+    // As in the RFC. (Bit 0 of a clamped scalar is 0, so this last swap never fires; kept so
+    // the ladder reads exactly like the specification.)
     FieldElement::ct_swap(Choice::from_bit(swap), &mut x2, &mut x3);
     FieldElement::ct_swap(Choice::from_bit(swap), &mut z2, &mut z3);
     let out = x2.mul(&z2.invert()).to_bytes();

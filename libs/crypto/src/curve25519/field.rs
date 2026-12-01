@@ -134,7 +134,7 @@ impl FieldElement {
             l[3] >> 39 | l[4] << 12,
         ];
         let mut out = [0u8; 32];
-        for (o, w) in out.chunks_exact_mut(8).zip(w) {
+        for (o, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(w) {
             o.copy_from_slice(&w.to_le_bytes());
         }
         out
