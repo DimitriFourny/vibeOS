@@ -1,0 +1,37 @@
+//! The crate's one error type.
+//!
+//! Variants are deliberately coarse: a failed MAC, AEAD tag or signature says only that it
+//! failed, never why (no oracle for an attacker to probe).
+
+use core::fmt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// A buffer, key, tag or output length is not one the algorithm accepts.
+    InvalidLength,
+    /// A MAC or AEAD tag did not match. For AEAD decryption no plaintext was released.
+    AuthenticationFailed,
+    /// An Ed25519 signature did not verify (including malformed signatures).
+    InvalidSignature,
+    /// A public key is malformed or unacceptable (non-canonical, not on the curve, small order).
+    InvalidPublicKey,
+    /// X25519 produced the all-zero shared secret: the peer's key has small order.
+    ZeroSharedSecret,
+    /// A stream cipher's block counter would wrap (the key/nonce pair is used up).
+    KeystreamExhausted,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Error::InvalidLength => "invalid length",
+            Error::AuthenticationFailed => "authentication failed",
+            Error::InvalidSignature => "invalid signature",
+            Error::InvalidPublicKey => "invalid public key",
+            Error::ZeroSharedSecret => "all-zero shared secret",
+            Error::KeystreamExhausted => "keystream exhausted",
+        })
+    }
+}
+
+pub type Result<T> = core::result::Result<T, Error>;

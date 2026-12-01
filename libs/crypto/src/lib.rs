@@ -1,0 +1,64 @@
+//! # vibe-crypto — the vibeOS cryptography library
+//!
+//! A pure library (`no_std`, no `alloc`, no globals, no syscalls, no floating point) linked
+//! into userspace programs and, for the CSPRNG, into the kernel. Original code, but every
+//! algorithm follows a construction used by audited libraries; each module names its
+//! reference and writes down the bounds and invariants it relies on.
+//!
+//! | module | what | reference construction |
+//! |---|---|---|
+//! | [`hash`] | SHA-256, SHA-384, SHA-512, streaming | FIPS 180-4 |
+//! | [`mac::hmac`] | HMAC over any hash | RFC 2104 |
+//! | [`kdf::hkdf`] | HKDF extract/expand (multi-part info for TLS labels) | RFC 5869 |
+//! | [`cipher::chacha20`] | ChaCha20, IETF (32-bit counter) and original (64-bit counter) layouts | RFC 8439, Bernstein |
+//! | [`mac::poly1305`] | Poly1305 | RFC 8439; radix 2^44 "donna-64" limbs |
+//! | [`aead::chacha20poly1305`] | ChaCha20-Poly1305 AEAD | RFC 8439 section 2.8 |
+//! | [`x25519`] | X25519 key exchange, all-zero output rejected | RFC 7748 Montgomery ladder |
+//! | [`ed25519`] | Ed25519 keys, signing, strict verification | RFC 8032; HWCD extended coordinates |
+//! | [`curve25519`] | field (radix 2^51), scalars mod L (Montgomery, radix 2^52), Edwards points | donna-c64 / ref10 / dalek representations |
+//! | [`rand`] | `Csprng`: ChaCha20 fast-key-erasure generator, fed entropy | Bernstein 2017, arc4random |
+//! | [`ct`] | constant-time equality, select, swap | `subtle` / BearSSL masking + barrier |
+//! | [`zeroize`] | volatile erasure of secrets on drop | `zeroize` crate |
+//!
+//! ## Rules this crate keeps
+//! * **Constant time on secrets.** No branch, table index, early exit, division or
+//!   variable-latency instruction depends on secret data. Secret bits become masks
+//!   ([`ct::Choice`]) behind an optimization barrier. Functions that are variable time on
+//!   purpose (signature verification on public data) say `vartime` in their name. The
+//!   release-mode aarch64 code of the secret-dependent helpers was inspected (`csel`/mask
+//!   arithmetic, no conditional branches on the secret).
+//! * **Misuse-resistant types.** Keys, nonces and tags are fixed-size arrays. Secret types
+//!   (`x25519::SecretKey`, `ed25519::SigningKey`, `Scalar`, AEAD and MAC states, the CSPRNG)
+//!   are not `Copy`, print as `..`, and erase themselves when dropped. AEAD decryption
+//!   releases no plaintext when the tag is wrong.
+//! * **Errors are values** ([`Error`]), deliberately uninformative about *why* a MAC or
+//!   signature failed.
+//!
+//! ## Round 2 (planned slots, not implemented)
+//! `cipher::aes` + `aead::aes_gcm` (TLS 1.3 AES-GCM), `p256` beside `curve25519` (ECDHE and
+//! ECDSA verification), a `bigint` module for RSA signature verification (`rsa`), and X.509
+//! parsing in its own crate on top of this one. The [`hash::Hash`] trait, the AEAD API shape
+//! and the [`ct`] helpers are what they will reuse.
+//!
+//! ## Testing
+//! `cargo test -p vibe-crypto` runs the official vectors (RFCs, NIST CAVP, Wycheproof, the
+//! "Taming the many EdDSAs" cases), differential tests against a big-integer reference and
+//! structural tests. Heavier runs are `#[ignore]`d: `cargo test -p vibe-crypto --release --
+//! --ignored`. `user/tests` repeats known answers on the target (aarch64, HVF and TCG).
+
+#![no_std]
+
+pub mod aead;
+pub mod cipher;
+pub mod ct;
+pub mod curve25519;
+pub mod ed25519;
+pub mod error;
+pub mod hash;
+pub mod kdf;
+pub mod mac;
+pub mod rand;
+pub mod x25519;
+pub mod zeroize;
+
+pub use error::{Error, Result};
