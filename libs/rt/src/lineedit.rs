@@ -1,6 +1,19 @@
 //! A line editor as a pure state machine (`core` + `alloc` only, no I/O): input bytes in,
-//! edited line and terminal output out. Shared with the userspace tests (`user/tests`), which
-//! run it against a real `vibe_term::Terminal`.
+//! edited line and terminal output out. The shell's prompt; any program reading lines from a
+//! terminal can use it (the userspace tests run it against a real `vibe_term::Terminal`).
+//!
+//! ```ignore
+//! let mut ed = Editor::new(cols);
+//! let mut out = Vec::new();
+//! ed.start("> ", &mut out);              // draw the prompt
+//! // for each chunk of input bytes:
+//! let (ev, used) = ed.feed_bytes(&input, &mut out, &mut NoComplete);
+//! // write `out` to the terminal; keep `input[used..]` for the next line
+//! match ev { Event::Line(l) => {}, Event::Interrupt => {}, Event::Eof => {}, Event::Pending => {} }
+//! ```
+//!
+//! A control-channel interrupt (see [`crate::tty`]) maps to [`Editor::interrupt`], a
+//! WINSIZE to [`Editor::set_cols`].
 //!
 //! Keys (xterm / VT sequences and readline-style control keys):
 //!
@@ -23,8 +36,6 @@
 //! serial console and the vibeOS terminal both translate `\n` to `\r\n`). Lines that wrap are
 //! redrawn correctly; after a resize call [`Editor::set_cols`], which redraws for the new
 //! width (the terminal re-wraps the logical line).
-
-#![allow(dead_code)] // Part of the API is only used by the tests (user/tests).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -823,4 +834,61 @@ pub fn visible_width(s: &str) -> usize {
         }
     }
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(ed: &mut Editor, bytes: &[u8]) -> Event {
+        let mut out = Vec::new();
+        ed.feed_bytes(bytes, &mut out, &mut NoComplete).0
+    }
+
+    #[test]
+    fn edits_and_history() {
+        let mut ed = Editor::new(80);
+        let mut out = Vec::new();
+        ed.start("$ ", &mut out);
+        assert_eq!(out, b"$ ");
+        assert_eq!(
+            feed(&mut ed, b"eco hi\x1b[D\x1b[D\x1b[D\x1b[Dh\r"),
+            Event::Line(String::from("echo hi"))
+        );
+        ed.start("$ ", &mut out);
+        assert_eq!(feed(&mut ed, b"\x1b[A\x15x\x03"), Event::Interrupt);
+        ed.start("$ ", &mut out);
+        assert_eq!(feed(&mut ed, b"\x04"), Event::Eof);
+        assert_eq!(ed.history(), ["echo hi"]);
+    }
+
+    #[test]
+    fn hostile_bytes_never_panic() {
+        let mut ed = Editor::new(3);
+        let mut out = Vec::new();
+        ed.start("\x1b[1m>\x1b[0m ", &mut out);
+        let mut x: u32 = 1;
+        for _ in 0..20000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let b = (x & 0xff) as u8;
+            if b == b'\r' || b == b'\n' || b == 3 || b == 4 {
+                ed.start("> ", &mut out);
+                continue;
+            }
+            let _ = ed.feed(b, &mut out, &mut NoComplete);
+            out.clear();
+        }
+    }
+
+    #[test]
+    fn widths() {
+        assert_eq!(visible_width("\x1b[1;32mvibe\x1b[0m:/$ "), 8);
+        assert_eq!(visible_width("\x1b]0;title\x07ab"), 2);
+        assert_eq!(char_width('漢'), 2);
+        let mut out = Vec::new();
+        write_columns(&["a", "bb", "c"], &[1, 2, 1], 80, &mut out);
+        assert_eq!(out, b"a   bb  c\n");
+    }
 }

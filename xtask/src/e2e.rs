@@ -344,6 +344,10 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             continue;
         }
         let mut common = crate::parse(&rest)?;
+        if name == "terminal" {
+            // The shell's working directory and the files its programs write there.
+            common.disk = Some(crate::e2e_terminal::prepare_disk(&out)?);
+        }
         if name == "files" {
             // The file manager works on a scratch data disk, checked from the host after.
             common.disk = Some(crate::e2e_files::prepare_disk(&out)?);

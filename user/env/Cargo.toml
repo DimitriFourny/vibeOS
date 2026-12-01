@@ -1,0 +1,12 @@
+[package]
+name = "env"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "env"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }

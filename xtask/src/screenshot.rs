@@ -364,6 +364,14 @@ impl Session {
             .map_err(|e| format!("serial input: {e}"))
     }
 
+    /// Writes raw bytes to the guest's serial console (Ctrl-C is `\x03`).
+    pub fn serial_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let w = self.stdin.as_mut().ok_or("no serial input")?;
+        w.write_all(bytes)
+            .and_then(|_| w.flush())
+            .map_err(|e| format!("serial input: {e}"))
+    }
+
     pub fn type_text(&mut self, text: &str) -> Result<(), String> {
         for c in text.chars() {
             let (shift, code) = qcode_for(c).ok_or_else(|| format!("cannot type '{c}'"))?;

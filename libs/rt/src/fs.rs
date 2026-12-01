@@ -1,9 +1,11 @@
 //! Files and directories: a small, `std::fs`-like API.
 //!
-//! Paths are **absolute** UTF-8 strings (`/data/notes/todo.txt`); `.` and `..` are resolved
-//! lexically by the kernel. `/` is the read-only system image (programs, fonts, `/etc`);
-//! `/data` is the persistent disk (when one is attached) — put user files and settings there.
-//! Names are up to [`NAME_MAX`] (255) bytes, paths up to [`PATH_MAX`] bytes.
+//! Paths are UTF-8 strings (`/data/notes/todo.txt`); `.` and `..` are resolved lexically.
+//! Relative paths (`notes/todo.txt`) resolve against the process working directory
+//! ([`crate::env::current_dir`]) here, before the kernel sees them. `/` is the read-only
+//! system image (programs, fonts, `/etc`); `/data` is the persistent disk (when one is
+//! attached) — put user files and settings there. Names are up to [`NAME_MAX`] (255) bytes,
+//! paths up to [`PATH_MAX`] bytes.
 //!
 //! ```ignore
 //! use vibe_rt::fs::{self, File, OpenOptions, SeekFrom};
@@ -67,32 +69,39 @@ pub mod raw {
     fn p(s: &str) -> (u64, u64) {
         (s.as_ptr() as u64, s.len() as u64)
     }
+    use crate::env::absolute as abs;
 
     pub fn mkdir(path: &str) -> Result<()> {
-        let (a, l) = p(path);
+        let path = abs(path);
+        let (a, l) = p(&path);
         call(nr::FS_MKDIR, [a, l, 0, 0, 0, 0]).map(drop)
     }
     pub fn unlink(path: &str) -> Result<()> {
-        let (a, l) = p(path);
+        let path = abs(path);
+        let (a, l) = p(&path);
         call(nr::FS_UNLINK, [a, l, 0, 0, 0, 0]).map(drop)
     }
     pub fn rmdir(path: &str) -> Result<()> {
-        let (a, l) = p(path);
+        let path = abs(path);
+        let (a, l) = p(&path);
         call(nr::FS_RMDIR, [a, l, 0, 0, 0, 0]).map(drop)
     }
     pub fn rename(from: &str, to: &str) -> Result<()> {
-        let ((a, l), (b, m)) = (p(from), p(to));
+        let (from, to) = (abs(from), abs(to));
+        let ((a, l), (b, m)) = (p(&from), p(&to));
         call(nr::FS_RENAME, [a, l, b, m, 0, 0]).map(drop)
     }
     pub fn stat(path: &str) -> Result<Stat> {
-        let (a, l) = p(path);
+        let path = abs(path);
+        let (a, l) = p(&path);
         let mut s = Stat::default();
         let out = &mut s as *mut Stat as u64;
         call(nr::FS_STAT, [a, l, out, core::mem::size_of::<Stat>() as u64, 0, 0])?;
         Ok(s)
     }
     pub fn statfs(path: &str) -> Result<StatFs> {
-        let (a, l) = p(path);
+        let path = abs(path);
+        let (a, l) = p(&path);
         let mut s = StatFs::default();
         let out = &mut s as *mut StatFs as u64;
         call(nr::FS_STATFS, [a, l, out, core::mem::size_of::<StatFs>() as u64, 0, 0])?;
@@ -326,7 +335,8 @@ impl File {
     /// Opens with raw `vibe_abi::fs` flags.
     pub fn open_flags(path: &str, flags: u32) -> Result<File> {
         // SAFETY: fresh handle owned by us.
-        sys::fs_open(path, flags).map(|h| File(unsafe { Handle::from_raw(h) }))
+        sys::fs_open(&crate::env::absolute(path), flags)
+            .map(|h| File(unsafe { Handle::from_raw(h) }))
     }
 
     pub fn from_handle(h: Handle) -> Self {
@@ -575,6 +585,7 @@ pub fn create_dir(path: &str) -> Result<()> {
 
 /// Creates a directory and every missing parent (existing directories are fine).
 pub fn create_dir_all(path: &str) -> Result<()> {
+    let path = &*crate::env::absolute(path);
     match raw::mkdir(path) {
         Ok(()) => return Ok(()),
         Err(Error::ALREADY_EXISTS) if metadata(path)?.is_dir() => return Ok(()),
@@ -600,6 +611,7 @@ pub fn remove_dir(path: &str) -> Result<()> {
 
 /// Removes a directory and everything in it (or a file).
 pub fn remove_dir_all(path: &str) -> Result<()> {
+    let path = &*crate::env::absolute(path);
     if !metadata(path)?.is_dir() {
         return remove_file(path);
     }
@@ -955,5 +967,34 @@ pub mod path {
             s.push('/');
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path::*;
+
+    #[test]
+    fn resolve_normalises() {
+        assert_eq!(resolve("/data", "x"), "/data/x");
+        assert_eq!(resolve("/data", "./x/../y"), "/data/y");
+        assert_eq!(resolve("/data/a", ".."), "/data");
+        assert_eq!(resolve("/data", "../../../.."), "/");
+        assert_eq!(resolve("/", ""), "/");
+        assert_eq!(resolve("/data", ""), "/data");
+        assert_eq!(resolve("/data", "/abs//p/"), "/abs/p");
+        assert_eq!(resolve("/data/", "a//b/./c/"), "/data/a/b/c");
+        assert_eq!(resolve("/x", "..."), "/x/...");
+    }
+
+    #[test]
+    fn components() {
+        assert_eq!(join("/", "a"), "/a");
+        assert_eq!(join("/data/", "/a"), "/data/a");
+        assert_eq!(parent("/a/b/"), Some("/a"));
+        assert_eq!(parent("/a"), Some("/"));
+        assert_eq!(parent("/"), None);
+        assert_eq!(file_name("/a/b/"), "b");
+        assert_eq!(file_name("/"), "");
     }
 }

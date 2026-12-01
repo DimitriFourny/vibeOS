@@ -20,6 +20,7 @@ pub fn run(mode: &str, args: &[&str]) -> i32 {
         "wm_flood" => crate::t_desktop::flood_child(),
         "exit" => args.first().and_then(|a| a.parse().ok()).unwrap_or(0),
         m if m.starts_with("polish.") => crate::t_polish::child(&m[7..], args),
+        m if m.starts_with("shell.") => crate::t_shell::child(&m[6..], args),
         "fswriter" => match (args.first(), args.get(1)) {
             (Some(p), Some(stop)) => crate::t_data::stream_writer(p, stop),
             _ => 2,

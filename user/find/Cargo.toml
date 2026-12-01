@@ -1,0 +1,14 @@
+[package]
+name = "find"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "find"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+# The shell's filename patterns (pure library).
+sh = { path = "../sh" }

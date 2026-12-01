@@ -44,13 +44,16 @@ libs/agent/    vibe-agent    the agent's core: provider wire formats (Anthropic 
                              the loop as a state machine, tools, sessions, agent.conf (pure library; also the
                              scripted fake model the tests use)
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
-                             std-like sockets and the DNS resolver (`net`), command-line plumbing (`cli`)
+                             std-like sockets and the DNS resolver (`net`), command-line plumbing (`cli`),
+                             working directory and variables (`env`), terminal sessions and `capture`
+                             (`session`), the line editor (`lineedit`)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
                              files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
-                             ifconfig, host, cksum), agent (the coding/operations agent), tests, gfxdemo;
-                             every crate here is built and installed as /bin/<name> in the system image
+                             ifconfig, host, cksum), text tools (grep, head, tail, wc, find, env, true,
+                             false), agent (the coding/operations agent), tests, gfxdemo; every crate here
+                             is built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
@@ -142,6 +145,35 @@ userspace).
   integer pixels and text/icons are rasterized at the scaled size. The wire protocol and the compositor are
   physical; custom canvases scale their own lengths with `CanvasDraw::px`. At 100 % output is unchanged.
 
+## Command line
+
+- **Streams**: a command-line program gets startup handles 0 = input and 1 = output (byte streams: a
+  channel, the console or a file) and, in a terminal, a `vibe_rt::tty` control channel (window size,
+  Ctrl-C). There is **one output stream**: messages go with the output. Ctrl-C rule: a parent delivers
+  INTERRUPT to a child that declared CATCH_INTERRUPT and terminates any other child.
+- **Sessions** (`vibe_rt::session`): the terminal side of that convention, shared by the GUI terminal, the
+  serial console and any remote shell: `Session::spawn(cmd, Some(winsize))`, `read_output(budget, f)`
+  (back-pressure, bounded work per call), `send`/`flush`/`close_input`, `set_size`, `interrupt` (applies the
+  rule), `try_status`, `kill`; never blocks, its handles go into any wait set. `Child` is the same rule for a
+  program whose streams the caller wired. `capture(cmd, input, max_output, deadline)` runs a program to
+  completion: output bounded (`truncated`), killed at the deadline (`timed_out`), exit code.
+- **Environment** (`vibe_rt::env`): the working directory and variables travel in the startup argument blob
+  after the arguments (behind the marker element `"\x1e"`; all of it within `limits::ARGS_MAX`), are parsed
+  on first use and inherited by children (`Command::current_dir`/`env`/`env_remove`/`env_clear`). Relative
+  paths in `vibe_rt::fs` resolve against the working directory (default `/data`, else `/`); the kernel and
+  `Command::new` take absolute paths only.
+- **Shell** (`/bin/sh`; its parser is the host-tested library `user/sh/src/syntax.rs`): interactive,
+  `sh -c '<commands>'` or `sh <script>`, exit status of the last command. Quoting `"..."`, `'...'`, `\`;
+  `$NAME`, `${NAME}`, `$?`; `NAME=value` (with a command: for it only), `export`, `unset`; `a | b | c`
+  (builtins too, at most 16), `;`, `&&`, `||`, `&`, newlines, `#` comments; `> f`, `>> f`, `< f` on any
+  command; `*`/`?` filename patterns. Status: 127 not found, 126 cannot execute, 130 Ctrl-C, 128+n
+  killed/crashed. Deliberately not POSIX: no `if`/`for`/`while`, functions, subshells, command
+  substitution, here-documents, `2>`, field splitting. On the serial console the shell runs a second shell
+  in a session, so Ctrl-C (byte 0x03) follows the same rule as in the GUI terminal; `TERM=dumb` keeps the
+  output plain text.
+- **Tools**: `grep TEXT` (fixed strings; `-i -n -v -r -l`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`),
+  `find` (`-name PATTERN`, `-type f|d`), `env`, `true`, `false`; files as arguments, or the input stream.
+
 ## Build, run, test
 
 ```sh
@@ -159,7 +191,9 @@ cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http:
                              # host's ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `run --relay` starts it with QEMU
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent)
+                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent; `-p sh` the shell's parser
+                             # and patterns, `-p vibe-rt` the runtime's pure parts: paths, environment encoding,
+                             # line editor)
 ```
 
 `cargo xtask <cmd> --tcg` forces software emulation; `--release` selects the release profile; `--uefi` boots

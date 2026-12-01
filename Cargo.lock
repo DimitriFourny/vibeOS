@@ -67,6 +67,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "env"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "false"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "files"
 version = "0.1.0"
 dependencies = [
@@ -76,10 +90,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "find"
+version = "0.1.0"
+dependencies = [
+ "sh",
+ "vibe-rt",
+]
+
+[[package]]
 name = "gfxdemo"
 version = "0.1.0"
 dependencies = [
  "vibe-gfx",
+ "vibe-rt",
+]
+
+[[package]]
+name = "grep"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "head"
+version = "0.1.0"
+dependencies = [
  "vibe-rt",
 ]
 
@@ -147,6 +183,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tail"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "terminal"
 version = "0.1.0"
 dependencies = [
@@ -167,6 +210,13 @@ dependencies = [
  "vibe-proto",
  "vibe-rt",
  "vibe-term",
+]
+
+[[package]]
+name = "true"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
 ]
 
 [[package]]
@@ -265,6 +315,13 @@ dependencies = [
  "vibe-gfx",
  "vibe-proto",
  "vibe-ui",
+]
+
+[[package]]
+name = "wc"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
 ]
 
 [[package]]

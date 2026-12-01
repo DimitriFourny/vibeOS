@@ -1,20 +1,26 @@
 //! Shell builtins that are not file commands: `help`, `clear`, `history`, `uname`, `date`,
-//! `uptime`; the `help` table and the builtin names for Tab completion.
+//! `uptime`, `export`, `unset`; the `help` table and the builtin names.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vibe_rt::sysinfo;
+use sh::syntax::valid_name;
 use vibe_rt::time::DateTime;
+use vibe_rt::{env, sysinfo};
 
 use crate::Shell;
 
-/// Every builtin (for Tab completion).
+/// Every builtin (for Tab completion; `run` is a prefix, not a command).
 pub const NAMES: &[&str] = &[
-    "cat", "cd", "clear", "cp", "date", "df", "echo", "exit", "help", "history", "jobs", "kill",
-    "ls", "mem", "mkdir", "mv", "poweroff", "ps", "pwd", "reboot", "rm", "rmdir", "run", "stat",
-    "sync", "threads", "touch", "uname", "uptime", "write",
+    "cat", "cd", "clear", "cp", "date", "df", "echo", "exit", "export", "help", "history", "jobs",
+    "kill", "ls", "mem", "mkdir", "mv", "poweroff", "ps", "pwd", "reboot", "rm", "rmdir", "run",
+    "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write",
 ];
+
+/// `name` runs inside the shell rather than as `/bin/<name>`.
+pub fn is_builtin(name: &str) -> bool {
+    name != "run" && NAMES.contains(&name)
+}
 
 /// `help`: (group, usage, description). New commands: add a row (and the name to `NAMES`).
 const HELP: &[(&str, &str, &str)] = &[
@@ -23,7 +29,7 @@ const HELP: &[(&str, &str, &str)] = &[
         "ls [-l] [path...]",
         "list directories (-l: kind, size, time)",
     ),
-    ("", "cat <file>... [> f]", "print (or copy into f) files"),
+    ("", "cat [file...]", "print files (none: copy the input)"),
     ("", "cd [dir], pwd", "change / print the working directory"),
     (
         "",
@@ -55,7 +61,11 @@ const HELP: &[(&str, &str, &str)] = &[
         "<prog> [args] [&]",
         "run /bin/<prog> (or a path); & = background",
     ),
-    ("", "run <prog> [args] [&]", "the same"),
+    (
+        "",
+        "run <prog> [args] [&]",
+        "the same (also for a name a builtin has)",
+    ),
     ("", "jobs, kill <pid>", "list / stop background jobs"),
     ("System", "ps, threads", "processes, threads"),
     ("", "mem, uptime", "memory and CPU use; time since boot"),
@@ -63,17 +73,27 @@ const HELP: &[(&str, &str, &str)] = &[
     ("", "poweroff, reboot", "turn the machine off / restart it"),
     (
         "Shell",
-        "echo [-n] [-e] ... [> f]",
+        "echo [-n] [-e] ...",
         "print arguments (-e: '\\e' '\\n' '\\xHH')",
     ),
+    (
+        "",
+        "NAME=value, export, unset",
+        "set a variable; pass it to programs; remove it",
+    ),
     ("", "clear, history", "clear the screen; list the history"),
-    ("", "help, exit", ""),
+    ("", "help, exit [n]", ""),
 ];
 
 const NOTES: &[(&str, &str)] = &[
     (
         "Syntax",
-        "\"a b\", 'a b' and \\ quote; > f, >> f redirect echo and cat",
+        "\"a b\", 'a b' and \\ quote; $NAME ${NAME} $?; * and ? match files",
+    ),
+    ("", "a | b, a; b, a && b, a || b, > f, >> f, < f, # comment"),
+    (
+        "",
+        "one output stream per program: messages go with the output (no 2>)",
     ),
     (
         "Keys",
@@ -129,12 +149,23 @@ pub fn unescape(s: &str) -> String {
 impl Shell {
     /// SGR `code` in a terminal, nothing elsewhere (the serial log stays plain text).
     pub fn sgr<'a>(&self, code: &'a str) -> &'a str {
-        if self.term.color { code } else { "" }
+        if self.term.color && !self.redirected {
+            code
+        } else {
+            ""
+        }
     }
 
     /// Runs `cmd` if it is one of these builtins; `false` if it is not.
-    pub fn builtin(&mut self, cmd: &str, args: &[&str]) -> bool {
+    pub fn shell_builtin(&mut self, cmd: &str, args: &[&str]) -> bool {
         match cmd {
+            "export" => self.export(args),
+            "unset" => {
+                for a in args {
+                    env::remove_var(a);
+                    self.locals.retain(|(k, _)| k != a);
+                }
+            }
             "help" => self.help(),
             "clear" => {
                 let _ = self.out.write(b"\x1b[H\x1b[2J\x1b[3J");
@@ -179,6 +210,39 @@ impl Shell {
         true
     }
 
+    /// `export` lists the exported variables; `export NAME[=value]...` exports them.
+    fn export(&mut self, args: &[&str]) {
+        if args.is_empty() {
+            for (k, v) in env::vars() {
+                out!(self, "{}={}\n", k, v);
+            }
+            return;
+        }
+        for a in args {
+            let (name, value) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(String::from(v))),
+                None => (*a, None),
+            };
+            if !valid_name(name) {
+                err!(self, "export: {}: not a valid name\n", name);
+                continue;
+            }
+            let local = self.locals.iter().position(|(k, _)| k == name);
+            let value = match (value, local) {
+                (Some(v), _) => Some(v),
+                (None, Some(i)) => Some(self.locals[i].1.clone()),
+                // Unset and no value: nothing to pass on.
+                (None, None) => None,
+            };
+            self.locals.retain(|(k, _)| k != name);
+            if let Some(v) = value
+                && env::set_var(name, &v).is_err()
+            {
+                err!(self, "export: {}: invalid value\n", name);
+            }
+        }
+    }
+
     fn help(&mut self) {
         let (b, d, r) = (
             self.sgr("\x1b[1m"),
@@ -196,7 +260,7 @@ impl Shell {
 
     fn date(&mut self) {
         let Ok(ns) = vibe_rt::time::wall_clock_ns() else {
-            return out!(self, "date: no real-time clock\n");
+            return err!(self, "date: no real-time clock\n");
         };
         // The desktop's `tz=<minutes>` boot option, if any.
         let tz: i64 = sysinfo::cmdline()
