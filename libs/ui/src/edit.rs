@@ -132,6 +132,30 @@ impl EditBuffer {
         self.anchor = self.caret;
     }
 
+    /// Clears the text and the undo/redo history, overwriting every byte they held first
+    /// (a field that received a secret by mistake). Covers this buffer only: copies made
+    /// elsewhere (the clipboard, text shaped for display) are not reached.
+    pub fn wipe(&mut self) {
+        fn zero(s: &mut String) {
+            let mut v = core::mem::take(s).into_bytes();
+            // The whole allocation, spare capacity included (earlier, longer contents).
+            v.clear();
+            v.resize(v.capacity(), 0);
+            core::hint::black_box(&mut v);
+        }
+        let old = self.text.len();
+        zero(&mut self.text);
+        for st in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            for op in &mut st.ops {
+                zero(&mut op.del);
+                zero(&mut op.ins);
+            }
+        }
+        self.reset_after_load(old);
+        self.caret = 0;
+        self.anchor = 0;
+    }
+
     /// Replaces the whole text with `text` exactly as given (no character is filtered: a
     /// document's `\r` or other control characters survive a load/save round trip), caret
     /// at the start, history cleared. Takes the string to avoid copying large documents.
@@ -614,6 +638,20 @@ impl EditBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_clears_text_and_history() {
+        let mut b = EditBuffer::new("", false);
+        b.insert("secret one");
+        b.select_all();
+        b.insert("two");
+        assert!(b.can_undo());
+        b.wipe();
+        assert_eq!(b.text(), "");
+        assert!(!b.can_undo());
+        b.undo();
+        assert_eq!(b.text(), "");
+    }
 
     #[test]
     fn insert_delete_replace() {

@@ -505,6 +505,26 @@ impl<M: Clone + 'static> Ui<M> {
 
     /// Sets the text of a label, button, checkbox, text field or text area. Only that widget
     /// is repainted; layout runs only if its size changes.
+    /// Empties a text field or area, overwriting its text and undo history first
+    /// ([`crate::EditBuffer::wipe`]).
+    pub fn wipe_text(&mut self, id: WidgetId) {
+        let Some(i) = self.core.index(id) else { return };
+        let t = self.core.theme;
+        match &mut self.core.nodes[i].kind {
+            Kind::TextField(f) => {
+                f.buf.wipe();
+                f.text_changed(&t);
+                self.core.repaint(i);
+            }
+            Kind::TextArea(a) => {
+                a.buf.wipe();
+                a.invalidate();
+                self.core.rearrange(i);
+            }
+            _ => {}
+        }
+    }
+
     pub fn set_text(&mut self, id: WidgetId, text: &str) {
         let Some(i) = self.core.index(id) else { return };
         let t = self.core.theme;
