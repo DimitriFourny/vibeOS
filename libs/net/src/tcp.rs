@@ -302,8 +302,22 @@ impl Tcb {
         self.rx.alloc() && self.tx.alloc()
     }
 
+    /// Buffer capacity reserved (what budgets count).
     pub fn buffer_bytes(&self) -> usize {
         self.rx.allocated_bytes() + self.tx.allocated_bytes()
+    }
+
+    /// Buffer memory held now (pages present).
+    pub fn resident_bytes(&self) -> usize {
+        self.rx.resident_bytes() + self.tx.resident_bytes()
+    }
+
+    /// Tests: both rings may hold at most `pages` pages each (more fails like an allocator
+    /// that has none).
+    #[doc(hidden)]
+    pub fn set_page_limit(&mut self, pages: usize) {
+        self.rx.set_page_limit(pages);
+        self.tx.set_page_limit(pages);
     }
 
     fn free_buffers(&mut self) {
@@ -383,7 +397,10 @@ impl Tcb {
             return Ok(0);
         }
         match self.tx.push(data) {
-            0 => Err(Error::WouldBlock),
+            0 if self.tx.free() == 0 => Err(Error::WouldBlock),
+            // Room, but no page for it: an error, not "wait for room" (nothing signals when
+            // memory comes back, and the socket stays writable).
+            0 => Err(Error::NoMemory),
             n => Ok(n),
         }
     }
@@ -506,6 +523,7 @@ impl Tcb {
         self.cancel_timers();
         self.tx.free_storage();
         self.asm.clear();
+        self.rx.discard_ahead();
         if self.rx.is_empty() {
             self.rx.free_storage();
         }
@@ -1011,7 +1029,12 @@ impl Tcb {
         }
         if !data.is_empty() {
             if off == 0 {
-                self.rx.write_at(0, data);
+                if !self.rx.write_at(0, data) {
+                    // No page for it: as if lost (the peer resends it); the ACK tells it
+                    // where we are.
+                    self.ack_now = true;
+                    return;
+                }
                 let _ = self.asm.add(0, data.len() as u32);
                 let n = self.asm.take_front();
                 self.rx.commit(n as usize);
@@ -1027,9 +1050,11 @@ impl Tcb {
                     self.delack_at = Some(now + self.p.delayed_ack);
                 }
             } else {
-                // Out of order: stash at its offset, duplicate ACK at once.
-                if self.asm.add(off as u32, (off + data.len()) as u32) {
-                    self.rx.write_at(off, data);
+                // Out of order: stash at its offset (if the assembler can track it and a page
+                // can be had), duplicate ACK at once.
+                let mut asm = self.asm.clone();
+                if asm.add(off as u32, (off + data.len()) as u32) && self.rx.write_at(off, data) {
+                    self.asm = asm;
                 }
                 if self.ack_now {
                     self.dup_acks_owed = (self.dup_acks_owed + 1).min(3);
@@ -1065,6 +1090,7 @@ impl Tcb {
         // as soon as the application has read what is left (see `recv`).
         self.tx.free_storage();
         self.asm.clear();
+        self.rx.discard_ahead();
         if self.rx.is_empty() {
             self.rx.free_storage();
         }
@@ -1129,8 +1155,17 @@ impl Tcb {
             || (self.fin_sent && self.snd_nxt.wrapping_sub(self.snd_una) as usize > self.tx.len())
     }
 
-    /// Next segment to send now, if any. Updates send state as if it was sent.
-    pub fn next_segment(&mut self, now: u64) -> Option<Out> {
+    /// Largest payload the next [`next_segment`](Self::next_segment) can carry (a bound
+    /// for sizing its buffer).
+    pub fn max_payload(&self) -> usize {
+        self.tx.len().min(self.mss as usize)
+    }
+
+    /// Next segment to send now, if any, with at most `max_len` bytes of payload (the caller
+    /// could only get a smaller buffer; the peer takes any size up to its MSS). Updates send
+    /// state as if it was sent.
+    pub fn next_segment(&mut self, now: u64, max_len: usize) -> Option<Out> {
+        let mss = (self.mss as usize).min(max_len).max(1);
         match self.state {
             State::Closed | State::Listen => return None,
             State::SynSent | State::SynReceived => {
@@ -1181,7 +1216,7 @@ impl Tcb {
         }
         if self.rexmit_one {
             self.rexmit_one = false;
-            let len = self.tx.len().min(self.mss as usize);
+            let len = self.tx.len().min(mss);
             let fin = self.fin_sent && !self.fin_acked && len == self.tx.len();
             if len > 0 || fin {
                 let mut flags = ACK;
@@ -1209,9 +1244,9 @@ impl Tcb {
         let in_flight = self.snd_nxt.wrapping_sub(self.snd_una);
         let wnd = self.snd_wnd.min(self.cwnd.max(self.mss));
         let usable = wnd.saturating_sub(in_flight) as usize;
-        let mut len = avail.min(usable).min(self.mss as usize);
+        let mut len = avail.min(usable).min(mss);
         // Sender SWS avoidance: no runt segments while others are in flight.
-        if len < self.mss as usize && len < avail && in_flight > 0 {
+        if len < mss && len < avail && in_flight > 0 {
             len = 0;
         }
         let fin = self.fin_queued && !self.fin_pending_sent() && off + len == self.tx.len();

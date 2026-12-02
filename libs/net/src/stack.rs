@@ -9,6 +9,7 @@ use crate::Error;
 use crate::addr::{IpAddr, Ipv4Addr, MacAddr, SocketAddr};
 use crate::arp::{self, Resolve};
 use crate::dhcp::{self, Lease};
+use crate::ring::PAGE;
 use crate::rng::Rng;
 use crate::tcp::{self, State as TcpState, Tcb};
 use crate::wire::{self, eth, icmp, ipv4, udp};
@@ -232,7 +233,32 @@ enum TcpMode {
     /// Fresh or bound socket.
     Idle,
     Listen(Listener),
-    Conn(alloc::boxed::Box<Tcb>),
+    Conn(TcbBox),
+}
+
+/// A TCB on the heap, allocated fallibly (anyone's SYN makes one).
+struct TcbBox(alloc::boxed::Box<[Tcb]>);
+
+impl TcbBox {
+    fn new(t: Tcb) -> Option<TcbBox> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(1).ok()?;
+        v.push(t);
+        Some(TcbBox(v.into_boxed_slice()))
+    }
+}
+
+impl core::ops::Deref for TcbBox {
+    type Target = Tcb;
+    fn deref(&self) -> &Tcb {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for TcbBox {
+    fn deref_mut(&mut self) -> &mut Tcb {
+        &mut self.0[0]
+    }
 }
 
 struct TcpSock {
@@ -269,7 +295,67 @@ struct Slot {
     sock: Option<Socket>,
 }
 
-/// A non-TCP packet waiting to be sent (ICMP, UDP, DHCP): transport header + payload.
+/// The socket table: slots in page-sized chunks taken as it grows (one contiguous table
+/// for a thousand sockets would need a block of over 100 KiB).
+struct Slots {
+    chunks: Vec<alloc::boxed::Box<[Slot]>>,
+    len: usize,
+}
+
+impl Slots {
+    const PER_CHUNK: usize = PAGE / core::mem::size_of::<Slot>();
+
+    const fn new() -> Slots {
+        Slots {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<&Slot> {
+        (i < self.len).then(|| &self.chunks[i / Self::PER_CHUNK][i % Self::PER_CHUNK])
+    }
+
+    fn get_mut(&mut self, i: usize) -> Option<&mut Slot> {
+        (i < self.len).then(|| &mut self.chunks[i / Self::PER_CHUNK][i % Self::PER_CHUNK])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Slot> {
+        self.chunks.iter().flat_map(|c| c.iter()).take(self.len)
+    }
+
+    /// One more slot (empty, generation 1); its index, or `None` if memory ran out.
+    fn grow(&mut self) -> Option<usize> {
+        if self.len == self.chunks.len() * Self::PER_CHUNK {
+            self.chunks.try_reserve(1).ok()?;
+            let mut c = Vec::new();
+            c.try_reserve_exact(Self::PER_CHUNK).ok()?;
+            c.resize_with(Self::PER_CHUNK, || Slot {
+                generation: 1,
+                sock: None,
+            });
+            self.chunks.push(c.into_boxed_slice());
+        }
+        self.len += 1;
+        Some(self.len - 1)
+    }
+}
+
+impl core::ops::Index<usize> for Slots {
+    type Output = Slot;
+    fn index(&self, i: usize) -> &Slot {
+        self.get(i).expect("slot index in range")
+    }
+}
+
+impl core::ops::IndexMut<usize> for Slots {
+    fn index_mut(&mut self, i: usize) -> &mut Slot {
+        self.get_mut(i).expect("slot index in range")
+    }
+}
+
+/// A packet waiting to be sent (ICMP, UDP, DHCP, RSTs): `ipv4::HEADER_LEN` bytes of room
+/// for the IP header (loopback hands the buffer on as it is), then the transport packet.
 struct CtlPkt {
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -285,6 +371,14 @@ enum Route {
 }
 
 const MAX_CTL: usize = 128;
+
+/// A zeroed control packet buffer for a transport packet of `len` bytes (see [`CtlPkt`]).
+fn ctl_buf(len: usize) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(ipv4::HEADER_LEN + len).ok()?;
+    v.resize(ipv4::HEADER_LEN + len, 0);
+    Some(v)
+}
 const MAX_CTL_BYTES: usize = 256 * 1024;
 const MAX_ARP_OUT: usize = 32;
 const MAX_LOOP: usize = 512;
@@ -307,7 +401,7 @@ pub struct Stack {
     dhcp: Option<dhcp::Client>,
     arp: arp::Cache,
     // sockets
-    slots: Vec<Slot>,
+    slots: Slots,
     free_slots: Vec<u16>,
     live: usize,
     tcp_conns: BTreeMap<(SocketAddr, SocketAddr), u16>,
@@ -346,7 +440,7 @@ impl Stack {
             mode: AddrMode::Static,
             dhcp: cfg.mac.map(dhcp::Client::new),
             arp: arp::Cache::new(),
-            slots: Vec::new(),
+            slots: Slots::new(),
             free_slots: Vec::new(),
             live: 0,
             tcp_conns: BTreeMap::new(),
@@ -512,16 +606,7 @@ impl Stack {
         };
         let idx = match self.free_slots.pop() {
             Some(i) => i,
-            None => {
-                if self.slots.try_reserve(1).is_err() {
-                    return Err(Error::NoBuffers);
-                }
-                self.slots.push(Slot {
-                    generation: 1,
-                    sock: None,
-                });
-                (self.slots.len() - 1) as u16
-            }
+            None => self.slots.grow().ok_or(Error::NoMemory)? as u16,
         };
         self.slots[idx as usize].sock = Some(sock);
         self.live += 1;
@@ -749,8 +834,20 @@ impl Stack {
 
     /// Sockets whose readiness may have changed since the last call, with their readiness.
     pub fn take_events(&mut self, out: &mut Vec<(SocketId, Readiness)>) {
-        let changed = core::mem::take(&mut self.changed);
-        for &i in &changed {
+        self.take_events_max(out, usize::MAX);
+    }
+
+    /// Like [`take_events`](Self::take_events), but at most `max` sockets, and only as many
+    /// as `out` has room for beyond what it holds: no allocation (unless `max` is
+    /// `usize::MAX`). `true` if some are left for another call.
+    pub fn take_events_max(&mut self, out: &mut Vec<(SocketId, Readiness)>, max: usize) -> bool {
+        let n = if max == usize::MAX {
+            self.changed.len()
+        } else {
+            self.changed.len().min(max).min(out.capacity() - out.len())
+        };
+        for k in 0..n {
+            let i = self.changed[k];
             let r = self.readiness_of(i);
             let id = self.id_of(i);
             if let Some(s) = self.sock_mut(i) {
@@ -761,8 +858,8 @@ impl Stack {
                 }
             }
         }
-        self.changed = changed;
-        self.changed.clear();
+        self.changed.drain(..n);
+        !self.changed.is_empty()
     }
 
     pub fn socket_count(&self) -> usize {
@@ -1123,17 +1220,20 @@ impl Stack {
                 let iss = self.isn(local, remote, now);
                 let mss = (self.mtu_to(dst) - 40) as u32;
                 let mut tcb = Tcb::connect(local, remote, iss, p, mss);
-                if !tcb.alloc_buffers() {
-                    if !held {
-                        self.release_tcp_port(port);
+                let tcb = match tcb.alloc_buffers().then(|| TcbBox::new(tcb)).flatten() {
+                    Some(t) => t,
+                    None => {
+                        if !held {
+                            self.release_tcp_port(port);
+                        }
+                        return Err(Error::NoMemory);
                     }
-                    return Err(Error::NoBuffers);
-                }
+                };
                 if let Some(Proto::Tcp(t)) = self.proto_mut(i) {
                     t.local = local;
                     t.port_held = true;
                     t.error = None;
-                    t.mode = TcpMode::Conn(alloc::boxed::Box::new(tcb));
+                    t.mode = TcpMode::Conn(tcb);
                 }
                 self.tcp_conns.insert((local, remote), i);
                 self.counters.tcp_active_opens += 1;
@@ -1300,18 +1400,16 @@ impl Stack {
         } else {
             local.ip.v4()
         };
-        let mut pkt = Vec::new();
-        match kind {
+        let pkt = match kind {
             Kind::Udp => {
                 if data.len() + udp::HEADER_LEN + ipv4::HEADER_LEN > mtu {
                     return Err(Error::TooBig);
                 }
-                if pkt.try_reserve_exact(udp::HEADER_LEN + data.len()).is_err() {
-                    return Err(Error::NoBuffers);
-                }
-                pkt.resize(udp::HEADER_LEN, 0);
-                pkt.extend_from_slice(data);
-                udp::emit(&mut pkt, src, dst, local.port, to.port, data.len());
+                let mut pkt = ctl_buf(udp::HEADER_LEN + data.len()).ok_or(Error::NoMemory)?;
+                let t = &mut pkt[ipv4::HEADER_LEN..];
+                t[udp::HEADER_LEN..].copy_from_slice(data);
+                udp::emit(t, src, dst, local.port, to.port, data.len());
+                pkt
             }
             Kind::Ping => {
                 // The caller supplies the ICMP header (type 8, code 0, sequence); we set the
@@ -1322,15 +1420,15 @@ impl Stack {
                 if data.len() + ipv4::HEADER_LEN > mtu {
                     return Err(Error::TooBig);
                 }
-                if pkt.try_reserve_exact(data.len()).is_err() {
-                    return Err(Error::NoBuffers);
-                }
-                pkt.extend_from_slice(data);
-                pkt[4..6].copy_from_slice(&local.port.to_be_bytes());
-                icmp::fix_checksum(&mut pkt);
+                let mut pkt = ctl_buf(data.len()).ok_or(Error::NoMemory)?;
+                let t = &mut pkt[ipv4::HEADER_LEN..];
+                t.copy_from_slice(data);
+                t[4..6].copy_from_slice(&local.port.to_be_bytes());
+                icmp::fix_checksum(t);
+                pkt
             }
             Kind::Tcp => return Err(Error::Invalid),
-        }
+        };
         let proto = if kind == Kind::Udp {
             ipv4::PROTO_UDP
         } else {
@@ -1338,6 +1436,57 @@ impl Stack {
         };
         self.queue_ctl(src, dst, proto, pkt);
         Ok(data.len())
+    }
+
+    /// Largest datagram (payload bytes: after the UDP header, or the whole ICMP message for
+    /// ping sockets) a send to `to` (`None`: the connected peer) can carry: the path's MTU,
+    /// there is no fragmentation. Lets a caller refuse a datagram before buffering it.
+    pub fn datagram_limit(&self, id: SocketId, to: Option<SocketAddr>) -> Result<usize, Error> {
+        let i = self.lookup(id)?;
+        let (kind, to) = match self.proto(i) {
+            Some(Proto::Dgram(k, d)) => (*k, to.or(d.remote).ok_or(Error::NotConnected)?),
+            Some(Proto::Tcp(_)) => return Err(Error::Invalid),
+            None => return Err(Error::BadSocket),
+        };
+        let mtu = match self.route(to.ip.v4())? {
+            Route::Loopback => self.cfg.loopback_mtu,
+            _ => self.cfg.mtu,
+        };
+        let hdr = ipv4::HEADER_LEN
+            + if kind == Kind::Udp {
+                udp::HEADER_LEN
+            } else {
+                0
+            };
+        Ok(mtu.saturating_sub(hdr))
+    }
+
+    /// Takes the next datagram whole: its bytes as they were queued (no copy, no
+    /// allocation) and where it came from (`truncated` is false: the caller truncates).
+    pub fn recv_datagram(&mut self, id: SocketId) -> Result<(Vec<u8>, DatagramMeta), Error> {
+        let i = self.lookup(id)?;
+        let r = match self.proto_mut(i) {
+            Some(Proto::Dgram(_, d)) => match d.rxq.pop_front() {
+                Some(dg) => {
+                    d.rx_bytes -= dg.data.len();
+                    let meta = DatagramMeta {
+                        from: dg.from,
+                        ttl: dg.ttl,
+                        truncated: false,
+                        len: dg.data.len(),
+                    };
+                    Ok((dg.data, meta))
+                }
+                None => match d.error.take() {
+                    Some(e) => Err(e),
+                    None => Err(Error::WouldBlock),
+                },
+            },
+            Some(Proto::Tcp(_)) => return Err(Error::Invalid),
+            None => return Err(Error::BadSocket),
+        };
+        self.touched(i);
+        r
     }
 
     pub fn recv_from(
@@ -1419,9 +1568,28 @@ impl Stack {
 
     /// Every socket the stack holds, including orphans finishing their close and accepted-
     /// queue children nobody took yet (diagnostics, system monitors).
+    /// (Stops short if `out` cannot grow.)
     pub fn sockets(&self, out: &mut Vec<SocketSummary>) {
-        for (i, slot) in self.slots.iter().enumerate() {
+        let _ = self.sockets_from(0, usize::MAX, out);
+    }
+
+    /// Like [`sockets`](Self::sockets), a batch at a time: at most `max` sockets from table
+    /// position `from` on (0 to start); returns where the next batch starts, `None` after
+    /// the last. `out` grows by at most `max` (fallibly: it stops short when memory runs
+    /// out). Sockets made or freed between batches may be missed or seen once.
+    pub fn sockets_from(
+        &self,
+        from: usize,
+        max: usize,
+        out: &mut Vec<SocketSummary>,
+    ) -> Option<usize> {
+        let mut taken = 0;
+        for (i, slot) in self.slots.iter().enumerate().skip(from) {
             let Some(s) = &slot.sock else { continue };
+            if taken == max || out.try_reserve(1).is_err() {
+                return Some(i);
+            }
+            taken += 1;
             let mut e = SocketSummary {
                 id: SocketId::new(i, slot.generation),
                 kind: Kind::Tcp,
@@ -1464,6 +1632,33 @@ impl Stack {
             }
             out.push(e);
         }
+        None
+    }
+
+    /// Tests: each buffer of connection `id` may hold at most `pages` pages at once (taking
+    /// one more fails like an allocator that has none).
+    #[doc(hidden)]
+    pub fn set_page_limit(&mut self, id: SocketId, pages: usize) -> Result<(), Error> {
+        let i = self.lookup(id)?;
+        let tcb = self.tcb_mut(i).ok_or(Error::NotConnected)?;
+        tcb.set_page_limit(pages);
+        Ok(())
+    }
+
+    /// Buffer memory the stack's connections hold now (pages present; [`buffer_bytes`]
+    /// (Self::buffer_bytes) is what they reserved).
+    pub fn resident_buffer_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .filter_map(|s| match &s.sock.as_ref()?.proto {
+                Proto::Tcp(TcpSock {
+                    mode: TcpMode::Conn(t),
+                    ..
+                }) => Some(t.resident_bytes()),
+                Proto::Dgram(_, d) => Some(d.rx_bytes),
+                _ => None,
+            })
+            .sum()
     }
 
     pub fn socket_info(&self, id: SocketId) -> Result<SocketInfo, Error> {
@@ -1637,9 +1832,12 @@ impl Stack {
             return;
         }
         let quote = orig.len().min(ipv4::HEADER_LEN + 8 + 40);
-        let mut pkt = vec![0u8; icmp::HEADER_LEN + quote];
-        pkt[icmp::HEADER_LEN..].copy_from_slice(&orig[..quote]);
-        icmp::emit(&mut pkt, icmp::DEST_UNREACHABLE, code, [0; 4], quote);
+        let Some(mut pkt) = ctl_buf(icmp::HEADER_LEN + quote) else {
+            return;
+        };
+        let t = &mut pkt[ipv4::HEADER_LEN..];
+        t[icmp::HEADER_LEN..].copy_from_slice(&orig[..quote]);
+        icmp::emit(t, icmp::DEST_UNREACHABLE, code, [0; 4], quote);
         let src = if h.dst.is_loopback() {
             h.dst
         } else {
@@ -1659,13 +1857,13 @@ impl Stack {
                 if h.dst.is_broadcast() || !h.src.is_unicast() {
                     return; // no smurf amplification
                 }
-                let mut pkt = Vec::new();
-                if pkt.try_reserve_exact(b.len()).is_err() {
+                let Some(mut pkt) = ctl_buf(b.len()) else {
                     return;
-                }
-                pkt.extend_from_slice(b);
-                pkt[0] = icmp::ECHO_REPLY;
-                icmp::fix_checksum(&mut pkt);
+                };
+                let t = &mut pkt[ipv4::HEADER_LEN..];
+                t.copy_from_slice(b);
+                t[0] = icmp::ECHO_REPLY;
+                icmp::fix_checksum(t);
                 self.counters.icmp_echo_replies += 1;
                 self.queue_ctl(h.dst, h.src, ipv4::PROTO_ICMP, pkt);
             }
@@ -1937,10 +2135,14 @@ impl Stack {
         }
         let iss = self.isn(local, remote, now);
         let mss = (self.mtu_to(remote.ip.v4()).saturating_sub(40)).max(64) as u32;
-        let tcb = Tcb::accept_syn(local, remote, iss, self.cfg.tcp, mss, seg);
+        let Some(tcb) = TcbBox::new(Tcb::accept_syn(local, remote, iss, self.cfg.tcp, mss, seg))
+        else {
+            self.counters.tcp_listen_drops += 1;
+            return;
+        };
         let c = match self.alloc_slot(Proto::Tcp(TcpSock {
             local,
-            mode: TcpMode::Conn(alloc::boxed::Box::new(tcb)),
+            mode: TcpMode::Conn(tcb),
             parent: Some(l),
             port_held: false,
             error: None,
@@ -1988,9 +2190,11 @@ impl Stack {
     }
 
     fn queue_rst(&mut self, local: SocketAddr, remote: SocketAddr, r: wire::tcp::Repr) {
-        let mut pkt = vec![0u8; wire::tcp::HEADER_LEN];
+        let Some(mut pkt) = ctl_buf(wire::tcp::HEADER_LEN) else {
+            return;
+        };
         let (src, dst) = (local.ip.v4(), remote.ip.v4());
-        wire::tcp::emit(&mut pkt, &r, src, dst, 0);
+        wire::tcp::emit(&mut pkt[ipv4::HEADER_LEN..], &r, src, dst, 0);
         self.counters.tcp_resets_sent += 1;
         self.queue_ctl(src, dst, ipv4::PROTO_TCP, pkt);
     }
@@ -2001,10 +2205,13 @@ impl Stack {
         } else {
             self.addr.map_or(Ipv4Addr::UNSPECIFIED, |a| a.0)
         };
-        let mut pkt = vec![0u8; udp::HEADER_LEN];
-        pkt.extend_from_slice(&o.payload);
+        let Some(mut pkt) = ctl_buf(udp::HEADER_LEN + o.payload.len()) else {
+            return;
+        };
+        let t = &mut pkt[ipv4::HEADER_LEN..];
+        t[udp::HEADER_LEN..].copy_from_slice(&o.payload);
         udp::emit(
-            &mut pkt,
+            t,
             src,
             o.dst,
             dhcp::CLIENT_PORT,
@@ -2072,30 +2279,16 @@ impl Stack {
         n
     }
 
-    fn loop_packet(&mut self, src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) {
-        if self.loopq.len() >= MAX_LOOP {
+    /// Queues a looped-back packet: `p` is the transport packet behind
+    /// `ipv4::HEADER_LEN` bytes of room for the IP header, written here.
+    fn loop_push(&mut self, mut p: Vec<u8>, src: Ipv4Addr, dst: Ipv4Addr, proto: u8) {
+        if self.loopq.len() >= MAX_LOOP || self.loopq.try_reserve(1).is_err() {
             self.counters.tx_dropped += 1;
             return;
         }
-        let mut p = Vec::new();
-        if p.try_reserve_exact(ipv4::HEADER_LEN + payload.len())
-            .is_err()
-        {
-            self.counters.tx_dropped += 1;
-            return;
-        }
-        p.resize(ipv4::HEADER_LEN, 0);
-        p.extend_from_slice(payload);
+        let len = p.len() - ipv4::HEADER_LEN;
         let id = self.next_ip_id();
-        ipv4::emit(
-            &mut p,
-            src,
-            dst,
-            proto,
-            ipv4::DEFAULT_TTL,
-            id,
-            payload.len(),
-        );
+        ipv4::emit(&mut p, src, dst, proto, ipv4::DEFAULT_TTL, id, len);
         self.counters.loopback_packets += 1;
         self.loopq.push_back(p);
     }
@@ -2155,7 +2348,7 @@ impl Stack {
                 Route::Loopback => {
                     let c = self.ctlq.remove(k).expect("index valid");
                     self.ctl_bytes -= c.data.len();
-                    self.loop_packet(src, dst, proto, &c.data);
+                    self.loop_push(c.data, src, dst, proto);
                     continue;
                 }
                 Route::Broadcast => MacAddr::BROADCAST,
@@ -2175,12 +2368,12 @@ impl Stack {
             let Some(buf) = link.tx_buffer() else { return };
             let c = &self.ctlq[k];
             let off = eth::HEADER_LEN + ipv4::HEADER_LEN;
-            let len = c.data.len();
+            let len = c.data.len() - ipv4::HEADER_LEN;
             if off + len > buf.len() {
                 self.drop_ctl(k);
                 continue;
             }
-            buf[off..off + len].copy_from_slice(&c.data);
+            buf[off..off + len].copy_from_slice(&c.data[ipv4::HEADER_LEN..]);
             let n = self.finish_frame(buf, mac, src, dst, proto, len);
             link.commit(n);
             self.count_tx(n);
@@ -2288,27 +2481,46 @@ impl Stack {
         loop {
             match route {
                 Route::Loopback => {
+                    const HDRS: usize =
+                        ipv4::HEADER_LEN + wire::tcp::HEADER_LEN + wire::tcp::MAX_OPTIONS;
                     let mtu = self.cfg.loopback_mtu;
                     let Some(tcb) = self.tcb_mut(i) else {
                         return Ok(());
                     };
-                    let Some(out) = tcb.next_segment(now) else {
+                    // The packet is built in place, in one fallible allocation. When no block
+                    // that large is free, segments shrink to fit a page rather than fail.
+                    let mut p = Vec::new();
+                    let bound = HDRS + tcb.max_payload();
+                    let max_len = if p.try_reserve_exact(bound).is_ok() {
+                        usize::MAX
+                    } else if p.try_reserve_exact(PAGE.min(bound)).is_ok() {
+                        PAGE - HDRS
+                    } else {
+                        // Not even a page: the retransmission timer tries again.
+                        tcb.ensure_timer(now);
+                        self.counters.tx_dropped += 1;
                         return Ok(());
                     };
-                    let mut seg =
-                        vec![0u8; wire::tcp::HEADER_LEN + wire::tcp::MAX_OPTIONS + out.len];
+                    let Some(out) = tcb.next_segment(now, max_len) else {
+                        return Ok(());
+                    };
                     let hl = wire::tcp::header_len(&out.repr.opts);
-                    let n = tcb.tx.peek_at(out.data_off, &mut seg[hl..hl + out.len]);
+                    let total = ipv4::HEADER_LEN + hl + out.len;
+                    debug_assert!(total <= mtu && total <= p.capacity());
+                    p.resize(total, 0);
+                    let n = tcb
+                        .tx
+                        .peek_at(out.data_off, &mut p[ipv4::HEADER_LEN + hl..]);
                     debug_assert_eq!(n, out.len);
-                    debug_assert!(hl + out.len + ipv4::HEADER_LEN <= mtu);
-                    wire::tcp::emit(&mut seg, &out.repr, src, dst, out.len);
-                    seg.truncate(hl + out.len);
-                    self.loop_packet(src, dst, ipv4::PROTO_TCP, &seg);
+                    wire::tcp::emit(&mut p[ipv4::HEADER_LEN..], &out.repr, src, dst, out.len);
+                    self.loop_push(p, src, dst, ipv4::PROTO_TCP);
                 }
                 Route::Broadcast => return Ok(()),
                 Route::Via(nh) => {
                     let Some(mac) = self.neighbour(nh, now) else {
-                        if !self.arp_wait.iter().any(|&(_, j)| j == i) {
+                        if !self.arp_wait.iter().any(|&(_, j)| j == i)
+                            && self.arp_wait.try_reserve(1).is_ok()
+                        {
                             self.arp_wait.push((nh, i));
                         }
                         if let Some(tcb) = self.tcb_mut(i) {
@@ -2331,7 +2543,7 @@ impl Stack {
                     else {
                         return Ok(());
                     };
-                    let Some(out) = tcb.next_segment(now) else {
+                    let Some(out) = tcb.next_segment(now, usize::MAX) else {
                         return Ok(());
                     };
                     let off = eth::HEADER_LEN + ipv4::HEADER_LEN;
@@ -2397,10 +2609,18 @@ impl Stack {
         // ARP retries and failures.
         if self.arp.next_deadline().is_some_and(|d| d <= now) {
             // Next hops something is waiting for.
-            let mut hops: Vec<Ipv4Addr> = self.arp_wait.iter().map(|w| w.0).collect();
-            for c in &self.ctlq {
-                if let Ok(Route::Via(nh)) = self.route(c.dst) {
-                    hops.push(nh);
+            // (If this list cannot be had, the due entries are forgotten: a later send asks
+            // again.)
+            let mut hops: Vec<Ipv4Addr> = Vec::new();
+            if hops
+                .try_reserve_exact(self.arp_wait.len() + self.ctlq.len())
+                .is_ok()
+            {
+                hops.extend(self.arp_wait.iter().map(|w| w.0));
+                for c in &self.ctlq {
+                    if let Ok(Route::Via(nh)) = self.route(c.dst) {
+                        hops.push(nh);
+                    }
                 }
             }
             hops.sort_unstable();

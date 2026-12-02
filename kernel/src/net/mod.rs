@@ -122,6 +122,8 @@ static WAKE: WaitQueue = WaitQueue::new();
 static ARMED: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Frames handed to the stack per pass of the thread (bounded lock hold time).
 const RX_BUDGET: usize = 256;
+/// Readiness changes published per batch (the vectors for them are allocated at boot).
+const EVENT_BATCH: usize = 128;
 
 /// Wakes the network thread (IRQ-safe).
 pub fn kick() {
@@ -232,8 +234,8 @@ pub fn init() {
     let net = Net {
         inner: Mutex::new(Inner {
             stack,
-            events: Vec::new(),
-            objs: Vec::new(),
+            events: Vec::with_capacity(EVENT_BATCH),
+            objs: Vec::with_capacity(EVENT_BATCH),
             shown_addr: None,
             shown_link: true,
             shape,
@@ -274,6 +276,16 @@ pub fn with<R>(f: impl FnOnce(&mut Stack, u64) -> R) -> Option<R> {
     Some(net.step(&mut g, f))
 }
 
+/// Like [`with`] without the progress part (no timers, loopback, transmission or readiness
+/// publication): for a call made of several pieces, whose last piece goes through [`with`],
+/// which then does all of it once.
+pub fn with_deferred<R>(f: impl FnOnce(&mut Stack, u64) -> R) -> Option<R> {
+    let net = NET.get()?;
+    let mut g = net.inner.lock();
+    let now = time::now_ns();
+    Some(f(&mut g.stack, now))
+}
+
 impl Net {
     /// One step with the stack lock held: queued closes, `f`, then progress and signals.
     fn step<R>(&self, g: &mut Inner, f: impl FnOnce(&mut Stack, u64) -> R) -> R {
@@ -304,26 +316,33 @@ impl Net {
         if let Some(d) = self.dev {
             d.tx_flush();
         }
+        // In batches through two vectors sized at boot: no allocation here, however many
+        // sockets changed.
         let mut events = core::mem::take(&mut g.events);
-        g.stack.take_events(&mut events);
-        if !events.is_empty() {
-            let mut objs = core::mem::take(&mut g.objs);
-            {
-                let reg = self.sockets.lock();
-                objs.extend(
-                    events
-                        .drain(..)
-                        .filter_map(|(id, r)| Some((reg.get(&id.0)?.0.upgrade()?, r))),
-                );
+        let mut objs = core::mem::take(&mut g.objs);
+        loop {
+            let more = g.stack.take_events_max(&mut events, EVENT_BATCH);
+            if !events.is_empty() {
+                {
+                    let reg = self.sockets.lock();
+                    objs.extend(
+                        events
+                            .drain(..)
+                            .filter_map(|(id, r)| Some((reg.get(&id.0)?.0.upgrade()?, r))),
+                    );
+                }
+                // Outside the registry lock: dropping the last reference of a socket closed
+                // meanwhile takes that lock again.
+                for (s, r) in objs.drain(..) {
+                    s.set_readiness(r);
+                }
             }
-            // Outside the registry lock: dropping the last reference of a socket closed
-            // meanwhile takes that lock again.
-            for (s, r) in objs.drain(..) {
-                s.set_readiness(r);
+            if !more {
+                break;
             }
-            g.objs = objs;
         }
         g.events = events;
+        g.objs = objs;
         let shape = Shape::of(&g.stack);
         if shape != g.shape {
             g.shape = shape;

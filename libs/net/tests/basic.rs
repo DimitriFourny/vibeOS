@@ -271,3 +271,63 @@ fn readiness_events_reported_once() {
     n.s(1).take_events(&mut ev);
     assert!(ev.is_empty());
 }
+
+/// The calls the kernel uses to avoid large allocations: a datagram handed over whole, the
+/// datagram limit checked before buffering, socket lists and readiness events in batches.
+#[test]
+fn batched_and_allocation_free_calls() {
+    let mut n = Net::new(1, 31);
+    let lo = |p| SocketAddr::v4(Ipv4Addr::LOCALHOST, p);
+    let u = n.s(0).socket(Kind::Udp).unwrap();
+    let v = n.s(0).socket(Kind::Udp).unwrap();
+    n.s(0).bind(v, lo(53)).unwrap();
+    assert_eq!(n.s(0).datagram_limit(u, Some(lo(53))), Ok(16384 - 28));
+    assert_eq!(n.s(0).datagram_limit(u, Some(sa(2, 53))), Ok(1500 - 28));
+    assert_eq!(n.s(0).datagram_limit(u, None), Err(Error::NotConnected));
+    let big = pattern(16384 - 28, 3);
+    let now = n.now;
+    assert_eq!(n.s(0).send_to(u, &big, lo(53), now), Ok(big.len()));
+    assert_eq!(
+        n.s(0).send_to(u, &[0; 16384 - 27], lo(53), now),
+        Err(Error::TooBig)
+    );
+    n.pump();
+    let (d, m) = n.s(0).recv_datagram(v).unwrap();
+    same(&d, &big);
+    assert_eq!(
+        (m.len, m.from.ip),
+        (big.len(), IpAddr::V4(Ipv4Addr::LOCALHOST))
+    );
+    assert_eq!(n.s(0).recv_datagram(v).err(), Some(Error::WouldBlock));
+    // Socket lists in batches of 3: all of them, each once.
+    let more: Vec<SocketId> = (0..7).map(|_| n.s(0).socket(Kind::Udp).unwrap()).collect();
+    let (mut from, mut seen) = (Some(0), Vec::new());
+    while let Some(f) = from {
+        let mut b = Vec::new();
+        from = n.s(0).sockets_from(f, 3, &mut b);
+        assert!(b.len() <= 3);
+        seen.extend(b.iter().map(|s| s.id));
+    }
+    let mut all = Vec::new();
+    n.s(0).sockets(&mut all);
+    assert_eq!(seen, all.iter().map(|s| s.id).collect::<Vec<_>>());
+    assert_eq!(seen.len(), 9);
+    // Readiness events in batches no larger than the room given.
+    let mut ev = Vec::new();
+    n.s(0).take_events(&mut ev);
+    for &s in &more {
+        n.s(0).close(s, now);
+    }
+    let w: Vec<SocketId> = (0..5).map(|_| n.s(0).socket(Kind::Udp).unwrap()).collect();
+    let mut ev = Vec::with_capacity(2);
+    let mut got = Vec::new();
+    loop {
+        let more = n.s(0).take_events_max(&mut ev, 8);
+        assert!(ev.len() <= 2, "no growth: {}", ev.len());
+        got.extend(ev.drain(..).map(|(id, _)| id));
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(got, w);
+}

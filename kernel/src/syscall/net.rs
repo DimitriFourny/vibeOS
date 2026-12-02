@@ -6,7 +6,7 @@
 //! signals (or the deadline, or cancellation) and retry.
 
 use alloc::sync::Arc;
-use alloc::vec;
+use alloc::vec::Vec;
 
 use vibe_abi::{
     DEADLINE_INFINITE, DatagramInfo, NetConfig, NetInfo, NetSocket, SockAddr, SocketInfo,
@@ -80,6 +80,7 @@ pub fn map_err(e: NErr) -> Error {
         NErr::Unreachable => Error::UNREACHABLE,
         NErr::NetDown => Error::NET_DOWN,
         NErr::NoBuffers => Error::LIMIT,
+        NErr::NoMemory => Error::NO_MEMORY,
         NErr::TooBig => Error::TOO_BIG,
         NErr::Closed => Error::PEER_CLOSED,
         NErr::BadSocket => Error::BAD_HANDLE,
@@ -262,6 +263,18 @@ fn accept(h: u32, peer_out: u64, dl: u64) -> SysResult {
     Ok(nh as u64)
 }
 
+/// A zeroed buffer of `n` bytes, or `NO_MEMORY`.
+fn buffer(n: usize) -> KResult<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Error::NO_MEMORY)?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
+/// Stream data moves through one page: a larger contiguous block can be missing while plenty
+/// of memory is free, and user memory is never touched with the stack locked.
+const PIECE: usize = 4096;
+
 fn send(h: u32, buf: u64, len: u64, to: Option<u64>, flags: u64, dl: u64) -> SysResult {
     if flags != 0 {
         return Err(Error::INVALID);
@@ -273,26 +286,71 @@ fn send(h: u32, buf: u64, len: u64, to: Option<u64>, flags: u64, dl: u64) -> Sys
         None => None,
     };
     let s = socket(h, rights::WRITE)?;
-    let dgram = s.kind() != Kind::Tcp;
-    if dgram && len > 65535 {
-        return Err(Error::TOO_BIG);
-    }
-    // One datagram, or a chunk of the stream (the rest is the caller's next call).
-    let n = if dgram { len } else { len.min(CHUNK) };
-    let mut tmp = vec![0u8; n];
-    copy_from_user(&mut tmp, buf)?;
     let id = s.id();
-    let sent = blocking(
+    if s.kind() != Kind::Tcp {
+        if len > 65535 {
+            return Err(Error::TOO_BIG);
+        }
+        // One datagram, buffered whole (its size, fallibly), after the path said it fits:
+        // TOO_BIG never turns into NO_MEMORY.
+        if len > PIECE {
+            let limit = with(|st, _| st.datagram_limit(id, to))?.map_err(map_err)?;
+            if len > limit {
+                return Err(Error::TOO_BIG);
+            }
+        }
+        let mut tmp = buffer(len)?;
+        copy_from_user(&mut tmp, buf)?;
+        let sent = blocking(
+            &s,
+            h,
+            signals::WRITABLE | signals::PEER_CLOSED,
+            dl,
+            |st, now| match to {
+                Some(a) => st.send_to(id, &tmp, a, now),
+                None => st.send(id, &tmp, now),
+            },
+        )?;
+        return Ok(sent as u64);
+    }
+    if to.is_some() {
+        return Err(Error::INVALID); // no addressed sends on a stream
+    }
+    // A stream: up to `CHUNK` bytes, a page at a time; blocking only until the first piece
+    // is (partly) taken, then as much as fits now (a short write is allowed).
+    let want = len.min(CHUNK);
+    let mut page = buffer(want.min(PIECE))?;
+    let first = page.len();
+    copy_from_user(&mut page[..first], buf)?;
+    let mut done = blocking(
         &s,
         h,
         signals::WRITABLE | signals::PEER_CLOSED,
         dl,
-        |st, now| match to {
-            Some(a) => st.send_to(id, &tmp, a, now),
-            None => st.send(id, &tmp, now),
-        },
+        |st, now| st.send(id, &page[..first], now),
     )?;
-    Ok(sent as u64)
+    // The next pieces only queue bytes; one full step at the end sends them.
+    let mut deferred = false;
+    while done < want && done % PIECE == 0 {
+        let k = (want - done).min(PIECE);
+        if copy_from_user(&mut page[..k], buf + done).is_err() {
+            break; // what was queued counts; the next call reports the fault
+        }
+        deferred = true;
+        match net::with_deferred(|st, now| st.send(id, &page[..k], now)).ok_or(Error::NET_DOWN)? {
+            Ok(n) => {
+                done += n;
+                if n < k {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if deferred {
+        with(|_, _| ())?;
+    }
+    Ok(done as u64)
 }
 
 fn recv(h: u32, buf: u64, len: u64, info: Option<u64>, flags: u64, dl: u64) -> SysResult {
@@ -311,36 +369,67 @@ fn recv(h: u32, buf: u64, len: u64, info: Option<u64>, flags: u64, dl: u64) -> S
     if info.is_some() && !dgram {
         return Err(Error::INVALID);
     }
-    let mut tmp = vec![0u8; len.min(if dgram { 65536 } else { CHUNK })];
-    let (n, meta) = blocking(
+    if dgram {
+        // The datagram's own buffer comes out of the queue: no copy, nothing to allocate.
+        let (data, m) = blocking(
+            &s,
+            h,
+            signals::READABLE | signals::PEER_CLOSED,
+            dl,
+            |st, _| st.recv_datagram(id),
+        )?;
+        let n = data.len().min(len);
+        copy_to_user(buf, &data[..n])?;
+        if let Some(p) = info {
+            let di = DatagramInfo {
+                from: to_sockaddr(m.from),
+                len: m.len as u32,
+                ttl: m.ttl,
+                flags: if n < m.len { nabi::DGRAM_TRUNCATED } else { 0 },
+                _pad: [0; 2],
+            };
+            write_user(p as usize, &di)?;
+        }
+        return Ok(n as u64);
+    }
+    // A stream: up to `CHUNK` bytes, a page at a time; blocking until there is data, then
+    // whatever else is there now.
+    let want = len.min(CHUNK);
+    let mut page = buffer(want.min(PIECE))?;
+    let first = page.len();
+    let n = blocking(
         &s,
         h,
         signals::READABLE | signals::PEER_CLOSED,
         dl,
-        |st, _| {
-            if dgram {
-                st.recv_from(id, &mut tmp).map(|(n, m)| (n, Some(m)))
-            } else {
-                st.recv(id, &mut tmp).map(|n| (n, None))
-            }
-        },
+        |st, _| st.recv(id, &mut page[..first]),
     )?;
-    copy_to_user(buf, &tmp[..n])?;
-    if let (Some(p), Some(m)) = (info, meta) {
-        let di = DatagramInfo {
-            from: to_sockaddr(m.from),
-            len: m.len as u32,
-            ttl: m.ttl,
-            flags: if m.truncated {
-                nabi::DGRAM_TRUNCATED
-            } else {
-                0
-            },
-            _pad: [0; 2],
+    copy_to_user(buf, &page[..n])?;
+    let mut done = n;
+    // The next pieces only take bytes; one full step at the end announces the window.
+    let mut deferred = false;
+    while done < want && n == first && done % PIECE == 0 {
+        let k = (want - done).min(PIECE);
+        deferred = true;
+        // End of stream or an error after data: this call returns the data, the next one
+        // reports them (they stay pending in the stack).
+        let m = match net::with_deferred(|st, _| st.recv(id, &mut page[..k])) {
+            Some(Ok(m)) if m > 0 => m,
+            _ => break,
         };
-        write_user(p as usize, &di)?;
+        if let Err(e) = copy_to_user(buf + done, &page[..m]) {
+            with(|_, _| ())?;
+            return Err(e);
+        }
+        done += m;
+        if m < k {
+            break;
+        }
     }
-    Ok(n as u64)
+    if deferred {
+        with(|_, _| ())?;
+    }
+    Ok(done as u64)
 }
 
 fn shutdown(h: u32, how: u64) -> SysResult {
@@ -558,15 +647,26 @@ fn net_sockets(out: u64, cap: u64) -> SysResult {
     check_range(out as usize, cap.checked_mul(rec).ok_or(Error::FAULT)?)?;
     let n = net::get().ok_or(Error::NET_DOWN)?;
     let owners = n.owners();
-    let (list, now) = with(|st, now| {
-        let mut v = alloc::vec::Vec::new();
-        st.sockets(&mut v);
-        (v, now)
-    })?;
-    let recs: alloc::vec::Vec<NetSocket> = list
-        .iter()
-        .take(cap)
-        .map(|s| {
+    // A page of records at a time (a thousand sockets would need a block of over 100 KiB),
+    // the stack locked only while a batch is taken.
+    let per = (PIECE / rec).min(PIECE / core::mem::size_of::<vibe_net::SocketSummary>());
+    let mut batch = alloc::vec::Vec::new();
+    batch.try_reserve_exact(per).map_err(|_| Error::NO_MEMORY)?;
+    let mut recs: alloc::vec::Vec<NetSocket> = alloc::vec::Vec::new();
+    recs.try_reserve_exact(per).map_err(|_| Error::NO_MEMORY)?;
+    let (mut from, mut total) = (Some(0), 0);
+    while let Some(f) = from {
+        batch.clear();
+        let now;
+        (from, now) = with(|st, now| (st.sockets_from(f, per, &mut batch), now))?;
+        if batch.is_empty() && from.is_some() {
+            return Err(Error::NO_MEMORY);
+        }
+        recs.clear();
+        for s in batch.iter() {
+            if total + recs.len() >= cap {
+                break;
+            }
             let mut flags = 0;
             if !s.open && !s.unaccepted {
                 flags |= nabi::SOCK_ORPHAN;
@@ -574,7 +674,7 @@ fn net_sockets(out: u64, cap: u64) -> SysResult {
             if s.unaccepted {
                 flags |= nabi::SOCK_UNACCEPTED;
             }
-            NetSocket {
+            recs.push(NetSocket {
                 id: s.id.0,
                 kind: match s.kind {
                     Kind::Tcp => nabi::KIND_STREAM,
@@ -591,9 +691,13 @@ fn net_sockets(out: u64, cap: u64) -> SysResult {
                 pid: owners.get(&s.id.0).copied().unwrap_or(0) as u32,
                 age_ns: now.saturating_sub(s.created),
                 timer_ns: s.deadline.map_or(0, |d| d.saturating_sub(now).max(1)),
-            }
-        })
-        .collect();
-    copy_to_user(out as usize, crate::proc::usercopy::slice_bytes(&recs))?;
-    Ok(list.len() as u64)
+            });
+        }
+        copy_to_user(
+            out as usize + total.min(cap) * rec,
+            crate::proc::usercopy::slice_bytes(&recs),
+        )?;
+        total += batch.len();
+    }
+    Ok(total as u64)
 }

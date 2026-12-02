@@ -156,7 +156,13 @@ userspace).
   resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. Whoever shows
   the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes, never for traffic)
   instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in `vibe_http::netconf`;
-  written by Settings, applied by init): defaults (DHCP) < the file < the command line.
+  written by Settings, applied by init): defaults (DHCP) < the file < the command line. Memory: no network
+  allocation needs a block above one page except a datagram's own bytes (fallible: refused or dropped, counted).
+  TCP buffers (`vibe_net::ring`) have a fixed capacity charged to the buffer budget at setup but hold 4 KiB pages
+  only while data sits in them (an idle connection: none); a page that cannot be had refuses a send
+  (`NO_MEMORY`) or drops a segment (resent). Syscalls move stream data a page at a time; the socket table,
+  readiness batches and `NET_SOCKETS` work in page-sized pieces; loopback segments shrink to a page when no
+  larger block is free.
 - **Randomness** (`kernel/src/random.rs`): one kernel CSPRNG (`vibe_crypto::rand::Csprng`, ChaCha20 with
   fast key erasure) seeded from virtio-rng (`drivers/entropy.rs`) on first use and reseeded at most once a
   minute; each request expands a one-use key outside the lock. `RANDOM` (160) fills a user buffer

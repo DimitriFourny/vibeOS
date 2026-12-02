@@ -210,6 +210,138 @@ ktest!(
     }
 );
 
+/// Sends `total` bytes from `tx` to `rx` through the stack, checking every byte (made on the
+/// fly: no large buffer).
+fn pump(tx: &Socket, rx: &Socket, total: usize, salt: u8) {
+    let byte = |i: usize| ((i * 7 + (i >> 9)) as u8) ^ salt;
+    let (mut sent, mut got) = (0, 0);
+    let mut buf = [0u8; 1024];
+    while got < total {
+        with(|st, now| {
+            while sent < total {
+                let k = (total - sent).min(buf.len());
+                for (j, b) in buf[..k].iter_mut().enumerate() {
+                    *b = byte(sent + j);
+                }
+                match st.send(tx.id(), &buf[..k], now) {
+                    Ok(n) => sent += n,
+                    Err(NErr::WouldBlock) => break,
+                    Err(e) => panic!("send at {}: {:?}", sent, e),
+                }
+            }
+        })
+        .unwrap();
+        assert!(
+            wait_for(rx, signals::READABLE, 2000),
+            "stalled at {} of {} bytes",
+            got,
+            total
+        );
+        loop {
+            match with(|st, _| st.recv(rx.id(), &mut buf)).unwrap() {
+                Ok(0) => panic!("early end of stream"),
+                Ok(n) => {
+                    for (j, &b) in buf[..n].iter().enumerate() {
+                        assert_eq!(b, byte(got + j), "byte {} corrupted", got + j);
+                    }
+                    got += n;
+                }
+                Err(NErr::WouldBlock) => break,
+                Err(e) => panic!("recv at {}: {:?}", got, e),
+            }
+        }
+    }
+}
+
+ktest!(
+    fn net_works_without_large_free_blocks() {
+        use crate::mm::frame;
+        let base = open_count();
+        let free0 = crate::test::settled_free_bytes();
+        // Datagram contents first: they need blocks larger than a page.
+        let big = vec![0xa5u8; 16384 - 28];
+        let huge = vec![0u8; 60 << 10];
+        // Room in the socket table first: it never shrinks, and a chunk of it taken while
+        // memory is fragmented stays for good in a scattered fallback page, after which a
+        // later scheduler self-test saw one ~15 ms stall under release TCG (reported; the
+        // chunking itself is covered by the host tests).
+        let pre: Vec<_> = (0..6).map(|_| sock(Kind::Udp)).collect();
+        drop(pre);
+        assert!(settle(base), "sockets left over");
+        // Every other free page held: no free block of two pages anywhere.
+        let held = frame::fragment(1);
+        assert!(
+            frame::fragmentation().1 < Some(1),
+            "a block of two pages is still free"
+        );
+        // A loopback TCP connection is set up and carries data both ways.
+        let l = sock(Kind::Tcp);
+        with(|st, _| {
+            st.bind(l.id(), lo(4245))?;
+            st.listen(l.id(), 4)
+        })
+        .unwrap()
+        .unwrap();
+        let c = sock(Kind::Tcp);
+        with(|st, now| st.connect(c.id(), lo(4245), now))
+            .unwrap()
+            .unwrap();
+        assert!(wait_for(&l, signals::READABLE, 2000), "nothing to accept");
+        assert!(
+            wait_for(&c, signals::WRITABLE, 2000),
+            "connect did not complete"
+        );
+        let s = with(|st, _| {
+            let (id, _) = st.accept(l.id()).expect("accept");
+            Socket::new(id, Kind::Tcp, st.readiness(id))
+        })
+        .unwrap();
+        pump(&c, &s, 300 << 10, 0);
+        pump(&s, &c, 300 << 10, 0x3c);
+        // Datagrams: one within a page goes through; the largest loopback carries needs a
+        // block of four pages: sent, or refused with NoMemory; over the MTU: TooBig.
+        let u = sock(Kind::Udp);
+        let v = sock(Kind::Udp);
+        with(|st, _| st.bind(v.id(), lo(4246))).unwrap().unwrap();
+        let small = [0x5au8; 4000];
+        with(|st, now| st.send_to(u.id(), &small, lo(4246), now))
+            .unwrap()
+            .unwrap();
+        assert!(wait_for(&v, signals::READABLE, 1000), "datagram lost");
+        let (d, _) = with(|st, _| st.recv_datagram(v.id())).unwrap().unwrap();
+        assert!(d[..] == small[..], "datagram corrupted");
+        drop(d);
+        match with(|st, now| st.send_to(u.id(), &big, lo(4246), now)).unwrap() {
+            Ok(_) => {
+                // Delivery needs another such block: it arrives or is dropped (counted).
+                if wait_for(&v, signals::READABLE, 200) {
+                    let (d, _) = with(|st, _| st.recv_datagram(v.id())).unwrap().unwrap();
+                    assert!(d == big, "large datagram corrupted");
+                }
+                kprint!("  (16 KiB datagram sent while fragmented)\n");
+            }
+            Err(NErr::NoMemory) => kprint!("  (16 KiB datagram: no memory, refused)\n"),
+            Err(e) => panic!("16 KiB datagram: {:?}", e),
+        }
+        assert_eq!(
+            with(|st, now| st.send_to(u.id(), &huge, lo(4246), now)).unwrap(),
+            Err(NErr::TooBig)
+        );
+        drop(held);
+        drop((u, v, l, big, huge));
+        drop(c);
+        assert!(
+            wait_for(&s, signals::PEER_CLOSED, 2000),
+            "no FIN after close"
+        );
+        drop(s);
+        // The active closer's TIME-WAIT remains (no buffers).
+        assert!(settle(base + 1), "sockets leaked");
+        assert_eq!(with(|st, _| st.buffer_bytes()).unwrap(), 0);
+        crate::test::expect_free_back(free0, 64 << 10, "network under fragmentation");
+    }
+);
+
 ktest!(
     fn net_socket_object_type() {
         let s = sock(Kind::Ping);

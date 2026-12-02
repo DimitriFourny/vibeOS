@@ -1091,3 +1091,85 @@ fn port_churn_keeps_tables_consistent() {
     }
     eprintln!("port churn: {connects} connects, {addr_in_use} found every port taken");
 }
+
+/// Buffers take pages as data comes and give them back once it is gone: an idle connection
+/// holds none, a busy one what its data spans.
+#[test]
+fn idle_connections_hold_no_buffer_pages() {
+    let mut n = Net::new(2, 27);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    assert_eq!(
+        (
+            n.s(0).resident_buffer_bytes(),
+            n.s(1).resident_buffer_bytes()
+        ),
+        (0, 0)
+    );
+    // Reserved all the same (budgets count the capacity).
+    assert_eq!(n.s(0).buffer_bytes(), 2 * 64 * 1024);
+    let data = pattern(100_000, 9);
+    let now = n.now;
+    assert_eq!(n.s(0).send(c, &data[..10_000], now), Ok(10_000));
+    assert!(n.s(0).resident_buffer_bytes() <= 3 * 4096);
+    let mut got = n.transfer(0, c, 1, s, &data[10_000..], false, 10 * S);
+    // (`transfer` read the first 10 000 bytes too: it stops at the length it was given.)
+    let mut rest = vec![0u8; 20_000];
+    n.run_for(S);
+    while let Ok(k) = n.s(1).recv(s, &mut rest) {
+        got.extend_from_slice(&rest[..k]);
+    }
+    same(&got, &data);
+    n.run_for(S);
+    assert_eq!(
+        (
+            n.s(0).resident_buffer_bytes(),
+            n.s(1).resident_buffer_bytes()
+        ),
+        (0, 0)
+    );
+}
+
+/// Each ring may hold two pages only (as when the allocator has nothing more): sends are
+/// refused with NoMemory once those are full (back-pressure, never a spin on "writable"),
+/// segments that do not fit are dropped and resent; the stream arrives intact and the
+/// connection stays consistent.
+#[test]
+fn transfer_with_buffer_pages_running_out() {
+    let mut n = Net::new(2, 28);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    n.s(0).set_page_limit(c, 2).unwrap();
+    n.s(1).set_page_limit(s, 2).unwrap();
+    let data = pattern(300_000, 10);
+    let (mut sent, mut got) = (0, Vec::new());
+    let mut no_memory = 0;
+    let mut buf = vec![0u8; 3000];
+    let limit = n.now + 600 * S;
+    while got.len() < data.len() {
+        let now = n.now;
+        while sent < data.len() {
+            match n.s(0).send(c, &data[sent..], now) {
+                Ok(k) => sent += k,
+                Err(Error::WouldBlock) => break,
+                Err(Error::NoMemory) => {
+                    no_memory += 1;
+                    break;
+                }
+                Err(e) => panic!("send: {e:?}"),
+            }
+        }
+        // A slow reader: a little at a time.
+        if let Ok(k) = n.s(1).recv(s, &mut buf) {
+            got.extend_from_slice(&buf[..k]);
+        }
+        assert!(n.s(0).socket_info(c).unwrap().send_queued <= 2 * 4096);
+        assert!(
+            n.step(limit) || n.now < limit,
+            "stalled at {} bytes",
+            got.len()
+        );
+    }
+    same(&got, &data);
+    assert!(no_memory > 0, "the page limit never showed");
+    n.s(0).check_consistency().unwrap();
+    n.s(1).check_consistency().unwrap();
+}

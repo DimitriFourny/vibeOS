@@ -73,6 +73,8 @@ pub enum Error {
     NetDown,
     /// Socket table full or buffer budget exhausted.
     NoBuffers,
+    /// Memory ran out (no page for a buffer, no block for a datagram).
+    NoMemory,
     /// The datagram is larger than the path allows (no fragmentation).
     TooBig,
     /// Sending after shutdown, or the connection is closed.
