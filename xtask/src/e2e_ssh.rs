@@ -10,11 +10,16 @@
 //!    the key's fingerprint and never the host key.
 //! 2. Reboot on the same disk: the host key is the same (`StrictHostKeyChecking=yes`
 //!    against the known_hosts the first boot wrote) and matches the `.pub` file on disk.
-//! 3. Settings → Remote Login (desktop boot, no `sshd=`, a fresh disk): the throw-away
-//!    public key pasted into the page, Remote Login switched on: the client logs in with
-//!    it; Remove (confirmed): refused; added again and switched off: connection refused.
-//!    The page's fingerprint line matches `ssh-keygen -lf`; `sshd.conf` and
-//!    `authorized_keys` read back from the host.
+//! 3. Settings → Remote Login (desktop boot, no `sshd=`, a fresh disk, guest ports 22 and
+//!    2222 forwarded): the throw-away public key pasted into the page, Remote Login switched
+//!    on: the client logs in with it; a program in the ssh session has no service-control
+//!    capability; the page's fingerprint matches `ssh-keygen -lf`. Remove confirmed while
+//!    a shell rewrote the file (the line moved): nothing removed; Remove again: refused;
+//!    added again. With a session open, switching off asks first (cancelled) and a port
+//!    change asks too (confirmed): the "To connect" line follows, the old port refuses, the
+//!    new one accepts. An edit made from a shell to `sshd.conf` survives the page's
+//!    rewrites. Switched off: refused. `sshd.conf` and `authorized_keys` read back from the
+//!    host.
 //!
 //! Hermetic and private: keys and known_hosts under `target/e2e/ssh/`; every `ssh` runs
 //! with `-F /dev/null`, `IdentitiesOnly`, no agent, `BatchMode`, a connect timeout; nothing
@@ -378,6 +383,24 @@ fn keygen_fingerprint(pubfile: &Path) -> Result<String, String> {
         .ok_or_else(|| "ssh-keygen -lf: no fingerprint".into())
 }
 
+/// Runs `cmd` over ssh and checks it prints `want` (status 0).
+fn ssh_says(h: &Host, r: &mut Report, cmd: &str, want: &str, what: &str) -> Result<(), String> {
+    let o = h.ssh("id", &[], Some(cmd), None)?;
+    r.check(o.status == 0 && o.text().contains(want), || {
+        format!("{what}: status {} {:?} {}", o.status, o.text(), o.stderr)
+    });
+    Ok(())
+}
+
+/// Checks a login is refused (ssh exits 255, nothing ran).
+fn refused(h: &Host, r: &mut Report, what: &str) -> Result<(), String> {
+    let o = h.ssh("id", &[], Some("echo should not run"), None)?;
+    r.check(o.status == 255 && o.text().is_empty(), || {
+        format!("{what}: status {} {:?} {}", o.status, o.text(), o.stderr)
+    });
+    Ok(())
+}
+
 /// Boot 3 (see the module docs); returns the count of kernel warning/error lines.
 fn remote_login_ui(
     rest: &[String],
@@ -386,16 +409,20 @@ fn remote_login_ui(
     dir: &Path,
     r: &mut Report,
 ) -> Result<usize, String> {
-    use crate::e2e_remote::{at, click, open, pos, sleep};
+    use crate::e2e_remote::{at, click, open, pos, scroll, sleep};
     let disk = out.join("ssh-ui.img");
     let _ = std::fs::remove_file(&disk);
     let port = free_port()?;
-    let mut s = crate::e2e_remote::boot(
+    let port2 = free_port()?;
+    let mut s = crate::e2e_remote::boot_fwd(
         rest,
         quiet,
         &disk,
         "",
-        Some(format!("tcp:127.0.0.1:{port}-:22")),
+        &[
+            format!("tcp:127.0.0.1:{port}-:22"),
+            format!("tcp:127.0.0.1:{port2}-:2222"),
+        ],
     )?;
     let pub_line = std::fs::read_to_string(dir.join("id.pub")).map_err(|e| e.to_string())?;
     let pub_line = pub_line.trim().to_string();
@@ -405,6 +432,11 @@ fn remote_login_ui(
         dir: dir.to_path_buf(),
         port,
         strict: "accept-new",
+    };
+    let h2 = Host {
+        dir: dir.to_path_buf(),
+        port: port2,
+        strict: "no",
     };
     let res = (|| -> Result<(), String> {
         let c = open(&mut s, 100)?;
@@ -440,19 +472,88 @@ fn remote_login_ui(
         });
         sleep(500);
         crate::e2e::shot(&mut s, "ssh-ui-2-on", out)?;
-        let o = h.ssh("id", &[], Some("echo managed from Settings"), None)?;
-        r.check(
-            o.status == 0 && o.text() == "managed from Settings\n",
-            || {
-                format!(
-                    "login after switching on: status {} {:?} {}",
-                    o.status,
-                    o.text(),
-                    o.stderr
-                )
-            },
-        );
-        // A session open: the page counts it, and switching off asks first (Escape: kept on).
+        ssh_says(
+            &h,
+            r,
+            "echo managed from Settings",
+            "managed from Settings",
+            "login after switching on",
+        )?;
+        // A program started in an ssh session has no service-control capability.
+        ssh_says(
+            &h,
+            r,
+            "/bin/tests child:fakesshd nocap",
+            "nocap: none",
+            "capability in an ssh session",
+        )?;
+        // The page's host key fingerprint is the one ssh saw, shown as the live one.
+        let kh = std::fs::read_to_string(dir.join("known_hosts")).unwrap_or_default();
+        let khf = dir.join("known_hosts.pub");
+        let host_line = kh
+            .lines()
+            .next()
+            .and_then(|l| l.split_once(' '))
+            .map(|x| x.1.to_string())
+            .unwrap_or_default();
+        std::fs::write(&khf, format!("{host_line}\n")).map_err(|e| e.to_string())?;
+        let host_fp = keygen_fingerprint(&khf).unwrap_or_default();
+        let shown = s.serial_lines().iter().any(|l| {
+            l.contains("settings: remote host key")
+                && l.contains(&host_fp)
+                && !l.contains("last start")
+        });
+        r.check(!host_fp.is_empty() && shown, || {
+            format!("remote login: the page did not show the host key fingerprint {host_fp}")
+        });
+        // Remove, the file changing while the dialog is open (a comment inserted above the
+        // key from a shell): nothing removed, the key still logs in.
+        let (x, y) = pos(c, at::REMOVE_FIRST, 100);
+        click(&mut s, x, y)?;
+        sleep(400);
+        crate::e2e::shot(&mut s, "ssh-ui-3-confirm", out)?;
+        ssh_says(
+            &h,
+            r,
+            &format!(
+                "echo \"# inserted above\" > /data/etc/ssh/authorized_keys; echo \"{pub_line}\" >> /data/etc/ssh/authorized_keys; echo done"
+            ),
+            "done",
+            "rewrite authorized_keys from a shell",
+        )?;
+        s.chord(&["ret"])?;
+        let kept = s.wait_serial("settings: remote key not removed", Duration::from_secs(10));
+        r.check(kept.is_ok(), || {
+            "remote login: a removal confirmed for a line that moved went ahead".into()
+        });
+        ssh_says(
+            &h,
+            r,
+            "echo still in",
+            "still in",
+            "login after a refused removal",
+        )?;
+        // Remove (confirmed with Enter: the default button) → refused.
+        sleep(300);
+        click(&mut s, x, y)?;
+        sleep(400);
+        s.chord(&["ret"])?;
+        s.wait_serial("settings: remote key removed", Duration::from_secs(10))?;
+        refused(&h, r, "login after Remove")?;
+        // Added again.
+        paste(&mut s, at::ADD_FIELD_ON_EMPTY)?;
+        s.wait_serial("settings: remote key added", Duration::from_secs(10))?;
+        ssh_says(&h, r, "echo again", "again", "login after adding again")?;
+        // An edit made elsewhere is kept by the page's next rewrite of sshd.conf.
+        ssh_says(
+            &h,
+            r,
+            "echo \"# kept\" >> /data/etc/sshd.conf; echo ok",
+            "ok",
+            "edit sshd.conf from a shell",
+        )?;
+        // A session open: the page counts it; switching off asks first (Escape: kept on);
+        // a port change asks too, and goes ahead (Enter).
         let (tx, rx) = std::sync::mpsc::channel();
         let held = std::thread::scope(|sc| -> Result<bool, String> {
             let t = sc.spawn(|| {
@@ -468,7 +569,7 @@ fn remote_login_ui(
                 )
             });
             let counted = s
-                .wait_serial("| sessions 1", Duration::from_secs(20))
+                .wait_serial("settings: remote login sessions 1", Duration::from_secs(20))
                 .is_ok();
             let (x, y) = pos(c, at::SWITCH, 100);
             click(&mut s, x, y)?;
@@ -476,6 +577,19 @@ fn remote_login_ui(
             crate::e2e::shot(&mut s, "ssh-ui-2b-confirm-off", out)?;
             s.chord(&["esc"])?;
             sleep(300);
+            // The port field is below: scroll to it.
+            scroll(&mut s, c, 6)?;
+            sleep(300);
+            crate::e2e::shot(&mut s, "ssh-ui-5-port", out)?;
+            let (x, y) = pos(c, at::PORT_FIELD_SCROLLED, 100);
+            click(&mut s, x, y)?;
+            sleep(150);
+            s.chord(&["ctrl", "a"])?;
+            s.type_text("2222")?;
+            s.chord(&["ret"])?;
+            sleep(500);
+            crate::e2e::shot(&mut s, "ssh-ui-5b-confirm-port", out)?;
+            s.chord(&["ret"])?;
             let _ = tx.send(());
             let _ = t.join();
             Ok(counted)
@@ -490,51 +604,35 @@ fn remote_login_ui(
             || "remote login: switched off without confirming with a session open".into(),
         );
         r.check(
-            s.wait_serial("| sessions 0", Duration::from_secs(20))
-                .is_ok(),
-            || "remote login: the closed session is still counted".into(),
+            s.wait_serial(
+                "settings: remote login port 2222 requested",
+                Duration::from_secs(10),
+            )
+            .is_ok(),
+            || "remote login: the port change was not requested".into(),
         );
-        // The page's host key fingerprint is the one ssh saw.
-        let kh = std::fs::read_to_string(dir.join("known_hosts")).unwrap_or_default();
-        let khf = dir.join("known_hosts.pub");
-        let host_line = kh
-            .lines()
-            .next()
-            .and_then(|l| l.split_once(' '))
-            .map(|x| x.1.to_string())
-            .unwrap_or_default();
-        std::fs::write(&khf, format!("{host_line}\n")).map_err(|e| e.to_string())?;
-        let host_fp = keygen_fingerprint(&khf).unwrap_or_default();
-        let shown = s
-            .serial_lines()
-            .iter()
-            .any(|l| l.contains("settings: remote host key") && l.contains(&host_fp));
-        r.check(!host_fp.is_empty() && shown, || {
-            format!("remote login: the page did not show the host key fingerprint {host_fp}")
-        });
-        // Remove (confirmed with Enter: the default button) → refused.
-        let (x, y) = pos(c, at::REMOVE_FIRST, 100);
-        click(&mut s, x, y)?;
-        sleep(400);
-        crate::e2e::shot(&mut s, "ssh-ui-3-confirm", out)?;
-        s.chord(&["ret"])?;
-        s.wait_serial("settings: remote key removed", Duration::from_secs(10))?;
-        let o = h.ssh("id", &[], Some("echo should not run"), None)?;
+        let line = s.wait_serial(
+            "settings: remote login on: listening on port 2222",
+            Duration::from_secs(30),
+        );
+        r.check(
+            line.as_ref()
+                .is_ok_and(|l| l.contains("ssh -p 2222 vibe@10.0.2.15")),
+            || format!("remote login: after the port change: {line:?}"),
+        );
+        sleep(300);
+        crate::e2e::shot(&mut s, "ssh-ui-6-port-2222", out)?;
+        let o = h.ssh("id", &[], Some("echo old port"), None)?;
         r.check(o.status == 255 && o.text().is_empty(), || {
             format!(
-                "login after Remove: status {} {:?} {}",
-                o.status,
-                o.text(),
-                o.stderr
+                "old port after the change: status {} {}",
+                o.status, o.stderr
             )
         });
-        // Added again, then switched off → the port is closed.
-        paste(&mut s, at::ADD_FIELD_ON_EMPTY)?;
-        s.wait_serial("settings: remote key added", Duration::from_secs(10))?;
-        let o = h.ssh("id", &[], Some("echo again"), None)?;
-        r.check(o.status == 0 && o.text() == "again\n", || {
-            format!("login after adding again: status {} {}", o.status, o.stderr)
-        });
+        ssh_says(&h2, r, "echo new port", "new port", "login on the new port")?;
+        // Switched off (no session open: no question) → the port is closed.
+        scroll(&mut s, c, -6)?;
+        sleep(300);
         let (x, y) = pos(c, at::SWITCH, 100);
         click(&mut s, x, y)?;
         s.wait_serial(
@@ -544,15 +642,7 @@ fn remote_login_ui(
         s.wait_serial("settings: remote login off | off", Duration::from_secs(30))?;
         sleep(300);
         crate::e2e::shot(&mut s, "ssh-ui-4-off", out)?;
-        let o = h.ssh("id", &[], Some("echo off"), None)?;
-        r.check(o.status == 255 && o.text().is_empty(), || {
-            format!(
-                "login after switching off: status {} {:?} {}",
-                o.status,
-                o.text(),
-                o.stderr
-            )
-        });
+        refused(&h2, r, "login after switching off")?;
         Ok(())
     })();
     let log = s.serial_lines();
@@ -573,10 +663,10 @@ fn remote_login_ui(
     let mut fs = vibe_fs::host::open_image(&disk, true)?;
     let conf = crate::ssh::read_file(&mut fs, "/etc/sshd.conf")?.unwrap_or_default();
     let keys = crate::ssh::read_file(&mut fs, "/etc/ssh/authorized_keys")?.unwrap_or_default();
-    r.check(conf == "enabled = no\n", || {
+    r.check(conf == "enabled = no\n# kept\nport = 2222\n", || {
         format!("sshd.conf after the UI: {conf:?}")
     });
-    r.check(keys.trim() == pub_line, || {
+    r.check(keys == format!("# inserted above\n{pub_line}\n"), || {
         format!("authorized_keys after the UI: {keys:?}")
     });
     Ok(crate::e2e::bad_log_lines(&log))

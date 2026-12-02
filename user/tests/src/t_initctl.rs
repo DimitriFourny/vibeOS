@@ -39,6 +39,18 @@ pub static TESTS: &[Test] = &[
         f: garbled_status_is_cut_off,
     },
     Test {
+        name: "initctl::start_that_hangs_settles",
+        f: start_that_hangs_settles,
+    },
+    Test {
+        name: "initctl::reload_during_stop_starts_once",
+        f: reload_during_stop_starts_once,
+    },
+    Test {
+        name: "initctl::stalled_client_is_dropped",
+        f: stalled_client_is_dropped,
+    },
+    Test {
         name: "initctl::idle_client_gets_latest_state",
         f: idle_client_gets_latest_state,
     },
@@ -150,16 +162,24 @@ pub fn fake_sshd(args: &[&str]) -> i32 {
             block()
         }
         "flood" => {
-            if let Some(mut r) = reporter() {
-                r.ready(2222);
-                for i in 0..20_000u32 {
-                    r.conns((i % 5) as u16);
+            // Valid reports, as fast as init takes them, forever (paced by the queue: a
+            // write waits for room), until init closes the channel.
+            if let Some(h) = process::take_startup_handle(0) {
+                let ch = Channel::from_handle(h);
+                let _ = ch.write_blocking(&Report::Ready(2222).encode(), &mut Vec::new());
+                let mut i = 0u16;
+                while ch
+                    .write_blocking(&Report::Conns(i % 5).encode(), &mut Vec::new())
+                    .is_ok()
+                {
+                    i = i.wrapping_add(1);
                 }
+                block()
             }
-            block()
+            2
         }
         "garble" => {
-            // Malformed reports, raw on the status channel.
+            // Malformed reports, paced the same way, forever.
             if let Some(h) = process::take_startup_handle(0) {
                 let ch = Channel::from_handle(h);
                 let bad: [&[u8]; 6] = [
@@ -170,12 +190,33 @@ pub fn fake_sshd(args: &[&str]) -> i32 {
                     &[9; 8],
                     &[1, 0, 0, 0, 22, 0, 0, 0, 0],
                 ];
-                for b in bad {
-                    let _ = ch.write(b, &mut Vec::new());
+                'out: loop {
+                    for b in bad {
+                        if ch.write_blocking(b, &mut Vec::new()).is_err() {
+                            break 'out;
+                        }
+                    }
                 }
                 block()
             }
             2
+        }
+        // Takes the status channel and never reports.
+        "silent" => {
+            let _r = reporter();
+            block()
+        }
+        // Ignores `--report`: handle 0 stays open in its table, untouched.
+        "ignore" => block(),
+        // Off (exit 0) when the file named exists, else listening.
+        "toggle" => {
+            if args.get(1).is_some_and(|f| fs::exists(f)) {
+                return 0;
+            }
+            if let Some(mut r) = reporter() {
+                r.ready(2222);
+            }
+            block()
         }
         "fail" => {
             let why: u8 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -187,10 +228,12 @@ pub fn fake_sshd(args: &[&str]) -> i32 {
             code
         }
         "exit" => args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
-        // A program that must not find a capability.
+        // A program that must not find a capability (also run from shells by the e2e).
         "nocap" => {
-            (initctl::take_startup().is_some() || initctl::take_startup_for_launcher().is_some())
-                as i32
+            let found =
+                initctl::take_startup().is_some() || initctl::take_startup_for_launcher().is_some();
+            println!("nocap: {}", if found { "FOUND" } else { "none" });
+            found as i32
         }
         "hascap" => initctl::take_startup().is_some() as i32 * 7,
         _ => 2,
@@ -317,15 +360,15 @@ fn two_clients_same_snapshots() {
     m.shutdown();
 }
 
-/// A server that floods its status channel: cut off after the budget, init's loop does a
-/// bounded number of turns, the clients stay connected and see in-range values only.
+/// A server that floods its status channel forever: cut off after the budget (the channel
+/// closed, one log line), init's loop does a bounded number of turns, the clients stay
+/// connected, and the state stops changing.
 fn flooding_status_is_cut_off() {
     let mut m = Manager::new(fake(&["flood"])).unwrap();
     let cap = m.capability(0).unwrap();
     let a = Client::connect(&cap).unwrap();
     m.start();
-    // Cut off once more than the budget arrived in one second (20 000 reports sent).
-    let turns = pump_for(&mut m, Duration::from_millis(400));
+    let turns = pump(&mut m, Duration::from_secs(10), |m| !m.status_open());
     check_eq!(m.state().phase, Phase::Running);
     check!(turns < 1000, "{turns} turns for a flood");
     check_eq!(m.clients(), 1);
@@ -333,23 +376,123 @@ fn flooding_status_is_cut_off() {
         .next(Some(Instant::after(Duration::from_secs(2))))
         .unwrap();
     check!(s.conns < 5);
-    // The flooder keeps writing into a closed channel: no more state changes.
+    // The flooder still runs (its writes now fail): no more state changes.
     let seq = m.state().seq;
+    pump_for(&mut m, Duration::from_millis(300));
+    check_eq!(m.state().seq, seq);
+    check!(m.pid().is_some());
+    m.shutdown();
+}
+
+/// Malformed reports forever: closed after a few, running without a port, nothing taken.
+fn garbled_status_is_cut_off() {
+    let mut m = Manager::new(fake(&["garble"])).unwrap();
+    m.start();
+    pump(&mut m, Duration::from_secs(10), |m| !m.status_open());
+    let s = *m.state();
+    check_eq!(s.phase, Phase::Running);
+    check_eq!((s.port, s.conns, s.reason), (0, 0, reason::NONE));
+    let seq = s.seq;
     pump_for(&mut m, Duration::from_millis(200));
     check_eq!(m.state().seq, seq);
     m.shutdown();
 }
 
-fn garbled_status_is_cut_off() {
-    let mut m = Manager::new(fake(&["garble"])).unwrap();
+/// A start that never reports (status taken and silent, or `--report` ignored with the
+/// handle left open): counted as started after the limit, and a reload asked meanwhile then
+/// stops it and starts again, once.
+fn start_that_hangs_settles() {
+    for mode in ["silent", "ignore"] {
+        let mut m = Manager::new(fake(&[mode])).unwrap();
+        m.set_limits(Duration::from_millis(300), manager::CLIENT_STALL);
+        let c = Client::connect(&m.capability(0).unwrap()).unwrap();
+        m.start();
+        pump(&mut m, Duration::from_secs(5), |m| m.clients() == 1);
+        check_eq!(m.state().phase, Phase::Starting);
+        c.reload_sshd().unwrap();
+        c.reload_sshd().unwrap();
+        pump_for(&mut m, Duration::from_millis(100));
+        check_eq!(m.starts(), 1);
+        // After the limit: settled, stopped, started again (and that one hangs too).
+        pump(&mut m, Duration::from_secs(5), |m| m.starts() == 2);
+        pump(&mut m, Duration::from_secs(5), |m| {
+            m.state().phase == Phase::Running
+        });
+        check_eq!(m.state().port, 0);
+        pump_for(&mut m, Duration::from_millis(400));
+        check!(m.starts() == 2, "{mode}: {} starts", m.starts());
+        m.shutdown();
+    }
+}
+
+/// Reloads during a stop: one start follows the stop, not two; also when the settings now
+/// say off (the new run exits 0).
+fn reload_during_stop_starts_once() {
+    let mut m = Manager::new(fake(&["ready", "2201"])).unwrap();
+    let c = Client::connect(&m.capability(0).unwrap()).unwrap();
     m.start();
-    pump(&mut m, Duration::from_secs(10), |m| {
+    pump(&mut m, Duration::from_secs(5), |m| {
         m.state().phase == Phase::Running
     });
-    // Closed after a few malformed reports: running, port not reported, nothing else taken.
-    let s = *m.state();
-    check_eq!((s.port, s.conns, s.reason), (0, 0, reason::NONE));
+    c.reload_sshd().unwrap();
+    pump(&mut m, Duration::from_secs(5), |m| {
+        m.state().phase == Phase::Stopping
+    });
+    c.reload_sshd().unwrap();
+    c.reload_sshd().unwrap();
+    pump(&mut m, Duration::from_secs(5), |m| {
+        m.starts() == 2 && m.state().phase == Phase::Running
+    });
+    pump_for(&mut m, Duration::from_millis(300));
+    check_eq!(m.starts(), 2);
     m.shutdown();
+    if !fs::exists("/data") {
+        println!("  conf-says-off case skipped: no /data");
+        return;
+    }
+    let flag = "/data/initctl-toggle-off";
+    let _ = fs::remove_file(flag);
+    let mut m = Manager::new(fake(&["toggle", flag])).unwrap();
+    let c = Client::connect(&m.capability(0).unwrap()).unwrap();
+    m.start();
+    pump(&mut m, Duration::from_secs(5), |m| {
+        m.state().phase == Phase::Running
+    });
+    fs::write(flag, b"off").unwrap();
+    c.reload_sshd().unwrap();
+    pump(&mut m, Duration::from_secs(5), |m| {
+        m.state().phase == Phase::Stopping
+    });
+    c.reload_sshd().unwrap();
+    pump(&mut m, Duration::from_secs(5), |m| {
+        m.starts() == 2 && m.state().phase == Phase::Off
+    });
+    pump_for(&mut m, Duration::from_millis(300));
+    check_eq!((m.starts(), m.state().phase), (2, Phase::Off));
+    let _ = fs::remove_file(flag);
+}
+
+/// A client whose queue stays full past the stall limit is dropped; the others are not.
+fn stalled_client_is_dropped() {
+    let mut m = Manager::new(fake(&["exit", "0"])).unwrap();
+    m.set_limits(manager::START_LIMIT, Duration::from_millis(300));
+    let cap = m.capability(0).unwrap();
+    let idle = Client::connect(&cap).unwrap();
+    let driver = Client::connect(&cap).unwrap();
+    pump(&mut m, Duration::from_secs(5), |m| m.clients() == 2);
+    // More changes than a queue holds (64), the driver reading, the idle one not.
+    let seq0 = m.state().seq;
+    while m.state().seq.wrapping_sub(seq0) < 100 {
+        let starts = m.starts();
+        driver.reload_sshd().unwrap();
+        pump(&mut m, Duration::from_secs(5), |m| {
+            m.starts() > starts && m.state().phase == Phase::Off
+        });
+        let _ = driver.latest();
+    }
+    pump(&mut m, Duration::from_secs(5), |m| m.clients() == 1);
+    check!(closed(&idle));
+    check!(driver.latest().is_ok());
 }
 
 /// A client that does not read while the state changes ~1000 times stays connected and,

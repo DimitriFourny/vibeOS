@@ -99,6 +99,8 @@ pub mod at {
     pub const ADD_FIELD_ON_EMPTY: (i32, i32) = (450, 460);
     /// The first key row's Remove button, on, one key.
     pub const REMOVE_FIRST: (i32, i32) = (715, 375);
+    /// The port field once the page is scrolled to its end (on, one key).
+    pub const PORT_FIELD_SCROLLED: (i32, i32) = (420, 300);
     /// The status card's icon (accent).
     pub const ICON: super::R = super::R {
         x: 236,
@@ -132,6 +134,23 @@ pub fn open(s: &mut Session, pct: i32) -> Result<R, String> {
     Ok(c)
 }
 
+/// Scrolls the page under the window's content area by `notches` (negative: up).
+pub fn scroll(s: &mut Session, c: R, notches: i32) -> Result<(), String> {
+    s.move_to((c.x + 600) as u32, (c.y + 400) as u32)?;
+    sleep(30);
+    let b = if notches > 0 {
+        "wheel-down"
+    } else {
+        "wheel-up"
+    };
+    for _ in 0..notches.unsigned_abs() {
+        s.button(b, true)?;
+        s.button(b, false)?;
+        sleep(40);
+    }
+    Ok(())
+}
+
 /// Boots the desktop on `disk` with `extra` boot arguments.
 pub fn boot(
     rest: &[String],
@@ -140,11 +159,21 @@ pub fn boot(
     extra: &str,
     hostfwd: Option<String>,
 ) -> Result<Session, String> {
+    let fwd: Vec<String> = hostfwd.into_iter().collect();
+    boot_fwd(rest, quiet, disk, extra, &fwd)
+}
+
+/// [`boot`] with any number of forwarded ports.
+pub fn boot_fwd(
+    rest: &[String],
+    quiet: bool,
+    disk: &Path,
+    extra: &str,
+    hostfwd: &[String],
+) -> Result<Session, String> {
     let mut common = crate::parse(rest)?;
     common.disk = Some(disk.display().to_string());
-    if let Some(f) = hostfwd {
-        common.hostfwd.push(f);
-    }
+    common.hostfwd.extend(hostfwd.iter().cloned());
     common.timeout.get_or_insert(300);
     let mut append = String::from("wmlog swcursor");
     for a in [extra, common.append.as_str()] {
@@ -172,6 +201,20 @@ pub fn looks(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize)
     ] {
         let disk = out.join(format!("remote-{tag}.img"));
         let _ = std::fs::remove_file(&disk);
+        if pct == 100 {
+            // authorized_keys with bytes that are not UTF-8: a comment (ignored) and a key
+            // line (refused alone); the valid key is still listed, as sshd reads it.
+            let mut fs = vibe_fs::host::create_image(&disk, 64 << 20)?;
+            let mut keys = Vec::new();
+            let k1 = vibe_ssh::HostKey::from_seed(&[0x31; 32]);
+            let k2 = vibe_ssh::HostKey::from_seed(&[0x32; 32]);
+            keys.extend_from_slice(vibe_ssh::keys::openssh_line(k1.public(), "good").as_bytes());
+            keys.extend_from_slice(b"\n# caf\xe9\n");
+            keys.extend_from_slice(vibe_ssh::keys::openssh_line(k2.public(), "caf").as_bytes());
+            keys.extend_from_slice(b"\xe9\n");
+            crate::ssh::write_file(&mut fs, "/etc/ssh/authorized_keys", &keys)?;
+            fs.sync().map_err(|e| e.to_string())?;
+        }
         let mut s = boot(rest, quiet, &disk, extra, None)?;
         let res = (|| -> Result<(), String> {
             let c = open(&mut s, pct)?;
@@ -218,6 +261,17 @@ pub fn looks(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize)
                 format!("{tag}: no accent icon on the status card ({n} px)")
             });
             if pct == 100 {
+                let line = s.find_serial("settings: remote keys ").unwrap_or_default();
+                r.check(line.contains("1 usable, 1 refused"), || {
+                    format!("{tag}: authorized_keys with a non-UTF-8 line: {line:?}")
+                });
+                // The console shell's programs have no capability.
+                s.serial_line("/bin/tests child:fakesshd nocap")?;
+                let line = s.wait_serial("nocap: ", Duration::from_secs(10));
+                r.check(
+                    line.as_ref().is_ok_and(|l| l.contains("nocap: none")),
+                    || format!("{tag}: capability from the console shell: {line:?}"),
+                );
                 // Settings started from a terminal (not by the launcher): no capability.
                 s.chord(&["meta_l"])?;
                 sleep(400);
@@ -226,6 +280,17 @@ pub fn looks(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize)
                 s.chord(&["ret"])?;
                 s.wait_serial("terminal: first output painted", Duration::from_secs(10))?;
                 sleep(300);
+                // A program the terminal's shell starts has none either (its output is on
+                // the terminal's screen).
+                let rows = crate::e2e_net::run_cmd(
+                    &mut s,
+                    "/bin/tests child:fakesshd nocap",
+                    10,
+                    |rows| crate::e2e_net::has(rows, "nocap: "),
+                )?;
+                r.check(crate::e2e_net::has(&rows, "nocap: none"), || {
+                    format!("{tag}: capability in the GUI terminal: {rows:?}")
+                });
                 s.type_text("/bin/settings\n")?;
                 let line = s.wait_serial(
                     "settings: remote login: not managed",
