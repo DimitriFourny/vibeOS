@@ -705,7 +705,7 @@ fn fingerprints_match_ssh_keygen() {
         let s = String::from_utf8(out.stdout).unwrap();
         s.split_whitespace().nth(1).unwrap().to_string()
     };
-    let mut file = String::new();
+    let mut file = Vec::new();
     for i in 0..3 {
         let p = d.join(format!("fp{i}"));
         keygen(&p);

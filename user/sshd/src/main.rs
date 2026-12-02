@@ -208,7 +208,7 @@ fn authorized_keys(problems: &mut KeyProblems) -> AuthorizedKeys {
             Vec::new()
         }
     };
-    let (keys, skipped) = AuthorizedKeys::parse(&alloc::string::String::from_utf8_lossy(&text));
+    let (keys, skipped) = AuthorizedKeys::parse(&text);
     for (line, why) in skipped.iter().take(KEY_PROBLEM_LINES) {
         problems.report(format!(
             "{} line {}: ignored ({})",

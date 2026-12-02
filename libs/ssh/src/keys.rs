@@ -94,6 +94,8 @@ pub enum Skipped {
     Malformed,
     /// Beyond [`AuthorizedKeys::MAX`] keys.
     TooMany,
+    /// The line is not valid UTF-8 (only that line is refused).
+    NotText,
 }
 
 impl fmt::Display for Skipped {
@@ -103,6 +105,7 @@ impl fmt::Display for Skipped {
             Skipped::UnsupportedType => "only ssh-ed25519 keys are supported",
             Skipped::Malformed => "malformed key",
             Skipped::TooMany => "too many keys",
+            Skipped::NotText => "not valid text (UTF-8)",
         })
     }
 }
@@ -138,8 +141,9 @@ impl AuthorizedKeys {
 
     /// Parses an `authorized_keys` file. Blank lines and `#` comments are ignored; every
     /// other line either adds a key or is reported with its 1-based number.
-    /// The same walk as [`crate::authorized::entries`] (Settings' list), by construction.
-    pub fn parse(text: &str) -> (AuthorizedKeys, Vec<(usize, Skipped)>) {
+    /// The same walk as [`crate::authorized::entries`] (Settings' list), by construction:
+    /// the file's bytes, each line judged on its own (a line that is not UTF-8 is refused).
+    pub fn parse<T: AsRef<[u8]> + ?Sized>(text: &T) -> (AuthorizedKeys, Vec<(usize, Skipped)>) {
         let mut keys = Vec::new();
         let mut skipped = Vec::new();
         for e in crate::authorized::entries(text) {
