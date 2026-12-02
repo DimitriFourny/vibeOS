@@ -36,9 +36,10 @@
 //!
 //! # Locks and IRQs
 //! A class lock (an IRQ-masking spinlock) is held while moving at most `cap / 2 + 1` (<= 17)
-//! objects between a cache and the slabs. A refill creates at most one slab (`cap / 2` is at
-//! most half a slab's objects in every class): one [`kpage::alloc`] and an object list of up
-//! to 256 words. A flush may release one slab per object moved (up to 17 [`kpage::free`]),
+//! objects between a cache and the slabs. A refill creates at most one slab: it takes at most
+//! `cap / 2` objects, never more than a whole slab holds (16 of 256 for 16 bytes; 2 of 2 for
+//! 2048 and 2 of 3 for 1360), so a fresh slab always completes it: one [`kpage::alloc`] and an
+//! object list of up to 256 words. A flush may release one slab per object moved (up to 17 [`kpage::free`]),
 //! each after a walk of at most [`SPARE_SLABS`] spares. [`kpage`]'s own work under its lock
 //! does not grow with the number of arenas (slot sets); taking a new arena adds one bounded
 //! search of the buddy (`Buddy::alloc_lowest`). Lock order: class lock -> `kpage` arena lock
@@ -49,12 +50,17 @@
 //! All builds (cheap, on data already loaded; a broken invariant panics with what it found):
 //! a free of the object at the head of this CPU's cache (the double free a cache would turn
 //! into a cycle); returning an object to a slab ([`put_verdict`]) that is not a slab of this
-//! class, has no object in use, or whose first free object is this one; `kpage::free` of a
-//! page not handed out or already free.
-//! `selftest` builds also validate every free against the page descriptor (a slab of this
-//! class, an object boundary) and poison freed objects in words 1..8: a second free of a
-//! poisoned object panics, as does an allocation whose poison was overwritten (a write after
-//! free).
+//! class, has no object in use, or whose first free object is this one; a page-object free
+//! that is not page aligned; `kpage::free` of a page not handed out, handed out for another
+//! use (a slab freed as a page object), or already free.
+//!
+//! What they do NOT catch in production: a double free that is not adjacent in the cache
+//! (free A, free B, free A puts A in the cache twice, and both copies are handed out); a small
+//! object freed with another class's layout is only seen when the cache flushes it to its slab,
+//! after it may already have been handed out again from the wrong cache. `selftest` builds
+//! catch those too: they validate every free against the page descriptor (a slab of this class,
+//! an object boundary) and poison freed objects in words 1..8, so a second free of a poisoned
+//! object panics, as does an allocation whose poison was overwritten (a write after free).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -458,7 +464,7 @@ impl Class {
         }
         SLAB_PAGES.fetch_sub(1, Ordering::Relaxed);
         SLABS_FREED.fetch_add(1, Ordering::Relaxed);
-        kpage::free(t.page(victim));
+        kpage::free(t.page(victim), Use::Slab);
     }
 }
 
@@ -567,18 +573,22 @@ fn alloc_page() -> *mut u8 {
     }
 }
 
+/// The check made when `p` is freed as a page-sized object (all builds): it must be page
+/// aligned; `kpage::free` then checks the page was handed out as one.
+fn page_verdict(p: usize) -> Result<(), &'static str> {
+    if p.is_multiple_of(PAGE_SIZE) {
+        Ok(())
+    } else {
+        Err("not page aligned (a free with the wrong layout)")
+    }
+}
+
 fn free_page(p: usize) {
-    let pa = pa_of(p);
-    #[cfg(feature = "selftest")]
-    {
-        let d = kpage::desc(pa).expect("heap: free of a pointer outside RAM");
-        assert!(
-            p.is_multiple_of(PAGE_SIZE) && d.kind.load(Ordering::Relaxed) == Use::HeapPage as u8,
-            "heap: bad free of page object {p:#x}"
-        );
+    if let Err(e) = page_verdict(p) {
+        panic!("heap: free of {p:#x} as a page object: {e}");
     }
     PAGE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
-    kpage::free(pa);
+    kpage::free(pa_of(p), Use::HeapPage);
 }
 
 /// Pages for a large allocation, whether it needs an order (aligned) block, and the bytes it
@@ -686,6 +696,14 @@ pub fn drain_this_cpu() {
             }
         }
     }
+}
+
+/// Self-tests: would a free of `p` as a page-sized object be accepted? The checks
+/// `free_page` and `kpage::free` make, without freeing.
+#[cfg(feature = "selftest")]
+pub fn check_free_page(p: usize) -> Result<(), &'static str> {
+    page_verdict(p)?;
+    kpage::check_free(pa_of(p), Use::HeapPage)
 }
 
 /// Self-tests: would [`free_small`] accept `obj` of class `c` on this CPU now? The checks

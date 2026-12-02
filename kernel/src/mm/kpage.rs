@@ -20,7 +20,8 @@
 //!   arena), a kernel page is any single buddy page. So a kernel page fails only when the buddy
 //!   has no page at all, never because free memory is in small blocks. Fallback pages are taken
 //!   last and given back first (the heap never keeps an empty slab on a fallback page, and
-//!   prefers arena slabs to fallback ones).
+//!   prefers arena slabs to fallback ones), but a fallback page still in use when the pressure
+//!   ends stays where it is: pages are never moved.
 //! * **Descriptors**: one 16-byte [`PageDesc`] per page of RAM, one 16-byte arena descriptor
 //!   per 2 MiB and the slot sets, indexed by page frame number, carved at boot out of the
 //!   highest free RAM range (`mm::init`; ~0.4 % of RAM). Nothing is stored in the pages
@@ -35,8 +36,11 @@
 //! * `ArenaDesc::free` = pages on the arena's free list + pages from `bump` to the end (never
 //!   handed out since the arena was taken). An active arena is in `with_free` iff `free > 0`,
 //!   in `fully_free` iff `free == ARENA_PAGES`; `ARENA_FREE` is the sum of `free`.
-//! * Integrity (all builds, a broken invariant panics): [`free`] of a page that is not handed
-//!   out, or that is already first on its arena's free list, is a double free.
+//! * Integrity (all builds, a broken invariant panics): [`free`] names the use the page was
+//!   taken for; a page not handed out, handed out for another use, or already first on its
+//!   arena's free list is a double or wrong free.
+//! * The spare arena is kept only while the buddy is above the user reserve plus an arena;
+//!   when a user page is about to be refused for the reserve, [`give_back_spares`] returns it.
 //! * Descriptor fields are atomics accessed `Relaxed`: each is written only by the current
 //!   owner of the page or arena (the `ARENAS` lock for arena state and free pages, the heap's
 //!   class lock for a slab page, the caller of [`alloc`] in between), and ownership moves
@@ -110,6 +114,8 @@ const LEVELS: usize = 4;
 /// under `ARENAS` only (atomics for safe shared statics, `Relaxed`).
 struct SlotSet {
     words: &'static [AtomicU64],
+    /// Slots covered (bits beyond stay clear).
+    slots: usize,
     /// Start of each level in `words` (level 0: one bit per slot), and the number of levels.
     off: [usize; LEVELS],
     levels: usize,
@@ -138,7 +144,12 @@ impl SlotSet {
         for l in 1..levels {
             off[l] = off[l - 1] + sizes[l - 1];
         }
-        Self { words, off, levels }
+        Self {
+            words,
+            slots,
+            off,
+            levels,
+        }
     }
 
     fn word(&self, level: usize, i: usize) -> &AtomicU64 {
@@ -173,6 +184,36 @@ impl SlotSet {
 
     fn contains(&self, slot: usize) -> bool {
         self.word(0, slot / 64).load(Ordering::Relaxed) & 1 << (slot % 64) != 0
+    }
+
+    /// Self-tests: every bit of a level above 0 says whether its word below is non-zero, and no
+    /// bit is set beyond the last slot (or the last word of the level below).
+    #[cfg(feature = "selftest")]
+    fn check(&self) -> Result<(), &'static str> {
+        let (sizes, _, _) = set_shape(self.slots);
+        let mut items = self.slots;
+        for (l, &size) in sizes.iter().enumerate().take(self.levels) {
+            for w in 0..size {
+                let word = self.word(l, w).load(Ordering::Relaxed);
+                let valid = items.saturating_sub(w * 64).min(64);
+                let mask = if valid == 64 {
+                    u64::MAX
+                } else {
+                    (1 << valid) - 1
+                };
+                if word & !mask != 0 {
+                    return Err("a slot set has a bit beyond its last slot");
+                }
+                if l + 1 < self.levels {
+                    let up = self.word(l + 1, w / 64).load(Ordering::Relaxed) & 1 << (w % 64) != 0;
+                    if up != (word != 0) {
+                        return Err("a slot set's summary bit disagrees with the word below");
+                    }
+                }
+            }
+            items = size;
+        }
+        Ok(())
     }
 
     /// The lowest (`low`) or highest slot in the set.
@@ -396,9 +437,17 @@ impl Arenas {
         } else {
             0
         };
+        self.trim_to(t, keep);
+    }
+
+    /// Gives back fully free arenas, highest first, until `keep` remain.
+    fn trim_to(&mut self, t: &Tables, keep: usize) {
         while self.fully_free > keep {
             let Some(s) = t.fully_free.extreme(false) else {
-                break;
+                panic!(
+                    "kpage: {} fully free arenas counted, none in the slot set",
+                    self.fully_free
+                );
             };
             t.fully_free.remove(s);
             t.with_free.remove(s);
@@ -450,9 +499,11 @@ pub fn alloc_zeroed(u: Use) -> Option<PhysAddr> {
 
 /// The free-time check (all builds): `kind` is the page's use when it is freed, `first` says
 /// whether it is already the first free page of its arena.
-fn free_verdict(kind: u8, first: bool) -> Result<(), &'static str> {
+fn free_verdict(kind: u8, expected: Use, first: bool) -> Result<(), &'static str> {
     if kind == Use::None as u8 || kind as usize >= USES {
         Err("not handed out (double free?)")
+    } else if kind != expected as u8 {
+        Err("handed out for another use (a free with the wrong kind)")
     } else if first {
         Err("already first on its arena's free list (double free)")
     } else {
@@ -460,20 +511,47 @@ fn free_verdict(kind: u8, first: bool) -> Result<(), &'static str> {
     }
 }
 
+/// The name of use `k` (panic messages).
+fn use_name(k: u8) -> &'static str {
+    match k {
+        0 => "none",
+        1 => "slab",
+        2 => "heap page",
+        3 => "page table",
+        4 => "kernel stack",
+        5 => "VMO node",
+        _ => "invalid",
+    }
+}
+
 /// Would [`free`] accept the page at `pa` now? The same check `free` makes, without freeing
 /// (self-tests prove the check on deliberately bad frees through this).
-pub fn check_free(pa: PhysAddr) -> Result<(), &'static str> {
+pub fn check_free(pa: PhysAddr, u: Use) -> Result<(), &'static str> {
     let t = tables();
     let idx = t.index(pa.pfn());
     let a = &t.arenas[t.slot(pa.pfn())];
     let _g = ARENAS.lock();
     let first =
         a.state.load(Ordering::Relaxed) == ACTIVE && a.head.load(Ordering::Relaxed) == idx as u32;
-    free_verdict(t.pages[idx].kind.load(Ordering::Relaxed), first)
+    free_verdict(t.pages[idx].kind.load(Ordering::Relaxed), u, first)
 }
 
-/// Gives back a page from [`alloc`]. A double free panics (see the module docs).
-pub fn free(pa: PhysAddr) {
+/// Gives the fully free arenas kept as spares back to the buddy. Called when a user page is
+/// about to be refused for the reserve: the spare was kept while the buddy had room, and
+/// trimming only happens when an arena empties. Returns whether any page came back.
+pub fn give_back_spares() -> bool {
+    let Some(t) = TABLES.get() else {
+        return false;
+    };
+    let mut g = ARENAS.lock();
+    let had = g.fully_free;
+    g.trim_to(t, 0);
+    had > 0
+}
+
+/// Gives back a page [`alloc`] handed out for `u`. A double free, or a free as another use
+/// than the page was taken for, panics (see the module docs).
+pub fn free(pa: PhysAddr, u: Use) {
     let Some(t) = TABLES.get() else {
         frame::free_frame(pa);
         return;
@@ -481,11 +559,15 @@ pub fn free(pa: PhysAddr) {
     let pfn = pa.pfn();
     let idx = t.index(pfn);
     let d = &t.pages[idx];
-    let u = d.kind.swap(Use::None as u8, Ordering::Relaxed);
-    if let Err(e) = free_verdict(u, false) {
-        panic!("kpage: free of page {pa}: {e}");
+    let k = d.kind.swap(Use::None as u8, Ordering::Relaxed);
+    if let Err(e) = free_verdict(k, u, false) {
+        panic!(
+            "kpage: free of page {pa} as a {}: {e} (it is a {})",
+            use_name(u as u8),
+            use_name(k)
+        );
     }
-    USED[u as usize].fetch_sub(1, Ordering::Relaxed);
+    USED[k as usize].fetch_sub(1, Ordering::Relaxed);
     let slot = t.slot(pfn);
     let a = &t.arenas[slot];
     // The page is allocated in this slot, so the slot cannot change state under us.
@@ -496,7 +578,7 @@ pub fn free(pa: PhysAddr) {
     }
     let mut g = ARENAS.lock();
     let head = a.head.load(Ordering::Relaxed);
-    if let Err(e) = free_verdict(u, head == idx as u32) {
+    if let Err(e) = free_verdict(k, u, head == idx as u32) {
         panic!("kpage: free of page {pa}: {e}");
     }
     d.next.store(head, Ordering::Relaxed);
@@ -517,6 +599,8 @@ pub fn free(pa: PhysAddr) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KpageStats {
     pub arenas: usize,
+    /// Active arenas with every page free (kept as spares).
+    pub spare_arenas: usize,
     /// Free pages inside arenas (usable by the kernel only).
     pub arena_free_pages: usize,
     pub fallback_pages: usize,
@@ -531,6 +615,7 @@ pub fn stats() -> KpageStats {
     let g = ARENAS.lock();
     KpageStats {
         arenas: g.active,
+        spare_arenas: g.fully_free,
         arena_free_pages: ARENA_FREE.load(Ordering::Relaxed),
         fallback_pages: FALLBACK.load(Ordering::Relaxed),
         by_use: core::array::from_fn(|i| USED[i].load(Ordering::Relaxed)),
@@ -598,6 +683,8 @@ pub fn audit() -> Result<usize, &'static str> {
     if free_sum != ARENA_FREE.load(Ordering::Relaxed) {
         return Err("ARENA_FREE disagrees with the arenas");
     }
+    t.with_free.check()?;
+    t.fully_free.check()?;
     Ok(active)
 }
 

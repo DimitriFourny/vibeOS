@@ -489,7 +489,7 @@ impl PageTable {
         // No CPU can walk through the unlinked tables any more.
         while freed != 0 {
             let next = read_entry(freed, 0);
-            kpage::free(PhysAddr::new(freed as usize));
+            kpage::free(PhysAddr::new(freed as usize), Use::PageTable);
             freed = next;
         }
         result
@@ -589,7 +589,7 @@ impl PageTable {
                 }
             }
         }
-        kpage::free(PhysAddr::new((table & ADDR_MASK) as usize));
+        kpage::free(PhysAddr::new((table & ADDR_MASK) as usize), Use::PageTable);
     }
 }
 

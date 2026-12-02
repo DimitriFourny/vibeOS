@@ -119,9 +119,9 @@ impl PageTree {
                     freed += 1;
                 }
             }
-            kpage::free(PhysAddr::new(leaf as usize));
+            kpage::free(PhysAddr::new(leaf as usize), Use::VmoNode);
         }
-        kpage::free(dir);
+        kpage::free(dir, Use::VmoNode);
         self.count = 0;
         freed
     }
@@ -159,7 +159,11 @@ pub struct Vmo {
 }
 
 fn commit_frame() -> KResult<PhysAddr> {
-    if frame::stats().free_pages < RESERVE_PAGES {
+    // Under the reserve: a spare kernel arena (2 MiB kept while memory was plentiful) goes
+    // back first, so applications are not refused while it sits idle.
+    if frame::stats().free_pages < RESERVE_PAGES
+        && !(kpage::give_back_spares() && frame::stats().free_pages >= RESERVE_PAGES)
+    {
         return Err(Error::NO_MEMORY);
     }
     let pa = frame::alloc_zeroed_frame().ok_or(Error::NO_MEMORY)?;

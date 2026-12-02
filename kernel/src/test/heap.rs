@@ -272,7 +272,7 @@ ktest!(
         sched::spawn_on(cpu, "frag-kmem", move || {
             let work = |check: bool| {
                 // Everything is gone afterwards: the figures must come back.
-                let free0 = crate::test::free_bytes_exact();
+                let free0 = crate::test::settled_free_bytes();
                 let taken0 = kpage::stats().fallback_taken;
                 // No free block of 1 MiB or more: no arena can be taken, while ~99.8 % of the
                 // free memory stays free (one page held per MiB).
@@ -382,14 +382,7 @@ unsafe fn stamped(p: *const u8, size: usize, seed: usize) -> bool {
         .all(|i| unsafe { p.add(i).read() } == (seed.wrapping_mul(131) ^ i.wrapping_mul(7)) as u8)
 }
 
-/// Every online CPU gives its heap cache back to the slabs.
-fn drain_all_cpus() {
-    for c in percpu::online_cpus().map(|c| c.id()).collect::<Vec<_>>() {
-        sched::spawn_on(c, "heap-drain", crate::mm::heap::drain_this_cpu)
-            .expect("spawn_on")
-            .join();
-    }
-}
+use crate::test::drain_all_cpus;
 
 /// Slabs made and freed while `rounds` times `n` objects of 256 bytes are allocated, then
 /// freed, on one CPU.
@@ -449,20 +442,20 @@ ktest!(
         sched::spawn_on(cpu, "heap-checks", || {
             // kpage::free: a page not handed out; a page first on its arena's free list.
             let pa = kpage::alloc(Use::HeapPage).expect("page");
-            assert_eq!(kpage::check_free(pa), Ok(()));
-            kpage::free(pa);
+            assert_eq!(kpage::check_free(pa, Use::HeapPage), Ok(()));
+            kpage::free(pa, Use::HeapPage);
             assert!(
-                kpage::check_free(pa).is_err(),
+                kpage::check_free(pa, Use::HeapPage).is_err(),
                 "double free of a page not caught"
             );
             let mut caught = false;
             for _ in 0..10 {
                 let pa = kpage::alloc(Use::HeapPage).expect("page");
-                kpage::free(pa);
+                kpage::free(pa, Use::HeapPage);
                 // Pretend it is still handed out: only the free-list check can catch it now
                 // (unless another CPU freed a page into the same arena in between).
                 kpage::set_kind_for_test(pa, Use::HeapPage);
-                let r = kpage::check_free(pa);
+                let r = kpage::check_free(pa, Use::HeapPage);
                 kpage::set_kind_for_test(pa, Use::None);
                 if r.is_err() {
                     caught = true;
@@ -473,6 +466,14 @@ ktest!(
                 caught,
                 "a page first on its arena's free list was not caught"
             );
+            // A page freed as another use than it was taken for.
+            let pa = kpage::alloc(Use::PageTable).expect("page");
+            assert!(
+                kpage::check_free(pa, Use::HeapPage).is_err(),
+                "a page table freed as a heap page not caught"
+            );
+            assert_eq!(kpage::check_free(pa, Use::PageTable), Ok(()));
+            kpage::free(pa, Use::PageTable);
             // Heap: wrong class, not a slab, first in this CPU's cache, first free in its slab.
             let l32 = Layout::from_size_align(32, 8).unwrap();
             let l16 = Layout::from_size_align(16, 8).unwrap();
@@ -488,6 +489,17 @@ ktest!(
                 assert!(
                     heap::check_free(l32, page as usize).is_err(),
                     "a page object freed as a slab object not caught"
+                );
+                // The reverse: a slab object freed with a page-sized layout (it would send a
+                // slab with live objects back to its arena), and a pointer inside a page.
+                assert_eq!(heap::check_free_page(page as usize), Ok(()));
+                assert!(
+                    heap::check_free_page(a & !(crate::mm::PAGE_SIZE - 1)).is_err(),
+                    "a slab page freed as a page object not caught"
+                );
+                assert!(
+                    heap::check_free_page(page as usize + 64).is_err(),
+                    "an unaligned page-object free not caught"
                 );
                 alloc::alloc::dealloc(page, Layout::from_size_align(4096, 8).unwrap());
                 alloc::alloc::dealloc(a as *mut u8, l32);
@@ -538,7 +550,7 @@ ktest!(
             .collect();
         kpage::audit().expect("audit with 5 arenas in use");
         shuffle(&mut pages, 0x5eed);
-        pages.drain(..).for_each(kpage::free);
+        pages.drain(..).for_each(|p| kpage::free(p, Use::HeapPage));
         kpage::audit().expect("audit after");
         let s1 = kpage::stats();
         let taken = s1.arenas_taken - s0.arenas_taken;
@@ -568,7 +580,7 @@ ktest!(
         }
         let mid = kpage::stats();
         shuffle(&mut pages, 0xfeed);
-        pages.drain(..).for_each(kpage::free);
+        pages.drain(..).for_each(|p| kpage::free(p, Use::HeapPage));
         drop(held);
         let s2 = kpage::stats();
         kpage::audit().expect("audit after fallback pages");
@@ -790,7 +802,7 @@ fn kpage_pairs(n: usize) -> u64 {
     let t = Instant::now();
     for _ in 0..n {
         let pa = kpage::alloc(Use::HeapPage).expect("kernel page");
-        kpage::free(pa);
+        kpage::free(pa, Use::HeapPage);
     }
     t.elapsed().as_nanos() as u64 / n as u64
 }
@@ -809,7 +821,7 @@ ktest!(
         }
         let arenas = kpage::stats().arenas;
         for pa in pages.drain(n - 100..) {
-            kpage::free(pa);
+            kpage::free(pa, Use::HeapPage);
         }
         let full = kpage_pairs(20_000);
         // Then each arena pinned by one page only.
@@ -822,11 +834,11 @@ ktest!(
                 last = slot;
                 kept.push(pa);
             } else {
-                kpage::free(pa);
+                kpage::free(pa, Use::HeapPage);
             }
         }
         let pinned = kpage_pairs(20_000);
-        kept.into_iter().for_each(kpage::free);
+        kept.into_iter().for_each(|p| kpage::free(p, Use::HeapPage));
         kpage::audit().expect("audit");
         // The lowest-block search of the buddy (6 lists x 64 blocks at most) with a long
         // order-9 list: 128 order-9 blocks, every other one free.
@@ -851,5 +863,37 @@ ktest!(
             pinned,
             lowest
         );
+    }
+);
+
+// --- the spare arena goes back before a user page is refused (P4) ---------------------------
+
+ktest!(
+    fn spare_arena_returns_before_user_memory_fails() {
+        use crate::mm::frame::{self, RESERVE_PAGES};
+        use crate::mm::kpage::{self, ARENA_PAGES, Use};
+        use crate::object::vmo::Vmo;
+        // A spare: past the arenas' free pages plus two arenas of pages, freed.
+        let n = kpage::stats().arena_free_pages + 2 * ARENA_PAGES;
+        let pages: Vec<_> = (0..n)
+            .map(|_| kpage::alloc(Use::HeapPage).expect("kernel page"))
+            .collect();
+        pages
+            .into_iter()
+            .for_each(|p| kpage::free(p, Use::HeapPage));
+        assert!(kpage::stats().spare_arenas >= 1, "no spare arena kept");
+        // The buddy down to just under the user reserve.
+        let mut held = Vec::with_capacity(frame::stats().free_pages);
+        while frame::stats().free_pages >= RESERVE_PAGES {
+            held.push(frame::alloc_frame().expect("frame"));
+        }
+        let v = Vmo::new_anon(4096).expect("vmo");
+        let r = v.page(0);
+        let spares = kpage::stats().spare_arenas;
+        drop(v);
+        held.into_iter().for_each(frame::free_frame);
+        kpage::audit().expect("audit");
+        assert!(r.is_ok(), "a user page was refused with a spare arena idle");
+        assert_eq!(spares, 0, "the spare arena stayed");
     }
 );

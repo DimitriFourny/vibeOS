@@ -242,6 +242,13 @@ fn page_tables_keep_reserve() {
     if exhausted {
         check_eq!(last.1, Error::NO_MEMORY);
     } else {
+        // Only with much RAM: at the default 512 MiB the reserve must be reached.
+        let total = vibe_rt::sysinfo::system().unwrap().total_ram;
+        check!(
+            total > 1 << 30,
+            "64 children hit their limit with {} MiB of RAM: the reserve was never tested",
+            total >> 20
+        );
         vibe_rt::println!(
             "  64 children hit their mapping limit with {} MiB still free: reserve not reached",
             low >> 20

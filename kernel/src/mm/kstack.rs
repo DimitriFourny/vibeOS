@@ -66,7 +66,9 @@ impl KernelStack {
             match kpage::alloc(Use::Stack) {
                 Some(pa) => pages[i] = pa,
                 None => {
-                    pages[..i].iter().for_each(|&pa| kpage::free(pa));
+                    pages[..i]
+                        .iter()
+                        .for_each(|&pa| kpage::free(pa, Use::Stack));
                     release(slot);
                     return None;
                 }
@@ -82,7 +84,7 @@ impl KernelStack {
         };
         if !mapped {
             let _ = kernel_space().unmap(VirtAddr::new(bottom), KSTACK_SIZE, |_, _| {});
-            pages.iter().for_each(|&pa| kpage::free(pa));
+            pages.iter().for_each(|&pa| kpage::free(pa, Use::Stack));
             release(slot);
             return None;
         }
@@ -112,7 +114,9 @@ impl Drop for KernelStack {
         drop(s);
         let va = VirtAddr::new(self.bottom());
         let _ = kernel_space().unmap(va, KSTACK_SIZE, |_, _| {});
-        self.pages.iter().for_each(|&pa| kpage::free(pa));
+        self.pages
+            .iter()
+            .for_each(|&pa| kpage::free(pa, Use::Stack));
         SLOTS.lock().free.push(self.slot);
     }
 }

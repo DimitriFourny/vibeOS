@@ -157,7 +157,7 @@ fn elf_load_body() {
 /// Runs `f` once to warm up kernel heap slabs, then checks a second run frees every frame.
 fn no_frame_leak(f: fn(), what: &str) {
     f();
-    let base = crate::test::free_bytes_exact();
+    let base = crate::test::settled_free_bytes();
     f();
     crate::test::expect_free_back(base, 0, what);
 }

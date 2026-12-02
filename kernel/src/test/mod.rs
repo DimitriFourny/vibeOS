@@ -147,18 +147,39 @@ pub fn free_bytes_exact() -> usize {
     crate::mm::free_pages() * crate::mm::PAGE_SIZE + h.footprint() - h.in_use
 }
 
-/// Waits (up to 100 ms) for [`free_bytes_exact`] to come back within `slack` bytes of `base`,
-/// either way (other CPUs allocate and free meanwhile); panics with both figures if it does
-/// not: memory leaked, or freed twice.
+/// Every online CPU gives its heap cache back to the slabs; running a thread on each CPU also
+/// makes it reap the threads that exited there.
+#[cfg(feature = "selftest")]
+pub fn drain_all_cpus() {
+    let cpus: alloc::vec::Vec<usize> = crate::percpu::online_cpus().map(|c| c.id()).collect();
+    for c in cpus {
+        crate::sched::spawn_on(c, "heap-drain", crate::mm::heap::drain_this_cpu)
+            .expect("spawn_on")
+            .join();
+    }
+}
+
+/// [`free_bytes_exact`] once the system has settled (a short sleep, then every CPU reaps its
+/// exited threads and drains its heap cache): take leak-check baselines with this, so memory
+/// an earlier test still held cannot come back during the check and hide a leak.
+#[cfg(feature = "selftest")]
+pub fn settled_free_bytes() -> usize {
+    crate::sched::sleep(core::time::Duration::from_millis(2));
+    drain_all_cpus();
+    free_bytes_exact()
+}
+
+/// Waits (up to ~100 ms, settling between tries) for [`free_bytes_exact`] to come back within
+/// `slack` bytes of `base` (from [`settled_free_bytes`]), either way; panics with both figures
+/// if it does not: memory leaked, or freed twice.
 #[cfg(feature = "selftest")]
 pub fn expect_free_back(base: usize, slack: usize, what: &str) {
     let mut now = free_bytes_exact();
-    for _ in 0..50 {
+    for _ in 0..30 {
         if now.abs_diff(base) <= slack {
             return;
         }
-        crate::sched::sleep(core::time::Duration::from_millis(2));
-        now = free_bytes_exact();
+        now = settled_free_bytes();
     }
     panic!(
         "{what}: free memory {base} -> {now} bytes ({} bytes off, {slack} allowed)",

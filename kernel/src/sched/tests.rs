@@ -356,8 +356,7 @@ ktest!(
     fn exit_while_being_moved() {
         let before = {
             churn_waves();
-            sched::sleep(Duration::from_millis(2));
-            crate::test::free_bytes_exact()
+            crate::test::settled_free_bytes()
         };
         let moved = with_bouncer(churn_waves);
         sched::sleep(Duration::from_millis(2));

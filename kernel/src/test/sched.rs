@@ -46,7 +46,7 @@ ktest!(
     fn thread_churn_no_leak() {
         churn(64);
         sched::sleep(Duration::from_millis(1));
-        let after_first = crate::test::free_bytes_exact();
+        let after_first = crate::test::settled_free_bytes();
         churn(64);
         sched::sleep(Duration::from_millis(1));
         crate::test::expect_free_back(after_first, 2 * 4096, "thread churn");
