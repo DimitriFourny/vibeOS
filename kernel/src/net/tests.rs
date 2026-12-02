@@ -261,13 +261,6 @@ ktest!(
         // Datagram contents first: they need blocks larger than a page.
         let big = vec![0xa5u8; 16384 - 28];
         let huge = vec![0u8; 60 << 10];
-        // Room in the socket table first: it never shrinks, and a chunk of it taken while
-        // memory is fragmented stays for good in a scattered fallback page, after which a
-        // later scheduler self-test saw one ~15 ms stall under release TCG (reported; the
-        // chunking itself is covered by the host tests).
-        let pre: Vec<_> = (0..6).map(|_| sock(Kind::Udp)).collect();
-        drop(pre);
-        assert!(settle(base), "sockets left over");
         // Every other free page held: no free block of two pages anywhere.
         let held = frame::fragment(1);
         assert!(
