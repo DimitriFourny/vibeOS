@@ -122,6 +122,7 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut RemoteIds) -> WidgetId {
                             .bind(&mut ids.switch);
                     });
                 b.caption("").wrap().visible(false).bind(&mut ids.forced);
+                b.caption("").wrap().visible(false).bind(&mut ids.note);
                 ids.connect_row = b.column().spacing(0).visible(false).children(|b| {
                     b.separator();
                     b.row()
@@ -142,48 +143,6 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut RemoteIds) -> WidgetId {
                                 b.label("").fill().bind(&mut ids.sessions);
                             });
                 });
-            });
-            b.card().spacing(8).children(|b| {
-                b.heading("Port");
-                b.row()
-                    .spacing(16)
-                    .min_height(36)
-                    .align_items(Align::Center)
-                    .children(|b| {
-                        b.label("Port").width(120);
-                        b.text_field("")
-                            .placeholder("22")
-                            .width(90)
-                            .on_change(msg(RemoteMsg::PortEdited))
-                            .on_submit(msg(RemoteMsg::ApplyPort))
-                            .bind(&mut ids.port_field);
-                        b.button("Apply")
-                            .enabled(false)
-                            .on_click(msg(RemoteMsg::ApplyPort))
-                            .bind(&mut ids.port_apply);
-                        b.spacer();
-                    });
-                b.label("")
-                    .small()
-                    .tone(Tone::Danger)
-                    .wrap()
-                    .visible(false)
-                    .bind(&mut ids.port_error);
-                b.caption("Changing the port restarts the server: open remote sessions end.")
-                    .wrap()
-                    .bind(&mut ids.port_note);
-            });
-            b.card().spacing(8).children(|b| {
-                b.heading("Host key");
-                b.row()
-                    .spacing(16)
-                    .min_height(28)
-                    .align_items(Align::Center)
-                    .children(|b| {
-                        b.label("Fingerprint").dim().width(120);
-                        b.label("").mono().wrap().fill().bind(&mut ids.host_fp);
-                    });
-                b.caption("").wrap().bind(&mut ids.host_note);
             });
             b.card().spacing(10).children(|b| {
                 b.heading("Authorized keys");
@@ -243,7 +202,48 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut RemoteIds) -> WidgetId {
                     .visible(false)
                     .bind(&mut ids.add_error);
             });
-            b.caption("").wrap().visible(false).bind(&mut ids.note);
+            b.card().spacing(8).children(|b| {
+                b.heading("Port");
+                b.row()
+                    .spacing(16)
+                    .min_height(36)
+                    .align_items(Align::Center)
+                    .children(|b| {
+                        b.label("Port").width(120);
+                        b.text_field("")
+                            .placeholder("22")
+                            .width(90)
+                            .on_change(msg(RemoteMsg::PortEdited))
+                            .on_submit(msg(RemoteMsg::ApplyPort))
+                            .bind(&mut ids.port_field);
+                        b.button("Apply")
+                            .enabled(false)
+                            .on_click(msg(RemoteMsg::ApplyPort))
+                            .bind(&mut ids.port_apply);
+                        b.spacer();
+                    });
+                b.label("")
+                    .small()
+                    .tone(Tone::Danger)
+                    .wrap()
+                    .visible(false)
+                    .bind(&mut ids.port_error);
+                b.caption("Changing the port restarts the server: open remote sessions end.")
+                    .wrap()
+                    .bind(&mut ids.port_note);
+            });
+            b.card().spacing(8).children(|b| {
+                b.heading("Host key");
+                b.row()
+                    .spacing(16)
+                    .min_height(28)
+                    .align_items(Align::Center)
+                    .children(|b| {
+                        b.label("Fingerprint").dim().width(120);
+                        b.label("").mono().wrap().fill().bind(&mut ids.host_fp);
+                    });
+                b.caption("").wrap().bind(&mut ids.host_note);
+            });
         },
     )
 }

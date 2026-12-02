@@ -52,12 +52,14 @@ libs/tls/      vibe-tls      TLS 1.3 client (pure library): the RFC 8446 state m
                              X.509 path validation and host names, the root store format
 libs/ssh/      vibe-ssh      SSH-2 server protocol (pure library): version exchange, binary packets, curve25519
                              key exchange and re-keys (strict KEX), public-key authentication, session channels,
-                             `authorized_keys`, host key file, sshd.conf; feature `client`: a client half for tests
+                             `authorized_keys` (and its editing, `authorized`), host key file, sshd.conf (and its
+                             rewrite, `conf::edit`); feature `client`: a client half for tests
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
                              std-like sockets and the DNS resolver (`net`), TLS streams and the trust store
                              (`tls`), command-line plumbing (`cli`),
                              working directory and variables (`env`), terminal sessions and `capture`
-                             (`session`), the line editor (`lineedit`)
+                             (`session`), the line editor (`lineedit`), service control with init
+                             (`initctl`: client, sshd's reporter, and the manager init runs)
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
@@ -75,10 +77,12 @@ That keeps them testable on the host with pixel-exact damage harnesses — keep 
 ```
 assets/                      fonts (OFL-licensed) and other data baked into the image (same paths,
                              e.g. assets/etc/apps.conf -> /etc/apps.conf, the launcher's app list;
-                             its optional 4th field lists capabilities, each a resource handle
-                             reduced to one right: `process` opens processes by pid — the System
-                             Monitor's "End process"; `network` reconfigures the network —
-                             Settings -> Network)
+                             its optional 4th field lists capabilities: `process` opens processes
+                             by pid — the System Monitor's "End process"; `network` reconfigures
+                             the network — Settings -> Network (each a resource handle reduced to
+                             that one right); `services` asks init to apply service settings now —
+                             Settings -> Remote Login (a write-only duplicate of init's
+                             service-control channel, `vibe_rt::initctl`))
 ```
 
 Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for
@@ -253,6 +257,27 @@ userspace).
   `alive_interval` s (sshd.conf, 60) and dropped after `alive_count` (3) unanswered probes. init restarts
   a crashed or killed sshd (backoff 1..16 s, 5 times; to stop it, set `enabled = no` first), not one that
   refused to start (exit 2 settings, 3 no entropy/host key/port).
+  **Settings -> Remote Login** manages it with the mouse, effective at once: on/off, port, "how to connect"
+  (`ssh -p PORT vibe@ADDR`, following the net watch), the host key's fingerprint (from the `.pub` file only),
+  `authorized_keys` (list with fingerprints, refused lines shown, add by paste or `.pub` file, remove with a
+  confirmation; private keys refused and never stored or logged). The files stay the truth: the page rewrites
+  `sshd.conf` with `vibe_ssh::conf::edit` (only `enabled`/`port` change, every other byte kept) and
+  `authorized_keys` with `vibe_ssh::authorized` (sshd's own line rule), atomically, then asks init to reload.
+  **Service control** (`vibe_rt::initctl`, init's side `initctl::manager`): init runs sshd inside its one wait
+  set and owns a capability channel; holding a write-only duplicate (rights exactly `TRANSFER|WRITE|WAIT`) is
+  the authority. The session gets one it may duplicate (the compositor hands it to `services` apps only), test
+  boots give one to `/bin/tests`; sshd, its children, the console shell and other apps never get one. A client
+  connects (`CONNECT_MAGIC` + its channel end), receives a state snapshot (`SshdState`: phase, port, open
+  sessions, refusal reason as a code, the `sshd=` override) at once and after every change (coalesced per
+  client: the latest wins, never a backlog), and sends `RELOAD_SSHD` (stop, start again, backoff reset; reloads
+  during a start or stop are folded). sshd reports to init on a write-only status channel (`--report`: listening,
+  refusal code, logged-in count; numbers only, range-checked, cut off when it floods). init's work per wake-up is
+  bounded (connects, messages per client, reports); a client is dropped only for its own behaviour (malformed
+  messages, a queue still full after 30 s). Finding the handle: a CHANNEL startup handle with exactly those
+  rights; indices 0/1 are skipped when they are READ-capable channels (streams). No snapshot within 2 s, or
+  PEER_CLOSED: not managed here. Not protected by the capability: any program can write `sshd.conf` and
+  `authorized_keys` (no permission bits), which applies at the next boot (keys: next connection); the
+  capability only gates applying settings now. Removing a key does not end sessions already open with it.
   From the host: `cargo xtask run --ssh --ssh-key FILE.pub`, then `ssh -p 2222 vibe@127.0.0.1` (OpenSSH 10
   prints a post-quantum warning: `-o WarnWeakCrypto=no`).
 
