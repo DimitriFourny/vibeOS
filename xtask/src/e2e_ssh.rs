@@ -506,6 +506,30 @@ fn remote_login_ui(
         r.check(!host_fp.is_empty() && shown, || {
             format!("remote login: the page did not show the host key fingerprint {host_fp}")
         });
+        // A .pub forged while the server runs: the page keeps showing the served key (it
+        // comes from the server's report), also after re-reading its files.
+        let forged = vibe_ssh::HostKey::from_seed(&[0x77; 32]);
+        let forged_fp = vibe_ssh::keys::fingerprint(forged.public());
+        ssh_says(
+            &h,
+            r,
+            &format!(
+                "echo \"{}\" > /data/etc/ssh/host_ed25519_key.pub; echo ok",
+                vibe_ssh::keys::openssh_line(forged.public(), "forged")
+            ),
+            "ok",
+            "forge the host key .pub from a shell",
+        )?;
+        let (x, y) = pos(c, (80, 71 + 38 * 2), 100);
+        click(&mut s, x, y)?;
+        sleep(400);
+        let (x, y) = pos(c, at::SIDEBAR, 100);
+        click(&mut s, x, y)?;
+        sleep(600);
+        r.check(
+            !s.serial_lines().iter().any(|l| l.contains(&forged_fp)),
+            || "remote login: the page showed a forged .pub as the server's key".into(),
+        );
         // Remove, the file changing while the dialog is open (a comment inserted above the
         // key from a shell): nothing removed, the key still logs in.
         let (x, y) = pos(c, at::REMOVE_FIRST, 100);
@@ -630,6 +654,12 @@ fn remote_login_ui(
             )
         });
         ssh_says(&h2, r, "echo new port", "new port", "login on the new port")?;
+        // That start rewrote the forged .pub from the served key.
+        r.check(
+            s.find_serial("host_ed25519_key.pub missing or stale: rewritten")
+                .is_some(),
+            || "sshd did not rewrite the forged .pub at its next start".into(),
+        );
         // Switched off (no session open: no question) → the port is closed.
         scroll(&mut s, c, -6)?;
         sleep(300);

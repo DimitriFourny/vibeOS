@@ -15,9 +15,11 @@
 //!
 //! Files: `/data/etc/ssh/host_ed25519_key` (+ `.pub`), `/data/etc/ssh/authorized_keys`
 //! (OpenSSH format, `ssh-ed25519` lines only; re-read at each connection, so adding a key
-//! needs no restart). A client gets `/bin/sh` (interactive with a pty, `sh -c COMMAND` for
-//! `exec`) without the root resource: no `poweroff`, no `kill` of other users' programs from
-//! a remote shell.
+//! needs no restart). `authorized_keys` is read as bytes, each line on its own: a line that
+//! is not valid UTF-8 anywhere, its comment included, is refused and logged (OpenSSH would
+//! accept a Latin-1 comment); Settings lists it as refused. A client gets `/bin/sh`
+//! (interactive with a pty, `sh -c COMMAND` for `exec`) without the root resource: no
+//! `poweroff`, no `kill` of other users' programs from a remote shell.
 //!
 //! Limits: [`MAX_CONNECTIONS`] connections, at most [`MAX_UNAUTHENTICATED`] of them still
 //! authenticating, 2 sessions per connection; a few connections accepted per loop turn.
@@ -74,8 +76,8 @@ const MAX_UNAUTHENTICATED: usize = 3;
 /// Connections accepted per loop turn: a flood cannot keep the loop from serving the
 /// established sessions (the rest wait in the kernel's backlog until the next turn).
 const ACCEPTS_PER_TURN: usize = 4;
-/// Largest `authorized_keys` read.
-const AUTHORIZED_KEYS_MAX: usize = 64 * 1024;
+/// Largest `authorized_keys` read (the limit Settings' editor uses too).
+const AUTHORIZED_KEYS_MAX: usize = vibe_ssh::authorized::MAX_LEN;
 /// Exit codes: a clean refusal (logged) that a restart would not fix — bad settings, and
 /// no entropy, host key or port. init restarts sshd after any other exit but 0.
 pub const EXIT_CONFIG: i32 = 2;
@@ -288,6 +290,9 @@ fn main() -> i32 {
         host.fingerprint()
     );
     if let Some(r) = report.as_mut() {
+        // The key first: Settings shows the fingerprint of the key being served, not the
+        // `.pub` file's.
+        r.host_key(host.public());
         r.ready(cfg.port);
     }
     let mut logged_in = 0u16;

@@ -150,6 +150,7 @@ pub fn fake_sshd(args: &[&str]) -> i32 {
         "ready" => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(2222);
             if let Some(mut r) = reporter() {
+                r.host_key(&[0x42; 32]);
                 r.ready(port);
             }
             block()
@@ -335,6 +336,8 @@ fn two_clients_same_snapshots() {
         m.state().phase == Phase::Running
     });
     check_eq!(m.state().port, 2201);
+    // The host key reported with Ready reaches the snapshot.
+    check_eq!(m.state().host_key, Some([0x42; 32]));
     pump(&mut m, Duration::from_secs(5), |m| {
         if let Ok(Some(s)) = a.latest() {
             seen_a = Some(s);
@@ -714,6 +717,7 @@ fn init_survives_malformed_control() {
 }
 
 const PORT_A: u16 = 2231;
+const HOST_PUB: &str = "/data/etc/ssh/host_ed25519_key.pub";
 const PORT_B: u16 = 2232;
 
 fn accepts(port: u16) -> bool {
@@ -783,6 +787,29 @@ fn init_runs_sshd() {
         check_eq!(s.conns, 0);
         check!(accepts(PORT_A));
         check_eq!(init_sshds(), 1);
+        // The served key is reported, and the .pub file names it; a deleted or forged .pub
+        // is rewritten at the next start.
+        let pub_key = || {
+            fs::read_to_string(HOST_PUB).ok().and_then(|t| {
+                vibe_ssh::keys::parse_public_line(t.lines().next().unwrap_or("").trim()).ok()
+            })
+        };
+        let served = s.host_key;
+        check!(served.is_some());
+        check_eq!(pub_key(), served);
+        for forge in [false, true] {
+            if forge {
+                let other = vibe_ssh::HostKey::from_seed(&[0x77; 32]);
+                let line = vibe_ssh::keys::openssh_line(other.public(), "forged") + "\n";
+                fs::write(HOST_PUB, line.as_bytes()).unwrap();
+            } else {
+                fs::remove_file(HOST_PUB).unwrap();
+            }
+            c.reload_sshd().unwrap();
+            let s2 = wait_state(&c, |s| s.phase == Phase::Running && s.port == PORT_A);
+            check_eq!(s2.host_key, served);
+            check_eq!(pub_key(), served);
+        }
         // Port change: restarts on the new port only.
         let text = vibe_ssh::conf::edit(
             &fs::read_to_string(vibe_ssh::conf::PATH).unwrap(),

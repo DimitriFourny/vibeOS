@@ -258,14 +258,18 @@ userspace).
   a crashed or killed sshd (backoff 1..16 s, 5 times; to stop it, set `enabled = no` first), not one that
   refused to start (exit 2 settings, 3 no entropy/host key/port).
   **Settings -> Remote Login** manages it with the mouse, effective at once: on/off, port, "how to connect"
-  (`ssh -p PORT vibe@ADDR`, following the net watch), the host key's fingerprint (from the `.pub` file only),
+  (`ssh -p PORT vibe@ADDR`, following the net watch), the host key's fingerprint (never the private key file),
   `authorized_keys` (list with fingerprints, refused lines shown, add by paste or `.pub` file, remove with a
-  confirmation; private keys, also a bare OpenSSH key body, refused and never stored or logged: Settings erases
-  its own copies, the field's text and undo history included, but the compositor's clipboard keeps a paste).
-  `authorized_keys` is bytes for both sshd and the page: each line judged alone, a line that is not UTF-8 is
-  refused (listed, removable). Edits re-read the file first; a removal names the line by number and exact
-  bytes (changed meanwhile: nothing removed). The fingerprint is labelled "from the last start" unless read
-  while the server runs (sshd rewrites a missing or stale `.pub` at every start). The files stay the truth: the page rewrites
+  confirmation; private keys, also a bare OpenSSH key body, refused and never stored or logged; erased: the key
+  field's buffer and undo history and the file read buffer; not reached: the compositor's clipboard, text shaped
+  for display).
+  `authorized_keys` is bytes for both sshd and the page: each line judged alone; a line that is not valid UTF-8
+  anywhere, comment included, is refused by sshd (logged; OpenSSH would accept a Latin-1 comment) and listed as
+  refused (removable) by the page. Edits re-read the file first; a removal names the line by number and exact
+  bytes (changed meanwhile: nothing removed). The fingerprint shown as the server's comes from the running
+  server (sshd reports its public key to init before Ready; carried in `SshdState`), never from a file; when the
+  server is not running the `.pub` file is shown, labelled "from the server's last start" (sshd rewrites a missing
+  or stale `.pub` at every start). The files stay the truth: the page rewrites
   `sshd.conf` with `vibe_ssh::conf::edit` (only `enabled`/`port` change, every other byte kept) and
   `authorized_keys` with `vibe_ssh::authorized` (sshd's own line rule), atomically, then asks init to reload.
   **Service control** (`vibe_rt::initctl`, init's side `initctl::manager`): init runs sshd inside its one wait

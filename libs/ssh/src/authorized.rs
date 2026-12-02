@@ -3,9 +3,11 @@
 //! keys): [`AuthorizedKeys::parse`] is built on [`entries`], so the page and the server can
 //! never disagree about which lines grant a login.
 //!
-//! The file is bytes: each line is judged on its own. A line that is not valid UTF-8 grants
-//! nothing ([`Skipped::NotText`]) and is listed as refused (and removable); the other lines
-//! are judged as usual. A comment line (`#`) is a comment whatever bytes follow.
+//! The file is bytes: each line is judged on its own. A line that is not valid UTF-8 anywhere,
+//! its comment included, grants nothing ([`Skipped::NotText`]): `sshd` logs it, Settings
+//! lists it as refused (and removable); the other lines are judged as usual. (OpenSSH would
+//! accept such a line with a Latin-1 comment: deliberately stricter.) A comment line (`#`) is
+//! a comment whatever bytes follow.
 //!
 //! Edits are bytes in, bytes out: [`add`] appends one checked line, [`remove`] drops one line
 //! named by its number *and* its exact bytes (a file changed underneath is refused, never

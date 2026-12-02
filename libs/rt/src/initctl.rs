@@ -200,9 +200,12 @@ pub struct SshdState {
     /// Bumped at every change: tells snapshots apart.
     pub seq: u32,
     pub boot: BootArg,
+    /// The host public key the running server reported (Ed25519, 32 bytes): the page shows
+    /// this one, not the `.pub` file any local program can rewrite.
+    pub host_key: Option<[u8; 32]>,
 }
 
-pub const STATE_LEN: usize = 52;
+pub const STATE_LEN: usize = 84;
 const STATE_KIND: u8 = 1;
 
 impl SshdState {
@@ -221,12 +224,16 @@ impl SshdState {
         b[24..28].copy_from_slice(&self.restarts.to_le_bytes());
         b[28..32].copy_from_slice(&self.seq.to_le_bytes());
         b[32..48].copy_from_slice(&self.boot.text);
+        if let Some(k) = &self.host_key {
+            b[48] = 1;
+            b[52..84].copy_from_slice(k);
+        }
         b
     }
 
     /// `None` for anything that is not a well-formed snapshot.
     pub fn decode(b: &[u8]) -> Option<SshdState> {
-        if b.len() != STATE_LEN || b[0] != STATE_KIND || b[7] > 1 {
+        if b.len() != STATE_LEN || b[0] != STATE_KIND || b[7] > 1 || b[48] > 1 {
             return None;
         }
         let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
@@ -262,6 +269,7 @@ impl SshdState {
             restarts: u32_at(24),
             seq: u32_at(28),
             boot,
+            host_key: (b[48] == 1).then(|| b[52..84].try_into().unwrap()),
         })
     }
 }
@@ -275,17 +283,27 @@ pub enum Report {
     Failed(u8, u32),
     /// Authenticated connections now open.
     Conns(u16),
+    /// The host public key being served (sent before Ready). Any 32 bytes are a value: the
+    /// check is the length.
+    HostKey([u8; 32]),
 }
 
+/// Length of every report but [`Report::HostKey`] ([`HOST_KEY_REPORT_LEN`]).
 pub const REPORT_LEN: usize = 8;
+pub const HOST_KEY_REPORT_LEN: usize = 8 + 32;
 
 impl Report {
-    pub fn encode(&self) -> [u8; REPORT_LEN] {
-        let mut b = [0u8; REPORT_LEN];
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = alloc::vec![0u8; REPORT_LEN];
         let (kind, a, c) = match *self {
             Report::Ready(p) => (1, 0, p as u32),
             Report::Failed(r, arg) => (2, r, arg),
             Report::Conns(n) => (3, 0, n as u32),
+            Report::HostKey(k) => {
+                b[0] = 4;
+                b.extend_from_slice(&k);
+                return b;
+            }
         };
         b[0] = kind;
         b[1] = a;
@@ -295,6 +313,9 @@ impl Report {
 
     /// `None` for anything malformed or out of range.
     pub fn decode(b: &[u8]) -> Option<Report> {
+        if b.len() == HOST_KEY_REPORT_LEN && b[0] == 4 && b[1..8] == [0; 7] {
+            return Some(Report::HostKey(b[8..].try_into().unwrap()));
+        }
         if b.len() != REPORT_LEN || b[2] != 0 || b[3] != 0 {
             return None;
         }
@@ -449,6 +470,11 @@ impl Reporter {
         self.ch.write(&r.encode(), &mut Vec::new())
     }
 
+    /// The host public key, then [`Reporter::ready`].
+    pub fn host_key(&mut self, key: &[u8; 32]) {
+        let _ = self.send(Report::HostKey(*key));
+    }
+
     pub fn ready(&mut self, port: u16) {
         let _ = self.send(Report::Ready(port));
     }
@@ -491,11 +517,21 @@ mod tests {
             restarts: 5,
             seq: 77,
             boot: BootArg::new(Some("off")),
+            host_key: Some([7; 32]),
         };
         let b = s.encode();
         assert_eq!(SshdState::decode(&b), Some(s));
         assert_eq!(SshdState::decode(&b).unwrap().boot.value(), Some("off"));
-        assert_eq!(SshdState::decode(&b[..51]), None);
+        assert_eq!(SshdState::decode(&b[..83]), None);
+        let mut bad = b;
+        bad[48] = 2;
+        assert_eq!(SshdState::decode(&bad), None);
+        let mut short = Report::HostKey([1; 32]).encode();
+        short.pop();
+        assert_eq!(Report::decode(&short), None);
+        let mut odd = Report::HostKey([1; 32]).encode();
+        odd[3] = 1;
+        assert_eq!(Report::decode(&odd), None);
         let mut bad = b;
         bad[1] = 8;
         assert_eq!(SshdState::decode(&bad), None);
@@ -539,6 +575,8 @@ mod tests {
             Report::Failed(reason::PORT_IN_USE, 2222),
             Report::Conns(0),
             Report::Conns(6),
+            Report::HostKey([0xa5; 32]),
+            Report::HostKey([0; 32]),
         ] {
             assert_eq!(Report::decode(&r.encode()), Some(r));
         }

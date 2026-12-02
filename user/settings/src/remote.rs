@@ -13,14 +13,17 @@
 //!   wait) as "not managed here". After writing `sshd.conf` it asks init to reload; the
 //!   status line only ever shows init's snapshots, so it stays true whoever changed what.
 //!   Keys need no reload: sshd reads `authorized_keys` at every connection.
-//! * **Never secret**: the host key is read from its `.pub` file only (sshd rewrites it from
-//!   the key it serves at every start; the fingerprint is labelled as from the last start
-//!   while the server is not running). A private key pasted or chosen by mistake is refused,
-//!   never stored or logged; Settings' own copies are erased (the field's text and undo
-//!   history through `Ui::wipe_text`, the copy taken from it, the file read buffer on every
-//!   path). Not reached: the compositor's clipboard keeps what was pasted, and text the
-//!   toolkit shaped for display is freed without erasing. Logs carry fingerprints, never key
-//!   lines.
+//! * **The host key shown is the one served**: while the server runs (it reported Ready),
+//!   the fingerprint comes from the public key sshd reported to init (`SshdState::host_key`),
+//!   not from a file any local program can rewrite. Otherwise the `.pub` file is shown,
+//!   labelled "from the server's last start" (sshd rewrites it from the served key at every
+//!   start). The private key file is never read.
+//! * **Never secret**: a private key pasted or chosen by mistake is refused, never stored or
+//!   logged. Erased: the key field's buffer and undo history (`Ui::wipe_text`; an insertion
+//!   grows the buffer once, so a paste leaves no prefix in freed blocks), the copy taken from
+//!   it, the file read buffer on every path. Not reached: the compositor's clipboard, blocks
+//!   freed while typing char by char, text the toolkit shaped for display. Logs carry
+//!   fingerprints, never key lines.
 //! * **Edits re-read first**: `sshd.conf` and `authorized_keys` are read again just before
 //!   each edit, and a removal names the line by number and exact bytes, so a change made
 //!   elsewhere meanwhile is kept or makes the removal refuse. Between that read and the
@@ -326,8 +329,7 @@ pub struct RemotePage {
     rows: Vec<KeyRow>,
     usable: usize,
     pending: Option<Pending>,
-    /// The host key's fingerprint, and whether it was read while the server ran (since it
-    /// last reported Ready): then it is the key being served.
+    /// The host key's fingerprint shown, and whether it is the running server's own.
     host_fp: Option<String>,
     host_live: bool,
     /// The last status logged (one line per change, for automated checks).
@@ -533,9 +535,10 @@ impl RemotePage {
                 let first = self.managed != Managed::Yes;
                 self.managed = Managed::Yes;
                 let was_running = self.state.is_some_and(|o| o.phase == Phase::Running);
+                let key_changed = self.state.and_then(|o| o.host_key) != s.host_key;
                 self.state = Some(s);
-                if s.phase != Phase::Running {
-                    self.host_live = false;
+                if key_changed {
+                    self.show_host_key(ui);
                 }
                 if first || (!was_running && s.phase == Phase::Running) {
                     // A start (re)writes the host key's .pub; the files may have been edited.
@@ -665,7 +668,6 @@ impl RemotePage {
         ui.set_visible(self.ids.note, !note.is_empty());
         self.check_port(ui);
         self.show_nokeys(ui);
-        self.show_host_note(ui);
         let mut log = String::from("settings: remote login ");
         log.push_str(&status.to_ascii_lowercase());
         log.push_str(if on { " | on" } else { " | off" });
@@ -741,7 +743,8 @@ impl RemotePage {
             Phase::Running if st.port != 0 => {
                 (format!("On: listening on port {}", st.port), String::new())
             }
-            Phase::Running => (s("On"), String::new()),
+            // Counted as started after the start limit, never reported listening.
+            Phase::Running => (s("Starting (not reported)"), String::new()),
             Phase::Failed => (s("Could not start"), self.failure_text(&st)),
             Phase::Restarting => (
                 s("Stopped unexpectedly"),
@@ -1040,56 +1043,53 @@ impl RemotePage {
         self.show_nokeys(ui);
     }
 
-    /// Reads the host key's `.pub` file (sshd rewrote it at its last start).
+    /// The host key: the running server's report, else the `.pub` file (see the module docs).
     fn show_host_key(&mut self, ui: &mut Ui<Msg>) {
-        self.host_live = self.state.is_some_and(|s| s.phase == Phase::Running);
-        let fp = read_capped(HOST_KEY_PUB, 4096)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|t| {
-                let l = t.lines().next().map(str::trim).unwrap_or("");
-                vibe_ssh::keys::parse_public_line(l).ok()
-            })
-            .map(|k| vibe_ssh::keys::fingerprint(&k));
+        let reported = self
+            .state
+            .filter(|s| s.phase == Phase::Running && s.port != 0)
+            .and_then(|s| s.host_key);
+        self.host_live = reported.is_some();
+        let fp = match reported {
+            Some(k) => Some(vibe_ssh::keys::fingerprint(&k)),
+            None => read_capped(HOST_KEY_PUB, 4096)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|t| {
+                    let l = t.lines().next().map(str::trim).unwrap_or("");
+                    vibe_ssh::keys::parse_public_line(l).ok()
+                })
+                .map(|k| vibe_ssh::keys::fingerprint(&k)),
+        };
         let text = match &fp {
             Some(f) => f.as_str(),
             None if fs::exists(HOST_KEY_PUB) => "Unreadable",
             None => "Not created yet",
         };
         ui.set_text(self.ids.host_fp, text);
-        if let Some(f) = &fp
-            && *f != self.logged_fp
-        {
-            println!(
-                "settings: remote host key {}{}",
-                f,
-                if self.host_live {
-                    ""
-                } else {
-                    " (from the last start)"
-                }
-            );
-            self.logged_fp = f.clone();
-        }
-        self.host_fp = fp;
-        self.show_host_note(ui);
-    }
-
-    /// The note under the fingerprint: authoritative only while the server runs and the
-    /// `.pub` file was read since it last reported Ready.
-    fn show_host_note(&mut self, ui: &mut Ui<Msg>) {
-        let running = self.state.is_some_and(|s| s.phase == Phase::Running);
-        let note = match (&self.host_fp, self.host_live && running) {
+        let note = match (&fp, self.host_live) {
             (Some(_), true) => {
-                "ED25519. Check that ssh shows this fingerprint the first time you connect: then you know it is this computer."
+                "ED25519, as the running server reports it. Check that ssh shows this fingerprint the first time you connect: then you know it is this computer."
             }
             (Some(_), false) => {
-                "ED25519, from the server's last start: it is read again when the server is running."
+                "ED25519, from the server's last start (its .pub file): shown as the server's own once it is running."
             }
             (None, _) if fs::exists(HOST_KEY_PUB) => "The public host key file cannot be read.",
             (None, _) => "The host key is created when the server first starts.",
         };
         ui.set_text(self.ids.host_note, note);
+        let mut line = String::new();
+        if let Some(f) = &fp {
+            line.push_str(f);
+            if !self.host_live {
+                line.push_str(" (from the last start)");
+            }
+        }
+        if !line.is_empty() && line != self.logged_fp {
+            println!("settings: remote host key {}", line);
+            self.logged_fp = line;
+        }
+        self.host_fp = fp;
     }
 
     fn result(&mut self, ui: &mut Ui<Msg>, ok: Option<&str>, err: Option<&str>) {
@@ -1102,10 +1102,12 @@ impl RemotePage {
     /// Adds a key line given as bytes (pasted or read from a file); never logs or keeps them.
     /// Returns (added, the text was a private key).
     fn add_key(&mut self, ui: &mut Ui<Msg>, bytes: &[u8]) -> (bool, bool) {
+        // Before anything can return: a private key is wiped from the field on every path.
+        let private_text = core::str::from_utf8(bytes).is_ok_and(authorized::looks_private);
         self.read_keys();
         let KeysFile::Ok(file) = &self.keys else {
             self.show_keys(ui);
-            return (false, false);
+            return (false, private_text);
         };
         let Ok(input) = core::str::from_utf8(bytes) else {
             self.result(ui, None, Some("This is not a text public key line."));
@@ -1115,7 +1117,7 @@ impl RemotePage {
             let (key, _) = authorized::check_new(input)?;
             Ok((out, vibe_ssh::keys::fingerprint(&key)))
         });
-        let private = added == Err(AddError::PrivateKey);
+        let private = private_text || added == Err(AddError::PrivateKey);
         let ok = match added {
             Ok((out, fp)) => match write_keys(&out) {
                 Ok(()) => {

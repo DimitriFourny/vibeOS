@@ -30,7 +30,8 @@
 //!
 //! Every wait item it adds is cleared by that work (or bounded and progressing), so the
 //! owner's loop never spins: a connector that cannot be read (an error other than
-//! `SHOULD_WAIT`, e.g. init's handle table full) is closed for good, with one log line.
+//! `SHOULD_WAIT`, e.g. init's handle table full) is left alone for a minute (one log line
+//! each time), then read again.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -52,6 +53,8 @@ pub const CLIENT_STRIKES: u32 = 8;
 pub const CLIENT_STALL: Duration = Duration::from_secs(30);
 /// A start that has not reported Ready (or a refusal) by then counts as settled.
 pub const START_LIMIT: Duration = Duration::from_secs(15);
+/// How long the connector is left alone after a read error other than `SHOULD_WAIT`.
+const CONNECTOR_PAUSE: Duration = Duration::from_secs(60);
 /// At most one "refused a client" line per this interval.
 const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub const REPORTS_PER_TURN: usize = 8;
@@ -98,8 +101,9 @@ struct Client {
 }
 
 pub struct Manager {
-    /// `None` once it could not be read (closed for good, see the module docs).
-    connector: Option<Channel>,
+    connector: Channel,
+    /// Not read until then after an error other than `SHOULD_WAIT` (see the module docs).
+    connector_paused: Option<Instant>,
     cap: Handle,
     clients: Vec<Client>,
     program: Program,
@@ -127,7 +131,8 @@ impl Manager {
             .into_handle()
             .duplicate(rights::DUPLICATE | CAP_RIGHTS)?;
         let m = Manager {
-            connector: Some(connector),
+            connector,
+            connector_paused: None,
             cap,
             clients: Vec::new(),
             run: None,
@@ -173,7 +178,8 @@ impl Manager {
         self.clients.len()
     }
 
-    /// Shorter limits for tests: [`START_LIMIT`] and [`CLIENT_STALL`].
+    /// Shorter limits for tests: [`START_LIMIT`] and [`CLIENT_STALL`]. init never calls it.
+    #[doc(hidden)]
     pub fn set_limits(&mut self, start: Duration, stall: Duration) {
         self.start_limit = start;
         self.client_stall = stall;
@@ -206,8 +212,8 @@ impl Manager {
 
     /// Adds what to wait for (all cleared or progressed by [`Manager::service`]).
     pub fn wait_items(&self, items: &mut Vec<WaitItem>) {
-        if let Some(c) = &self.connector {
-            items.push(wait_item(c, signals::READABLE));
+        if self.connector_paused.is_none() {
+            items.push(wait_item(&self.connector, signals::READABLE));
         }
         if let Some(r) = &self.run {
             items.push(wait_item(&r.proc, signals::TERMINATED));
@@ -235,7 +241,10 @@ impl Manager {
             .as_ref()
             .filter(|r| !r.settled && !r.killing)
             .map(|_| self.started + self.start_limit);
-        [self.restart_at, stall, start].into_iter().flatten().min()
+        [self.restart_at, stall, start, self.connector_paused]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Does whatever is due (see the module docs for the bounds).
@@ -330,6 +339,7 @@ impl Manager {
                 self.state.port = 0;
                 self.state.conns = 0;
                 self.state.retry_secs = 0;
+                self.state.host_key = None;
             }
             Err(e) => {
                 println!("init: cannot start {}: {:?}", self.program.path, e);
@@ -340,20 +350,22 @@ impl Manager {
     }
 
     fn accept(&mut self) {
-        let Some(connector) = &self.connector else {
-            return;
-        };
+        match self.connector_paused {
+            Some(t) if Instant::now() < t => return,
+            Some(_) => self.connector_paused = None,
+            None => {}
+        }
         for _ in 0..CONNECTS_PER_TURN {
-            match connector.read(&mut self.buf, &mut self.handles) {
+            match self.connector.read(&mut self.buf, &mut self.handles) {
                 Ok(()) => {}
                 Err(Error::SHOULD_WAIT) => break,
                 Err(e) => {
-                    // The message stays queued (READABLE stays set): close it rather than spin.
+                    // The message stays queued (READABLE stays set): pause rather than spin.
                     println!(
-                        "init: service control: cannot read connects ({:?}); closed",
+                        "init: service control: cannot read connects ({:?}); retrying in a minute",
                         e
                     );
-                    self.connector = None;
+                    self.connector_paused = Some(Instant::after(CONNECTOR_PAUSE));
                     break;
                 }
             }
@@ -423,6 +435,11 @@ impl Manager {
                     }
                     Some(Report::Failed(why, arg)) => r.failure = (why, arg),
                     Some(Report::Conns(n)) => self.state.conns = n,
+                    Some(Report::HostKey(k)) => {
+                        if !r.killing {
+                            self.state.host_key = Some(k);
+                        }
+                    }
                     None => {
                         r.garbage += 1;
                         if r.garbage >= REPORT_GARBAGE {
@@ -484,6 +501,7 @@ impl Manager {
         let r = self.run.take().unwrap();
         self.state.port = 0;
         self.state.conns = 0;
+        self.state.host_key = None;
         if r.killing {
             // This start reads the settings as they are now: it is the reload asked during
             // the stop too.

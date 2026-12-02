@@ -133,8 +133,10 @@ impl EditBuffer {
     }
 
     /// Clears the text and the undo/redo history, overwriting every byte they held first
-    /// (a field that received a secret by mistake). Covers this buffer only: copies made
-    /// elsewhere (the clipboard, text shaped for display) are not reached.
+    /// (a field that received a secret by mistake). Covers this buffer's current blocks: an
+    /// insertion grows the text once before copying (so a paste leaves no prefix behind), but
+    /// blocks freed earlier (typing grows it char by char) and copies made elsewhere (the
+    /// clipboard, text shaped for display) are not reached.
     pub fn wipe(&mut self) {
         fn zero(s: &mut String) {
             let mut v = core::mem::take(s).into_bytes();
@@ -463,7 +465,11 @@ impl EditBuffer {
         let s = if clean {
             s
         } else {
-            filtered = s.chars().filter_map(|c| self.filter(c)).collect::<String>();
+            // Sized once: a growing copy would leave prefixes of a paste (a secret pasted
+            // by mistake) in freed blocks that `wipe` cannot reach.
+            let mut f = String::with_capacity(s.len());
+            f.extend(s.chars().filter_map(|c| self.filter(c)));
+            filtered = f;
             &filtered
         };
         if s.is_empty() && r.is_empty() {
@@ -474,6 +480,8 @@ impl EditBuffer {
         let had_sel = !r.is_empty();
         let before = (self.caret, self.anchor);
         let del = String::from(&self.text[r.clone()]);
+        // Grow once before the splice (see above): the old block holds only the old text.
+        self.text.reserve(s.len());
         self.splice(r.start, r.len(), s);
         self.caret = r.start + s.len();
         self.anchor = self.caret;
