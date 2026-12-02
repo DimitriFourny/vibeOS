@@ -10,9 +10,18 @@
 //! latest session), `--workspace DIR` (default: the working directory), `--provider anthropic|deepseek`,
 //! `--model M`, `--endpoint URL`, `--max-tokens N`.
 //!
-//! The model is reached through the relay on the host (plain HTTP, the relay holds the API
-//! keys and speaks HTTPS): `cargo xtask relay`. Configuration: `/data/etc/agent.conf`
-//! (`vibe_agent::config`); sessions: `/data/agent/sessions/*.jsonl` (`vibe_agent::session`).
+//! The model is reached in one of two ways (`vibe_agent::config::choose_route`):
+//!
+//! * **directly** over HTTPS with an API key stored in the protected secret store, sent only
+//!   to the origin stored with it (`direct`): only when the agent holds the store's
+//!   capability — the launcher's Agent entry gives it (through the terminal), nothing else
+//!   does — and no `endpoint` is configured;
+//! * otherwise through the relay on the host (plain HTTP, the relay holds the API keys and
+//!   speaks HTTPS): `cargo xtask relay`.
+//!
+//! `agent key status|set|remove` and `/key ...` in a session manage the stored key (`key`).
+//! Configuration: `/data/etc/agent.conf` (`vibe_agent::config`); sessions:
+//! `/data/agent/sessions/*.jsonl` (`vibe_agent::session`).
 //! Tools: read, list, search run freely; write, edit, run ask first (yes / no / always);
 //! with `-p` and without `--yes` they are refused. Ctrl-C cancels the current request or
 //! tool and keeps the conversation; Ctrl-D (or `/exit`) quits.
@@ -22,7 +31,9 @@
 
 extern crate alloc;
 
+mod direct;
 mod exec;
+mod key;
 mod net;
 mod term;
 mod tools;
@@ -32,7 +43,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use vibe_agent::config::{CONF_PATH, Config, DEFAULT_MAX_TOKENS, choose_provider};
+use vibe_agent::config::{
+    CONF_PATH, Config, DEFAULT_MAX_TOKENS, Route, StoredKeys, choose_provider, choose_route,
+};
+use vibe_agent::keystore;
 use vibe_agent::tool::{Approvals, Decision, Registry, ToolOutput, refused};
 use vibe_agent::{
     Agent, Conversation, Outcome, ProviderId, Settings, Step, prompt, provider, session,
@@ -40,8 +54,10 @@ use vibe_agent::{
 use vibe_json::Value;
 use vibe_rt::fs::{self, File};
 use vibe_rt::process;
+use vibe_rt::secret::SecretKeeper;
 use vibe_rt::time::{DateTime, Duration, Instant};
 
+use direct::Direct;
 use net::Endpoint;
 use term::{Line, Wake};
 use tools::{Ctx, Workspace};
@@ -49,7 +65,60 @@ use ui::Ui;
 
 vibe_rt::entry!(main);
 
-const USAGE: &str = "usage: agent [-p PROMPT] [--yes] [--continue] [--workspace DIR] [--provider anthropic|deepseek] [--model M] [--endpoint URL] [--max-tokens N]\n";
+const USAGE: &str = "usage: agent [-p PROMPT] [--yes] [--continue] [--workspace DIR] [--provider anthropic|deepseek] [--model M] [--endpoint URL] [--max-tokens N]\n       agent key status | key set anthropic|deepseek [https://host[:port]] [--yes] | key remove anthropic|deepseek [--yes]\n";
+
+/// How requests travel.
+enum Via {
+    Relay(Endpoint),
+    Direct(Direct),
+}
+
+/// The keys the store holds (origins only); damaged records are reported and left out.
+fn stored_keys(k: &SecretKeeper, ui: &mut Ui) -> StoredKeys {
+    let mut s = StoredKeys::default();
+    for p in [ProviderId::Anthropic, ProviderId::DeepSeek] {
+        let name = keystore::record_name(p);
+        let Ok(buf) = k.read(name) else { continue };
+        match keystore::parse(buf.as_slice(), name) {
+            Ok(r) => match p {
+                ProviderId::Anthropic => s.anthropic = Some(r.origin),
+                ProviderId::DeepSeek => s.deepseek = Some(r.origin),
+            },
+            Err(e) => ui.warn(&format!(
+                "the stored {name} key is damaged ({e}) and is not used: /key set {name}"
+            )),
+        }
+    }
+    s
+}
+
+/// `agent key ...`: exit 0 done, 1 refused or failed, 2 usage.
+fn key_command(words: &[&str], keeper: Option<SecretKeeper>) -> i32 {
+    let (mut input, mut out) = term::open();
+    let Some(k) = keeper else {
+        out.str(&format!("agent: {}\n", key::NO_ACCESS));
+        out.flush();
+        return 1;
+    };
+    let code = match key::parse(words) {
+        Err(e) => {
+            out.str(&format!("agent: {e}\n"));
+            2
+        }
+        Ok((cmd, yes)) => match key::run(&k, cmd, yes, &mut input, &mut out) {
+            Ok(t) => {
+                out.str(&t);
+                0
+            }
+            Err(e) => {
+                out.str(&format!("agent: {e}\n"));
+                1
+            }
+        },
+    };
+    out.flush();
+    code
+}
 
 struct Args {
     prompt: Option<String>,
@@ -127,6 +196,13 @@ fn programs() -> String {
 }
 
 fn main() -> i32 {
+    // The store's capability, if the launcher gave one: kept reduced to exactly `SECRETS`
+    // (never passed to a child: the kernel refuses to move such a handle).
+    let keeper = SecretKeeper::from_startup();
+    let argv: Vec<&str> = process::args().skip(1).collect();
+    if argv.first() == Some(&"key") {
+        return key_command(&argv[1..], keeper);
+    }
     let (input, out) = term::open();
     let args = match parse_args() {
         Ok(a) => a,
@@ -154,7 +230,13 @@ fn main() -> i32 {
         }
         conf = c;
     }
+    let endpoint_from = if args.cli.endpoint.is_some() {
+        "the command line"
+    } else {
+        CONF_PATH
+    };
     conf.overlay(&args.cli);
+    // An endpoint is always the relay (http://): check it before anything else.
     let ep = match Endpoint::parse(conf.endpoint()) {
         Ok(e) => e,
         Err(e) => {
@@ -191,35 +273,55 @@ fn main() -> i32 {
         }
     }
 
-    // The provider: configured, implied by the model, or what the relay can serve.
-    let status = if conf.provider.is_none()
-        && conf
-            .model
-            .as_deref()
-            .and_then(vibe_agent::config::provider_of_model)
-            .is_none()
-    {
-        match net::status(&ep) {
-            Ok(s) => Some(s),
-            Err(true) => {
-                ui.error(&format!(
-                    "cannot reach the relay at {} (connection refused). Start it on the host: cargo xtask relay",
-                    ep.base
-                ));
-                ui.flush();
-                return 1;
-            }
-            Err(false) => None,
+    // The route: the stored key (direct HTTPS) or the relay.
+    let stored = keeper.as_ref().map(|k| stored_keys(k, &mut ui));
+    let route = choose_route(&conf, stored.as_ref());
+    let mut keeper = keeper;
+    let (pid, via) = match route {
+        Route::Direct { provider, origin } => {
+            let Some(k) = keeper.take() else {
+                unreachable!("a direct route needs the store")
+            };
+            (provider, Via::Direct(Direct::new(provider, origin, k)))
         }
-    } else {
-        None
-    };
-    let pid = match choose_provider(&conf, status) {
-        Ok(p) => p,
-        Err(e) => {
-            ui.error(&e);
-            ui.flush();
-            return 1;
+        Route::Relay { key_unused, .. } => {
+            if let Some(kp) = key_unused {
+                ui.warn(&format!(
+                    "using the relay at {} (named by {endpoint_from}): the stored {} key is NOT used (remove the endpoint to call the provider directly)",
+                    ep.base,
+                    kp.name()
+                ));
+            }
+            // The provider: configured, implied by the model, or what the relay can serve.
+            let status = if vibe_agent::config::configured_provider(&conf).is_none() {
+                match net::status(&ep) {
+                    Ok(s) => Some(s),
+                    Err(true) => {
+                        let hint = if keeper.is_none() {
+                            " (a key stored in vibeOS is used only by the agent started from the launcher's Agent entry)"
+                        } else {
+                            ""
+                        };
+                        ui.error(&format!(
+                            "cannot reach the relay at {} (connection refused). Start it on the host: cargo xtask relay{hint}",
+                            ep.base
+                        ));
+                        ui.flush();
+                        return 1;
+                    }
+                    Err(false) => None,
+                }
+            } else {
+                None
+            };
+            match choose_provider(&conf, status) {
+                Ok(p) => (p, Via::Relay(ep)),
+                Err(e) => {
+                    ui.error(&e);
+                    ui.flush();
+                    return 1;
+                }
+            }
         }
     };
     let prov = provider::make(pid);
@@ -283,7 +385,14 @@ fn main() -> i32 {
         fallbacks: conf.fallbacks.unwrap_or(false),
     };
     let mut tools = tools::registry();
-    let mut agent = Agent::new(prov, settings, tools.specs(), conv, &ep.base);
+    let label = match &via {
+        Via::Relay(ep) => ep.base.clone(),
+        Via::Direct(d) => format!("{}", d.origin),
+    };
+    let mut agent = Agent::new(prov, settings, tools.specs(), conv, &label);
+    if let Via::Direct(d) = &via {
+        agent.set_direct(&format!("{}", d.origin));
+    }
     let mut approvals = Approvals::new(args.yes, interactive);
     let mut cx = Ctx {
         ws: Workspace { root: root.clone() },
@@ -297,7 +406,7 @@ fn main() -> i32 {
             &mut cx,
             &mut ui,
             &mut approvals,
-            &ep,
+            &via,
             p,
         );
         ui.end_turn();
@@ -314,10 +423,13 @@ fn main() -> i32 {
     if ui.color {
         ui.out.esc("\x1b]0;agent\x07");
     }
+    let how = match &via {
+        Via::Relay(ep) => ep.base.clone(),
+        Via::Direct(d) => format!("{} (stored key)", d.origin),
+    };
     ui.note(&format!(
-        "vibeOS agent: {} / {model} via {}\nworkspace {root}. Ctrl-C cancels, Ctrl-D quits, /help for commands.",
+        "vibeOS agent: {} / {model} via {how}\nworkspace {root}. Ctrl-C cancels, Ctrl-D quits, /help for commands.",
         pid.name(),
-        ep.base
     ));
     loop {
         ui.out.line_break();
@@ -336,7 +448,25 @@ fn main() -> i32 {
             "" => continue,
             "/exit" | "/quit" => break,
             "/help" => {
-                ui.note("type a request; /usage shows the tokens used, /exit quits (or Ctrl-D).\nCtrl-C cancels a running request or tool.");
+                ui.note("type a request; /usage shows the tokens used, /exit quits (or Ctrl-D).\n/key status | /key set anthropic|deepseek [https://host[:port]] | /key remove anthropic|deepseek: the stored API key.\nCtrl-C cancels a running request or tool.");
+                continue;
+            }
+            l if l == "/key" || l.starts_with("/key ") => {
+                let words: Vec<&str> = l.split_whitespace().skip(1).collect();
+                let k = match &via {
+                    Via::Direct(d) => Some(d.keeper()),
+                    Via::Relay(_) => keeper.as_ref(),
+                };
+                match k {
+                    None => ui.error(key::NO_ACCESS),
+                    Some(k) => match key::parse(&words) {
+                        Err(e) => ui.error(&e),
+                        Ok((cmd, yes)) => match key::run(k, cmd, yes, &mut cx.input, &mut ui.out) {
+                            Ok(t) => ui.note(t.trim_end()),
+                            Err(e) => ui.error(&e),
+                        },
+                    },
+                }
                 continue;
             }
             "/usage" => {
@@ -356,7 +486,7 @@ fn main() -> i32 {
             &mut cx,
             &mut ui,
             &mut approvals,
-            &ep,
+            &via,
             line,
         );
         ui.end_turn();
@@ -462,14 +592,17 @@ fn turn(
     cx: &mut Ctx,
     ui: &mut Ui,
     approvals: &mut Approvals,
-    ep: &Endpoint,
+    via: &Via,
     text: &str,
 ) -> Outcome {
     agent.reset();
     agent.prompt(text, &mut |e| ui.event(e));
     loop {
         match agent.step() {
-            Step::Send => net::exchange(agent, ep, &mut cx.input, ui),
+            Step::Send => match via {
+                Via::Relay(ep) => net::exchange(agent, ep, &mut cx.input, ui),
+                Via::Direct(d) => direct::exchange(agent, d, &mut cx.input, ui),
+            },
             Step::RunTools => run_tools(agent, tools, cx, ui, approvals),
             Step::Sleep(ms) => match cx
                 .input

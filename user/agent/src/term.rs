@@ -17,6 +17,7 @@ use vibe_rt::handle::{wait_item, wait_many};
 use vibe_rt::io::Stream;
 use vibe_rt::lineedit::{Editor, Event, NoComplete};
 use vibe_rt::process;
+use vibe_rt::secret::SecretBuf;
 use vibe_rt::time::Instant;
 use vibe_rt::tty::{Control, Notice};
 
@@ -323,6 +324,76 @@ impl In {
             }
             if self.cols != cols {
                 self.editor.set_cols(self.cols, &mut buf);
+            }
+        }
+    }
+
+    /// Reads a secret up to Enter: nothing is echoed, no line editor, no history. Backspace
+    /// removes the last byte, Ctrl-U everything, escape sequences (arrows, paste markers) and
+    /// other control bytes are ignored; at most `max` bytes are kept (one more marks it too
+    /// long). `None` for Ctrl-C or the end of input. Consumed input bytes are erased.
+    pub fn read_secret(&mut self, out: &mut Out, max: usize) -> Option<SecretBuf> {
+        let mut s = SecretBuf::with_capacity(max + 1);
+        let mut esc = 0u8;
+        loop {
+            out.flush();
+            if self.more().is_some() {
+                out.str("^C\n");
+                return None;
+            }
+            let mut used = 0;
+            let mut end = None;
+            for &b in self.pending.iter() {
+                used += 1;
+                if esc > 0 {
+                    match (esc, b) {
+                        (1, b'[') => esc = 2,
+                        (1, b'O') => esc = 3,
+                        (2, 0x40..=0x7e) | (1, _) | (3, _) => esc = 0,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match b {
+                    0x1b => esc = 1,
+                    b'\r' | b'\n' => {
+                        end = Some(true);
+                        break;
+                    }
+                    0x03 => {
+                        end = Some(false);
+                        break;
+                    }
+                    0x04 if s.is_empty() => {
+                        end = Some(false);
+                        break;
+                    }
+                    0x7f | 0x08 => {
+                        s.pop();
+                    }
+                    0x15 => s.clear(),
+                    b if b < 0x20 => {}
+                    b => {
+                        // Full: one byte past `max` is kept, so the caller sees it too long.
+                        let _ = s.push(&[b]);
+                    }
+                }
+            }
+            for b in &mut self.pending[..used] {
+                // SAFETY: a valid, aligned, exclusively borrowed byte.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+            self.pending.drain(..used);
+            match end {
+                Some(true) => {
+                    out.str("\n");
+                    return Some(s);
+                }
+                Some(false) => {
+                    out.str("^C\n");
+                    return None;
+                }
+                None => {}
             }
         }
     }
