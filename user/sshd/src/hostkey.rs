@@ -28,10 +28,7 @@ pub fn load_or_create() -> Result<HostKey, (&'static str, u8)> {
                     Ok(0) => break,
                     Ok(k) => n += k,
                     Err(_) => {
-                        return Err((
-                            "cannot read the host key file",
-                            reason::HOST_KEY_UNREADABLE,
-                        ));
+                        return Err(("cannot read the host key file", reason::HOST_KEY_UNREADABLE));
                     }
                 }
             }
@@ -60,9 +57,6 @@ pub fn load_or_create() -> Result<HostKey, (&'static str, u8)> {
             vibe_rt::println!("sshd: generated a new host key");
             Ok(k)
         }
-        Err(_) => Err((
-            "cannot open the host key file",
-            reason::HOST_KEY_UNREADABLE,
-        )),
+        Err(_) => Err(("cannot open the host key file", reason::HOST_KEY_UNREADABLE)),
     }
 }

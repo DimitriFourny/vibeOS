@@ -130,9 +130,8 @@ fn settings(args: &[&str]) -> Result<SshdConf, Refusal> {
                     .next()
                     .and_then(|v| v.parse::<u16>().ok())
                     .filter(|&p| p != 0);
-                c.port = p.ok_or_else(|| {
-                    refusal("--port needs 1..65535".into(), reason::ARGUMENTS, 0)
-                })?;
+                c.port =
+                    p.ok_or_else(|| refusal("--port needs 1..65535".into(), reason::ARGUMENTS, 0))?;
                 c.enabled = true;
             }
             "--report" => {}
