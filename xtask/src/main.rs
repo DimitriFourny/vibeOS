@@ -131,7 +131,7 @@ options:
                         (default 2222) to it: `ssh -p 2222 vibe@127.0.0.1`
   --ssh-key FILE.pub    run: authorize the ssh-ed25519 key(s) of FILE.pub in the data disk
                         (/data/etc/ssh/authorized_keys; a blank disk is formatted first)
-  --timeout SECS        kill QEMU after SECS (test default 60)
+  --timeout SECS        kill QEMU after SECS (test default 120, 240 with software emulation)
   --qemu-log FILE       TCG: log interrupts and guest errors to FILE
   -- ARGS...            extra raw QEMU arguments
 ";
@@ -653,7 +653,10 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     }
     let mut cfg = qemu_config(o, kernel, Display::Headless, &append);
     cfg.drives.splice(0..0, disk::test_drives()?);
-    let timeout = Duration::from_secs(o.timeout.unwrap_or(60));
+    // The limit only bounds a hung guest: generous, since the suite alone takes about 60 s under
+    // software emulation (and several times its usual time with tens of GiB of RAM to set up).
+    let default_secs = if cfg.accel == Accel::Tcg { 240 } else { 120 };
+    let timeout = Duration::from_secs(o.timeout.unwrap_or(default_secs));
     eprintln!(
         "xtask: testing with {:?}, {} CPU(s), GICv{}, timeout {}s",
         cfg.accel,
