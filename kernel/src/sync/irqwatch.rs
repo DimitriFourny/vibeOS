@@ -13,7 +13,7 @@
 //! [`IrqGuard`]: super::IrqGuard
 
 use core::panic::Location;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::time;
 
@@ -25,6 +25,8 @@ static BOUND_NS: AtomicU64 = AtomicU64::new(0);
 /// Sections longer than this are looked at even when they are not the longest yet: the lesser
 /// of the bound and [`REPORT_NS`] once armed.
 static CHECK_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// No section is measured while set (see [`pause`]).
+static PAUSED: AtomicBool = AtomicBool::new(false);
 /// Longest section since the last [`take_worst`] (a test's own window), and where it began.
 static PERIOD: Worst = Worst::new();
 /// Longest section since [`arm`] (the whole run).
@@ -91,6 +93,9 @@ impl Mark {
 /// The section begun at `mark` ends now (IRQs still masked, about to be re-enabled).
 #[inline]
 pub fn ended(mark: Mark) {
+    if PAUSED.load(Ordering::Relaxed) {
+        return;
+    }
     let ns = time::ticks_to_ns(time::ticks().saturating_sub(mark.ticks));
     if ns > PERIOD.ns.load(Ordering::Relaxed) || ns > CHECK_NS.load(Ordering::Relaxed) {
         record(ns, mark.at);
@@ -126,6 +131,11 @@ pub fn arm(bound_ns: u64) {
     CHECK_NS.store(bound_ns.min(REPORT_NS), Ordering::Relaxed);
     RUN.get(true);
     PERIOD.get(true);
+}
+
+/// Stops (or resumes) measuring, on every CPU: for a test that masks IRQs at length on purpose.
+pub fn pause(paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
 }
 
 pub fn bound_ns() -> u64 {

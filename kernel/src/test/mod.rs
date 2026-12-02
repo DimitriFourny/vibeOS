@@ -122,8 +122,11 @@ pub fn run_all() {
             continue;
         }
         CURRENT.store(i, Ordering::Release);
+        let unwatched = MASKS_IRQS_ON_PURPOSE.contains(&short(t.name));
+        irqwatch::pause(unwatched);
         let t0 = Instant::now();
         (t.func)();
+        irqwatch::pause(false);
         kprint!(
             "test {} ... ok ({} us)\n",
             short(t.name),
@@ -155,14 +158,27 @@ pub fn run_all() {
     }
 }
 
+/// Tests that keep IRQs masked at length on purpose (or in test-only code); the watchdog does
+/// not measure while they run.
+#[cfg(feature = "selftest")]
+const MASKS_IRQS_ON_PURPOSE: &[&str] = &[
+    // Its callback spins 5 ms under the observer slot's lock, to check that `set` waits.
+    "drivers::observer::observer_slot_set_waits_for_running_notification",
+    // Fills a 2 MiB RAM disk byte by byte under the disk's lock: 0.5-1.1 ms on HVF, 1.7 ms
+    // (release) to 11 ms (dev) under TCG.
+    "fs::disk_tests::diskfs_error_goes_read_only",
+];
+
 /// Longest a `SpinLock` or `IrqGuard` section may keep IRQs masked during the self-tests (the
 /// kernel's and the userspace suite after them): `irqoff=US` on the command line, else a bound
 /// for the CPU we run on. TCG (QEMU's `-cpu cortex-a72` here) runs kernel code about ten times
 /// slower than HVF, and a section there also takes whatever the host steals from QEMU's
-/// thread. Longest sections measured (1 CPU): HVF 0.5 ms release / 1.1 ms dev, TCG 2.4 ms
-/// release / 8.9 ms dev: `fs::disk_tests` filling a RAM disk under its lock (TCG 1.7 / 8.9 ms)
-/// and `proc::vm` unmapping hundreds of regions at once (TCG 2.4 / 2.7 ms). Dropping an
-/// OOM-killed process's heap used to keep IRQs masked 3 ms (HVF) and 32-48 ms (TCG).
+/// threads; with several CPUs a section includes the wait for its lock, and the host can preempt
+/// the vCPU holding it (8 CPUs all freeing page objects under the kpage lock: 1.1-1.4 ms of
+/// spinning on HVF). Longest sections measured outside [`MASKS_IRQS_ON_PURPOSE`]: 1 CPU,
+/// `proc::vm` unmapping hundreds of regions at once, 2.2-2.7 ms under TCG and under 0.5 ms on
+/// HVF; SMP, that kpage spinning. Dropping an OOM-killed process's heap used to keep IRQs masked
+/// 3 ms (HVF) and 32-48 ms (TCG).
 #[cfg(feature = "selftest")]
 fn irq_off_bound_ns() -> u64 {
     if let Some(us) = bootargs::value("irqoff").and_then(|v| v.parse::<u64>().ok()) {
@@ -170,7 +186,9 @@ fn irq_off_bound_ns() -> u64 {
     }
     const CORTEX_A72: u64 = 0x410f_d080;
     if crate::arch::cpu::midr() & 0xff0f_fff0 == CORTEX_A72 {
-        15_000_000
+        10_000_000
+    } else if crate::percpu::online_count() > 1 {
+        5_000_000
     } else {
         2_000_000
     }
