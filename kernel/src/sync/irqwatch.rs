@@ -16,9 +16,20 @@
 //! It catches work that grows without limit; the tight checks of particular paths live in
 //! dedicated tests that repeat a measurement before failing (`test::irqoff`).
 //!
+//! Cost: self-test builds are what every benchmark measures, so a section pays only what it
+//! must. A guard opened with IRQs already masked (nested) reads nothing; one that masks them
+//! reads the counter once, and its end reads it again and compares the ticks with one threshold.
+//! Everything else (maxima, the bound, logging) runs only past that threshold. Measured on HVF
+//! release (`channel_rtt_same_cpu` / `futex_handoff`): 974 / 226 ns without the watchdog; with
+//! ISB-ordered counter reads in every guard and a conversion to nanoseconds (a 128-bit division)
+//! per section, 1402 / 391 ns, of which the division was about 70 / 15 ns and the ISBs nearly all
+//! the rest; carrying the `Mark` and `#[track_caller]`'s `Location` costs nothing measurable.
+//! Unordered reads, as here, cost nothing measurable either.
+//!
 //! [`SpinLock::lock`]: super::SpinLock::lock
 //! [`IrqGuard`]: super::IrqGuard
 
+use core::arch::asm;
 use core::panic::Location;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -29,11 +40,17 @@ pub const REPORT_NS: u64 = 1_000_000;
 
 /// Armed bound in nanoseconds; 0: not armed (boot, before the self-tests start).
 static BOUND_NS: AtomicU64 = AtomicU64::new(0);
-/// Sections longer than this are looked at even when they are not the longest yet: the lesser
-/// of the bound and [`REPORT_NS`] once armed.
-static CHECK_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Sections longer than this many ticks must be looked at even when they are not the longest
+/// yet: the lesser of the bound and [`REPORT_NS`] once armed.
+static CHECK_TICKS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// No section is measured while set (see [`pause`]).
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// The one figure a section's end compares with, in ticks: the lesser of [`CHECK_TICKS`] and
+/// the period's longest so far, or `u64::MAX` while paused. Kept up to date by the rare paths
+/// that change any of them ([`relimit`]).
+static LIMIT_TICKS: AtomicU64 = AtomicU64::new(0);
+/// The period's longest section in ticks (its nanoseconds and place are in [`PERIOD`]).
+static PERIOD_TICKS: AtomicU64 = AtomicU64::new(0);
 /// Longest section since the last [`take_worst`] (a test's own window), and where it began.
 static PERIOD: Worst = Worst::new();
 /// Longest section since [`arm`] (the whole run).
@@ -79,6 +96,17 @@ impl Worst {
     }
 }
 
+/// The virtual counter, unordered: no ISB, unlike `time::ticks` (which keeps the read from moving
+/// across the code it times). Here it may drift by a few instructions, nothing at the scale of a
+/// bound in milliseconds, and an ISB per guard was most of the watchdog's cost.
+#[inline(always)]
+fn counter() -> u64 {
+    let v: u64;
+    // SAFETY: reading CNTVCT_EL0 has no side effects (EL1 always may).
+    unsafe { asm!("mrs {0}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
 /// When and where a section masked IRQs.
 #[derive(Clone, Copy)]
 pub struct Mark {
@@ -87,30 +115,50 @@ pub struct Mark {
 }
 
 impl Mark {
+    /// `masks`: this guard masked IRQs (they were enabled): only such a section is measured,
+    /// so only it reads the counter.
     #[inline]
     #[track_caller]
-    pub fn now() -> Self {
+    pub fn now(masks: bool) -> Self {
         Mark {
-            ticks: time::ticks(),
+            ticks: if masks { counter() } else { 0 },
             at: Location::caller(),
         }
     }
 }
 
-/// The section begun at `mark` ends now (IRQs still masked, about to be re-enabled).
+/// The section begun at `mark` (one that masked IRQs) ends now: IRQs still masked, about to be
+/// re-enabled.
 #[inline]
 pub fn ended(mark: Mark) {
-    if PAUSED.load(Ordering::Relaxed) {
-        return;
-    }
-    let ns = time::ticks_to_ns(time::ticks().saturating_sub(mark.ticks));
-    if ns > PERIOD.ns.load(Ordering::Relaxed) || ns > CHECK_NS.load(Ordering::Relaxed) {
-        record(ns, mark.at);
+    let t = counter().wrapping_sub(mark.ticks);
+    if t > LIMIT_TICKS.load(Ordering::Relaxed) {
+        record(t, mark.at);
     }
 }
 
+/// Recomputes [`LIMIT_TICKS`] after any of its inputs changed.
+fn relimit() {
+    let limit = if PAUSED.load(Ordering::Relaxed) {
+        u64::MAX
+    } else {
+        CHECK_TICKS
+            .load(Ordering::Relaxed)
+            .min(PERIOD_TICKS.load(Ordering::Relaxed))
+    };
+    LIMIT_TICKS.store(limit, Ordering::Relaxed);
+}
+
 #[cold]
-fn record(ns: u64, at: &'static Location<'static>) {
+fn record(ticks: u64, at: &'static Location<'static>) {
+    // Paused between the threshold's load and here.
+    if PAUSED.load(Ordering::Relaxed) {
+        return;
+    }
+    let ns = time::ticks_to_ns(ticks);
+    if PERIOD_TICKS.fetch_max(ticks, Ordering::Relaxed) < ticks {
+        relimit();
+    }
     PERIOD.update(ns, at);
     RUN.update(ns, at);
     let bound = BOUND_NS.load(Ordering::Relaxed);
@@ -135,14 +183,19 @@ fn record(ns: u64, at: &'static Location<'static>) {
 /// ([`worst`]) and a new period for [`take_worst`].
 pub fn arm(bound_ns: u64) {
     BOUND_NS.store(bound_ns, Ordering::Relaxed);
-    CHECK_NS.store(bound_ns.min(REPORT_NS), Ordering::Relaxed);
+    CHECK_TICKS.store(
+        time::ns_to_ticks(bound_ns.min(REPORT_NS)),
+        Ordering::Relaxed,
+    );
     RUN.get(true);
-    PERIOD.get(true);
+    take_worst();
 }
 
 /// Stops (or resumes) measuring, on every CPU: for a test that masks IRQs at length on purpose.
+/// Paused, a section still reads the counter twice and compares, but never records.
 pub fn pause(paused: bool) {
     PAUSED.store(paused, Ordering::Relaxed);
+    relimit();
 }
 
 pub fn bound_ns() -> u64 {
@@ -152,6 +205,8 @@ pub fn bound_ns() -> u64 {
 /// The longest section since the previous call (0 and `None` if none was measured), and
 /// where it began; starts a new period.
 pub fn take_worst() -> (u64, Option<&'static Location<'static>>) {
+    PERIOD_TICKS.store(0, Ordering::Relaxed);
+    relimit();
     PERIOD.get(true)
 }
 

@@ -56,7 +56,7 @@ impl<T: ?Sized> SpinLock<T> {
     #[cfg_attr(feature = "selftest", track_caller)]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let saved = cpu::irq_save();
-        let mark = Mark::now();
+        let mark = Mark::now(saved);
         self.acquire();
         SpinLockGuard {
             lock: self,
@@ -80,7 +80,7 @@ impl<T: ?Sized> SpinLock<T> {
     #[cfg_attr(feature = "selftest", track_caller)]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let saved = cpu::irq_save();
-        let mark = Mark::now();
+        let mark = Mark::now(saved);
         let ticket = self.serving.load(Ordering::Relaxed);
         if self
             .next

@@ -11,7 +11,8 @@ impl IrqGuard {
     #[cfg_attr(feature = "selftest", track_caller)]
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        IrqGuard(cpu::irq_save(), Mark::now())
+        let saved = cpu::irq_save();
+        IrqGuard(saved, Mark::now(saved))
     }
 }
 
@@ -28,12 +29,14 @@ impl Drop for IrqGuard {
 pub struct Mark(#[cfg(feature = "selftest")] super::irqwatch::Mark);
 
 impl Mark {
+    /// The mark of a section whose guard just saved `saved` (and masked IRQs).
     #[inline]
     #[cfg_attr(feature = "selftest", track_caller)]
-    pub fn now() -> Self {
+    pub fn now(saved: u64) -> Self {
+        let _ = saved;
         Mark(
             #[cfg(feature = "selftest")]
-            super::irqwatch::Mark::now(),
+            super::irqwatch::Mark::now(!cpu::daif_irqs_masked(saved)),
         )
     }
 }
