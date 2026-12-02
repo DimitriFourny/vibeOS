@@ -4,9 +4,10 @@
 //!   anyone touches it (page fault or kernel write), so reserving a big heap or stack costs
 //!   nothing until used. Their frames are freed when the last reference (handle or mapping)
 //!   goes away.
-//! * **Physical** VMOs cover fixed physical pages the VMO does not own (system image files,
-//!   the framebuffer); mapping them is zero-copy. An optional [`PageOwner`] keeps the pages'
-//!   real owner alive as long as the VMO (a framebuffer replaced by a mode change).
+//! * **Physical** VMOs cover fixed physical pages the VMO does not own; mapping them is
+//!   zero-copy. Either one run from a base address (system image files), or the pages of a
+//!   [`PageSource`] the VMO keeps alive (a framebuffer, possibly in several runs, which outlives
+//!   a mode change while mapped).
 //!
 //! Committing user pages fails once free RAM falls under [`RESERVE_PAGES`], which keeps the
 //! kernel itself alive when userspace exhausts memory.
@@ -126,8 +127,11 @@ impl PageTree {
     }
 }
 
-/// Something that owns the pages of a physical VMO (kept alive as long as the VMO).
-pub type PageOwner = Arc<dyn core::any::Any + Send + Sync>;
+/// Owner of the pages of a physical VMO, kept alive as long as the VMO.
+pub trait PageSource: Send + Sync {
+    /// Physical address of page `idx` (below the VMO's page count).
+    fn page(&self, idx: usize) -> PhysAddr;
+}
 
 enum Kind {
     Anon {
@@ -136,9 +140,12 @@ enum Kind {
     Phys {
         base: PhysAddr,
         flags: MapFlags,
-        /// Keeps the pages allocated while the VMO (handle or mapping) lives, e.g. a
-        /// framebuffer that was replaced by a mode change.
-        _owner: Option<PageOwner>,
+    },
+    /// Pages of an owner kept alive while the VMO (handle or mapping) lives, e.g. a
+    /// framebuffer that was replaced by a mode change.
+    Source {
+        src: Arc<dyn PageSource>,
+        flags: MapFlags,
     },
 }
 
@@ -180,27 +187,22 @@ impl Vmo {
     /// VMO over `[base, base+size)` of physical memory it does not own. `flags` adds the memory
     /// type (e.g. `MapFlags::UNCACHED` for a framebuffer).
     pub fn new_physical(base: PhysAddr, size: usize, flags: MapFlags) -> Arc<Self> {
-        Self::new_physical_owned(base, size, flags, None)
+        assert!(base.is_aligned(PAGE_SIZE));
+        Self::new_kind(size, Kind::Phys { base, flags })
     }
 
-    /// Like [`new_physical`](Self::new_physical), keeping `owner` (which owns the pages) alive
-    /// as long as the VMO.
-    pub fn new_physical_owned(
-        base: PhysAddr,
-        size: usize,
-        flags: MapFlags,
-        owner: Option<PageOwner>,
-    ) -> Arc<Self> {
-        assert!(base.is_aligned(PAGE_SIZE));
+    /// Physical VMO over the first `size` bytes (rounded up to pages) of `src`'s pages,
+    /// keeping `src` alive as long as the VMO.
+    pub fn new_source(src: Arc<dyn PageSource>, size: usize, flags: MapFlags) -> Arc<Self> {
+        Self::new_kind(size, Kind::Source { src, flags })
+    }
+
+    fn new_kind(size: usize, kind: Kind) -> Arc<Self> {
         LIVE.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             koid: new_koid(),
             size: size.div_ceil(PAGE_SIZE) * PAGE_SIZE,
-            kind: Kind::Phys {
-                base,
-                flags,
-                _owner: owner,
-            },
+            kind,
             mappings: AtomicUsize::new(0),
         })
     }
@@ -214,7 +216,7 @@ impl Vmo {
     }
 
     pub fn is_physical(&self) -> bool {
-        matches!(self.kind, Kind::Phys { .. })
+        !matches!(self.kind, Kind::Anon { .. })
     }
 
     /// A user mapping of this VMO was created / removed (`proc::vm` regions).
@@ -234,7 +236,7 @@ impl Vmo {
     /// Extra mapping attributes (memory type) required by this VMO.
     pub fn map_flags(&self) -> MapFlags {
         match self.kind {
-            Kind::Phys { flags, .. } => flags,
+            Kind::Phys { flags, .. } | Kind::Source { flags, .. } => flags,
             Kind::Anon { .. } => MapFlags::READ,
         }
     }
@@ -242,7 +244,7 @@ impl Vmo {
     pub fn committed(&self) -> usize {
         match &self.kind {
             Kind::Anon { pages } => pages.lock().count,
-            Kind::Phys { .. } => self.pages(),
+            Kind::Phys { .. } | Kind::Source { .. } => self.pages(),
         }
     }
 
@@ -253,6 +255,7 @@ impl Vmo {
         }
         match &self.kind {
             Kind::Phys { base, .. } => Ok(base.add(idx * PAGE_SIZE)),
+            Kind::Source { src, .. } => Ok(src.page(idx)),
             Kind::Anon { pages } => {
                 if let Some(pa) = pages.lock().get(idx) {
                     return Ok(pa);
@@ -289,6 +292,7 @@ impl Vmo {
     pub fn page_if_committed(&self, idx: usize) -> Option<PhysAddr> {
         match &self.kind {
             Kind::Phys { base, .. } => (idx < self.pages()).then(|| base.add(idx * PAGE_SIZE)),
+            Kind::Source { src, .. } => (idx < self.pages()).then(|| src.page(idx)),
             Kind::Anon { pages } => pages.lock().get(idx),
         }
     }

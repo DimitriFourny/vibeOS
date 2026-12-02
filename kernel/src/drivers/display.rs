@@ -3,9 +3,13 @@
 //!
 //! * [`get`] — the display, if any (headless boots have none: callers must cope with `None`).
 //! * [`DisplayDevice::mode`] / [`DisplayDevice::framebuffer`] — mode info and the scanout
-//!   framebuffer, a physically contiguous run of pages ([`Framebuffer::phys_base`],
-//!   [`Framebuffer::page_count`]) that can be mapped into the compositor as a shared memory
-//!   object, and is reachable from the kernel through the direct map ([`Framebuffer::as_ptr`]).
+//!   framebuffer: pages ([`Framebuffer::page`], [`Framebuffer::page_count`]) that can be mapped
+//!   into the compositor as a shared memory object, and that the kernel sees linearly
+//!   ([`Framebuffer::as_ptr`]). They are one physically contiguous run, except that virtio-gpu
+//!   pieces a framebuffer together from several runs ([`Framebuffer::new_pieced`],
+//!   [`Framebuffer::runs`]) when fragmented free memory has no run large enough: a mode change
+//!   must not fail while plenty of memory is free. ramfb needs one run (fw_cfg takes one
+//!   address); a firmware framebuffer is wherever the firmware put it.
 //! * [`DisplayDevice::present`] — push damage rectangles to the screen. Returns once the
 //!   commands are queued (it only waits if two earlier presents are still in flight); completion
 //!   is reported by [`DisplayDevice::presented_seq`] and the observer.
@@ -22,11 +26,12 @@
 //! one cannot change mode ([`DisplayDevice::fixed_mode`]).
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mm::PhysAddr;
-use crate::mm::frame::{PAGE_SIZE, PhysPages};
-use crate::sync::Once;
+use crate::mm::frame::{MAX_ORDER, PAGE_SIZE, PhysPages};
+use crate::mm::{MapFlags, PhysAddr, VirtAddr, kernel_space, vm};
+use crate::sync::{Once, SpinLock};
 use crate::{bootargs, info, warn};
 
 pub use super::observer::Observer;
@@ -119,8 +124,11 @@ pub const CURSOR_SIZE: u32 = 64;
 
 /// Where a framebuffer's pages come from.
 enum Backing {
-    /// Allocated by the kernel (virtio-gpu, ramfb), freed with the framebuffer.
+    /// Allocated by the kernel as one run (virtio-gpu, ramfb), freed with the framebuffer.
     Owned(PhysPages),
+    /// Allocated by the kernel in several runs because no single free run was large enough
+    /// (virtio-gpu only: the device takes a list of entries).
+    Pieced(Pieced),
     /// Set up by firmware (`simple-framebuffer`): never freed. `va` is the kernel mapping
     /// (the direct map when the pages are RAM, else a write-combining vmap mapping).
     Fixed {
@@ -131,22 +139,117 @@ enum Backing {
     },
 }
 
-/// A scanout framebuffer: physically contiguous, page aligned, `mode.stride * mode.height`
-/// bytes (rounded up to whole pages). Kept alive by `Arc`: after a mode change the old buffer
-/// lives on until its last user (e.g. a userspace mapping) drops it.
+/// Most runs a pieced framebuffer may have (one page of virtio-gpu backing entries).
+pub const MAX_RUNS: usize = PAGE_SIZE / 16;
+/// Largest framebuffer, in pages (what one buddy block could hold before framebuffers could
+/// be pieced; also the size of a kernel view slot).
+const MAX_FB_PAGES: usize = 1 << MAX_ORDER;
+
+/// Kernel view slots for pieced framebuffers: `MAX_FB_PAGES` pages of the vmap window each
+/// (plus a guard page), reused once their framebuffer is gone, so mode changes neither use up
+/// kernel address space nor pile up page tables (a slot keeps its tables for the next user).
+static VIEW_SLOTS: SpinLock<Vec<usize>> = SpinLock::new(Vec::new());
+
+/// The runs of a pieced framebuffer, mapped in order at `va` for the kernel.
+struct Pieced {
+    view: View,
+    /// `(index of the run's first page in the framebuffer, run)`, in page order.
+    runs: Vec<(usize, PhysPages)>,
+}
+
+/// A kernel view slot; dropped (unmapped, TLBs invalidated) before the runs are freed:
+/// `Pieced` declares it first.
+struct View {
+    va: usize,
+}
+
+impl View {
+    fn new() -> Option<Self> {
+        let va = VIEW_SLOTS.lock().pop();
+        let va = va.or_else(|| Some(vm::vmap_reserve(MAX_FB_PAGES * PAGE_SIZE)?.as_usize()))?;
+        Some(Self { va })
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        let va = VirtAddr::new(self.va);
+        let _ = kernel_space().unmap(va, MAX_FB_PAGES * PAGE_SIZE, |_, _| {});
+        let mut slots = VIEW_SLOTS.lock();
+        // Without room to record it the slot is lost (address space only).
+        if slots.try_reserve(1).is_ok() {
+            slots.push(self.va);
+        }
+    }
+}
+
+impl Pieced {
+    /// Maps `runs` (at least two, `(first page, run)` in page order) into a kernel view slot.
+    fn map(runs: Vec<(usize, PhysPages)>) -> Option<Self> {
+        let view = View::new()?;
+        let mut ks = kernel_space();
+        for (first, run) in &runs {
+            let va = VirtAddr::new(view.va + first * PAGE_SIZE);
+            ks.map(va, run.pa(), run.len(), MapFlags::RW).ok()?;
+        }
+        drop(ks);
+        Some(Self { view, runs })
+    }
+
+    fn page(&self, idx: usize) -> PhysAddr {
+        let i = self.runs.partition_point(|(first, _)| *first <= idx) - 1;
+        let (first, run) = &self.runs[i];
+        run.pa().add((idx - first) * PAGE_SIZE)
+    }
+}
+
+/// `pages` zeroed pages in at most [`MAX_RUNS`] runs, `(first page, run)` in page order: one
+/// run when free memory has one that long, else the longest runs available.
+fn zeroed_runs(pages: usize) -> Option<Vec<(usize, PhysPages)>> {
+    let mut runs: Vec<(usize, PhysPages)> = Vec::new();
+    let mut have = 0;
+    while have < pages {
+        if runs.len() == MAX_RUNS {
+            return None;
+        }
+        let run = PhysPages::zeroed_upto(pages - have)?;
+        let n = run.count();
+        runs.try_reserve(1).ok()?;
+        runs.push((have, run));
+        have += n;
+    }
+    Some(runs)
+}
+
+/// A scanout framebuffer: page aligned, `mode.stride * mode.height` bytes (rounded up to whole
+/// pages), physically contiguous unless made by [`Framebuffer::new_pieced`]. The kernel sees it
+/// linearly at [`as_ptr`](Self::as_ptr) either way. Kept alive by `Arc`: after a mode change the
+/// old buffer lives on until its last user (e.g. a userspace mapping) drops it.
 pub struct Framebuffer {
     backing: Backing,
     mode: ModeInfo,
 }
 
 impl Framebuffer {
-    /// Zeroed framebuffer for `width x height` 32-bit pixels.
-    pub fn new(width: u32, height: u32, format: PixelFormat) -> Option<Self> {
+    fn alloc(width: u32, height: u32, format: PixelFormat, pieces: bool) -> Option<Self> {
         let stride = width.checked_mul(4)?;
         let bytes = (stride as usize).checked_mul(height as usize)?;
-        let pages = PhysPages::zeroed(bytes.div_ceil(PAGE_SIZE).max(1))?;
+        let pages = bytes.div_ceil(PAGE_SIZE).max(1);
+        if pages > MAX_FB_PAGES {
+            return None;
+        }
+        let backing = if pieces {
+            let mut runs = zeroed_runs(pages)?;
+            if runs.len() == 1 {
+                Backing::Owned(runs.pop()?.1)
+            } else {
+                Backing::Pieced(Pieced::map(runs)?)
+            }
+        } else {
+            Backing::Owned(PhysPages::zeroed(pages)?)
+        };
         Some(Self {
-            backing: Backing::Owned(pages),
+            backing,
             mode: ModeInfo {
                 width,
                 height,
@@ -154,6 +257,18 @@ impl Framebuffer {
                 format,
             },
         })
+    }
+
+    /// Zeroed, physically contiguous framebuffer for `width x height` 32-bit pixels.
+    pub fn new(width: u32, height: u32, format: PixelFormat) -> Option<Self> {
+        Self::alloc(width, height, format, false)
+    }
+
+    /// Like [`new`](Self::new), but when free memory has no run large enough the buffer is
+    /// made of up to [`MAX_RUNS`] runs ([`runs`](Self::runs)): for devices that take a list of
+    /// entries, so a mode change does not fail while plenty of memory is free.
+    pub fn new_pieced(width: u32, height: u32, format: PixelFormat) -> Option<Self> {
+        Self::alloc(width, height, format, true)
     }
 
     /// A framebuffer the firmware set up at `pa` (page aligned, `mode.stride * mode.height`
@@ -170,7 +285,6 @@ impl Framebuffer {
         let va = if in_ram {
             pa.to_virt().as_usize()
         } else {
-            use crate::mm::{MapFlags, kernel_space, vm};
             let va = vm::vmap_reserve(count * PAGE_SIZE).ok_or(DisplayError::NoMemory)?;
             kernel_space()
                 .map(va, pa, count * PAGE_SIZE, MapFlags::RW | MapFlags::UNCACHED)
@@ -194,18 +308,36 @@ impl Framebuffer {
 
     /// Physical address of the first pixel (page aligned).
     pub fn phys_base(&self) -> PhysAddr {
-        match &self.backing {
-            Backing::Owned(p) => p.pa(),
-            Backing::Fixed { pa, .. } => *pa,
-        }
+        self.page(0)
     }
 
-    /// Number of 4 KiB pages backing the framebuffer (contiguous from `phys_base`).
+    /// Number of 4 KiB pages backing the framebuffer.
     pub fn page_count(&self) -> usize {
         match &self.backing {
             Backing::Owned(p) => p.count(),
+            Backing::Pieced(p) => p.runs.iter().map(|(_, r)| r.count()).sum(),
             Backing::Fixed { count, .. } => *count,
         }
+    }
+
+    /// Physical address of page `idx` (`idx < page_count()`).
+    pub fn page(&self, idx: usize) -> PhysAddr {
+        match &self.backing {
+            Backing::Owned(p) => p.pa().add(idx * PAGE_SIZE),
+            Backing::Pieced(p) => p.page(idx),
+            Backing::Fixed { pa, .. } => pa.add(idx * PAGE_SIZE),
+        }
+    }
+
+    /// The physically contiguous runs of pages, in order: `(first page, pages)`. One run
+    /// unless the framebuffer was pieced together.
+    pub fn runs(&self) -> impl Iterator<Item = (PhysAddr, usize)> + '_ {
+        let (one, many) = match &self.backing {
+            Backing::Pieced(p) => (None, p.runs.as_slice()),
+            _ => (Some((self.page(0), self.page_count())), &[][..]),
+        };
+        one.into_iter()
+            .chain(many.iter().map(|(_, r)| (r.pa(), r.count())))
     }
 
     /// The pages are not RAM and must be mapped non-cacheable everywhere.
@@ -218,10 +350,12 @@ impl Framebuffer {
         self.mode.stride as usize * self.mode.height as usize
     }
 
-    /// Kernel virtual address of the first pixel (direct map).
+    /// Kernel virtual address of the first pixel (the direct map, or the kernel view of a
+    /// pieced or non-RAM framebuffer); all `page_count` pages follow linearly.
     pub fn as_ptr(&self) -> *mut u32 {
         match &self.backing {
             Backing::Owned(p) => p.as_mut_ptr() as *mut u32,
+            Backing::Pieced(p) => p.view.va as *mut u32,
             Backing::Fixed { va, .. } => *va as *mut u32,
         }
     }
@@ -234,7 +368,7 @@ impl Framebuffer {
     /// userspace mapping — are fine as long as no other Rust reference aliases it).
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn pixels_mut(&self) -> &mut [u32] {
-        // SAFETY: the pages are owned by `self`, mapped in the direct map and at least
+        // SAFETY: the pages are owned by `self`, mapped linearly at `as_ptr` and at least
         // `size_bytes` long; exclusivity is the caller's contract.
         unsafe { core::slice::from_raw_parts_mut(self.as_ptr(), self.size_bytes() / 4) }
     }

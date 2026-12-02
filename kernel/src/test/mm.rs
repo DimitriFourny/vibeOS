@@ -132,6 +132,73 @@ ktest!(
 );
 
 ktest!(
+    fn buddy_alloc_upto_takes_largest_runs() {
+        const ORDER: usize = 6;
+        const PAGES: usize = 1 << ORDER;
+        let region = frame::alloc_order(ORDER).expect("256 KiB region");
+        let mut meta = alloc::vec![0u8; PAGES];
+        let base = region.pfn();
+        // SAFETY: the region and metadata are owned by this test for the allocator's lifetime.
+        let mut b = unsafe { Buddy::new(base, base + PAGES, meta.as_mut_ptr()) };
+        b.add_range(base, base + PAGES);
+        // A large enough block: exactly `n` pages, the slack given back.
+        let (p, n) = b.alloc_upto(20).expect("20 pages");
+        assert_eq!((p, n), (base, 20));
+        assert_eq!(b.free_count(), PAGES - 20);
+        b.free_pages(p, n);
+        // Pin the first page of every 8: the largest free blocks are then 4 pages.
+        let pins: Vec<usize> = (0..PAGES / 8).map(|i| base + i * 8).collect();
+        let all = b.alloc(ORDER).expect("whole region");
+        for &pin in &pins {
+            b.free_pages(pin + 1, 7);
+        }
+        assert_eq!(b.largest_free_order(), Some(2));
+        assert_eq!(b.histogram()[..3], [8, 8, 8]);
+        let mut got = 0;
+        let mut runs = Vec::new();
+        while got < 30 {
+            let (p, n) = b.alloc_upto(30 - got).expect("a run");
+            assert!(n <= 4 && n <= 30 - got, "run of {} pages", n);
+            assert!(!pins.contains(&p));
+            runs.push((p, n));
+            got += n;
+        }
+        assert_eq!(got, 30);
+        assert_eq!(
+            runs.iter().filter(|r| r.1 == 4).count(),
+            7,
+            "largest runs first"
+        );
+        assert_eq!(b.alloc_upto(0), None);
+        for (p, n) in runs {
+            b.free_pages(p, n);
+        }
+        for &pin in &pins {
+            b.free_pages(pin, 1);
+        }
+        assert_eq!(b.alloc(ORDER), Some(all));
+        frame::free_order(region, ORDER);
+    }
+);
+
+ktest!(
+    fn fragment_leaves_free_memory_without_large_blocks() {
+        let free0 = frame::stats().free_pages;
+        let held = frame::fragment(10);
+        let (hist, largest) = frame::fragmentation();
+        assert!(largest < Some(10), "largest free order {:?}", largest);
+        assert!(hist[10..].iter().all(|&n| n == 0));
+        // One page held per 4 MiB: memory is fragmented, not used up.
+        assert!(frame::stats().free_pages + (free0 >> 9) >= free0);
+        assert!(frame::alloc_order(10).is_none());
+        let small = frame::alloc_pages(300).expect("300 contiguous pages still free");
+        frame::free_pages(small, 300);
+        drop(held);
+        assert!(frame::fragmentation().1 >= Some(10));
+    }
+);
+
+ktest!(
     fn heap_churn() {
         let mut v: Vec<u64> = Vec::new();
         for i in 0..20_000 {

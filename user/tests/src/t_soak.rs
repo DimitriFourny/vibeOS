@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use vibe_rt::abi::{EXIT_FAULT, EXIT_KILLED, EXIT_PANIC, rights, signals, sys as nr};
 use vibe_rt::channel::Channel;
 use vibe_rt::display::Rect;
+use vibe_rt::error::Error;
 use vibe_rt::process::{self, Process};
 use vibe_rt::sync::Mutex;
 use vibe_rt::time::{Duration, Instant};
@@ -463,7 +464,9 @@ fn display_storm() {
     let b = baseline();
     let end = Instant::after(Duration::from_secs(secs));
     let stop = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
-    let counts = alloc::sync::Arc::new(Mutex::new([0u64; 6]));
+    // Per role: operations; then mode sets that failed with NO_MEMORY while plenty of RAM was
+    // free (fragmentation: the soak once failed so), and mode sets failing otherwise.
+    let counts = alloc::sync::Arc::new(Mutex::new([0u64; 7]));
     let mut js = Vec::new();
     for role in 0..5usize {
         let stop = stop.clone();
@@ -476,6 +479,7 @@ fn display_storm() {
                     let mut rng = Rng(0x5eed_2000 + role as u64);
                     let img = vec![0x8000_0080u32; 64 * 64];
                     let mut n = 0u64;
+                    let (mut nomem, mut failed) = (0u64, 0u64);
                     while !stop.load(core::sync::atomic::Ordering::Relaxed) {
                         match role {
                             0 => {
@@ -518,7 +522,17 @@ fn display_storm() {
                                 } else {
                                     None
                                 };
-                                let _ = dd.set_mode(w, h);
+                                match dd.set_mode(w, h) {
+                                    Ok(()) => {}
+                                    Err(Error::NO_MEMORY) if plenty_free() => nomem += 1,
+                                    Err(Error::NO_MEMORY) => {}
+                                    Err(e) => {
+                                        if failed == 0 {
+                                            println!("  soak display: set_mode failed: {:?}", e);
+                                        }
+                                        failed += 1;
+                                    }
+                                }
                                 if let Some(mut fb) = fb {
                                     let px = fb.pixels();
                                     if !px.is_empty() {
@@ -530,7 +544,10 @@ fn display_storm() {
                         }
                         n += 1;
                     }
-                    counts.lock()[role] = n;
+                    let mut c = counts.lock();
+                    c[role] = n;
+                    c[5] += nomem;
+                    c[6] += failed;
                 })
                 .unwrap(),
         );
@@ -556,9 +573,15 @@ fn display_storm() {
     }
     let c = *counts.lock();
     println!(
-        "  soak display: presents {}, moves {}, cursor sets {}, track/info {}, mode sets {}, controller deaths {}",
-        c[0], c[1], c[2], c[3], c[4], deaths
+        "  soak display: presents {}, moves {}, cursor sets {}, track/info {}, mode sets {} ({} out of memory with plenty free, {} failed otherwise), controller deaths {}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], deaths
     );
+    check!(
+        c[5] == 0,
+        "{} mode sets failed with NO_MEMORY while plenty of RAM was free",
+        c[5]
+    );
+    check!(c[6] == 0, "{} mode sets failed", c[6]);
     let _ = d.track_cursor(false);
     let _ = d.hide_cursor();
     let fixed = info0.flags & vibe_rt::abi::display::FLAG_FIXED_MODE != 0;
@@ -581,6 +604,11 @@ fn display_storm() {
         "present never completed after the storm"
     );
     settle(&b, "display");
+}
+
+/// Far more free RAM than any mode needs: a mode set failing with NO_MEMORY now is a bug.
+fn plenty_free() -> bool {
+    sysinfo::system().is_ok_and(|s| s.free_ram >= 64 << 20)
 }
 
 // ---- timer storm -----------------------------------------------------------------------

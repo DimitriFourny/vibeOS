@@ -17,8 +17,8 @@ use crate::drivers::display::{self, CURSOR_SIZE, DisplayError, Rect};
 use crate::drivers::input::{self, AbsInfo, DeviceKind, InputEvent, ev};
 use crate::drivers::{entropy, observer::Observer};
 use crate::dtb::{IrqSpec, Trigger};
-use crate::mm::PhysAddr;
 use crate::mm::mmio::MmioRegion;
+use crate::mm::{PhysAddr, frame};
 use crate::time::Instant;
 use crate::{kprint, ktest, sched};
 
@@ -419,6 +419,97 @@ ktest!(
         assert_eq!(m, orig);
         d.set_observer(None);
         assert_eq!(d.preferred_mode(), None);
+        assert_eq!(super::gpu::device().unwrap().errors(), 0);
+    }
+);
+
+ktest!(
+    fn display_mode_set_with_fragmented_memory() {
+        // The soak failure: after long uptime nearly all RAM was free, but long-lived pages were
+        // scattered so that no free run was as large as the new framebuffer.
+        let Some(d) = display::get().filter(|d| !d.fixed_mode()) else {
+            kprint!("  no display with mode changes, skipped\n");
+            return;
+        };
+        let orig = d.mode();
+        let (w, h): (u32, u32) = if (orig.width, orig.height) == (1024, 768) {
+            (1280, 800)
+        } else {
+            (1024, 768)
+        };
+        let pages = (w * h * 4).div_ceil(4096) as usize;
+        // No free run above 16 pages (64 KiB): the framebuffer takes dozens of runs.
+        const ORDER: usize = 5;
+        let free0 = frame::stats().free_pages;
+        let held = frame::fragment(ORDER);
+        assert!(frame::fragmentation().1 < Some(ORDER));
+        assert!(frame::stats().free_pages > free0 * 9 / 10);
+        let t = Instant::now();
+        let r = d.set_mode(w, h);
+        let pieced_us = t.elapsed().as_micros();
+        if d.name() != "virtio-gpu" {
+            // ramfb needs one run (fw_cfg takes one address): it fails closed and the old mode
+            // keeps working.
+            assert_eq!(r, Err(DisplayError::NoMemory));
+            drop(held);
+            assert_eq!(d.mode(), orig);
+            let full = Rect::new(0, 0, orig.width, orig.height);
+            d.present(&[full]).expect("present after a failed mode set");
+            return;
+        }
+        let m = r.expect("virtio-gpu mode set with fragmented free memory");
+        assert_eq!((m.width, m.height), (w, h));
+        drop(held);
+        let fb = d.framebuffer();
+        let runs: Vec<(PhysAddr, usize)> = fb.runs().collect();
+        assert!(runs.len() >= pages >> ORDER, "{} runs", runs.len());
+        assert_eq!(runs.iter().map(|r| r.1).sum::<usize>(), fb.page_count());
+        assert!(fb.page_count() * 4096 >= fb.size_bytes());
+        // Pages in run order; the kernel's linear view writes the pages the device and
+        // userspace see.
+        let mut i = 0;
+        for &(pa, n) in &runs {
+            for j in 0..n {
+                assert_eq!(fb.page(i), pa.add(j * 4096));
+                i += 1;
+            }
+        }
+        // SAFETY: tests run alone; nothing else references the pixels.
+        let px = unsafe { fb.pixels_mut() };
+        for (k, p) in px.iter_mut().enumerate() {
+            *p = pattern(k as u32 % w, k as u32 / w, 3);
+        }
+        // A private display object: the global one paces presents made through it.
+        let o = crate::object::display::Display::new(d);
+        let v = o
+            .framebuffer_vmo(vibe_abi::display::CACHE_DEFAULT)
+            .expect("vmo");
+        assert_eq!(v.size(), fb.page_count() * 4096);
+        for i in 0..fb.page_count() {
+            let pa = v.page(i).expect("vmo page");
+            assert_eq!(pa, fb.page(i));
+            let first = pa.to_virt().as_ptr::<u32>();
+            let k = i * 1024;
+            if k < px.len() {
+                // SAFETY: a framebuffer page, kept alive by `fb`, read through the direct map.
+                let got = unsafe { first.read_volatile() };
+                assert_eq!(got, pattern(k as u32 % w, k as u32 / w, 3), "page {}", i);
+            }
+        }
+        drop((v, o));
+        d.present(&[Rect::new(0, 0, w, h)]).expect("present");
+        d.wait_presented();
+        assert_eq!(super::gpu::device().unwrap().errors(), 0);
+        drop(fb);
+        let t = Instant::now();
+        let back = d.set_mode(orig.width, orig.height).expect("restore mode");
+        kprint!(
+            "  mode set in {} runs: {} us (one run: {} us)\n",
+            runs.len(),
+            pieced_us,
+            t.elapsed().as_micros()
+        );
+        assert_eq!(back, orig);
         assert_eq!(super::gpu::device().unwrap().errors(), 0);
     }
 );

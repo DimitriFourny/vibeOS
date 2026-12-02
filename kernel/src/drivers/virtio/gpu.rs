@@ -23,6 +23,7 @@ use crate::drivers::display::{
     self, CURSOR_SIZE, DisplayDevice, DisplayError, Framebuffer, ModeInfo, PixelFormat, Rect,
 };
 use crate::drivers::observer::{Observer, ObserverSlot};
+use crate::mm::{PAGE_SIZE, PhysAddr};
 use crate::sync::{Mutex, Once, SpinLock};
 use crate::{info, warn};
 
@@ -65,6 +66,8 @@ const HDR: usize = 24;
 /// Response area inside the synchronous command page.
 const RESP_OFF: usize = 2048;
 const DISPLAY_INFO_LEN: usize = HDR + 16 * 24;
+/// `virtio_gpu_mem_entry`: address, length, padding.
+const MEM_ENTRY: usize = 16;
 
 /// Damage rectangles per present; more are merged into their bounding box.
 pub const MAX_RECTS: usize = 16;
@@ -85,6 +88,8 @@ struct Batch {
 
 struct Ctrl {
     cmd: DmaBuf,
+    /// `virtio_gpu_mem_entry` list of a RESOURCE_ATTACH_BACKING (`display::MAX_RUNS` fit).
+    entries: DmaBuf,
     batches: [Batch; NBATCH],
     next: usize,
     fb: Arc<Framebuffer>,
@@ -183,6 +188,7 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
     let g = leak(VirtioGpu {
         ctrl: Mutex::new(Ctrl {
             cmd: DmaBuf::new(4096).ok_or(no_mem())?,
+            entries: DmaBuf::new(display::MAX_RUNS * MEM_ENTRY).ok_or(no_mem())?,
             batches: [batch()?, batch()?],
             next: 0,
             fb: placeholder.clone(),
@@ -274,8 +280,8 @@ impl VirtioGpu {
         let cres = c.next_res;
         c.next_res += 1;
         self.create_resource(&mut c, cres, FORMAT_B8G8R8A8, CURSOR_SIZE, CURSOR_SIZE)?;
-        let (pa, len) = (c.cursor_img.pa(0), CURSOR_BYTES);
-        self.attach_backing(&mut c, cres, pa.as_u64(), len as u32)?;
+        let run = (c.cursor_img.pa(0), CURSOR_BYTES);
+        self.attach_backing(&mut c, cres, [run].into_iter())?;
         c.cursor_res = cres;
         self.cursor_res.store(cres, Ordering::Relaxed);
         drop(c);
@@ -288,13 +294,29 @@ impl VirtioGpu {
 
     /// Sends the request at `c.cmd[0..req_len]`, waits, returns the response type.
     fn sync_cmd(&self, c: &mut Ctrl, req_len: usize, resp_len: usize) -> u32 {
-        let bufs = [
-            Buf::out(c.cmd.pa(0), req_len as u32),
-            Buf::inp(c.cmd.pa(RESP_OFF), resp_len as u32),
-        ];
+        self.sync_cmd_entries(c, req_len, 0, resp_len)
+    }
+
+    /// Like [`sync_cmd`](Self::sync_cmd), the request continuing with `c.entries[0..entries_len]`
+    /// (none if 0).
+    fn sync_cmd_entries(
+        &self,
+        c: &mut Ctrl,
+        req_len: usize,
+        entries_len: usize,
+        resp_len: usize,
+    ) -> u32 {
+        let req = Buf::out(c.cmd.pa(0), req_len as u32);
+        let resp = Buf::inp(c.cmd.pa(RESP_OFF), resp_len as u32);
+        let with = [req, Buf::out(c.entries.pa(0), entries_len as u32), resp];
+        let bufs = if entries_len == 0 {
+            &[req, resp][..]
+        } else {
+            &with[..]
+        };
         c.cmd.write::<u32>(RESP_OFF, 0);
-        self.make_room(c, 2);
-        match self.ctrlq.add(&bufs, 0) {
+        self.make_room(c, bufs.len() as u16);
+        match self.ctrlq.add(bufs, 0) {
             Ok(h) => {
                 self.ctrlq.kick();
                 self.ctrlq.wait(h);
@@ -367,20 +389,30 @@ impl VirtioGpu {
         self.check("RESOURCE_CREATE_2D", self.sync_cmd(c, HDR + 16, HDR))
     }
 
+    /// Attaches the runs `(address, bytes)` (in order, at most `display::MAX_RUNS`) as the
+    /// backing of `res`.
     fn attach_backing(
         &self,
         c: &mut Ctrl,
         res: u32,
-        pa: u64,
-        len: u32,
+        runs: impl Iterator<Item = (PhysAddr, usize)>,
     ) -> Result<(), DisplayError> {
+        let mut n = 0;
+        for (pa, len) in runs {
+            if n == display::MAX_RUNS {
+                return Err(DisplayError::InvalidArgument);
+            }
+            let e = n * MEM_ENTRY;
+            c.entries.write::<u64>(e, pa.as_u64());
+            c.entries.write::<u32>(e + 8, len as u32);
+            c.entries.write::<u32>(e + 12, 0);
+            n += 1;
+        }
         hdr(&c.cmd, 0, cmd::RESOURCE_ATTACH_BACKING);
         c.cmd.write::<u32>(HDR, res);
-        c.cmd.write::<u32>(HDR + 4, 1); // one entry: the backing is contiguous
-        c.cmd.write::<u64>(HDR + 8, pa);
-        c.cmd.write::<u32>(HDR + 16, len);
-        c.cmd.write::<u32>(HDR + 20, 0);
-        self.check("RESOURCE_ATTACH_BACKING", self.sync_cmd(c, HDR + 24, HDR))
+        c.cmd.write::<u32>(HDR + 4, n as u32);
+        let ty = self.sync_cmd_entries(c, HDR + 8, n * MEM_ENTRY, HDR);
+        self.check("RESOURCE_ATTACH_BACKING", ty)
     }
 
     fn set_scanout(&self, c: &mut Ctrl, res: u32, r: Rect) -> Result<(), DisplayError> {
@@ -423,13 +455,35 @@ impl VirtioGpu {
         if w == 0 || h == 0 || w > 8192 || h > 8192 {
             return Err(DisplayError::InvalidArgument);
         }
-        let fb =
-            Arc::new(Framebuffer::new(w, h, PixelFormat::Xrgb8888).ok_or(DisplayError::NoMemory)?);
+        let fb = Framebuffer::new_pieced(w, h, PixelFormat::Xrgb8888);
+        let fb = Arc::new(fb.ok_or(DisplayError::NoMemory)?);
         let res = c.next_res;
         c.next_res += 1;
         self.create_resource(c, res, FORMAT_B8G8R8X8, w, h)?;
-        self.attach_backing(c, res, fb.phys_base().as_u64(), fb.size_bytes() as u32)?;
-        self.set_scanout(c, res, Rect::new(0, 0, w, h))?;
+        // The device's backing is exactly the pixels: the last run is cut at `size_bytes`.
+        let mut left = fb.size_bytes();
+        let runs = fb.runs().map(|(pa, pages)| {
+            let len = (pages * PAGE_SIZE).min(left);
+            left -= len;
+            (pa, len)
+        });
+        let r = self
+            .attach_backing(c, res, runs)
+            .and_then(|()| self.set_scanout(c, res, Rect::new(0, 0, w, h)));
+        if let Err(e) = r {
+            let _ = self.unref(c, res);
+            return Err(e);
+        }
+        let n = fb.runs().count();
+        if n > 1 {
+            info!(
+                "virtio-gpu: {}x{} framebuffer in {} runs (no free run of {} KiB)",
+                w,
+                h,
+                n,
+                fb.page_count() * PAGE_SIZE / 1024
+            );
+        }
         Ok((fb, res))
     }
 

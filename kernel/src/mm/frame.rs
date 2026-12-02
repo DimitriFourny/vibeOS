@@ -3,7 +3,7 @@
 //! Before the buddy allocator exists (while the kernel builds its final page tables), frames
 //! come from a bump allocator right after the kernel image; those frames are never freed.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::mm::addr::PhysAddr;
 use crate::mm::buddy::{self, Buddy};
@@ -86,6 +86,10 @@ pub fn alloc_pages(n: usize) -> Option<PhysAddr> {
     let b = g.as_mut()?;
     let r = b.alloc_pages(n);
     publish(b);
+    drop(g);
+    if r.is_none() {
+        contiguous_failed(order_for(n));
+    }
     r.map(PhysAddr::from_pfn)
 }
 
@@ -107,6 +111,21 @@ pub fn free_pages(pa: PhysAddr, n: usize) {
     }
 }
 
+/// Up to `n` contiguous pages: all `n` when a free block is large enough, else the largest
+/// free block. Returns the run and its page count (`None`: nothing free). Callers that can use
+/// several runs (a framebuffer the device reads through a list of entries) never fail because
+/// free memory is fragmented.
+pub fn alloc_upto(n: usize) -> Option<(PhysAddr, usize)> {
+    if !READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut g = FRAMES.lock();
+    let b = g.as_mut()?;
+    let r = b.alloc_upto(n);
+    publish(b);
+    r.map(|(p, n)| (PhysAddr::from_pfn(p), n))
+}
+
 /// Allocates 2^order pages aligned to their size.
 pub fn alloc_order(order: usize) -> Option<PhysAddr> {
     if !READY.load(Ordering::Acquire) {
@@ -116,7 +135,78 @@ pub fn alloc_order(order: usize) -> Option<PhysAddr> {
     let b = g.as_mut()?;
     let r = b.alloc(order);
     publish(b);
+    drop(g);
+    if r.is_none() {
+        contiguous_failed(order);
+    }
     r.map(PhysAddr::from_pfn)
+}
+
+/// Contiguous requests of at least this order (32 KiB) that fail are reported.
+const REPORT_ORDER: usize = 3;
+/// At most one report per this many nanoseconds.
+const REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+static LAST_REPORT: AtomicU64 = AtomicU64::new(0);
+
+/// Free blocks per order and the largest free order (`None`: no free page at all), one
+/// consistent snapshot.
+pub fn fragmentation() -> ([u32; MAX_ORDER + 1], Option<usize>) {
+    match FRAMES.lock().as_ref() {
+        Some(b) => (b.histogram(), b.largest_free_order()),
+        None => ([0; MAX_ORDER + 1], None),
+    }
+}
+
+/// A failed contiguous allocation says why (rate-limited, cold path): free memory that is too
+/// fragmented looks very different from exhausted memory.
+#[cold]
+fn contiguous_failed(order: usize) {
+    if order < REPORT_ORDER {
+        return;
+    }
+    let now = crate::time::now_ns().max(1);
+    let last = LAST_REPORT.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < REPORT_INTERVAL_NS
+        || LAST_REPORT
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let (hist, largest) = fragmentation();
+    crate::warn!(
+        "frame: no free block of order {} ({} KiB): {} KiB free, largest free block {}, free blocks per order [{}]",
+        order,
+        (PAGE_SIZE << order) >> 10,
+        stats().free_pages * PAGE_SIZE / 1024,
+        Largest(largest),
+        Histogram(&hist)
+    );
+}
+
+struct Largest(Option<usize>);
+
+impl core::fmt::Display for Largest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(o) => write!(f, "order {} ({} KiB)", o, (PAGE_SIZE << o) >> 10),
+            None => f.write_str("none"),
+        }
+    }
+}
+
+struct Histogram<'a>(&'a [u32]);
+
+impl core::fmt::Display for Histogram<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (i, n) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{}", n)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn free_order(pa: PhysAddr, order: usize) {
@@ -156,6 +246,36 @@ pub fn for_each_free_block(f: impl FnMut(usize, usize)) {
     }
 }
 
+/// Self-tests: pages held by [`fragment`], given back on drop.
+#[cfg(feature = "selftest")]
+pub struct Fragmented(alloc::vec::Vec<PhysAddr>);
+
+#[cfg(feature = "selftest")]
+impl Drop for Fragmented {
+    fn drop(&mut self) {
+        for &pa in &self.0 {
+            free_pages(pa, 1);
+        }
+    }
+}
+
+/// Self-tests: leaves no free block of `order` or more while nearly all free memory stays
+/// free, as a long-running system can (long-lived pages scattered over RAM): takes every such
+/// block and gives back all but the first page of each 2^order pages.
+#[cfg(feature = "selftest")]
+pub fn fragment(order: usize) -> Fragmented {
+    let mut pins = alloc::vec::Vec::with_capacity((managed_pages() >> order) + 1);
+    let step = 1 << order;
+    while let Some(k) = fragmentation().1.filter(|&k| k >= order) {
+        let Some(pa) = alloc_order(k) else { continue };
+        for off in (0..1 << k).step_by(step) {
+            pins.push(pa.add(off * PAGE_SIZE));
+            free_pages(pa.add((off + 1) * PAGE_SIZE), step - 1);
+        }
+    }
+    Fragmented(pins)
+}
+
 /// Free and managed page counts (lock-free snapshot; zero before the allocator exists).
 pub fn stats() -> FrameStats {
     FrameStats {
@@ -183,6 +303,14 @@ impl PhysPages {
 
     pub fn zeroed(count: usize) -> Option<Self> {
         alloc_pages_zeroed(count).map(|pa| Self { pa, count })
+    }
+
+    /// Zeroed run of up to `count` pages ([`alloc_upto`]): shorter when free memory has no
+    /// run that long.
+    pub fn zeroed_upto(count: usize) -> Option<Self> {
+        let (pa, count) = alloc_upto(count)?;
+        zero(pa, count);
+        Some(Self { pa, count })
     }
 
     pub fn pa(&self) -> PhysAddr {

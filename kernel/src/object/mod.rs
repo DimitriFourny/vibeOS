@@ -15,8 +15,9 @@
 //!    `signals.update(clear, set)` whenever the state changes — it is IRQ-safe, so an input
 //!    interrupt handler can assert `vibe_abi::signals::READABLE` directly. That is all
 //!    `OBJECT_WAIT_MANY` needs: waiting, deadlines, cancellation and kill all work unchanged.
-//! 3. Memory userspace maps (a framebuffer) is a `vmo::Vmo::new_physical(base, size,
-//!    MapFlags::UNCACHED or READ)`; hand it out as a handle with `rights::BASIC | READ |
+//! 3. Memory userspace maps is a `vmo::Vmo::new_physical(base, size, MapFlags::UNCACHED or
+//!    READ)` for one physical run, or `vmo::Vmo::new_source(pages, size, flags)` for pages
+//!    an owner keeps (a framebuffer, possibly in several runs); hand it out as a handle with `rights::BASIC | READ |
 //!    WRITE | MAP` and the process maps it with `VM_MAP`.
 //! 4. Get the first handle to userspace: append it to the startup handles in
 //!    `proc::start_init` (`kernel/src/proc/mod.rs`); init finds it with

@@ -23,6 +23,8 @@ pub struct Buddy {
     end_pfn: usize,
     state: *mut u8,
     heads: [usize; MAX_ORDER + 1],
+    /// Free blocks on each list (diagnostics: the free-block histogram).
+    blocks: [u32; MAX_ORDER + 1],
     free_pages: usize,
     managed_pages: usize,
 }
@@ -51,6 +53,7 @@ impl Buddy {
             end_pfn,
             state,
             heads: [NIL; MAX_ORDER + 1],
+            blocks: [0; MAX_ORDER + 1],
             free_pages: 0,
             managed_pages: 0,
         }
@@ -86,6 +89,7 @@ impl Buddy {
             }
         }
         self.heads[order] = pfn;
+        self.blocks[order] += 1;
         self.set_st(pfn, order as u8);
     }
 
@@ -102,6 +106,7 @@ impl Buddy {
             // SAFETY: as above.
             unsafe { (*Self::node(next)).prev = prev };
         }
+        self.blocks[order] -= 1;
         self.set_st(pfn, NOT_FREE);
     }
 
@@ -195,6 +200,20 @@ impl Buddy {
         Some(pfn)
     }
 
+    /// Allocates up to `n` contiguous pages: exactly `n` if a block that large is free, else
+    /// the whole largest free block (fewer than `n` pages). Returns `(first_pfn, pages)`; `None`
+    /// only when nothing is free (or `n == 0`). For callers that can use memory in pieces.
+    pub fn alloc_upto(&mut self, n: usize) -> Option<(usize, usize)> {
+        if n == 0 {
+            return None;
+        }
+        let largest = self.largest_free_order()?;
+        if order_for(n) <= largest {
+            return self.alloc_pages(n).map(|p| (p, n));
+        }
+        self.alloc(largest).map(|p| (p, 1 << largest))
+    }
+
     /// Frees `n` pages starting at `pfn` (any sub-range of earlier allocations).
     pub fn free_pages(&mut self, pfn: usize, n: usize) {
         self.free_range(pfn, pfn + n);
@@ -206,6 +225,11 @@ impl Buddy {
 
     pub fn managed_count(&self) -> usize {
         self.managed_pages
+    }
+
+    /// Free blocks per order (index = order).
+    pub fn histogram(&self) -> [u32; MAX_ORDER + 1] {
+        self.blocks
     }
 
     /// Largest order with a free block, if any.

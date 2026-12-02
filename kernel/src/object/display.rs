@@ -23,16 +23,16 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use vibe_abi::{DisplayInfo, display as dabi, input as iabi, obj, rights, signals};
 
-use super::vmo::{PageOwner, Vmo};
+use super::vmo::{PageSource, Vmo};
 use super::{Error, KResult, KernelObject, SignalState, new_koid};
 use crate::arch::mmu::MapFlags;
 use crate::drivers::display::{
-    self, CURSOR_SIZE, DisplayDevice, DisplayError, ModeInfo, PixelFormat, Rect,
+    self, CURSOR_SIZE, DisplayDevice, DisplayError, Framebuffer, ModeInfo, PixelFormat, Rect,
 };
 use crate::drivers::input::{self, InputEvent, InputQueue};
 use crate::drivers::observer::Observer;
 use crate::info;
-use crate::mm::PAGE_SIZE;
+use crate::mm::{PAGE_SIZE, PhysAddr};
 use crate::sync::{Mutex, Once, SpinLock};
 
 /// Rights of the handle init receives.
@@ -110,6 +110,12 @@ pub fn process_exited(pid: u64) {
             "display: controller pid {} exited: cursor hidden, tracking off",
             pid
         );
+    }
+}
+
+impl PageSource for Framebuffer {
+    fn page(&self, idx: usize) -> PhysAddr {
+        Framebuffer::page(self, idx)
     }
 }
 
@@ -268,9 +274,8 @@ impl Display {
             dabi::CACHE_DEVICE => MapFlags::DEVICE,
             _ => return Err(Error::INVALID),
         };
-        let (base, size) = (fb.phys_base(), fb.page_count() * PAGE_SIZE);
-        let owner: PageOwner = fb;
-        Ok(Vmo::new_physical_owned(base, size, flags, Some(owner)))
+        let size = fb.page_count() * PAGE_SIZE;
+        Ok(Vmo::new_source(fb, size, flags))
     }
 
     /// `DISPLAY_PRESENT` on behalf of `pid`.
