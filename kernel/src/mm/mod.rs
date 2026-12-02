@@ -41,6 +41,15 @@ mod sym {
 }
 
 static KERNEL_PA: AtomicUsize = AtomicUsize::new(0);
+/// The early bump area and the frame metadata (start, end of each), reserved at boot.
+static BOOT_RANGES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// Physical ranges the boot took for itself and reserved from the buddy: the early bump area
+/// (the kernel's first page tables) and the frame metadata (buddy state, page descriptors).
+pub fn boot_reservations() -> [(usize, usize); 2] {
+    let r = |i: usize| BOOT_RANGES[i].load(Ordering::Relaxed);
+    [(r(0), r(1)), (r(2), r(3))]
+}
 
 fn kstart() -> usize {
     &raw const sym::__kernel_start as usize
@@ -112,16 +121,37 @@ impl<const N: usize> Ranges<N> {
             len: 0,
         }
     }
-    fn push(&mut self, start: usize, end: usize) {
-        if start < end && self.len < N {
-            self.items[self.len] = (start, end);
-            self.len += 1;
-        } else if self.len >= N {
+    /// Adds a range (empty ones are ignored); `false` when the list is full.
+    fn try_push(&mut self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return true;
+        }
+        if self.len == N {
+            return false;
+        }
+        self.items[self.len] = (start, end);
+        self.len += 1;
+        true
+    }
+
+    /// Adds a RAM bank. Dropping one when the list is full is safe (that RAM is just not
+    /// used), so it only warns.
+    fn push_ram(&mut self, start: usize, end: usize) {
+        if !self.try_push(start, end) {
             crate::warn!(
-                "mm: too many memory ranges, ignoring {:#x}..{:#x}",
+                "mm: more than {} RAM ranges, ignoring {:#x}..{:#x}",
+                N,
                 start,
                 end
             );
+        }
+    }
+
+    /// Adds a reserved range. Dropping one would hand memory that is not free (firmware's, the
+    /// kernel's, the frame metadata) to the buddy: a full list stops the boot.
+    fn push_reserved(&mut self, start: usize, end: usize) {
+        if !self.try_push(start, end) {
+            panic!("mm: more than {N} reserved ranges, cannot reserve {start:#x}..{end:#x}");
         }
     }
     fn as_slice(&self) -> &[(usize, usize)] {
@@ -182,7 +212,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
 
     let mut ram = Ranges::<16>::new();
     for (base, size) in fdt.memory_regions() {
-        ram.push(
+        ram.push_ram(
             align_up(base as usize, PAGE_SIZE),
             align_down((base + size) as usize, PAGE_SIZE),
         );
@@ -190,20 +220,20 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     ram.sort();
     assert!(ram.len > 0, "no RAM in device tree");
 
-    let mut reserved = Ranges::<40>::new();
+    let mut reserved = Ranges::<64>::new();
     let page_out = |s: u64, e: u64| {
         (
             align_down(s as usize, PAGE_SIZE),
             align_up(e as usize, PAGE_SIZE),
         )
     };
-    reserved.push(kernel_pa, kernel_end_pa);
+    reserved.push_reserved(kernel_pa, kernel_end_pa);
     let dtb_pa = fdt.as_ptr() as usize - DIRECT_MAP_BASE;
     let (s, e) = page_out(dtb_pa as u64, (dtb_pa + fdt.total_size()) as u64);
-    reserved.push(s, e);
+    reserved.push_reserved(s, e);
     if let Some((is, ie)) = fdt.initrd() {
         let (s, e) = page_out(is, ie);
-        reserved.push(s, e);
+        reserved.push_reserved(s, e);
     }
     // Firmware framebuffers too: they may sit in RAM without a reservation of their own.
     let fbs = fdt
@@ -215,7 +245,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         .chain(fbs)
     {
         let (s, e) = page_out(b, b.saturating_add(sz));
-        reserved.push(s, e);
+        reserved.push_reserved(s, e);
     }
     reserved.sort();
 
@@ -283,7 +313,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     let lo = ram.as_slice()[0].0 / PAGE_SIZE;
     let hi = ram.as_slice().iter().map(|r| r.1).max().unwrap_or(0) / PAGE_SIZE;
     let (es, ee) = frame::early_finish();
-    reserved.push(es, ee);
+    reserved.push_reserved(es, ee);
     reserved.sort();
     let meta_bytes = align_up(hi - lo, PAGE_SIZE);
     let kmeta_bytes = align_up(kpage::table_bytes(lo, hi), PAGE_SIZE);
@@ -293,7 +323,11 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         meta_bytes + kmeta_bytes,
     )
     .expect("mm: no free RAM range holds the frame metadata");
-    reserved.push(meta_pa, meta_pa + meta_bytes + kmeta_bytes);
+    reserved.push_reserved(meta_pa, meta_pa + meta_bytes + kmeta_bytes);
+    BOOT_RANGES[0].store(es, Ordering::Relaxed);
+    BOOT_RANGES[1].store(ee, Ordering::Relaxed);
+    BOOT_RANGES[2].store(meta_pa, Ordering::Relaxed);
+    BOOT_RANGES[3].store(meta_pa + meta_bytes + kmeta_bytes, Ordering::Relaxed);
     reserved.sort();
     let kmeta = PhysAddr::new(meta_pa + meta_bytes);
     // SAFETY: the range was just reserved from RAM (direct-mapped by the tables above), so

@@ -467,6 +467,10 @@ ktest!(
         ranges.push((dtb_pa, dtb_pa + fdt.total_size() as u64));
         let kpa = crate::mm::kernel_virt_to_phys(crate::mm::layout::KERNEL_VBASE) as u64;
         ranges.push((kpa, kpa + crate::mm::kernel_image_size() as u64));
+        // The boot's own: the early page tables and the frame metadata.
+        let boot = crate::mm::boot_reservations();
+        assert!(boot[1].1 > boot[1].0, "no frame metadata range recorded");
+        ranges.extend(boot.iter().map(|&(s, e)| (s as u64, e as u64)));
         let (mut blocks, mut bad, mut first) = (0usize, 0usize, None);
         frame::for_each_free_block(|pfn, n| {
             blocks += 1;
