@@ -10,10 +10,12 @@
 //! 2. **Slabs**: a slab is one kernel page ([`kpage`], packed into arenas) cut into objects of
 //!    one class. Its `kpage::PageDesc` holds the class, the objects in use and the slab's own
 //!    free list (object indices linked through the objects' first word). Each class has a lock
-//!    over a list of partial slabs (arena slabs at the front, fallback ones at the back, so the
-//!    latter empty first) and up to [`SPARE_SLABS`] empty arena slabs kept for the next
-//!    refills (hysteresis: a pattern within that moves no page). Any other slab that becomes
-//!    empty goes back to its arena at once (a fallback one always).
+//!    over a list of partial slabs and up to [`SPARE_SLABS`] empty arena slabs kept for the
+//!    next refills (hysteresis: a pattern within that moves no page). Refills take the first
+//!    partial slab. Arena slabs come before fallback ones (so fallback slabs are used last and
+//!    empty first); an arena slab going on the list goes first if it lies below the current
+//!    first one, else second, so allocations drift to low addresses and high slabs drain. Any
+//!    other slab that becomes empty goes back to its arena at once (a fallback one always).
 //! 3. **Pages**: objects of 2049..=4096 bytes (align <= 4096) are whole kernel pages.
 //! 4. **Large**: anything bigger comes from the buddy (measured: transient, a few live at
 //!    once, so they do not pin memory for long).
@@ -24,24 +26,35 @@
 //!
 //! # Memory bounds
 //! Footprint = objects in use (rounded up to their class) + objects in per-CPU caches (at most
-//! [`CACHE_BYTES`] per class per CPU, at least 4 objects: ~87 KiB per CPU) + free objects of
-//! partial slabs + [`SPARE_SLABS`] empty slabs per class (640 KiB in all). An idle CPU keeps
+//! `cap(c)` objects of class `c`: about [`CACHE_BYTES`] per class, at least 4 objects; the sum
+//! of `cap(c) * size(c)` is 71,776 bytes per CPU, plus one object per class for the moment
+//! between a free and the flush it triggers) + free objects of partial slabs + [`SPARE_SLABS`]
+//! empty slabs per class (640 KiB in all). An idle CPU keeps
 //! its cached objects indefinitely, and each can keep its slab partial: at most `sum(cap)` =
 //! 389 slab pages (~1.5 MiB) per CPU in the worst case where every cached object sits in a
 //! different slab; refills take consecutive objects, so in practice a handful of slabs.
 //!
 //! # Locks and IRQs
 //! A class lock (an IRQ-masking spinlock) is held while moving at most `cap / 2 + 1` (<= 17)
-//! objects between a cache and the slabs; a refill may create one slab per object (a kernel
-//! page from [`kpage::alloc`], whose object list is written: <= 256 words), a flush may
-//! release one per object ([`kpage::free`]). Lock order: class lock -> `kpage` arena lock ->
-//! buddy lock; a class lock is never held while taking another, and nothing under a class
+//! objects between a cache and the slabs. A refill creates at most one slab (`cap / 2` is at
+//! most half a slab's objects in every class): one [`kpage::alloc`] and an object list of up
+//! to 256 words. A flush may release one slab per object moved (up to 17 [`kpage::free`]),
+//! each after a walk of at most [`SPARE_SLABS`] spares. [`kpage`]'s own work under its lock
+//! does not grow with the number of arenas (slot sets); taking a new arena adds one bounded
+//! search of the buddy (`Buddy::alloc_lowest`). Lock order: class lock -> `kpage` arena lock
+//! -> buddy lock; a class lock is never held while taking another, and nothing under a class
 //! lock allocates from the heap.
 //!
-//! # Checks (`selftest` builds)
-//! Every free is validated against the page descriptor (a slab of this class, an object
-//! boundary), and freed objects are poisoned in words 1..8: a second free of a poisoned object
-//! panics, as does an allocation whose poison was overwritten (a write after free).
+//! # Checks
+//! All builds (cheap, on data already loaded; a broken invariant panics with what it found):
+//! a free of the object at the head of this CPU's cache (the double free a cache would turn
+//! into a cycle); returning an object to a slab ([`put_verdict`]) that is not a slab of this
+//! class, has no object in use, or whose first free object is this one; `kpage::free` of a
+//! page not handed out or already free.
+//! `selftest` builds also validate every free against the page descriptor (a slab of this
+//! class, an object boundary) and poison freed objects in words 1..8: a second free of a
+//! poisoned object panics, as does an allocation whose poison was overwritten (a write after
+//! free).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -49,7 +62,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::mm::addr::{PhysAddr, VirtAddr};
 use crate::mm::frame::{self, PAGE_SIZE};
-use crate::mm::kpage::{self, NIL, Tables, Use};
+use crate::mm::kpage::{self, NIL, PageDesc, Tables, Use};
 use crate::mm::layout::DIRECT_MAP_BASE;
 use crate::percpu;
 use crate::sync::{IrqGuard, SpinLock};
@@ -92,8 +105,19 @@ const fn cap(c: usize) -> usize {
     }
 }
 
-const fn objects(c: usize) -> usize {
-    PAGE_SIZE / SIZES[c] as usize
+/// Objects per slab, by class (a table: the slow paths would otherwise divide).
+static OBJECTS: [u16; CLASSES] = {
+    let mut t = [0u16; CLASSES];
+    let mut c = 0;
+    while c < CLASSES {
+        t[c] = (PAGE_SIZE / SIZES[c] as usize) as u16;
+        c += 1;
+    }
+    t
+};
+
+fn objects(c: usize) -> usize {
+    OBJECTS[c] as usize
 }
 
 enum Kind {
@@ -203,37 +227,82 @@ fn pa_of(p: usize) -> PhysAddr {
 }
 
 /// Reads the link word of a free object.
-fn link(obj: usize) -> usize {
-    // SAFETY: `obj` is a free object (in a slab or a cache) of at least 16 bytes, owned by the
-    // caller under its class lock or its CPU's cache.
+///
+/// # Safety
+/// `obj` must be the address of a free heap object (in a slab or a CPU cache) that the caller
+/// owns for the access: under the object's class lock, or in this CPU's cache with IRQs
+/// masked.
+unsafe fn link(obj: usize) -> usize {
+    // SAFETY: per the contract, `obj` is a live, 16-byte aligned object of at least 16 bytes.
     unsafe { (obj as *const usize).read() }
 }
 
-fn set_link(obj: usize, v: usize) {
+/// Writes the link word of a free object.
+///
+/// # Safety
+/// As for [`link`].
+unsafe fn set_link(obj: usize, v: usize) {
     // SAFETY: as in `link`.
     unsafe { (obj as *mut usize).write(v) }
 }
 
+/// The check made when `obj` (of class `c`) goes back to its slab, whose descriptor `d` and
+/// page index `own` (of `obj` in that page) are already loaded: anything else is a double free
+/// or a free with the wrong layout.
+fn put_verdict(d: &PageDesc, c: usize, obj: usize) -> Result<u16, &'static str> {
+    let size = SIZES[c] as usize;
+    let off = obj % PAGE_SIZE;
+    if d.kind.load(Ordering::Relaxed) != Use::Slab as u8 {
+        return Err("not in a heap slab");
+    }
+    if d.class.load(Ordering::Relaxed) as usize != c {
+        return Err("in a slab of another size class (wrong layout)");
+    }
+    let own = off / size;
+    if own * size != off || own >= objects(c) {
+        return Err("not at an object boundary");
+    }
+    let own = own as u16;
+    if d.inuse.load(Ordering::Relaxed) == 0 {
+        return Err("its slab has no object in use (double free)");
+    }
+    if d.free.load(Ordering::Relaxed) == own {
+        return Err("already its slab's first free object (double free)");
+    }
+    Ok(own)
+}
+
 impl Class {
-    /// Lists a partial slab: in front if it lies below the first one (so allocations drift
-    /// to low addresses and high slabs drain), else at the back; fallback slabs always at the
-    /// back (used last, so they empty first).
+    /// Lists a partial slab (see the module docs): a fallback slab at the back; an arena slab
+    /// first if it lies below the first one or the first one is a fallback slab, else second.
+    /// Arena slabs thus always precede fallback ones.
     fn push_partial(&mut self, t: &Tables, idx: u32) {
         let d = t.at(idx);
-        if self.head == NIL || (idx < self.head && t.in_arena(idx)) {
+        let head = self.head;
+        if head == NIL {
             d.prev.store(NIL, Ordering::Relaxed);
-            d.next.store(self.head, Ordering::Relaxed);
-            if self.head != NIL {
-                t.at(self.head).prev.store(idx, Ordering::Relaxed);
-            } else {
-                self.tail = idx;
-            }
-            self.head = idx;
-        } else {
+            d.next.store(NIL, Ordering::Relaxed);
+            (self.head, self.tail) = (idx, idx);
+        } else if !t.in_arena(idx) {
             d.next.store(NIL, Ordering::Relaxed);
             d.prev.store(self.tail, Ordering::Relaxed);
             t.at(self.tail).next.store(idx, Ordering::Relaxed);
             self.tail = idx;
+        } else if idx < head || !t.in_arena(head) {
+            d.prev.store(NIL, Ordering::Relaxed);
+            d.next.store(head, Ordering::Relaxed);
+            t.at(head).prev.store(idx, Ordering::Relaxed);
+            self.head = idx;
+        } else {
+            let next = t.at(head).next.load(Ordering::Relaxed);
+            d.prev.store(head, Ordering::Relaxed);
+            d.next.store(next, Ordering::Relaxed);
+            if next == NIL {
+                self.tail = idx;
+            } else {
+                t.at(next).prev.store(idx, Ordering::Relaxed);
+            }
+            t.at(head).next.store(idx, Ordering::Relaxed);
         }
     }
 
@@ -269,9 +338,12 @@ impl Class {
         let (size, n, base) = (SIZES[c] as usize, objects(c), va(pa));
         for i in 0..n {
             let next = if i + 1 < n { i + 1 } else { NO_OBJ as usize };
-            set_link(base + i * size, next);
-            #[cfg(feature = "selftest")]
-            check::poison(base + i * size, size);
+            // SAFETY: object `i` of a slab page we just took and own under the class lock.
+            unsafe {
+                set_link(base + i * size, next);
+                #[cfg(feature = "selftest")]
+                check::poison(base + i * size, size);
+            }
         }
         d.class.store(c as u8, Ordering::Relaxed);
         d.inuse.store(0, Ordering::Relaxed);
@@ -303,8 +375,12 @@ impl Class {
             let mut inuse = d.inuse.load(Ordering::Relaxed);
             while got < want && free != NO_OBJ {
                 let obj = base + free as usize * size;
-                free = link(obj) as u16;
-                set_link(obj, *chain);
+                // SAFETY: the slab's first free object, owned under the class lock; it moves
+                // to the caller's chain.
+                unsafe {
+                    free = link(obj) as u16;
+                    set_link(obj, *chain);
+                }
                 *chain = obj;
                 inuse += 1;
                 got += 1;
@@ -318,16 +394,25 @@ impl Class {
         got
     }
 
-    /// Returns `obj` (of class `c`) to its slab.
-    fn put(&mut self, t: &Tables, c: usize, obj: usize) {
-        let size = SIZES[c] as usize;
+    /// Returns `obj` (of class `c`) to its slab. A double free or a free with the wrong layout
+    /// panics ([`put_verdict`]).
+    ///
+    /// # Safety
+    /// `obj` must have been handed out by this heap and be owned by the caller (it was taken
+    /// out of a CPU cache).
+    unsafe fn put(&mut self, t: &Tables, c: usize, obj: usize) {
         let page = pa_of(obj & !(PAGE_SIZE - 1));
         let idx = t.index_of(page);
         let d = t.at(idx);
+        let own = match put_verdict(d, c, obj) {
+            Ok(own) => own,
+            Err(e) => panic!("heap: free of {obj:#x} ({} bytes): {e}", SIZES[c]),
+        };
         let free = d.free.load(Ordering::Relaxed);
-        set_link(obj, free as usize);
-        d.free
-            .store(((obj % PAGE_SIZE) / size) as u16, Ordering::Relaxed);
+        // SAFETY: `obj` is ours (the contract) and a slab object (checked): it becomes the
+        // slab's first free object.
+        unsafe { set_link(obj, free as usize) };
+        d.free.store(own, Ordering::Relaxed);
         let inuse = d.inuse.load(Ordering::Relaxed) - 1;
         d.inuse.store(inuse, Ordering::Relaxed);
         if free == NO_OBJ {
@@ -386,7 +471,8 @@ fn alloc_small(c: usize) -> *mut u8 {
     let m = &cache.mags[c];
     let head = m.head.load(Ordering::Relaxed);
     let obj = if head != 0 {
-        m.head.store(link(head), Ordering::Relaxed);
+        // SAFETY: the head of this CPU's cache, with IRQs masked.
+        m.head.store(unsafe { link(head) }, Ordering::Relaxed);
         m.len
             .store(m.len.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
         head
@@ -397,24 +483,48 @@ fn alloc_small(c: usize) -> *mut u8 {
         if got == 0 {
             return ptr::null_mut();
         }
-        m.head.store(link(chain), Ordering::Relaxed);
+        // SAFETY: the chain `take` just built, ours with IRQs masked.
+        m.head.store(unsafe { link(chain) }, Ordering::Relaxed);
         m.len.store(got as u32 - 1, Ordering::Relaxed);
         chain
     };
     bump(&cache.alloc_bytes, SIZES[c] as usize);
+    // SAFETY: the object leaves the heap now; it is ours.
     #[cfg(feature = "selftest")]
-    check::unpoison(obj, SIZES[c] as usize);
+    unsafe {
+        check::unpoison(obj, SIZES[c] as usize)
+    };
     obj as *mut u8
 }
 
+/// The check made when `obj` goes into a CPU cache whose first object is `head`: freeing the
+/// object just freed would make the cache a cycle.
+fn cache_verdict(head: usize, obj: usize) -> Result<(), &'static str> {
+    if head == obj {
+        Err("already first in this CPU's cache (double free)")
+    } else {
+        Ok(())
+    }
+}
+
+/// # Safety
+/// `obj` was handed out by [`alloc_small`] for class `c` and is given back by its owner.
 #[inline]
-fn free_small(c: usize, obj: usize) {
+unsafe fn free_small(c: usize, obj: usize) {
+    // SAFETY: the caller gives the object back.
     #[cfg(feature = "selftest")]
-    check::freeing(c, obj);
+    unsafe {
+        check::freeing(c, obj)
+    };
     let _irq = IrqGuard::new();
     let cache = &percpu::this().heap;
     let m = &cache.mags[c];
-    set_link(obj, m.head.load(Ordering::Relaxed));
+    let head = m.head.load(Ordering::Relaxed);
+    if let Err(e) = cache_verdict(head, obj) {
+        panic!("heap: free of {obj:#x} ({} bytes): {e}", SIZES[c]);
+    }
+    // SAFETY: the object is ours (the contract); it joins this CPU's cache, IRQs masked.
+    unsafe { set_link(obj, head) };
     m.head.store(obj, Ordering::Relaxed);
     let len = m.len.load(Ordering::Relaxed) + 1;
     bump(&cache.free_bytes, SIZES[c] as usize);
@@ -425,18 +535,25 @@ fn free_small(c: usize, obj: usize) {
     // Overfull: the most recently freed half stays (hot in this CPU's cache).
     let keep = cap(c) / 2;
     let mut last = m.head.load(Ordering::Relaxed);
-    for _ in 1..keep {
-        last = link(last);
-    }
-    let mut rest = link(last);
-    set_link(last, 0);
+    // SAFETY: walking and cutting this CPU's cache, IRQs masked; `rest` is then ours.
+    let mut rest = unsafe {
+        for _ in 1..keep {
+            last = link(last);
+        }
+        let rest = link(last);
+        set_link(last, 0);
+        rest
+    };
     m.len.store(keep as u32, Ordering::Relaxed);
     let t = kpage::tables();
     let mut cl = SLABS[c].lock();
     while rest != 0 {
-        let next = link(rest);
-        cl.put(t, c, rest);
-        rest = next;
+        // SAFETY: `rest` heads the list cut off above, ours.
+        unsafe {
+            let next = link(rest);
+            cl.put(t, c, rest);
+            rest = next;
+        }
     }
 }
 
@@ -464,14 +581,15 @@ fn free_page(p: usize) {
     kpage::free(pa);
 }
 
-/// Pages for a large allocation and whether it needs an order (aligned) block.
-fn large_shape(layout: &Layout) -> (usize, Option<usize>) {
+/// Pages for a large allocation, whether it needs an order (aligned) block, and the bytes it
+/// holds (a whole block of that order).
+fn large_shape(layout: &Layout) -> (usize, Option<usize>, usize) {
     let pages = layout.size().div_ceil(PAGE_SIZE);
     if layout.align() > PAGE_SIZE {
         let order = frame::order_for(pages.max(layout.align() / PAGE_SIZE));
-        (pages, Some(order))
+        (pages, Some(order), PAGE_SIZE << order)
     } else {
-        (pages, None)
+        (pages, None, pages * PAGE_SIZE)
     }
 }
 
@@ -494,14 +612,14 @@ unsafe impl GlobalAlloc for KernelHeap {
             Kind::Small(c) => alloc_small(c),
             Kind::Page => alloc_page(),
             Kind::Large => {
-                let (pages, order) = large_shape(&layout);
+                let (pages, order, held) = large_shape(&layout);
                 let pa = match order {
                     Some(o) => frame::alloc_order(o),
                     None => frame::alloc_pages(pages),
                 };
                 match pa {
                     Some(pa) => {
-                        LARGE_BYTES.fetch_add(pages * PAGE_SIZE, Ordering::Relaxed);
+                        LARGE_BYTES.fetch_add(held, Ordering::Relaxed);
                         va(pa) as *mut u8
                     }
                     None => ptr::null_mut(),
@@ -513,12 +631,13 @@ unsafe impl GlobalAlloc for KernelHeap {
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         match kind_of(&layout) {
-            Kind::Small(c) => free_small(c, p as usize),
+            // SAFETY: the caller gives back a block this heap handed out with `layout`.
+            Kind::Small(c) => unsafe { free_small(c, p as usize) },
             Kind::Page => free_page(p as usize),
             Kind::Large => {
-                let (pages, order) = large_shape(&layout);
+                let (pages, order, held) = large_shape(&layout);
                 let pa = pa_of(p as usize);
-                LARGE_BYTES.fetch_sub(pages * PAGE_SIZE, Ordering::Relaxed);
+                LARGE_BYTES.fetch_sub(held, Ordering::Relaxed);
                 match order {
                     Some(o) => frame::free_order(pa, o),
                     None => frame::free_pages(pa, pages),
@@ -559,9 +678,12 @@ pub fn drain_this_cpu() {
         let t = kpage::tables();
         let mut cl = SLABS[c].lock();
         while p != 0 {
-            let next = link(p);
-            cl.put(t, c, p);
-            p = next;
+            // SAFETY: the list just taken out of this CPU's cache, IRQs masked: ours.
+            unsafe {
+                let next = link(p);
+                cl.put(t, c, p);
+                p = next;
+            }
         }
     }
 }
@@ -622,30 +744,43 @@ mod check {
         (obj + i * 8) as *mut usize
     }
 
-    pub fn poison(obj: usize, size: usize) {
+    /// Poisons words 1.. of a free object.
+    ///
+    /// # Safety
+    /// `obj` is a heap object of `size` bytes owned by the caller.
+    pub unsafe fn poison(obj: usize, size: usize) {
         for i in 1..words(size) {
-            // SAFETY: inside a free object we own (`size` bytes).
+            // SAFETY: inside the object (the contract).
             unsafe { word(obj, i).write(MAGIC ^ i) };
         }
     }
 
-    fn poisoned(obj: usize, size: usize) -> bool {
-        // SAFETY: as in `poison`.
+    /// # Safety
+    /// As for [`poison`].
+    unsafe fn poisoned(obj: usize, size: usize) -> bool {
+        // SAFETY: inside the object (the contract).
         (1..words(size)).all(|i| unsafe { word(obj, i).read() } == MAGIC ^ i)
     }
 
     /// An object leaving the heap: its poison must be intact.
-    pub fn unpoison(obj: usize, size: usize) {
+    ///
+    /// # Safety
+    /// As for [`poison`].
+    pub unsafe fn unpoison(obj: usize, size: usize) {
+        // SAFETY: the contract.
         assert!(
-            poisoned(obj, size),
+            unsafe { poisoned(obj, size) },
             "heap: object {obj:#x} ({size} bytes) written while free"
         );
-        // SAFETY: as in `poison`.
+        // SAFETY: inside the object (the contract).
         unsafe { word(obj, 1).write(0) };
     }
 
     /// An object coming back: a slab object of class `c`, not already free.
-    pub fn freeing(c: usize, obj: usize) {
+    ///
+    /// # Safety
+    /// `obj` was handed out by the heap; the caller gives it back.
+    pub unsafe fn freeing(c: usize, obj: usize) {
         let size = SIZES[c] as usize;
         let d = kpage::desc(pa_of(obj)).expect("heap: free of a pointer outside RAM");
         assert!(
@@ -655,10 +790,13 @@ mod check {
                 && (obj % PAGE_SIZE) / size < objects(c),
             "heap: free of {obj:#x} as a {size}-byte object, which it is not"
         );
-        assert!(
-            !poisoned(obj, size),
-            "heap: double free of {obj:#x} ({size} bytes)"
-        );
-        poison(obj, size);
+        // SAFETY: validated as a `size`-byte slab object above; the caller owns it.
+        unsafe {
+            assert!(
+                !poisoned(obj, size),
+                "heap: double free of {obj:#x} ({size} bytes)"
+            );
+            poison(obj, size);
+        }
     }
 }
