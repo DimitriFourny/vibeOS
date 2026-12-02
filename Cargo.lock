@@ -324,6 +324,7 @@ name = "vibe-ssh"
 version = "0.1.0"
 dependencies = [
  "vibe-crypto",
+ "vibe-ssh",
 ]
 
 [[package]]

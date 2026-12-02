@@ -292,6 +292,53 @@ fn chacha20_poly1305_keyed_in_place_leaves_no_key() {
     assert!(left.is_empty(), "ChaCha20-Poly1305 left: {left:?}");
 }
 
+/// `chacha20-poly1305@openssh.com` keyed in a box (the way vibe-ssh does), then packets; the
+/// last operation is `last` (0 seal, 1 decrypt_length, 2 open), so its frames are the ones
+/// left below.
+#[inline(never)]
+fn openssh_in_place(last: u8) -> u8 {
+    use vibe_crypto::aead::ChaCha20Poly1305OpenSsh;
+    let mut c = Box::new(ChaCha20Poly1305OpenSsh::unkeyed());
+    c.set_key(&K64);
+    let mut acc = 0u8;
+    for seq in 0..3u32 {
+        let mut p = vec![0u8; 4 + 1500];
+        p[..4].copy_from_slice(&1500u32.to_be_bytes());
+        let t = c.seal_in_place(seq, &mut p).unwrap();
+        if last == 0 {
+            return p[5];
+        }
+        acc ^= c.decrypt_length(seq, p[..4].try_into().unwrap()).unwrap() as u8;
+        if last == 1 {
+            return acc;
+        }
+        c.open_in_place(seq, &mut p, &t.into_bytes()).unwrap();
+        acc ^= p[5];
+    }
+    acc
+}
+
+const K64: [u8; 64] = {
+    let mut k = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        k[i] = (i as u8).wrapping_mul(29).wrapping_add(0x41);
+        i += 1;
+    }
+    k
+};
+
+#[test]
+fn chacha20_poly1305_openssh_keyed_in_place_leaves_no_key() {
+    let needles: Vec<(&str, Vec<u8>)> = (0..4)
+        .map(|q| ("key quarter", K64[16 * q..16 * (q + 1)].to_vec()))
+        .collect();
+    for last in 0..3 {
+        let left = residue_of(&needles, || openssh_in_place(last));
+        assert!(left.is_empty(), "openssh (last op {last}) left: {left:?}");
+    }
+}
+
 /// Keying alone (no record afterwards to overwrite its frames): the expansion's own dead
 /// stack must hold no round key.
 #[inline(never)]

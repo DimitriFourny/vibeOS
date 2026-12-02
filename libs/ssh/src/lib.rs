@@ -53,9 +53,23 @@
 //! panics on input (the mutation tests check it). Signatures are verified
 //! only for keys that are authorized (so strangers cannot make us do Ed25519 work beyond the
 //! cheap checks); `authorized_keys` comparisons are constant time; secrets (ephemeral
-//! X25519 key, shared secret, session keys, host key) live in types that erase themselves and
-//! the shared secret never leaves `x25519::SecretKey::agree`'s scrubbed scope. Logs never get
-//! key material or packet contents.
+//! X25519 key, shared secret, session keys, host key) live in types that erase themselves.
+//! Logs never get key material or packet contents.
+//!
+//! **Secrets and the stack.** Guaranteed, in dev and release builds, on the host and on the
+//! target (`tests/residue.rs` and `user/tests`' `ssh::session_residue` read the dead stack
+//! after every phase of a session; `tests/erasure_layers.rs` counts each layer): after a key
+//! exchange (initial or re-key) and after sealing and opening packets, dead stack holds no copy
+//! of either direction's 64-byte key, of the X25519 shared secret or of our ephemeral X25519
+//! private key. How: the shared secret and the direction keys exist only inside
+//! `x25519::SecretKey::agree`'s scrubbed scope and the keys are written from there straight
+//! into the transport's boxed cipher slots ([`kex::agree`], [`transport`]); each side's
+//! exchange step runs out of line and is followed by [`kex::scrub_exchange`]; every packet
+//! seal, open and length decryption scrubs its own frames (vibe-crypto). Not covered: the
+//! host key's Ed25519 signing (vibe-crypto scrubs it and checks that itself); the exchange
+//! hash and session id (public); key material in live memory (the boxed slots, the
+//! [`HostKey`]) and in the heap the allocator reuses (slots are erased when replaced or
+//! dropped); the randomness generator's state; callee-saved registers; whatever the OS copies.
 //!
 //! After authentication the client is the owner: it runs programs with the rights `sshd`
 //! gives them. What this does not protect against: an attacker who can read the host key
@@ -95,6 +109,10 @@ pub mod wire;
 
 #[cfg(any(test, feature = "client"))]
 pub mod client;
+
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 
 #[cfg(test)]
 mod tests;

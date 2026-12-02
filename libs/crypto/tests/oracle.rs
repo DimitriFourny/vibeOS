@@ -132,7 +132,7 @@ fn oracle() {
                 let (want, want_tag) = f[3].split_at(f[3].len() - 16);
                 assert_eq!(&p[..], want, "openssh {line}");
                 assert_eq!(tag.as_bytes(), want_tag, "openssh tag {line}");
-                let len = c.decrypt_length(seq, &p[..4].try_into().unwrap());
+                let len = c.decrypt_length(seq, &p[..4].try_into().unwrap()).unwrap();
                 assert_eq!(len as usize, f[2].len() - 4);
                 c.open_in_place(seq, &mut p, &want_tag.try_into().unwrap())
                     .unwrap();

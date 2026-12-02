@@ -9,7 +9,13 @@
 //! carry nothing (and no random-number call is spent per packet).
 //!
 //! Sequence numbers count every packet; with strict key exchange (always, here) they restart at
-//! zero after each `NEWKEYS` ([`Receiver::set_key`], [`Sender::set_key`]). A sequence number
+//! zero after each `NEWKEYS` ([`Receiver::switch_key`], [`Sender::switch_key`]).
+//!
+//! Keys live in two boxed cipher slots per direction, allocated unkeyed with the [`Receiver`]
+//! or [`Sender`]: the current one and the next one. A key exchange writes the derived key
+//! straight into the next slot ([`Receiver::stage_key`]); `NEWKEYS` swaps the two boxes (the
+//! pointers, not the keys) and erases the old key. So a direction key exists in one heap
+//! place only, however the [`crate::Server`] holding the transport moves. A sequence number
 //! that would wrap ends the connection: the rekey limits ([`crate::Limits`]) start a new key
 //! exchange long before.
 
@@ -57,7 +63,9 @@ pub struct Receiver {
     /// Decrypted length of the packet at `rd`, once known.
     cur_len: Option<usize>,
     seq: u32,
-    key: Option<ChaCha20Poly1305OpenSsh>,
+    /// The current key (unkeyed: clear text) and the next one, staged by a key exchange.
+    key: Box<ChaCha20Poly1305OpenSsh>,
+    next: Box<ChaCha20Poly1305OpenSsh>,
     max_len: usize,
     pub counters: Counters,
 }
@@ -71,7 +79,8 @@ impl Receiver {
             release_to: 0,
             cur_len: None,
             seq: 0,
-            key: None,
+            key: Box::new(ChaCha20Poly1305OpenSsh::unkeyed()),
+            next: Box::new(ChaCha20Poly1305OpenSsh::unkeyed()),
             max_len: MAX_PACKET_PREAUTH,
             counters: Counters::default(),
         }
@@ -88,7 +97,7 @@ impl Receiver {
             self.release_to = 0;
         }
         let need = match self.cur_len {
-            Some(l) => 4 + l + if self.key.is_some() { TAG } else { 0 },
+            Some(l) => 4 + l + if self.key.is_keyed() { TAG } else { 0 },
             None => self.buf.len(),
         };
         let end = need.min(self.buf.len());
@@ -164,13 +173,17 @@ impl Receiver {
                     return Ok(None);
                 }
                 let head: [u8; 4] = self.buf[self.rd..self.rd + 4].try_into().unwrap();
-                let l = match &self.key {
-                    Some(k) => k.decrypt_length(self.seq, &head),
-                    None => u32::from_be_bytes(head),
+                let encrypted = self.key.is_keyed();
+                let l = if encrypted {
+                    self.key
+                        .decrypt_length(self.seq, &head)
+                        .map_err(|_| Error::Mac)?
+                } else {
+                    u32::from_be_bytes(head)
                 } as usize;
                 // With an AEAD the length field is outside the alignment (OpenSSH's rule
                 // for this cipher); in the clear the whole packet is aligned.
-                let aligned = if self.key.is_some() { l } else { l + 4 };
+                let aligned = if encrypted { l } else { l + 4 };
                 if l > self.max_len {
                     return Err(Error::proto("packet too large"));
                 }
@@ -181,16 +194,18 @@ impl Receiver {
                 l
             }
         };
-        let tag = if self.key.is_some() { TAG } else { 0 };
+        let encrypted = self.key.is_keyed();
+        let tag = if encrypted { TAG } else { 0 };
         let total = 4 + len + tag;
         if avail < total {
             return Ok(None);
         }
         let start = self.rd;
-        if let Some(k) = &self.key {
+        if encrypted {
             let (packet, rest) = self.buf[start..start + total].split_at_mut(4 + len);
             let tag: &[u8; 16] = (&rest[..TAG]).try_into().unwrap();
-            k.open_in_place(self.seq, packet, tag)
+            self.key
+                .open_in_place(self.seq, packet, tag)
                 .map_err(|_| Error::Mac)?;
         }
         self.cur_len = None;
@@ -208,15 +223,40 @@ impl Receiver {
         Ok(Some(start + 5..start + 4 + len - pad))
     }
 
-    /// Switches to `key` after the peer's NEWKEYS (sequence numbers restart: strict KEX).
-    pub fn set_key(&mut self, key: ChaCha20Poly1305OpenSsh) {
-        self.key = Some(key);
+    /// Writes the next key (a key exchange's result) into its slot; [`Receiver::switch_key`]
+    /// takes it into use.
+    pub fn stage_key(&mut self, key: &[u8; 64]) {
+        self.next.set_key(key);
+    }
+
+    /// Takes the staged key into use after the peer's NEWKEYS (sequence numbers restart:
+    /// strict KEX) and erases the previous one. Fails if nothing was staged.
+    pub fn switch_key(&mut self) -> Result<()> {
+        if !self.next.is_keyed() {
+            return Err(Error::kex("no key staged"));
+        }
+        core::mem::swap(&mut self.key, &mut self.next);
+        self.next.clear();
         self.seq = 0;
         self.counters = Counters::default();
+        Ok(())
+    }
+
+    /// Stages `key` and takes it into use at once (tests).
+    #[cfg(test)]
+    pub(crate) fn set_key(&mut self, key: &[u8; 64]) {
+        self.stage_key(key);
+        self.switch_key().unwrap();
     }
 
     pub fn encrypted(&self) -> bool {
-        self.key.is_some()
+        self.key.is_keyed()
+    }
+
+    /// A key is staged (testing: after a switch, the freed slot must hold none).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn has_staged_key(&self) -> bool {
+        self.next.is_keyed()
     }
 
     #[cfg(test)]
@@ -243,7 +283,9 @@ pub struct Sender {
     /// A send failed: nothing more is sealed (a nonce is never used twice, a packet never
     /// skipped).
     failed: bool,
-    key: Option<ChaCha20Poly1305OpenSsh>,
+    /// The current key (unkeyed: clear text) and the next one, staged by a key exchange.
+    key: Box<ChaCha20Poly1305OpenSsh>,
+    next: Box<ChaCha20Poly1305OpenSsh>,
     pub counters: Counters,
 }
 
@@ -254,7 +296,8 @@ impl Sender {
             pos: 0,
             seq: 0,
             failed: false,
-            key: None,
+            key: Box::new(ChaCha20Poly1305OpenSsh::unkeyed()),
+            next: Box::new(ChaCha20Poly1305OpenSsh::unkeyed()),
             counters: Counters::default(),
         }
     }
@@ -277,7 +320,8 @@ impl Sender {
             return Err(Error::Closed("sequence number would wrap"));
         };
         let payload: usize = parts.iter().map(|p| p.len()).sum();
-        let aligned = if self.key.is_some() { 1 } else { 5 } + payload;
+        let encrypted = self.key.is_keyed();
+        let aligned = if encrypted { 1 } else { 5 } + payload;
         let mut pad = BLOCK - aligned % BLOCK;
         if pad < 4 {
             pad += BLOCK;
@@ -291,8 +335,8 @@ impl Sender {
             self.out.extend_from_slice(p);
         }
         self.out.resize(at + 4 + len, 0);
-        if let Some(k) = &self.key {
-            match k.seal_in_place(self.seq, &mut self.out[at..]) {
+        if encrypted {
+            match self.key.seal_in_place(self.seq, &mut self.out[at..]) {
                 Ok(tag) => self.out.extend_from_slice(tag.as_bytes()),
                 Err(_) => {
                     self.out.truncate(at);
@@ -312,15 +356,40 @@ impl Sender {
         self.seq = seq;
     }
 
-    /// Switches to `key` right after sending NEWKEYS (sequence numbers restart: strict KEX).
-    pub fn set_key(&mut self, key: ChaCha20Poly1305OpenSsh) {
-        self.key = Some(key);
+    /// Writes the next key (a key exchange's result) into its slot; [`Sender::switch_key`]
+    /// takes it into use.
+    pub fn stage_key(&mut self, key: &[u8; 64]) {
+        self.next.set_key(key);
+    }
+
+    /// Takes the staged key into use right after sending NEWKEYS (sequence numbers restart:
+    /// strict KEX) and erases the previous one. Fails if nothing was staged.
+    pub fn switch_key(&mut self) -> Result<()> {
+        if !self.next.is_keyed() {
+            return Err(Error::kex("no key staged"));
+        }
+        core::mem::swap(&mut self.key, &mut self.next);
+        self.next.clear();
         self.seq = 0;
         self.counters = Counters::default();
+        Ok(())
+    }
+
+    /// Stages `key` and takes it into use at once (tests).
+    #[cfg(test)]
+    pub(crate) fn set_key(&mut self, key: &[u8; 64]) {
+        self.stage_key(key);
+        self.switch_key().unwrap();
     }
 
     pub fn encrypted(&self) -> bool {
-        self.key.is_some()
+        self.key.is_keyed()
+    }
+
+    /// A key is staged (testing: after a switch, the freed slot must hold none).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn has_staged_key(&self) -> bool {
+        self.next.is_keyed()
     }
 
     /// Bytes waiting for the socket.
@@ -392,7 +461,7 @@ mod tests {
             }
             let run = |seq_rx: u32, ct: &[u8]| {
                 let mut r = Receiver::new();
-                r.set_key(ChaCha20Poly1305OpenSsh::new(&key));
+                r.set_key(&key);
                 r.set_seq(seq_rx);
                 let sp = r.space();
                 sp[..ct.len()].copy_from_slice(ct);
@@ -434,7 +503,7 @@ mod tests {
     #[test]
     fn sender_never_reuses_a_nonce_at_wrap() {
         let mut tx = Sender::new();
-        tx.set_key(ChaCha20Poly1305OpenSsh::new(&[0x42; 64]));
+        tx.set_key(&[0x42; 64]);
         tx.seq = u32::MAX - 1;
         tx.send(&[&[0xaa; 40]]).unwrap();
         let first = tx.pending().len();
@@ -448,14 +517,41 @@ mod tests {
         assert_eq!(tx.seq, u32::MAX);
     }
 
+    /// Keys are staged then switched: a switch needs a staged key, and erases the key it
+    /// replaces (the slot it leaves is unkeyed), in both directions.
+    #[test]
+    fn switching_keys_needs_a_staged_key_and_erases_the_old_one() {
+        let mut tx = Sender::new();
+        let mut rx = Receiver::new();
+        assert!(tx.switch_key().is_err() && rx.switch_key().is_err());
+        for k in [[1u8; 64], [2u8; 64]] {
+            tx.stage_key(&k);
+            rx.stage_key(&k);
+            assert!(tx.next.is_keyed() && rx.next.is_keyed());
+            tx.switch_key().unwrap();
+            rx.switch_key().unwrap();
+            assert!(tx.encrypted() && rx.encrypted());
+            assert!(!tx.next.is_keyed() && !rx.next.is_keyed(), "old key erased");
+            assert!(tx.switch_key().is_err() && rx.switch_key().is_err());
+        }
+        // The second key is the one in use.
+        tx.send(&[b"hello"]).unwrap();
+        let wire = tx.pending().to_vec();
+        let sp = rx.space();
+        sp[..wire.len()].copy_from_slice(&wire);
+        rx.filled(wire.len());
+        let r = rx.next_packet().unwrap().unwrap();
+        assert_eq!(&rx.buf[r], b"hello");
+    }
+
     #[test]
     fn sender_receiver_round_trip_at_every_size() {
         let key = [0x42u8; 64];
         let mut tx = Sender::new();
         let mut rx = Receiver::new();
         rx.set_max_len(MAX_PACKET);
-        tx.set_key(ChaCha20Poly1305OpenSsh::new(&key));
-        rx.set_key(ChaCha20Poly1305OpenSsh::new(&key));
+        tx.set_key(&key);
+        rx.set_key(&key);
         for n in 1..300usize {
             let payload: Vec<u8> = (0..n).map(|i| (i * 13 + n) as u8).collect();
             tx.send(&[&payload[..n / 2], &payload[n / 2..]]).unwrap();

@@ -36,7 +36,6 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use vibe_crypto::aead::ChaCha20Poly1305OpenSsh;
 use vibe_crypto::rand::CryptoRng;
 use vibe_crypto::x25519;
 
@@ -210,8 +209,9 @@ enum Kex {
     Sent,
     /// Both KEXINITs are known; waiting for KEX_ECDH_INIT.
     WaitInit,
-    /// We sent the reply and NEWKEYS; the client's NEWKEYS switches to `next`.
-    WaitNewKeys(ChaCha20Poly1305OpenSsh),
+    /// We sent the reply and NEWKEYS; the client's NEWKEYS switches to the receive key
+    /// staged in the transport.
+    WaitNewKeys,
 }
 
 pub struct Server<R: CryptoRng> {
@@ -627,7 +627,7 @@ impl<R: CryptoRng> Server<R> {
             return match (t, &self.kex) {
                 (KEXINIT, Kex::Sent) => self.on_kexinit(p, now).map(|_| None),
                 (KEX_ECDH_INIT, Kex::WaitInit) => self.on_ecdh_init(p).map(|_| None),
-                (NEWKEYS, Kex::WaitNewKeys(_)) => self.on_newkeys(p, now).map(|_| None),
+                (NEWKEYS, Kex::WaitNewKeys) => self.on_newkeys(p, now).map(|_| None),
                 _ => Err(Error::kex(
                     "unexpected message during the initial key exchange",
                 )),
@@ -635,12 +635,12 @@ impl<R: CryptoRng> Server<R> {
         }
         if t == NEWKEYS {
             return match self.kex {
-                Kex::WaitNewKeys(_) => self.on_newkeys(p, now).map(|_| None),
+                Kex::WaitNewKeys => self.on_newkeys(p, now).map(|_| None),
                 _ => Err(Error::kex("unexpected NEWKEYS")),
             };
         }
         // During a re-key, after the client's KEXINIT: transport and exchange messages only.
-        let in_exchange = matches!(self.kex, Kex::WaitInit | Kex::WaitNewKeys(_));
+        let in_exchange = matches!(self.kex, Kex::WaitInit | Kex::WaitNewKeys);
         match t {
             IGNORE | DEBUG | UNIMPLEMENTED => Ok(None),
             // A re-key before authentication only costs us work: none is allowed.
@@ -704,7 +704,17 @@ impl<R: CryptoRng> Server<R> {
         Ok(())
     }
 
+    /// The exchange step runs out of line, then its dead stack is scrubbed: the ephemeral
+    /// private key and everything derived (written into the transport's slots by
+    /// [`kex::agree`]) leave no copy behind (`kex` module docs).
     fn on_ecdh_init(&mut self, p: &[u8]) -> Result<()> {
+        let r = self.ecdh_reply(p);
+        kex::scrub_exchange();
+        r
+    }
+
+    #[inline(never)]
+    fn ecdh_reply(&mut self, p: &[u8]) -> Result<()> {
         let mut r = Reader::new(&p[1..]);
         let q_c = *r
             .fixed::<32>()
@@ -723,12 +733,16 @@ impl<R: CryptoRng> Server<R> {
             q_c: &q_c,
             q_s: &q_s,
         };
-        let keys = kex::agree(&eph, &q_c, &t, self.session_id.as_ref())?;
+        let (tx, rx) = (&mut self.tx, &mut self.rx);
+        let h = kex::agree(&eph, &q_c, &t, self.session_id.as_ref(), |c2s, s2c| {
+            tx.stage_key(s2c);
+            rx.stage_key(c2s);
+        })?;
         drop(eph);
         let first = self.session_id.is_none();
-        let sig = keys::signature_blob(&self.host.sign(&keys.h));
-        self.session_id.get_or_insert(keys.h);
-        self.last_h = Some(keys.h);
+        let sig = keys::signature_blob(&self.host.sign(&h));
+        self.session_id.get_or_insert(h);
+        self.last_h = Some(h);
         let mut m = Vec::with_capacity(16 + k_s.len() + 32 + sig.len());
         m.push(KEX_ECDH_REPLY);
         put_string(&mut m, &k_s);
@@ -736,7 +750,7 @@ impl<R: CryptoRng> Server<R> {
         put_string(&mut m, &sig);
         self.tx.send(&[&m])?;
         self.tx.send(&[&[NEWKEYS]])?;
-        self.tx.set_key(ChaCha20Poly1305OpenSsh::new(&keys.s2c));
+        self.tx.switch_key()?;
         if first && self.ext_info {
             // RFC 8308: the next packet after our first NEWKEYS.
             let mut e = vec![EXT_INFO];
@@ -745,7 +759,7 @@ impl<R: CryptoRng> Server<R> {
             put_string(&mut e, HOST_KEY_ED25519.as_bytes());
             self.tx.send(&[&e])?;
         }
-        self.kex = Kex::WaitNewKeys(ChaCha20Poly1305OpenSsh::new(&keys.c2s));
+        self.kex = Kex::WaitNewKeys;
         self.flush_deferred()
     }
 
@@ -753,10 +767,10 @@ impl<R: CryptoRng> Server<R> {
         if p.len() != 1 {
             return Err(Error::proto("bad NEWKEYS"));
         }
-        let Kex::WaitNewKeys(k) = core::mem::replace(&mut self.kex, Kex::Idle) else {
+        let Kex::WaitNewKeys = core::mem::replace(&mut self.kex, Kex::Idle) else {
             unreachable!();
         };
-        self.rx.set_key(k);
+        self.rx.switch_key()?;
         self.initial_done = true;
         self.their_kexinit = Vec::new();
         self.keys_ms = now;
@@ -867,7 +881,7 @@ impl<R: CryptoRng> Server<R> {
         self.send_conn(&[&m])
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn last_exchange_hash(&self) -> Option<[u8; 32]> {
         self.last_h
     }

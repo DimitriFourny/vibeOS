@@ -152,7 +152,7 @@ fn openssh_construction_matches_its_definition() {
         // The receiver learns the length first, then opens.
         assert_eq!(
             c.decrypt_length(seq, packet[..4].try_into().unwrap()),
-            (n - 4) as u32
+            Ok((n - 4) as u32)
         );
         c.open_in_place(seq, &mut packet, &want_tag).unwrap();
         assert_eq!(packet, plain);
@@ -187,11 +187,42 @@ fn openssh_rejects_tampering_before_decrypting() {
     other[40] ^= 1; // K_1 only: the length decrypts differently, the tag still covers it
     let c2 = ChaCha20Poly1305OpenSsh::new(&other);
     assert_ne!(
-        c2.decrypt_length(7, packet[..4].try_into().unwrap()),
+        c2.decrypt_length(7, packet[..4].try_into().unwrap())
+            .unwrap(),
         c.decrypt_length(7, packet[..4].try_into().unwrap())
+            .unwrap()
     );
     assert!(c.seal_in_place(0, &mut [0u8; 3]).is_err());
     let mut ok = packet.clone();
     c.open_in_place(7, &mut ok, &tag).unwrap();
     assert_eq!(&ok[..4], &[0, 0, 0, 12]);
+}
+
+/// Keyed in place: an unkeyed (or cleared) cipher refuses everything, never a zero key; a
+/// keyed one works like `new`, and re-keying in place switches keys.
+#[test]
+fn openssh_unkeyed_refuses_and_set_key_keys_in_place() {
+    let key = [0x5a; 64];
+    let mut c = Box::new(ChaCha20Poly1305OpenSsh::unkeyed());
+    assert!(!c.is_keyed());
+    let mut packet = vec![0, 0, 0, 12, 4, 21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let before = packet.clone();
+    assert_eq!(c.seal_in_place(1, &mut packet), Err(Error::NoKey));
+    assert_eq!(c.open_in_place(1, &mut packet, &[0; 16]), Err(Error::NoKey));
+    assert_eq!(c.decrypt_length(1, &[0; 4]), Err(Error::NoKey));
+    assert_eq!(packet, before, "nothing touched while unkeyed");
+    c.set_key(&key);
+    assert!(c.is_keyed());
+    let tag = c.seal_in_place(1, &mut packet).unwrap().into_bytes();
+    let by_value = ChaCha20Poly1305OpenSsh::new(&key);
+    let mut p2 = before.clone();
+    assert!(by_value.seal_in_place(1, &mut p2).unwrap() == tag);
+    assert_eq!(packet, p2);
+    let mut other = key;
+    other[0] ^= 1;
+    c.set_key(&other);
+    assert!(c.open_in_place(1, &mut packet.clone(), &tag).is_err());
+    c.clear();
+    assert!(!c.is_keyed());
+    assert_eq!(c.decrypt_length(1, &[0; 4]), Err(Error::NoKey));
 }

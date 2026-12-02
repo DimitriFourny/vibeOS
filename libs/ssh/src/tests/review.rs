@@ -5,8 +5,6 @@
 use std::vec;
 use std::vec::Vec;
 
-use vibe_crypto::aead::ChaCha20Poly1305OpenSsh;
-
 use super::*;
 use crate::msg::*;
 use crate::transport::{Receiver, Sender};
@@ -35,7 +33,7 @@ const D2: &str = "210d41aa61604787f89099ca9a204565c21475c5075af360ee8443059f6d8b
 /// Opens one packet of `wire` with `key` at sequence number `seq`; returns its payload.
 fn open(key: &str, seq: u32, wire: &[u8]) -> Vec<u8> {
     let mut r = Receiver::new();
-    r.set_key(ChaCha20Poly1305OpenSsh::new(&key64(key)));
+    r.set_key(&key64(key));
     r.set_seq(seq);
     let sp = r.space();
     sp[..wire.len()].copy_from_slice(wire);
@@ -47,7 +45,7 @@ fn open(key: &str, seq: u32, wire: &[u8]) -> Vec<u8> {
 /// One packet sealed with `key` as the first under it (sequence number 0, strict KEX).
 fn seal(key: &str, payload: &[u8]) -> Vec<u8> {
     let mut s = Sender::new();
-    s.set_key(ChaCha20Poly1305OpenSsh::new(&key64(key)));
+    s.set_key(&key64(key));
     s.send(&[payload]).unwrap();
     s.pending().to_vec()
 }

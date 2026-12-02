@@ -3,6 +3,10 @@
 //! that the key is the one on disk), a refused stranger, then an authorized key running a
 //! command (output, exit status) and a pty session with Ctrl-C. Without an entropy source
 //! (`norng`), sshd must refuse to start.
+//!
+//! `ssh::session_residue`: a whole session between the server and the test client in this
+//! process (`vibe_ssh::testing`), its dead stack checked after each phase on the target's own
+//! code generation, and the erasure layers counted.
 
 use alloc::format;
 use alloc::string::String;
@@ -19,10 +23,79 @@ use vibe_ssh::keys::{openssh_line, parse_public_line};
 
 use crate::{Test, check, check_eq};
 
-pub static TESTS: &[Test] = &[Test {
-    name: "ssh::sshd_loopback",
-    f: sshd_loopback,
-}];
+pub static TESTS: &[Test] = &[
+    Test {
+        name: "ssh::sshd_loopback",
+        f: sshd_loopback,
+    },
+    Test {
+        name: "ssh::session_residue",
+        f: session_residue,
+    },
+];
+
+/// After each phase of an in-memory session (initial exchange, authentication, data both
+/// ways, client- and server-initiated re-keys, the end), no direction key, shared secret or
+/// ephemeral private key in dead stack; each exchange scrubbed three times (server reply,
+/// client start and reply) and its temporaries erased, and a key switch erasing the key it
+/// replaces (`libs/ssh/src/tests/residue.rs`, `libs/ssh/tests/erasure_layers.rs` and
+/// `transport`'s unit tests on the host). The suite runs one test at a time, so the
+/// process-wide counters move only for this one.
+fn session_residue() {
+    use core::sync::atomic::Ordering::Relaxed;
+    use vibe_crypto::testing::{copy_dead_stack, paint_stack};
+    use vibe_ssh::testing::{
+        ERASURES_CHECKED, ERASURES_MISSED, EXCHANGE_SCRUBS, PHASES, Session, exchange_counts,
+        find_needles, session_needles,
+    };
+    const REGION: usize = 64 * 1024;
+    let missed = ERASURES_MISSED.load(Relaxed);
+    let mut snapshots: Vec<Vec<u8>> = (0..PHASES.len())
+        .map(|_| alloc::vec![0u8; REGION])
+        .collect();
+    let mut s = Session::new();
+    let mut exchanges = 0;
+    for (i, dead) in snapshots.iter_mut().enumerate() {
+        let (scrubs, checked) = (
+            EXCHANGE_SCRUBS.load(Relaxed),
+            ERASURES_CHECKED.load(Relaxed),
+        );
+        paint_stack::<REGION>(0);
+        let r = s.phase(i);
+        // SAFETY: the test thread's stack (1 MiB or more) has REGION bytes below this frame.
+        unsafe { copy_dead_stack(dead) };
+        check!(r.is_ok(), "{}: {:?}", PHASES[i], r);
+        let n = s.record().hashes.len() - exchanges;
+        exchanges += n;
+        let (want_scrubs, want_checked) = exchange_counts(n);
+        check_eq!(EXCHANGE_SCRUBS.load(Relaxed) - scrubs, want_scrubs);
+        check_eq!(ERASURES_CHECKED.load(Relaxed) - checked, want_checked);
+    }
+    check_eq!(exchanges, 4);
+    check_eq!(ERASURES_MISSED.load(Relaxed) - missed, 0);
+    check!(vibe_ssh::testing::key_switch_erases_old_key());
+    let rec = s.record();
+    let needles = session_needles(&rec);
+    check!(needles.is_ok());
+    let needles = needles.unwrap_or_default();
+    let mut total = 0;
+    for (phase, dead) in PHASES.iter().zip(&snapshots) {
+        let found = find_needles(&needles, dead);
+        for (i, at) in &found {
+            let n = &needles[*i];
+            println!(
+                "  after {}: exchange {} {} ({} bytes) {} bytes below the frame",
+                phase,
+                n.exchange,
+                n.what,
+                n.bytes.len(),
+                REGION - at
+            );
+        }
+        total += found.len();
+    }
+    check_eq!(total, 0);
+}
 
 const PORT: u16 = 2201;
 

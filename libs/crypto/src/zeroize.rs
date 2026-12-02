@@ -18,15 +18,17 @@
 //!   the dev and release profiles.
 //! * `SecretKey::agree` never returns the shared secret: it is lent to a KDF closure and
 //!   erased, and the closure's frames are inside the scrubbed region.
-//! * AEAD keys keyed **in place** — `Aes128Gcm`/`Aes256Gcm`/`ChaCha20Poly1305::unkeyed()` put
-//!   where the key will live (e.g. a boxed `SealingKey`/`OpeningKey`), then keyed there with
+//! * AEAD keys keyed **in place** — `Aes128Gcm`/`Aes256Gcm`/`ChaCha20Poly1305::unkeyed()` (and
+//!   `ChaCha20Poly1305OpenSsh::unkeyed()`) put where the key will live (e.g. a boxed
+//!   `SealingKey`/`OpeningKey`, a boxed slot of vibe-ssh's transport), then keyed there with
 //!   `set_key` — exist in that one place: AES round keys and GCM's `H` are written straight
 //!   into it, the expansion's temporaries are erased and its dead stack scrubbed, GHASH keeps
 //!   `H` only in the key (each message has its own erased accumulator). `tests/stack_residue.rs`
 //!   and `t_crypto` find neither the key, nor round-key words of a middle and of the last
 //!   round, nor `H` in dead stack after keying alone and after sealing and opening records
-//!   (dev and release). Every AEAD seal and open (AES-GCM and ChaCha20-Poly1305) scrubs the
-//!   dead stack of its work with [`scrub_record_stack`]: the release build of the target spills
+//!   (dev and release). Every AEAD seal and open (AES-GCM, ChaCha20-Poly1305, and
+//!   `chacha20-poly1305@openssh.com` with its length decryption too) scrubs the dead stack of
+//!   its work with [`scrub_record_stack`]: the release build of the target spills
 //!   last-round-key words (bitsliced AES) and the ChaCha20 key there.
 //!
 //! **Not guaranteed:**
@@ -282,6 +284,8 @@ mod tests {
         g.set_key(&[9; 32]);
         let mut c = crate::aead::ChaCha20Poly1305::unkeyed();
         c.set_key(&[9; 32]);
+        let mut o = crate::aead::ChaCha20Poly1305OpenSsh::unkeyed();
+        o.set_key(&[9; 64]);
         let records = [
             (
                 "aes-256-gcm seal (16 KiB)",
@@ -310,6 +314,26 @@ mod tests {
                 depth(|| {
                     let mut b = std::vec![1u8; 16 * 1024];
                     let _ = core::hint::black_box(c.open_work(&[1; 12], b"aad", &mut b, &[0; 16]));
+                }),
+            ),
+            (
+                "chacha20-poly1305@openssh.com seal (35000 bytes)",
+                depth(|| {
+                    let mut b = std::vec![1u8; 35_004];
+                    let _ = core::hint::black_box(o.seal_work(7, &mut b));
+                }),
+            ),
+            (
+                "chacha20-poly1305@openssh.com open (35000 bytes)",
+                depth(|| {
+                    let mut b = std::vec![1u8; 35_004];
+                    let _ = core::hint::black_box(o.open_work(7, &mut b, &[0; 16]));
+                }),
+            ),
+            (
+                "chacha20-poly1305@openssh.com length",
+                depth(|| {
+                    let _ = core::hint::black_box(o.length_work(7, &[1; 4]));
                 }),
             ),
         ];

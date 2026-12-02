@@ -10,7 +10,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use vibe_crypto::aead::ChaCha20Poly1305OpenSsh;
+use alloc::boxed::Box;
 use vibe_crypto::rand::CryptoRng;
 use vibe_crypto::x25519;
 
@@ -59,9 +59,10 @@ pub enum ClientEvent {
 
 enum Kex {
     Idle,
-    /// Our KEXINIT and ECDH_INIT went out.
-    Waiting(x25519::SecretKey),
-    WaitNewKeys(ChaCha20Poly1305OpenSsh),
+    /// Our KEXINIT and ECDH_INIT went out; our ephemeral key, boxed where it stays.
+    Waiting(Box<x25519::SecretKey>),
+    /// We sent NEWKEYS; the server's switches to the receive key staged in the transport.
+    WaitNewKeys,
 }
 
 pub struct Client<R: CryptoRng> {
@@ -103,8 +104,16 @@ impl<R: CryptoRng> Client<R> {
         c
     }
 
-    /// Starts a key exchange (the first one, or a re-key).
+    /// Starts a key exchange (the first one, or a re-key). Out of line, then the dead stack
+    /// is scrubbed (the ephemeral key passed through it: `kex` module docs).
     pub fn start_kex(&mut self) -> Result<()> {
+        let r = self.start_kex_inner();
+        kex::scrub_exchange();
+        r
+    }
+
+    #[inline(never)]
+    fn start_kex_inner(&mut self) -> Result<()> {
         let mut cookie = [0u8; 16];
         self.rng.fill_bytes(&mut cookie);
         self.our_kexinit = kex::client_kexinit(&cookie);
@@ -113,7 +122,7 @@ impl<R: CryptoRng> Client<R> {
         }
         let m = self.our_kexinit.clone();
         self.tx.send(&[&m])?;
-        let eph = x25519::SecretKey::generate(&mut self.rng);
+        let eph = Box::new(x25519::SecretKey::generate(&mut self.rng));
         let mut init = vec![KEX_ECDH_INIT];
         put_string(&mut init, eph.public_key().as_bytes());
         self.tx.send(&[&init])?;
@@ -174,6 +183,50 @@ impl<R: CryptoRng> Client<R> {
         Ok(())
     }
 
+    /// The exchange step, out of line (the caller scrubs its dead stack): agreement, keys
+    /// staged straight into the transport, the host's signature checked, NEWKEYS sent.
+    #[inline(never)]
+    fn on_ecdh_reply(&mut self, p: &[u8]) -> Result<()> {
+        let mut r = Reader::new(&p[1..]);
+        let Kex::Waiting(eph) = core::mem::replace(&mut self.kex, Kex::Idle) else {
+            return Err(Error::kex("unexpected ECDH reply"));
+        };
+        let k_s = r.string()?;
+        let q_s = *r.fixed::<32>()?;
+        let sig = r.string()?;
+        r.finish()?;
+        let host = keys::parse_public_blob(k_s).ok_or(Error::kex("bad host key"))?;
+        let q_c = *eph.public_key().as_bytes();
+        let t = Transcript {
+            v_c: CLIENT_VERSION,
+            v_s: self.v_s.as_deref().unwrap_or(&[]),
+            i_c: &self.our_kexinit,
+            i_s: &self.their_kexinit,
+            k_s,
+            q_c: &q_c,
+            q_s: &q_s,
+        };
+        let (tx, rx) = (&mut self.tx, &mut self.rx);
+        let h = kex::agree(&eph, &q_s, &t, self.session_id.as_ref(), |c2s, s2c| {
+            tx.stage_key(c2s);
+            rx.stage_key(s2c);
+        })?;
+        drop(eph);
+        let sig = keys::parse_signature_blob(sig).ok_or(Error::kex("bad signature"))?;
+        if !keys::verify(&host, &h, &sig) {
+            return Err(Error::kex("host key signature does not verify"));
+        }
+        if self.host_key.is_some_and(|h| h != host) {
+            return Err(Error::kex("host key changed during a re-key"));
+        }
+        self.host_key = Some(host);
+        self.session_id.get_or_insert(h);
+        self.tx.send(&[&[NEWKEYS]])?;
+        self.tx.switch_key()?;
+        self.kex = Kex::WaitNewKeys;
+        Ok(())
+    }
+
     fn packet(&mut self, p: &[u8]) -> Result<()> {
         let mut r = Reader::new(&p[1..]);
         match p[0] {
@@ -186,43 +239,15 @@ impl<R: CryptoRng> Client<R> {
                 }
             }
             KEX_ECDH_REPLY => {
-                let Kex::Waiting(eph) = core::mem::replace(&mut self.kex, Kex::Idle) else {
-                    return Err(Error::kex("unexpected ECDH reply"));
-                };
-                let k_s = r.string()?;
-                let q_s = *r.fixed::<32>()?;
-                let sig = r.string()?;
-                r.finish()?;
-                let host = keys::parse_public_blob(k_s).ok_or(Error::kex("bad host key"))?;
-                let q_c = *eph.public_key().as_bytes();
-                let t = Transcript {
-                    v_c: CLIENT_VERSION,
-                    v_s: self.v_s.as_deref().unwrap_or(&[]),
-                    i_c: &self.our_kexinit,
-                    i_s: &self.their_kexinit,
-                    k_s,
-                    q_c: &q_c,
-                    q_s: &q_s,
-                };
-                let keys = kex::agree(&eph, &q_s, &t, self.session_id.as_ref())?;
-                let sig = keys::parse_signature_blob(sig).ok_or(Error::kex("bad signature"))?;
-                if !keys::verify(&host, &keys.h, &sig) {
-                    return Err(Error::kex("host key signature does not verify"));
-                }
-                if self.host_key.is_some_and(|h| h != host) {
-                    return Err(Error::kex("host key changed during a re-key"));
-                }
-                self.host_key = Some(host);
-                self.session_id.get_or_insert(keys.h);
-                self.tx.send(&[&[NEWKEYS]])?;
-                self.tx.set_key(ChaCha20Poly1305OpenSsh::new(&keys.c2s));
-                self.kex = Kex::WaitNewKeys(ChaCha20Poly1305OpenSsh::new(&keys.s2c));
+                let res = self.on_ecdh_reply(p);
+                kex::scrub_exchange();
+                res?;
             }
             NEWKEYS => {
-                let Kex::WaitNewKeys(k) = core::mem::replace(&mut self.kex, Kex::Idle) else {
+                let Kex::WaitNewKeys = core::mem::replace(&mut self.kex, Kex::Idle) else {
                     return Err(Error::kex("unexpected NEWKEYS"));
                 };
-                self.rx.set_key(k);
+                self.rx.switch_key()?;
                 self.events
                     .push(ClientEvent::KexDone(self.host_key.unwrap()));
             }

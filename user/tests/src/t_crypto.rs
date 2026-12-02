@@ -667,7 +667,8 @@ fn stack_residue() {
 /// The erasure layers the residue checks cannot tell apart (each hides the others' removal),
 /// counted through the `testing` probes on the target's own code generation: the AES key
 /// schedule's temporaries and the GCM tag's pre-image are zero after their erasure, AES-GCM
-/// keying scrubs its dead stack, and every seal and open of both AEADs scrubs its own (the
+/// keying scrubs its dead stack, and every seal and open of the AEADs (and the OpenSSH
+/// cipher's length decryption) scrubs its own (the
 /// host's `libs/crypto/tests/erasure_layers.rs`, same counts). The suite runs one test at a
 /// time, so the process-wide counters move only for this one.
 fn erasure_layers() {
@@ -707,6 +708,18 @@ fn erasure_layers() {
     let tb: [u8; 16] = t.as_bytes().try_into().unwrap();
     d.open_in_place(b"", &mut buf, &tb).unwrap();
     check_eq!(counts(), (8, 6));
+    // chacha20-poly1305@openssh.com, keyed in a box: seal, length and open each scrub; seal
+    // and open erase the Poly1305 one-time key.
+    let mut k = alloc::boxed::Box::new(vibe_crypto::aead::ChaCha20Poly1305OpenSsh::unkeyed());
+    k.set_key(&[0x3c; 64]);
+    let mut p = [0u8; 4 + 32];
+    p[..4].copy_from_slice(&32u32.to_be_bytes());
+    let t = k.seal_in_place(0, &mut p).unwrap().into_bytes();
+    check_eq!(counts(), (9, 7));
+    check_eq!(k.decrypt_length(0, &[p[0], p[1], p[2], p[3]]), Ok(32));
+    check_eq!(counts(), (9, 8));
+    check!(k.open_in_place(0, &mut p, &t).is_ok());
+    check_eq!(counts(), (10, 9));
     check_eq!(ERASURES_MISSED.load(Relaxed) - missed, 0);
 }
 

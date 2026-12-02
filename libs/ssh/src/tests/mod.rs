@@ -5,6 +5,8 @@
 mod fuzz;
 mod interop;
 mod paths;
+#[cfg(target_arch = "aarch64")]
+mod residue;
 mod review;
 
 use std::rc::Rc;

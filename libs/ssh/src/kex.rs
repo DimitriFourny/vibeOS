@@ -4,11 +4,26 @@
 //!
 //! There is exactly one acceptable suite; negotiation only checks that the peer offers it.
 //! Each name-list is validated (non-empty names of printable ASCII, no empty elements).
+//!
+//! **Secrets in memory.** [`agree`] derives everything from the shared secret `K` inside
+//! `x25519::SecretKey::agree`, whose dead stack vibe-crypto scrubs: `K`, its mpint encoding,
+//! the hash states and both 64-byte direction keys exist only in that scope (erased when it
+//! ends), and the keys leave it only by being written into the transport's boxed cipher slots
+//! by the caller's `install`. Only the exchange hash (public) is returned. The caller runs the
+//! whole exchange step (ephemeral key generation, agreement, signature) out of line and then
+//! calls [`scrub_exchange`]: the ephemeral private key's moves and every other frame of the
+//! step are below it.
+//!
+//! What this does **not** cover (by design): the host key's Ed25519 signing (vibe-crypto
+//! scrubs it, `tests/stack_residue.rs` there checks it); the exchange hash and session id
+//! (public: the hash is signed and sent); the long-term key material of
+//! [`crate::HostKey`] in its own heap allocation; copies the OS makes (none today); the
+//! randomness generator's own state (`vibe_crypto::rand`).
 
 use alloc::vec::Vec;
 
 use vibe_crypto::hash::{Hash, Sha256};
-use vibe_crypto::zeroize::{Zeroize, Zeroizing};
+use vibe_crypto::zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 use crate::msg::*;
@@ -203,13 +218,9 @@ impl Transcript<'_> {
 }
 
 /// RFC 4253 section 7.2: `K1 = HASH(K || H || letter || session_id)`, `K2 = HASH(K || H ||
-/// K1)`; the 64-byte key is `K1 || K2`.
-pub fn derive(
-    k_mpint: &[u8],
-    h: &[u8; 32],
-    letter: u8,
-    session_id: &[u8; 32],
-) -> Zeroizing<[u8; 64]> {
+/// K1)`; the 64-byte key `K1 || K2` is written into `out` (a returned value would leave
+/// copies in the frames it is moved through).
+pub fn derive(k_mpint: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32], out: &mut [u8; 64]) {
     let mut a = Sha256::new();
     a.update(k_mpint);
     a.update(h);
@@ -221,46 +232,55 @@ pub fn derive(
     b.update(h);
     b.update(&k1);
     let mut k2 = b.finalize();
-    let mut out = Zeroizing::new([0u8; 64]);
     out[..32].copy_from_slice(&k1);
     out[32..].copy_from_slice(&k2);
     k1.zeroize();
     k2.zeroize();
-    out
-}
-
-/// The keys one exchange produces (erased on drop).
-pub struct Keys {
-    pub h: [u8; 32],
-    /// Client to server ("C").
-    pub c2s: Zeroizing<[u8; 64]>,
-    /// Server to client ("D").
-    pub s2c: Zeroizing<[u8; 64]>,
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::note_erased(&[&k1[..], &k2[..]]);
 }
 
 /// Runs the X25519 agreement and derives everything from the shared secret inside
-/// `x25519::SecretKey::agree`, so the secret and its mpint encoding never leave that
-/// scrubbed scope. Fails on an all-zero shared secret (RFC 8731 section 3: abort).
+/// `x25519::SecretKey::agree`, so the secret, its mpint encoding and the derived keys never
+/// leave that scrubbed scope: `install(c2s, s2c)` (client to server "C", server to client "D")
+/// gets them there and must copy them straight to where they stay (the transport's
+/// [`stage_key`](crate::transport::Sender::stage_key)); they are erased when it returns.
+/// Returns the exchange hash. Fails on an all-zero shared secret (RFC 8731 section 3:
+/// abort), without calling `install`.
 pub fn agree(
     ours: &vibe_crypto::x25519::SecretKey,
     theirs: &[u8; 32],
     t: &Transcript<'_>,
     session_id: Option<&[u8; 32]>,
-) -> Result<Keys> {
+    install: impl FnOnce(&[u8; 64], &[u8; 64]),
+) -> Result<[u8; 32]> {
     ours.agree(&vibe_crypto::x25519::PublicKey(*theirs), |k| {
         let mut buf = [0u8; 37];
         let km = crate::wire::mpint32(k, &mut buf);
         let h = t.hash(km);
         let sid = session_id.unwrap_or(&h);
-        let keys = Keys {
-            h,
-            c2s: derive(km, &h, b'C', sid),
-            s2c: derive(km, &h, b'D', sid),
-        };
+        let (mut c2s, mut s2c) = ([0u8; 64], [0u8; 64]);
+        derive(km, &h, b'C', sid, &mut c2s);
+        derive(km, &h, b'D', sid, &mut s2c);
         buf.zeroize();
-        keys
+        install(&c2s, &s2c);
+        c2s.zeroize();
+        s2c.zeroize();
+        #[cfg(any(test, feature = "testing"))]
+        crate::testing::note_erased(&[&c2s[..], &s2c[..], &buf[..]]);
+        h
     })
     .map_err(|_| Error::kex("all-zero shared secret"))
+}
+
+/// Scrubs the dead stack of a key-exchange step (`vibe_crypto::zeroize::scrub_stack`): called
+/// by the server and the client right after the out-of-line function that generated the
+/// ephemeral key, agreed and installed the keys returns. Counted in testing builds
+/// ([`crate::testing::EXCHANGE_SCRUBS`]).
+pub fn scrub_exchange() {
+    vibe_crypto::zeroize::scrub_stack();
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::EXCHANGE_SCRUBS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -399,8 +419,11 @@ mod tests {
             let km = crate::wire::mpint32(k, &mut buf);
             let hh = t.hash(km);
             assert_eq!(hh.to_vec(), hex(h));
-            assert_eq!(derive(km, &hh, b'C', &[9; 32]).to_vec(), hex(c));
-            assert_eq!(derive(km, &hh, b'D', &[9; 32]).to_vec(), hex(d));
+            let mut out = [0u8; 64];
+            derive(km, &hh, b'C', &[9; 32], &mut out);
+            assert_eq!(out.to_vec(), hex(c));
+            derive(km, &hh, b'D', &[9; 32], &mut out);
+            assert_eq!(out.to_vec(), hex(d));
         }
     }
 
@@ -421,9 +444,16 @@ mod tests {
             one[0] = 1;
             one
         }] {
-            assert!(agree(&ours, &bad, &t, None).is_err());
+            assert!(agree(&ours, &bad, &t, None, |_, _| panic!("installed")).is_err());
         }
-        let k = agree(&ours, &vibe_crypto::x25519::BASEPOINT, &t, None).unwrap();
-        assert_ne!(*k.c2s, *k.s2c);
+        let mut keys = None;
+        let h = agree(&ours, &vibe_crypto::x25519::BASEPOINT, &t, None, |c, s| {
+            keys = Some((*c, *s))
+        })
+        .unwrap();
+        let (c, s) = keys.unwrap();
+        assert_ne!(c, s);
+        assert_ne!(c, [0; 64]);
+        assert_ne!(h, [0; 32]);
     }
 }

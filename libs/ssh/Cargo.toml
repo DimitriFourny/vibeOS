@@ -7,6 +7,16 @@ edition.workspace = true
 # The client half (`vibe_ssh::client`): only for tests (the host tests and /bin/tests drive
 # sshd with it). Production binaries do not enable it.
 client = []
+# Test-only support (`vibe_ssh::testing`: an in-memory session and the needles of its secrets for the
+# dead-stack residue checks, and vibe-crypto's own `testing`: residue helpers, scrub counters). Implies
+# `client`. Enabled by this crate's own tests (the dev-dependency below) and by the target suite
+# `user/tests`; cargo's feature unification then gives it to `/bin/sshd` in the *test* image (the
+# counters count there, nothing else changes). Production images (`cargo xtask build/run`) do not have it.
+testing = ["client", "vibe-crypto/testing"]
 
 [dependencies]
 vibe-crypto = { workspace = true }
+
+[dev-dependencies]
+vibe-ssh = { path = ".", features = ["testing"] }
+vibe-crypto = { workspace = true, features = ["testing"] }

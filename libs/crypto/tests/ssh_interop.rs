@@ -139,7 +139,7 @@ impl Conn {
             let pad = body[0] as usize;
             return Some(body[1..len - pad].to_vec());
         };
-        let len = c.decrypt_length(seq, head[..].try_into().unwrap()) as usize;
+        let len = c.decrypt_length(seq, head[..].try_into().unwrap()).unwrap() as usize;
         assert!(len < 35000, "absurd length {len}");
         let rest = self.read_exact(len + 16)?;
         let mut packet = head;
