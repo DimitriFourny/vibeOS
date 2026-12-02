@@ -97,6 +97,7 @@ pub struct Manager {
     restart_at: Option<Instant>,
     reload: bool,
     pending_reload: bool,
+    starts: u32,
     buf: Vec<u8>,
     handles: Vec<Handle>,
 }
@@ -124,6 +125,7 @@ impl Manager {
             restart_at: None,
             reload: false,
             pending_reload: false,
+            starts: 0,
             buf: Vec::new(),
             handles: Vec::new(),
         };
@@ -150,6 +152,21 @@ impl Manager {
 
     pub fn clients(&self) -> usize {
         self.clients.len()
+    }
+
+    /// Programs started so far (tests: folded reloads).
+    pub fn starts(&self) -> u32 {
+        self.starts
+    }
+
+    /// Kills the program and waits for it (tests; blocking).
+    pub fn shutdown(&mut self) {
+        if let Some(r) = self.run.take() {
+            let _ = r.proc.kill();
+            let _ = r.proc.wait();
+        }
+        self.restart_at = None;
+        self.state.phase = Phase::Off;
     }
 
     /// The server's pid while it runs.
@@ -251,6 +268,7 @@ impl Manager {
             cmd = cmd.arg("--boot").arg(v);
         }
         self.started = Instant::now();
+        self.starts += 1;
         match cmd.spawn() {
             Ok(proc) => {
                 let settled = status_mine.is_none();

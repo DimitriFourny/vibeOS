@@ -18,6 +18,7 @@ fn startup_channel(i: usize) -> Channel {
 pub fn run(mode: &str, args: &[&str]) -> i32 {
     match mode {
         "wm_flood" => crate::t_desktop::flood_child(),
+        "fakesshd" => crate::t_initctl::fake_sshd(args),
         "exit" => args.first().and_then(|a| a.parse().ok()).unwrap_or(0),
         m if m.starts_with("polish.") => crate::t_polish::child(&m[7..], args),
         m if m.starts_with("shell.") => crate::t_shell::child(&m[6..], args),

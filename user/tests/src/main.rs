@@ -25,6 +25,7 @@ mod t_desktop;
 mod t_display;
 mod t_fs;
 mod t_hostile;
+mod t_initctl;
 mod t_mem;
 mod t_net;
 mod t_persist;
@@ -148,6 +149,7 @@ static TESTS: &[&[Test]] = &[
     t_agent::TESTS,
     t_crypto::TESTS,
     t_ssh::TESTS,
+    t_initctl::TESTS,
     t_tls::TESTS,
 ];
 
