@@ -124,6 +124,11 @@ impl Conn {
     }
 
     /// What the admission policy needs.
+    /// Logged in (counted in the open sessions init reports to Settings).
+    pub fn is_authenticated(&self) -> bool {
+        self.srv.is_authenticated()
+    }
+
     pub fn slot(&self) -> Slot {
         Slot {
             progress: self.srv.progress(),

@@ -109,6 +109,21 @@ pub fn startup_handle_type(index: usize) -> Option<u32> {
         .map(|i| i.obj_type)
 }
 
+/// Rights of startup handle `index` if it has not been taken yet, without taking it.
+pub fn startup_handle_rights(index: usize) -> Option<u32> {
+    let s = startup()?;
+    if index >= (s.handle_count as usize).min(32)
+        || TAKEN.load(Ordering::Acquire) & (1 << index) != 0
+    {
+        return None;
+    }
+    // SAFETY: the kernel wrote `handle_count` u32 values at `handles`.
+    let raw = unsafe { (s.handles as *const u32).add(index).read() };
+    crate::handle::object_info::<vibe_abi::HandleInfo>(raw, vibe_abi::info::HANDLE)
+        .ok()
+        .map(|i| i.rights)
+}
+
 /// Takes the first not-yet-taken startup handle whose object type is `obj_type`
 /// (`vibe_abi::obj::*`). Handy when a parent passes optional handles (init receives the root
 /// resource, the console, and later the display and input queues).

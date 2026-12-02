@@ -6,8 +6,9 @@
 //! display and input to; it keeps the originals and hands duplicates to the one program that
 //! owns the screen.
 //!
-//! * `utest[=filter]`: run `/bin/tests` (the userspace test suite, with display + input),
-//!   print the final `VIBEOS-TEST: PASS/FAIL` verdict, power off.
+//! * `utest[=filter]`: run `/bin/tests` (the userspace test suite, with display + input and
+//!   the service-control capability, served by init's loop while it runs), print the final
+//!   `VIBEOS-TEST: PASS/FAIL` verdict, power off. sshd is not started at boot then.
 //! * `run=/bin/prog`: run that program (with display + input), wait for it, power off.
 //! * otherwise: start the graphical **session** chosen by [`SESSIONS`] (first flag present on
 //!   the command line wins, else [`DEFAULT_SESSION`] — the desktop — unless `nogui`, or
@@ -23,7 +24,8 @@
 //! reported in one line and DHCP stays. It is one small read and, for a static
 //! configuration, one syscall: the desktop's start does not wait for the network.
 //!
-//! The SSH server (`/bin/sshd`) is started when the kernel command line says `sshd=...` or
+//! The SSH server (`/bin/sshd`) is run by `vibe_rt::initctl::manager`, inside init's one
+//! wait set. It is started at boot when the kernel command line says `sshd=...` or
 //! `/data/etc/sshd.conf` exists; it decides from those whether to run (off by default,
 //! defaults < the file < the command line) and exits at once when disabled. If it dies
 //! otherwise than by a clean refusal (exit 0, 2: bad settings, 3: no entropy/host key/port,
@@ -31,6 +33,13 @@
 //! run of 10 minutes in between it gives up. A *killed* sshd is restarted too (init cannot
 //! tell a kill from a crash): to stop it for good, set `enabled = no` in sshd.conf (or boot
 //! with `sshd=off`) first; the restarted sshd then reads that and exits.
+//!
+//! **Service control** (`vibe_rt::initctl`): init owns a capability channel. The session gets
+//! a write-only duplicate it may duplicate again (the compositor hands one to apps flagged
+//! `services` in `apps.conf`: Settings), the test suite gets one, nothing else does. Through
+//! it a client learns the server's state as it changes and asks init to apply the settings
+//! now (`RELOAD_SSHD`: stop, start again, backoff reset). init never blocks on a client and
+//! bounds the work each one can cause per wake-up (see the manager's docs).
 //!
 //! A session receives the display, the input queue and a duplicate of the root resource (so
 //! the desktop's power menu can power off / reboot), and as arguments the values of its flag
@@ -46,6 +55,7 @@ use alloc::vec::Vec;
 
 use vibe_rt::abi::{obj, rights, signals};
 use vibe_rt::handle::{self, wait_item};
+use vibe_rt::initctl::manager::{Manager, Program};
 use vibe_rt::process::{self, Command, Process};
 use vibe_rt::time::{Duration, Instant};
 use vibe_rt::{AsHandle, Handle, println, sysinfo};
@@ -160,69 +170,24 @@ fn apply_net_conf(args: &[&str], root: &Option<Handle>) {
     }
 }
 
-/// Starts `/bin/sshd` if it may have something to do (see the module docs).
-fn start_sshd(args: &[&str]) -> Option<Process> {
+/// The SSH server's manager (not started yet).
+fn sshd_manager(args: &[&str]) -> Option<Manager> {
     let boot = value(args, "sshd");
-    if boot.is_none() && !vibe_rt::fs::exists("/data/etc/sshd.conf") {
-        return None;
-    }
-    let mut cmd = Command::new("/bin/sshd");
-    if let Some(v) = boot {
-        cmd = cmd.arg("--boot").arg(v);
-    }
-    match cmd.spawn() {
-        Ok(p) => Some(p),
+    let program = Program {
+        path: "/bin/sshd".into(),
+        args: Vec::new(),
+        boot: boot.map(Into::into),
+    };
+    match Manager::new(program) {
+        Ok(m) => Some(m),
         Err(e) => {
-            println!("init: cannot start /bin/sshd: {:?}", e);
+            println!("init: no service control ({:?})", e);
             None
         }
     }
 }
 
-/// The SSH server and its restarts.
-struct Sshd {
-    proc: Option<Process>,
-    started: Instant,
-    /// Restarts since the last run that lasted [`SSHD_HEALTHY`].
-    restarts: u32,
-    restart_at: Option<Instant>,
-}
-
-const SSHD_MAX_RESTARTS: u32 = 5;
-const SSHD_HEALTHY: Duration = Duration::from_secs(600);
-
-impl Sshd {
-    fn exited(&mut self) {
-        let code = self
-            .proc
-            .take()
-            .and_then(|p| p.try_wait().ok().flatten())
-            .unwrap_or(0);
-        if matches!(code, 0 | 2 | 3) {
-            return;
-        }
-        if self.started.elapsed() >= SSHD_HEALTHY {
-            self.restarts = 0;
-        }
-        if self.restarts >= SSHD_MAX_RESTARTS {
-            println!(
-                "init: /bin/sshd exited with {}; giving up after {} restarts",
-                code, self.restarts
-            );
-            return;
-        }
-        let delay = Duration::from_secs(1 << self.restarts);
-        self.restarts += 1;
-        println!(
-            "init: /bin/sshd exited with {}, restarting in {} s",
-            code,
-            delay.as_secs()
-        );
-        self.restart_at = Some(Instant::after(delay));
-    }
-}
-
-fn run_tests(root: &Option<Handle>, dev: &Devices, filter: &str) -> ! {
+fn run_tests(root: &Option<Handle>, dev: &Devices, filter: &str, mut mgr: Option<Manager>) -> ! {
     let t0 = Instant::now();
     let mut cmd = Command::new("/bin/tests");
     if !filter.is_empty() {
@@ -236,7 +201,15 @@ fn run_tests(root: &Option<Handle>, dev: &Devices, filter: &str) -> ! {
     }) {
         cmd = cmd.handle(r);
     }
-    let verdict = match dev.lend(cmd).spawn().and_then(|p| p.wait()) {
+    // And manage services (`initctl` tests), served by the loop below while it runs.
+    if let Some(c) = mgr.as_ref().and_then(|m| m.capability(0).ok()) {
+        cmd = cmd.handle(c);
+    }
+    let verdict = match dev
+        .lend(cmd)
+        .spawn()
+        .and_then(|p| wait_serving(&p, &mut mgr))
+    {
         Ok(0) => None,
         Ok(code) => Some(code),
         Err(e) => {
@@ -252,6 +225,31 @@ fn run_tests(root: &Option<Handle>, dev: &Devices, filter: &str) -> ! {
         Some(code) => println!("VIBEOS-TEST: FAIL (userspace suite exited with {})", code),
     }
     poweroff(root)
+}
+
+/// Waits for `p` to exit while serving service control.
+fn wait_serving(p: &Process, mgr: &mut Option<Manager>) -> vibe_rt::Result<i64> {
+    let Some(m) = mgr.as_mut() else {
+        return p.wait();
+    };
+    let mut items = Vec::new();
+    loop {
+        items.clear();
+        items.push(wait_item(p, signals::TERMINATED));
+        m.wait_items(&mut items);
+        match handle::wait_many(&mut items, m.deadline()) {
+            Ok(_) | Err(vibe_rt::Error::TIMED_OUT) => {}
+            Err(e) => {
+                println!("init: wait failed ({:?})", e);
+                m.repair();
+                vibe_rt::time::sleep(Duration::from_millis(100));
+            }
+        }
+        if let Some(code) = p.try_wait()? {
+            return Ok(code);
+        }
+        m.service();
+    }
 }
 
 /// The graphical session to run, with its arguments.
@@ -276,7 +274,7 @@ struct Running {
 }
 
 impl Running {
-    fn start(&mut self, dev: &Devices) {
+    fn start(&mut self, dev: &Devices, mgr: &Option<Manager>) {
         let mut cmd = Command::new(self.program).args(self.args.iter().map(|s| s.as_str()));
         cmd = dev.lend(cmd);
         if let Some(r) = dev
@@ -285,6 +283,13 @@ impl Running {
             .and_then(|r| r.duplicate(rights::SAME).ok())
         {
             cmd = cmd.handle(r);
+        }
+        // Service control, which the session may hand on (the launcher, to `services` apps).
+        if let Some(c) = mgr
+            .as_ref()
+            .and_then(|m| m.capability(rights::DUPLICATE).ok())
+        {
+            cmd = cmd.handle(c);
         }
         match cmd.spawn() {
             Ok(p) => self.proc = Some(p),
@@ -297,7 +302,7 @@ impl Running {
 
     /// Called when the session exited: restarts it if it failed (non-zero exit, killed,
     /// faulted) unless it keeps dying.
-    fn exited(&mut self, dev: &Devices) {
+    fn exited(&mut self, dev: &Devices, mgr: &Option<Manager>) {
         let code = self
             .proc
             .take()
@@ -321,7 +326,7 @@ impl Running {
         }
         println!("init: {} exited with {}, restarting", self.program, code);
         self.restarts.push(now);
-        self.start(dev);
+        self.start(dev, mgr);
     }
 }
 
@@ -344,7 +349,7 @@ fn main() {
     );
 
     if let Some(filter) = value(&args, "utest") {
-        run_tests(root, &dev, filter);
+        run_tests(root, &dev, filter, sshd_manager(&args));
     }
     apply_net_conf(&args, root);
     if let Some(prog) = value(&args, "run").filter(|p| !p.is_empty()) {
@@ -368,16 +373,16 @@ fn main() {
             proc: None,
             restarts: Vec::new(),
         });
+    let mut sshd = sshd_manager(&args);
     if let Some(s) = session.as_mut() {
-        s.start(&dev);
+        s.start(&dev, &sshd);
     }
-
-    let mut sshd = Sshd {
-        proc: start_sshd(&args),
-        started: Instant::now(),
-        restarts: 0,
-        restart_at: None,
-    };
+    // After the desktop: sshd if it may have something to do (see the module docs).
+    if let Some(m) = sshd.as_mut()
+        && (value(&args, "sshd").is_some() || vibe_rt::fs::exists("/data/etc/sshd.conf"))
+    {
+        m.start();
+    }
 
     let shell = match console {
         Some(c) if vibe_rt::fs::stat("/bin/sh").is_ok() => {
@@ -396,39 +401,29 @@ fn main() {
     if shell.is_none() && session.as_ref().is_none_or(|s| s.proc.is_none()) {
         println!("init: nothing to run; idle");
     }
-    // Reap: the shell ending powers off; a session ending is restarted.
+    // Reap: the shell ending powers off; a session ending is restarted; sshd is served.
+    let mut items = Vec::new();
     loop {
-        let mut items = Vec::new();
+        items.clear();
         if let Some(sh) = &shell {
             items.push(wait_item(sh, signals::TERMINATED));
         }
         if let Some(p) = session.as_ref().and_then(|s| s.proc.as_ref()) {
             items.push(wait_item(p, signals::TERMINATED));
         }
-        if let Some(p) = &sshd.proc {
-            items.push(wait_item(p, signals::TERMINATED));
-        }
-        if let Some(t) = sshd.restart_at
-            && Instant::now() >= t
-        {
-            sshd.restart_at = None;
-            sshd.started = Instant::now();
-            sshd.proc = start_sshd(&args);
-            continue;
+        if let Some(m) = &sshd {
+            m.wait_items(&mut items);
         }
         if items.is_empty() {
-            match sshd.restart_at {
-                Some(t) => vibe_rt::time::sleep_until(t),
-                None => vibe_rt::time::sleep(Duration::from_secs(3600)),
-            }
+            vibe_rt::time::sleep(Duration::from_secs(3600));
             continue;
         }
-        match handle::wait_many(&mut items, sshd.restart_at) {
-            Ok(_) => {}
-            Err(vibe_rt::Error::TIMED_OUT) => continue,
+        let deadline = sshd.as_ref().and_then(|m| m.deadline());
+        match handle::wait_many(&mut items, deadline) {
+            Ok(_) | Err(vibe_rt::Error::TIMED_OUT) => {}
             Err(e) => {
                 // A handle that cannot be waited on would make this loop spin: find it and
-                // stop watching that process (each is checked alone, without blocking).
+                // stop watching it (each is checked alone, without blocking).
                 let now = Some(Instant::from_nanos(0));
                 let bad = |p: &Process| {
                     let mut it = [wait_item(p, signals::TERMINATED)];
@@ -438,8 +433,8 @@ fn main() {
                     )
                 };
                 println!("init: wait failed ({:?})", e);
-                if sshd.proc.as_ref().is_some_and(bad) {
-                    sshd.proc = None;
+                if let Some(m) = sshd.as_mut() {
+                    m.repair();
                 }
                 if let Some(s) = session.as_mut()
                     && s.proc.as_ref().is_some_and(bad)
@@ -462,20 +457,16 @@ fn main() {
             println!("init: shell exited with {}, powering off", code);
             poweroff(root);
         }
-        if let Some(p) = &sshd.proc
-            && items
-                .iter()
-                .any(|it| it.handle == p.raw() && it.observed & signals::TERMINATED != 0)
-        {
-            sshd.exited();
-        }
         if let Some(s) = session.as_mut()
             && let Some(p) = &s.proc
             && items
                 .iter()
                 .any(|it| it.handle == p.raw() && it.observed & signals::TERMINATED != 0)
         {
-            s.exited(&dev);
+            s.exited(&dev, &sshd);
+        }
+        if let Some(m) = sshd.as_mut() {
+            m.service();
         }
     }
 }

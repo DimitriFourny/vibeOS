@@ -138,6 +138,8 @@ struct Compositor {
     listener: Listener,
     timer: Timer,
     root: Option<Handle>,
+    /// init's service control, as a launcher holds it (handed on to `services` apps).
+    services: Option<Handle>,
     /// Capabilities `apps.conf` grants to launched commands.
     grants: Vec<options::Grant>,
     clients: Vec<Client>,
@@ -173,6 +175,8 @@ fn main() -> i32 {
         return 1;
     };
     let root = process::take_startup_handle_of_type(obj::RESOURCE);
+    // init's service control (`vibe_rt::initctl`), handed on to `services` apps only.
+    let services = vibe_rt::initctl::take_startup_for_launcher();
     let info = match display.info() {
         Ok(i) => i,
         Err(e) => {
@@ -291,6 +295,7 @@ fn main() -> i32 {
         listener,
         timer,
         root,
+        services,
         grants,
         clients: Vec::new(),
         decoder: input::Decoder::default(),
@@ -703,8 +708,8 @@ impl Compositor {
                     }
                 }
                 HostAction::Launch { command } => {
-                    let h = self.grant(&command);
-                    launch(&command, h)
+                    let hs = self.grant(&command);
+                    launch(&command, hs)
                 }
                 HostAction::SettingChanged { setting } => {
                     if matches!(setting, vibe_proto::Setting::Scale(_)) {
@@ -912,12 +917,15 @@ impl Compositor {
 }
 
 impl Compositor {
-    /// The startup handle `apps.conf` grants `command`, if any: a duplicate of the root
-    /// resource reduced to what the capabilities need (never power off).
-    fn grant(&self, command: &str) -> Option<Handle> {
+    /// The startup handles `apps.conf` grants `command`: a duplicate of the root resource
+    /// reduced to what `process`/`network` need (never power off), and for `services` a
+    /// write-only duplicate of init's service-control channel. None for other commands.
+    fn grant(&self, command: &str) -> Vec<Handle> {
         use vibe_rt::abi::rights;
-        let g = self.grants.iter().find(|g| g.command == command)?;
-        let root = self.root.as_ref()?;
+        let mut out = Vec::new();
+        let Some(g) = self.grants.iter().find(|g| g.command == command) else {
+            return out;
+        };
         let mut r = 0;
         if g.caps & options::caps::PROCESS != 0 {
             r |= rights::OPEN_PROCESS;
@@ -925,21 +933,34 @@ impl Compositor {
         if g.caps & options::caps::NETWORK != 0 {
             r |= rights::NET_ADMIN;
         }
-        if r == 0 {
-            return None;
+        if r != 0
+            && let Some(h) = self
+                .root
+                .as_ref()
+                .and_then(|root| root.duplicate(rights::BASIC | r).ok())
+        {
+            out.push(h);
         }
-        root.duplicate(rights::BASIC | r).ok()
+        if g.caps & options::caps::SERVICES != 0
+            && let Some(h) = self
+                .services
+                .as_ref()
+                .and_then(|s| vibe_rt::initctl::duplicate_for_app(s).ok())
+        {
+            out.push(h);
+        }
+        out
     }
 }
 
-/// Starts an app: `command` is a path followed by whitespace-separated arguments; `cap` is
-/// passed as a startup handle.
-fn launch(command: &str, cap: Option<Handle>) {
+/// Starts an app: `command` is a path followed by whitespace-separated arguments; `caps` are
+/// passed as startup handles.
+fn launch(command: &str, caps: Vec<Handle>) {
     let mut it = command.split_whitespace();
     let Some(path) = it.next() else { return };
     let t = Instant::now().as_nanos();
     let mut cmd = Command::new(path).args(it);
-    if let Some(h) = cap {
+    for h in caps {
         cmd = cmd.handle(h);
     }
     match cmd.spawn() {

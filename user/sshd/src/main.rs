@@ -4,6 +4,7 @@
 //! sshd                  start if /data/etc/sshd.conf says `enabled = yes`
 //! sshd --boot VALUE     init passes the kernel command line's `sshd=VALUE` (on, off, PORT)
 //! sshd --port N         start on port N whatever the file says (tests)
+//! sshd --report         startup handle 0 is init's status channel (`vibe_rt::initctl`)
 //! ```
 //!
 //! The protocol is the pure library `vibe-ssh` (its docs hold the threat model and what is
@@ -33,6 +34,11 @@
 //!
 //! Exit codes: 0 (disabled), [`EXIT_CONFIG`], [`EXIT_REFUSED`] are clean refusals; init
 //! restarts sshd after anything else (a crash), with a backoff.
+//!
+//! With `--report` (init passes it), sshd tells init, through a write-only channel, when it
+//! listens, why it refuses to start, and how many logged-in connections are open: fixed
+//! codes and numbers only (`vibe_rt::initctl::Report`), never text. Settings → Remote Login
+//! shows them.
 
 #![no_std]
 #![no_main]
@@ -48,6 +54,7 @@ use alloc::vec::Vec;
 
 use vibe_rt::abi::{limits, signals};
 use vibe_rt::handle::{wait_item, wait_many};
+use vibe_rt::initctl::{Reporter, reason};
 use vibe_rt::net::{Ipv4Addr, SocketAddr, TcpListener};
 use vibe_rt::random::{self, OsRng};
 use vibe_rt::time::Instant;
@@ -79,31 +86,63 @@ pub const EXIT_REFUSED: i32 = 3;
 const WAIT_ITEMS: usize = 1 + MAX_CONNECTIONS * (1 + 2 * 4);
 const _: () = assert!(WAIT_ITEMS <= limits::WAIT_MANY_MAX);
 
-fn settings(args: &[&str]) -> Result<SshdConf, alloc::string::String> {
+/// Why the settings were refused: the message logged, and the code reported to init.
+struct Refusal {
+    msg: alloc::string::String,
+    reason: u8,
+    arg: u32,
+}
+
+fn refusal(msg: alloc::string::String, reason: u8, arg: u32) -> Refusal {
+    Refusal { msg, reason, arg }
+}
+
+fn settings(args: &[&str]) -> Result<SshdConf, Refusal> {
+    use alloc::format;
     let mut c = SshdConf::default();
     if fs::exists(conf::PATH) {
+        let unreadable = |what: &str| {
+            refusal(
+                format!("{}: {}", conf::PATH, what),
+                reason::CONF_UNREADABLE,
+                0,
+            )
+        };
         let b = read_capped(conf::PATH, conf::MAX_LEN)
-            .ok_or_else(|| alloc::format!("{}: unreadable or too large", conf::PATH))?;
-        let text =
-            core::str::from_utf8(&b).map_err(|_| alloc::format!("{}: not UTF-8", conf::PATH))?;
-        c.apply_file(text)
-            .map_err(|e| alloc::format!("{}: {}", conf::PATH, e))?;
+            .ok_or_else(|| unreadable("unreadable or too large"))?;
+        let text = core::str::from_utf8(&b).map_err(|_| unreadable("not UTF-8"))?;
+        c.apply_file(text).map_err(|e| {
+            refusal(
+                format!("{}: {}", conf::PATH, e),
+                reason::CONF_LINE,
+                e.line as u32,
+            )
+        })?;
     }
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match *a {
             "--boot" => c
                 .apply_boot(it.next().copied().unwrap_or(""))
-                .map_err(|e| alloc::format!("{e}"))?,
+                .map_err(|e| refusal(format!("{e}"), reason::BOOT_ARG, 0))?,
             "--port" => {
                 let p = it
                     .next()
                     .and_then(|v| v.parse::<u16>().ok())
                     .filter(|&p| p != 0);
-                c.port = p.ok_or("--port needs 1..65535")?;
+                c.port = p.ok_or_else(|| {
+                    refusal("--port needs 1..65535".into(), reason::ARGUMENTS, 0)
+                })?;
                 c.enabled = true;
             }
-            other => return Err(alloc::format!("unknown argument '{other}'")),
+            "--report" => {}
+            other => {
+                return Err(refusal(
+                    format!("unknown argument '{other}'"),
+                    reason::ARGUMENTS,
+                    0,
+                ));
+            }
         }
     }
     Ok(c)
@@ -195,11 +234,22 @@ fn authorized_keys(problems: &mut KeyProblems) -> AuthorizedKeys {
 
 fn main() -> i32 {
     let argv: Vec<&str> = process::args().skip(1).collect();
+    let mut report = if argv.contains(&"--report") {
+        Reporter::from_startup()
+    } else {
+        None
+    };
+    let mut refuse = |code: i32, why: u8, arg: u32| {
+        if let Some(r) = report.as_mut() {
+            r.failed(why, arg);
+        }
+        code
+    };
     let cfg = match settings(&argv) {
         Ok(c) => c,
         Err(e) => {
-            println!("sshd: {e}; not started");
-            return EXIT_CONFIG;
+            println!("sshd: {}; not started", e.msg);
+            return refuse(EXIT_CONFIG, e.reason, e.arg);
         }
     };
     if !cfg.enabled {
@@ -210,20 +260,25 @@ fn main() -> i32 {
         println!(
             "sshd: no entropy source: refusing to start (host and session keys need random bytes)"
         );
-        return EXIT_REFUSED;
+        return refuse(EXIT_REFUSED, reason::NO_ENTROPY, 0);
     }
     let host = match hostkey::load_or_create() {
         Ok(k) => Rc::new(k),
-        Err(e) => {
+        Err((e, why)) => {
             println!("sshd: {e}; not started");
-            return EXIT_REFUSED;
+            return refuse(EXIT_REFUSED, why, 0);
         }
     };
     let listener = match TcpListener::bind(SocketAddr::v4(Ipv4Addr::UNSPECIFIED, cfg.port)) {
         Ok(l) => l,
         Err(e) => {
             println!("sshd: cannot listen on port {}: {:?}", cfg.port, e);
-            return EXIT_REFUSED;
+            let why = if e == Error::ADDR_IN_USE {
+                reason::PORT_IN_USE
+            } else {
+                reason::LISTEN_FAILED
+            };
+            return refuse(EXIT_REFUSED, why, cfg.port as u32);
         }
     };
     let problems = Rc::new(core::cell::RefCell::new(KeyProblems::default()));
@@ -233,6 +288,10 @@ fn main() -> i32 {
         cfg.port,
         host.fingerprint()
     );
+    if let Some(r) = report.as_mut() {
+        r.ready(cfg.port);
+    }
+    let mut logged_in = 0u16;
 
     let limits = cfg.limits();
     let mut conns: Vec<Conn> = Vec::new();
@@ -290,6 +349,15 @@ fn main() -> i32 {
             }
         }
         conns.retain(|c| !c.is_dead());
+        if let Some(r) = report.as_mut() {
+            let n = conns.iter().filter(|c| c.is_authenticated()).count() as u16;
+            if n != logged_in {
+                logged_in = n;
+                r.conns(n);
+            } else {
+                r.flush();
+            }
+        }
         items.clear();
         spans.clear();
         items.push(wait_item(&listener, signals::READABLE));

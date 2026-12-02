@@ -140,6 +140,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod apps;
 mod clients;
 mod cursor;
 mod engine;

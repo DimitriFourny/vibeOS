@@ -83,6 +83,7 @@ pub mod error;
 pub mod fs;
 pub mod handle;
 pub mod heap;
+pub mod initctl;
 pub mod input;
 pub mod io;
 pub mod lineedit;

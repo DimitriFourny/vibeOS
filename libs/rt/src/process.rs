@@ -10,8 +10,8 @@ use crate::sys;
 use crate::time::Instant;
 
 pub use crate::start::{
-    args, args_blob, pid, startup_handle_count, startup_handle_type, take_startup_handle,
-    take_startup_handle_of_type,
+    args, args_blob, pid, startup_handle_count, startup_handle_rights, startup_handle_type,
+    take_startup_handle, take_startup_handle_of_type,
 };
 
 /// Ends the calling process (all threads) with `code`.
