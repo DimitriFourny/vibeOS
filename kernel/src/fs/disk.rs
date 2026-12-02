@@ -693,7 +693,7 @@ pub fn mount_data() {
             }
         };
         let st = fs.statfs().unwrap_or_default();
-        if super::mount("/data", fs.clone()).is_err() {
+        if super::mount_with("/data", fs.clone(), true).is_err() {
             return;
         }
         info!(

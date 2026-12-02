@@ -239,6 +239,28 @@ pub mod sys {
     /// time (ns since the Unix epoch); `fs::TIME_OMIT` leaves one unchanged, `fs::TIME_NOW`
     /// uses the current time. Errors: `READ_ONLY`, `UNSUPPORTED`.
     pub const FILE_SET_TIMES: u64 = 82;
+
+    // ---- the protected secret store (on the data volume, see [`super::fs::SECRETS_DIR`]) ----
+    // Records live in the directory `SECRETS_DIR` at the root of the data volume (`/data`).
+    // Every path-taking call refuses a path into it (`ACCESS`, whether or not it exists:
+    // open, create, mkdir, unlink, rmdir, rename from or to, stat, statfs, spawn) and
+    // directory listings of the volume's root leave it out. Only these calls reach it, and
+    // only with a `RESOURCE` handle carrying `rights::SECRETS` (`MANAGE` does not imply it).
+    // A record name is 1..=`limits::SECRET_NAME_MAX` bytes of `[a-z0-9_-]`; a record is
+    // 1..=`limits::SECRET_MAX` opaque bytes. Common errors: `ACCESS`, `WRONG_TYPE`,
+    // `BAD_HANDLE`, `INVALID` (name, length), `NOT_FOUND` (no record, or no data volume).
+    /// `secret_read(resource_h, name, name_len, buf, cap) -> size`. Copies the whole record
+    /// into `buf`; `BUFFER_TOO_SMALL` (nothing copied) if `cap` is less than its size.
+    pub const SECRET_READ: u64 = 83;
+    /// `secret_write(resource_h, name, name_len, buf, len) -> 0`. Creates or replaces the
+    /// record atomically and commits the volume before returning (**blocks**). Errors:
+    /// `READ_ONLY`, `NO_SPACE`, `IO`, `NOT_DIR` (something not a directory has the store's
+    /// name).
+    pub const SECRET_WRITE: u64 = 84;
+    /// `secret_remove(resource_h, name, name_len) -> 0`. Removes the record and commits the
+    /// volume (**blocks**). Errors: `NOT_FOUND`, `READ_ONLY`, `IO`.
+    pub const SECRET_REMOVE: u64 = 85;
+
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
     pub const FS_LAST: u64 = 89;
@@ -556,6 +578,10 @@ pub mod rights {
     pub const OPEN_PROCESS: u32 = 1 << 8;
     /// On a resource: reconfigure the network interface (`NET_CONFIGURE`), nothing else.
     pub const NET_ADMIN: u32 = 1 << 9;
+    /// On a resource: read, write and remove records of the protected secret store
+    /// (`SECRET_READ`, `SECRET_WRITE`, `SECRET_REMOVE`), nothing else. Not implied by
+    /// `MANAGE`.
+    pub const SECRETS: u32 = 1 << 10;
     /// `HANDLE_DUPLICATE`: keep the same rights.
     pub const SAME: u32 = u32::MAX;
     pub const BASIC: u32 = DUPLICATE | TRANSFER | WAIT;
@@ -623,6 +649,19 @@ pub mod fs {
     pub const KIND_FILE: u32 = 1;
     pub const KIND_DIR: u32 = 2;
     pub const KIND_DEVICE: u32 = 3;
+    /// The protected secret store: a directory of this name at the root of the data volume
+    /// (`/data/.secrets`), reached only through `sys::SECRET_*`.
+    pub const SECRETS_DIR: &str = ".secrets";
+
+    /// A valid record name of the secret store: 1..=`limits::SECRET_NAME_MAX` bytes of
+    /// `[a-z0-9_-]`.
+    pub fn valid_secret_name(name: &[u8]) -> bool {
+        !name.is_empty()
+            && name.len() <= super::limits::SECRET_NAME_MAX
+            && name
+                .iter()
+                .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+    }
 }
 
 /// Display object constants and the frame protocol.
@@ -1193,6 +1232,10 @@ pub mod limits {
     /// Longest file name (one path component, bytes of UTF-8).
     pub const NAME_MAX: usize = 255;
     pub const SERVICE_NAME_MAX: usize = 32;
+    /// Largest record of the secret store (`SECRET_WRITE`).
+    pub const SECRET_MAX: usize = 4096;
+    /// Longest record name of the secret store.
+    pub const SECRET_NAME_MAX: usize = 32;
     pub const ARGS_MAX: usize = 4096;
     /// Handles passed to `PROCESS_SPAWN`.
     pub const SPAWN_HANDLES_MAX: usize = 16;

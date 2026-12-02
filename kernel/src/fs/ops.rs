@@ -1,6 +1,8 @@
 //! Path operations of the VFS (what the filesystem syscalls call): open with flags, mkdir,
 //! unlink, rmdir, rename, stat, statfs. Paths are absolute; `.`/`..` are resolved lexically
-//! (there are no symlinks); the longest mount prefix picks the filesystem.
+//! (there are no symlinks); the longest mount prefix picks the filesystem. Every operation
+//! parses its paths with [`UserPath::parse`] first: none of them reaches the secret store
+//! (`ACCESS`), which only `super::secrets` serves.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -9,7 +11,7 @@ use alloc::vec::Vec;
 use vibe_abi::{Stat, StatFs, fs as vfs, rights};
 
 use super::{
-    File, FileSystem, Node, Resolved, is_mount_point, mount_for, normalize, resolve_comps,
+    File, FileSystem, Node, Resolved, UserPath, is_mount_point, mount_for, resolve_comps,
     resolve_comps_open,
 };
 use crate::object::{Error, KResult};
@@ -27,12 +29,12 @@ pub struct Parent {
 
 /// Resolves everything but the last component. The path itself must not be `/` or a mount
 /// point (`BUSY`).
-pub fn parent(path: &str) -> KResult<Parent> {
-    let comps = normalize(path)?;
+pub fn parent(path: &UserPath) -> KResult<Parent> {
+    let comps = path.comps();
     let Some((&last, dir)) = comps.split_last() else {
         return Err(Error::BUSY);
     };
-    if is_mount_point(&comps) {
+    if is_mount_point(comps) {
         return Err(Error::BUSY);
     }
     let r = resolve_comps(dir)?;
@@ -59,17 +61,18 @@ pub fn open(path: &str, flags: u32) -> KResult<(Arc<File>, u32)> {
     {
         return Err(Error::INVALID);
     }
-    let comps = normalize(path)?;
+    let up = UserPath::parse(path)?;
+    let comps = up.comps();
     let excl = flags & vfs::EXCL != 0;
     // Every branch yields a node whose open is registered; from `File::open` on, the file
     // owns it and dropping it (also on the error returns below) closes it.
     let r = if flags & vfs::CREATE != 0 {
-        let p = parent(path).map_err(|e| if e == Error::BUSY { Error::IS_DIR } else { e })?;
+        let p = parent(&up).map_err(|e| if e == Error::BUSY { Error::IS_DIR } else { e })?;
         if p.fs.read_only() {
             // Nothing can be created, but an existing file opens as usual.
-            match resolve_comps_open(&comps) {
+            match resolve_comps_open(comps) {
                 Ok(r) if excl => {
-                    drop(File::open(r, &comps, false));
+                    drop(File::open(r, comps, false));
                     return Err(Error::ALREADY_EXISTS);
                 }
                 Ok(r) => r,
@@ -88,10 +91,10 @@ pub fn open(path: &str, flags: u32) -> KResult<(Arc<File>, u32)> {
             }
         }
     } else {
-        resolve_comps_open(&comps)?
+        resolve_comps_open(comps)?
     };
     let ro = r.fs.read_only();
-    let f = File::open(r, &comps, flags & vfs::APPEND != 0);
+    let f = File::open(r, comps, flags & vfs::APPEND != 0);
     let dir = f.node().kind() == vfs::KIND_DIR;
     if dir && flags & vfs::CREATE != 0 {
         return Err(Error::IS_DIR);
@@ -126,7 +129,7 @@ fn writable(fs: &Arc<dyn FileSystem>) -> KResult<()> {
 }
 
 pub fn mkdir(path: &str) -> KResult<()> {
-    let p = parent(path).map_err(|e| {
+    let p = parent(&UserPath::parse(path)?).map_err(|e| {
         if e == Error::BUSY {
             Error::ALREADY_EXISTS
         } else {
@@ -139,20 +142,22 @@ pub fn mkdir(path: &str) -> KResult<()> {
 }
 
 pub fn unlink(path: &str) -> KResult<()> {
-    let p = parent(path)?;
+    let p = parent(&UserPath::parse(path)?)?;
     writable(&p.fs)?;
     p.fs.unlink(&*p.dir, &p.name)
 }
 
 pub fn rmdir(path: &str) -> KResult<()> {
-    let p = parent(path)?;
+    let p = parent(&UserPath::parse(path)?)?;
     writable(&p.fs)?;
     p.fs.rmdir(&*p.dir, &p.name)
 }
 
 pub fn rename(from: &str, to: &str) -> KResult<()> {
-    let s = parent(from)?;
-    let d = parent(to)?;
+    // Both paths are checked before either is resolved.
+    let (from, to) = (UserPath::parse(from)?, UserPath::parse(to)?);
+    let s = parent(&from)?;
+    let d = parent(&to)?;
     if s.fs_id != d.fs_id {
         return Err(Error::CROSS_DEVICE);
     }
@@ -161,8 +166,9 @@ pub fn rename(from: &str, to: &str) -> KResult<()> {
 }
 
 pub fn stat(path: &str) -> KResult<Stat> {
-    let comps = normalize(path)?;
-    let (fs, fs_id, skip) = mount_for(&comps)?;
+    let up = UserPath::parse(path)?;
+    let comps = up.comps();
+    let (fs, fs_id, skip) = mount_for(comps)?;
     let mut s = fs.stat_path(&comps[skip..])?;
     s.fs_id = fs_id;
     if fs.read_only() {
@@ -172,7 +178,7 @@ pub fn stat(path: &str) -> KResult<Stat> {
 }
 
 pub fn statfs(path: &str) -> KResult<StatFs> {
-    let r = resolve_comps(&normalize(path)?)?;
+    let r = resolve_comps(UserPath::parse(path)?.comps())?;
     let mut s = r.fs.statfs()?;
     s.fs_id = r.fs_id;
     Ok(s)

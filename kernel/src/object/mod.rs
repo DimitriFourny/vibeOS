@@ -137,8 +137,9 @@ pub fn downcast_ref<T: KernelObject>(o: &ObjRef) -> Option<&T> {
 }
 
 /// Privilege token. The root resource (handed to init) allows powering the machine off
-/// (`MANAGE`), opening any process by pid (`OPEN_PROCESS`) and reconfiguring the network
-/// (`NET_ADMIN`, also implied by `MANAGE`); duplicates can drop any of them.
+/// (`MANAGE`), opening any process by pid (`OPEN_PROCESS`), reconfiguring the network
+/// (`NET_ADMIN`, also implied by `MANAGE`) and using the secret store (`SECRETS`, never
+/// implied); duplicates can drop any of them.
 pub struct Resource {
     koid: u64,
 }

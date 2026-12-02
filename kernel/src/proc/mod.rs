@@ -747,7 +747,7 @@ pub fn start_init() {
     }
     let mut handles = alloc::vec![HandleEntry::new(
         crate::object::Resource::new_root(),
-        rights::BASIC | rights::MANAGE | rights::OPEN_PROCESS | rights::NET_ADMIN
+        rights::BASIC | rights::MANAGE | rights::OPEN_PROCESS | rights::NET_ADMIN | rights::SECRETS
     )];
     if let Some(c) = crate::fs::console::get() {
         handles.push(HandleEntry::new(c, crate::fs::console::RIGHTS));

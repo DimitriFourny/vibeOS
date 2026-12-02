@@ -140,14 +140,27 @@ userspace).
   framebuffer are shared), `Channel` (message pipe carrying bytes + handles), `File`, `Display`, `InputQueue`,
   `Socket`, `NetWatch`.
   One blocking primitive: wait on a set of handles for signals. Authority is a `Resource` handle: the root
-  one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`) and
-  reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`); duplicates carry a subset of those rights.
+  one (init) powers off (`MANAGE`), opens any process by pid (`OPEN_PROCESS`, `PROCESS_OPEN`),
+  reconfigures the network (`NET_ADMIN`, `NET_CONFIGURE`) and uses the secret store (`SECRETS`, never implied
+  by `MANAGE`); duplicates carry a subset of those rights. init gives the session the root, the serial
+  console shell the root minus `SECRETS`, `/bin/tests` everything but `MANAGE`.
 - **Syscalls**: `svc #0`, number in `x8`, arguments in `x0..x5`, result in `x0` (negative = `-errno`).
   Numbers and structs live in `libs/abi` and nowhere else.
 - **Filesystem**: read-only system image at `/` (loaded by QEMU `-initrd`, files mapped zero-copy) and the
   persistent `vibe-fs` volume on virtio-blk at `/data` (`kernel/src/fs/disk.rs`; copy-on-write, committed in
   the background, on sync and at power off). A small VFS with a mount table in the kernel. Userspace uses
   the std-like API in `libs/rt/src/fs.rs`.
+- **Secret store** (`kernel/src/fs/secrets.rs`, `vibe_rt::secret`): records in `/data/.secrets`
+  (`vibe_abi::fs::SECRETS_DIR` at the root of the data volume). No path-taking call reaches it: every path from
+  userspace becomes a `fs::UserPath` (normalised lexically: `.`, `..`, repeated slashes; then the mount that serves
+  it), which refuses the store and anything below it with `ACCESS`, whether or not it exists (open, create, mkdir,
+  unlink, rmdir, rename from or to, stat, statfs, spawn); listings of the volume's root leave it out. Only
+  `SECRET_READ`/`SECRET_WRITE`/`SECRET_REMOVE` (83..=85) reach it, with a resource carrying `rights::SECRETS`;
+  names `[a-z0-9_-]{1,32}`, records up to 4 KiB of opaque bytes, written to a temporary file, renamed and
+  committed before the call returns. `SecretKeeper::from_startup` keeps the handle reduced to exactly
+  `SECRETS` (it can be neither moved nor duplicated). Not protected: the disk image on the host (no encryption
+  at rest), old blocks of a replaced or removed record (copy-on-write, no secure delete), and a kernel without
+  this guard booted on the same disk.
 - **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): one virtio-net interface plus loopback, IPv4 only (TLS is
   userspace: see TLS below). The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).

@@ -48,6 +48,7 @@ pub fn run(mode: &str, args: &[&str]) -> i32 {
         "yes" => crate::t_term::yes(args),
         "netecho" => crate::t_net::echo_child(args),
         "netadmin" => crate::t_net::admin_child(),
+        "secretprobe" => crate::t_secrets::probe_child(),
         "osrng" => crate::t_crypto::osrng_child(),
         "dit" => crate::t_crypto::dit_child(),
         "tty" => crate::t_term::tty_child(),

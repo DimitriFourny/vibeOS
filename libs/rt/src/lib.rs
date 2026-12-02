@@ -91,6 +91,7 @@ pub mod msg;
 pub mod net;
 pub mod process;
 pub mod random;
+pub mod secret;
 pub mod service;
 pub mod session;
 pub mod start;

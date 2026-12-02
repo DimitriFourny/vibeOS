@@ -42,7 +42,8 @@
 //! bounds the work each one can cause per wake-up (see the manager's docs).
 //!
 //! A session receives the display, the input queue and a duplicate of the root resource (so
-//! the desktop's power menu can power off / reboot), and as arguments the values of its flag
+//! the desktop's power menu can power off / reboot, and the launcher can hand reduced
+//! duplicates to the apps `apps.conf` names: `secrets` for the Agent), and as arguments the values of its flag
 //! (`flag=a,b` passes `a` and `b`) followed by the whole kernel command line, which is how
 //! boot options such as `kbd=fr theme=dark tz=60` reach the compositor.
 
@@ -79,6 +80,10 @@ static SESSIONS: &[Session] = &[
         program: "/bin/compositor",
     },
 ];
+
+/// The serial console shell's resource: the root's rights except the secret store.
+const CONSOLE_ROOT_RIGHTS: u32 =
+    rights::BASIC | rights::MANAGE | rights::OPEN_PROCESS | rights::NET_ADMIN;
 
 /// Session started when no flag of [`SESSIONS`] is given (`nogui` and the kernel's own
 /// `gfxdemo` suppress it).
@@ -193,10 +198,11 @@ fn run_tests(root: &Option<Handle>, dev: &Devices, filter: &str, mut mgr: Option
     if !filter.is_empty() {
         cmd = cmd.arg(filter);
     }
-    // The suite may open processes by pid (`process_open` tests) and change the network
-    // configuration (`net` tests) but not power off.
+    // The suite may open processes by pid (`process_open` tests), change the network
+    // configuration (`net` tests) and use the secret store (`secrets`, `agent` tests) but not
+    // power off.
     if let Some(r) = root.as_ref().and_then(|r| {
-        r.duplicate(rights::BASIC | rights::OPEN_PROCESS | rights::NET_ADMIN)
+        r.duplicate(rights::BASIC | rights::OPEN_PROCESS | rights::NET_ADMIN | rights::SECRETS)
             .ok()
     }) {
         cmd = cmd.handle(r);
@@ -391,7 +397,12 @@ fn main() {
             if let Ok(o) = out {
                 cmd = cmd.handle(o);
             }
-            if let Some(r) = root.as_ref().and_then(|r| r.duplicate(rights::SAME).ok()) {
+            // Power off and opening processes, never the secret store (what the shell runs
+            // could otherwise reach it).
+            if let Some(r) = root
+                .as_ref()
+                .and_then(|r| r.duplicate(CONSOLE_ROOT_RIGHTS).ok())
+            {
                 cmd = cmd.handle(r);
             }
             cmd.spawn().ok()

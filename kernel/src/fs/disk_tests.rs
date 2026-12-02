@@ -439,3 +439,240 @@ ktest!(
         super::sync_all().unwrap();
     }
 );
+
+/// Every path-taking operation on `p`, each expected to fail with `ACCESS`.
+fn assert_all_refused(p: &str) {
+    let a = Some(Error::ACCESS);
+    for flags in [
+        vfs::READ,
+        vfs::READ | vfs::WRITE,
+        vfs::READ | vfs::WRITE | vfs::CREATE,
+        vfs::WRITE | vfs::CREATE | vfs::EXCL,
+        vfs::WRITE | vfs::TRUNC,
+        vfs::WRITE | vfs::APPEND,
+        vfs::READ | vfs::DIRECTORY,
+    ] {
+        assert_eq!(ops::open(p, flags).err(), a, "open {p} {flags:#x}");
+    }
+    assert_eq!(ops::mkdir(p).err(), a, "mkdir {p}");
+    assert_eq!(ops::unlink(p).err(), a, "unlink {p}");
+    assert_eq!(ops::rmdir(p).err(), a, "rmdir {p}");
+    assert_eq!(ops::stat(p).err(), a, "stat {p}");
+    assert_eq!(ops::statfs(p).err(), a, "statfs {p}");
+    assert_eq!(ops::list(p).err(), a, "list {p}");
+    // Out of the store, into it (onto a record, a missing name, the store itself).
+    assert_eq!(ops::rename(p, "/ktest-sec/out").err(), a, "rename from {p}");
+    assert_eq!(ops::rename("/ktest-sec/plain", p).err(), a, "rename to {p}");
+    assert_eq!(
+        ops::rename("/ktest-sec/dir", p).err(),
+        a,
+        "rename dir to {p}"
+    );
+    // Program loading (PROCESS_SPAWN) and the other resolvers.
+    assert_eq!(super::OpenNode::new(p).err(), a, "spawn {p}");
+    assert_eq!(super::resolve(p).err(), a, "resolve {p}");
+    assert_eq!(super::lookup(p).err(), a, "lookup {p}");
+}
+
+/// Names in the directory at `path` through a `File`, reading `batch` entries at a time.
+fn listing(path: &str, batch: usize) -> Vec<String> {
+    let (f, _) = ops::open(path, vfs::READ | vfs::DIRECTORY).unwrap();
+    let mut out = Vec::new();
+    let mut ents = vec![DirEntry::empty(); batch];
+    loop {
+        let n = f.readdir(&mut ents).unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.extend(
+            ents[..n]
+                .iter()
+                .map(|e| String::from_utf8(e.name().to_vec()).unwrap()),
+        );
+    }
+}
+
+ktest!(
+    fn secret_store_paths_refused_and_hidden() {
+        use super::secrets;
+        // An empty protected volume: the store does not exist yet, and is still refused (so
+        // nothing can be planted under its name, and nothing is revealed).
+        let (_r0, empty) = fresh(4 << 20);
+        super::mount_with("/ktest-sec", empty.clone(), true).unwrap();
+        ops::open("/ktest-sec/plain", vfs::WRITE | vfs::CREATE).unwrap();
+        ops::mkdir("/ktest-sec/dir").unwrap();
+        for p in [
+            "/ktest-sec/.secrets",
+            "/ktest-sec/.secrets/x",
+            "/ktest-sec/x/../.secrets",
+        ] {
+            assert_all_refused(p);
+        }
+        assert_eq!(
+            empty.root().lookup(".secrets").err(),
+            Some(Error::NOT_FOUND)
+        );
+        // A store holding only its own entry in the root: the listing is not cut short.
+        ops::unlink("/ktest-sec/plain").unwrap();
+        ops::rmdir("/ktest-sec/dir").unwrap();
+        secrets::write(&*empty, "only", b"r").unwrap();
+        for batch in [1, 2, 64] {
+            assert_eq!(
+                listing("/ktest-sec", batch),
+                Vec::<String>::new(),
+                "batch {batch}"
+            );
+        }
+        super::unmount("/ktest-sec").unwrap();
+
+        // A volume with records and neighbours on both sides of the store's entry.
+        let (_r1, fs) = fresh(8 << 20);
+        super::mount_with("/ktest-sec", fs.clone(), true).unwrap();
+        secrets::write(&*fs, "anthropic", b"record one").unwrap();
+        let mut want: Vec<String> = Vec::new();
+        for i in 0..24 {
+            let n = format!("f{i:02}");
+            ops::open(&format!("/ktest-sec/{n}"), vfs::WRITE | vfs::CREATE).unwrap();
+            want.push(n);
+        }
+        ops::open("/ktest-sec/plain", vfs::WRITE | vfs::CREATE).unwrap();
+        ops::mkdir("/ktest-sec/dir").unwrap();
+        ops::mkdir("/ktest-sec/x").unwrap();
+        want.extend(["plain".into(), "dir".into(), "x".into()]);
+        want.sort();
+        // The raw listing has the store somewhere in the middle (entries before and after).
+        let raw = names(&*fs.root(), 64);
+        let pos = raw
+            .iter()
+            .position(|n| n == ".secrets")
+            .expect("store entry");
+        assert!(
+            pos > 0 && pos + 1 < raw.len(),
+            "store at {pos} of {}",
+            raw.len()
+        );
+        for batch in [1, 2, 3, 5, 64] {
+            let mut got = listing("/ktest-sec", batch);
+            got.sort();
+            assert_eq!(got, want, "batch {batch}");
+        }
+        // Subdirectories list normally.
+        assert_eq!(listing("/ktest-sec/x", 4), Vec::<String>::new());
+
+        for p in [
+            "/ktest-sec/.secrets",
+            "/ktest-sec/.secrets/",
+            "/ktest-sec/.secrets/anthropic",
+            "/ktest-sec/.secrets/.tmp-anthropic",
+            "/ktest-sec/.secrets/missing",
+            "/ktest-sec/.secrets/a/b",
+            "/ktest-sec//.secrets",
+            "/ktest-sec///.secrets//anthropic",
+            "/ktest-sec/./.secrets/anthropic",
+            "/ktest-sec/x/../.secrets/anthropic",
+            "/ktest-sec/x/../../ktest-sec/.secrets",
+            "/../ktest-sec/.secrets/anthropic",
+            "/ktest-sec/.secrets/../.secrets/anthropic",
+            "/ktest-sec/.secrets/.",
+            "/./ktest-sec/./.secrets/./anthropic/.",
+        ] {
+            assert_all_refused(p);
+        }
+        // Names that only look like the store are ordinary.
+        ops::mkdir("/ktest-sec/.secretsX").unwrap();
+        ops::mkdir("/ktest-sec/.SECRETS").unwrap();
+        ops::mkdir("/ktest-sec/x/.secrets").unwrap();
+        ops::open("/ktest-sec/x/.secrets/f", vfs::WRITE | vfs::CREATE).unwrap();
+        assert_eq!(ops::stat("/ktest-sec/x/.secrets/f").unwrap().size, 0);
+        // ... but none of them can be moved into its place.
+        assert_eq!(
+            ops::rename("/ktest-sec/x/.secrets", "/ktest-sec/.secrets").err(),
+            Some(Error::ACCESS)
+        );
+        // `..` out of a nested `.secrets` reaches the parent, not the store.
+        assert!(ops::stat("/ktest-sec/x/.secrets/..").is_ok());
+        // The record is intact, readable through the store only.
+        assert_eq!(
+            secrets::read(&*fs, "anthropic").unwrap().as_slice(),
+            b"record one"
+        );
+        super::unmount("/ktest-sec").unwrap();
+
+        // The same name on an unprotected volume is an ordinary directory.
+        let (_r2, plain) = fresh(4 << 20);
+        super::mount("/ktest-plain", plain.clone()).unwrap();
+        ops::mkdir("/ktest-plain/.secrets").unwrap();
+        ops::open("/ktest-plain/.secrets/a", vfs::WRITE | vfs::CREATE).unwrap();
+        assert_eq!(listing("/ktest-plain", 1), [".secrets"]);
+        assert_eq!(listing("/ktest-plain/.secrets", 1), ["a"]);
+        super::unmount("/ktest-plain").unwrap();
+    }
+);
+
+ktest!(
+    fn secret_store_records() {
+        use super::secrets;
+        let (_r, fs) = fresh(4 << 20);
+        let fs: &dyn FileSystem = &*fs;
+        assert_eq!(secrets::read(fs, "anthropic").err(), Some(Error::NOT_FOUND));
+        assert_eq!(
+            secrets::remove(fs, "anthropic").err(),
+            Some(Error::NOT_FOUND)
+        );
+        for bad in [
+            "",
+            "A",
+            "a/b",
+            "..",
+            ".",
+            ".tmp-a",
+            "a b",
+            "é",
+            "x\0",
+            &"a".repeat(33),
+        ] {
+            assert_eq!(
+                secrets::write(fs, bad, b"r").err(),
+                Some(Error::INVALID),
+                "{bad:?}"
+            );
+            assert_eq!(
+                secrets::read(fs, bad).err(),
+                Some(Error::INVALID),
+                "{bad:?}"
+            );
+            assert_eq!(
+                secrets::remove(fs, bad).err(),
+                Some(Error::INVALID),
+                "{bad:?}"
+            );
+        }
+        assert!(secrets::write(fs, &"a".repeat(32), b"r").is_ok());
+        assert_eq!(secrets::write(fs, "a", b"").err(), Some(Error::INVALID));
+        let max = vec![7u8; vibe_abi::limits::SECRET_MAX];
+        secrets::write(fs, "big", &max).unwrap();
+        assert_eq!(secrets::read(fs, "big").unwrap().as_slice(), &max[..]);
+        let over = vec![7u8; vibe_abi::limits::SECRET_MAX + 1];
+        assert_eq!(secrets::write(fs, "big", &over).err(), Some(Error::INVALID));
+        // Replace (shorter, then longer), then remove; no temporary file stays behind.
+        secrets::write(fs, "anthropic", b"first record, long").unwrap();
+        secrets::write(fs, "anthropic", b"second").unwrap();
+        assert_eq!(
+            secrets::read(fs, "anthropic").unwrap().as_slice(),
+            b"second"
+        );
+        secrets::write(fs, "deepseek-1_x", b"third, longer than before").unwrap();
+        assert_eq!(
+            secrets::read(fs, "deepseek-1_x").unwrap().as_slice(),
+            b"third, longer than before"
+        );
+        let store = fs.root().lookup(".secrets").unwrap();
+        let mut n = names(&*store, 8);
+        n.sort();
+        assert_eq!(n, [&"a".repeat(32)[..], "anthropic", "big", "deepseek-1_x"]);
+        secrets::remove(fs, "anthropic").unwrap();
+        assert_eq!(secrets::read(fs, "anthropic").err(), Some(Error::NOT_FOUND));
+        // Committed: a remount sees the same records.
+        assert!(!fs.read_only());
+    }
+);

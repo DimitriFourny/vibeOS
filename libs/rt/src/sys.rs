@@ -709,3 +709,39 @@ pub fn random(buf: &mut [u8]) -> Result<u64> {
         0,
     ))
 }
+
+pub fn secret_read(resource: u32, name: &[u8], buf: &mut [u8]) -> Result<u64> {
+    ret(raw(
+        sys::SECRET_READ,
+        resource as u64,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+    ))
+}
+
+pub fn secret_write(resource: u32, name: &[u8], data: &[u8]) -> Result<u64> {
+    ret(raw(
+        sys::SECRET_WRITE,
+        resource as u64,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        0,
+    ))
+}
+
+pub fn secret_remove(resource: u32, name: &[u8]) -> Result<u64> {
+    ret(raw(
+        sys::SECRET_REMOVE,
+        resource as u64,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        0,
+        0,
+        0,
+    ))
+}

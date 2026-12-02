@@ -1,5 +1,6 @@
 //! Filesystem syscalls (`vibe_abi::sys::FS_FIRST..=FS_LAST`): path operations, stat/statfs,
-//! truncate, sync, positional I/O, times. `FS_OPEN` and the stream calls live in `handlers`.
+//! truncate, sync, positional I/O, times, and the secret store (`SECRET_*`, behind a resource
+//! with `rights::SECRETS`). `FS_OPEN` and the stream calls live in `handlers`.
 
 use alloc::string::String;
 use alloc::vec;
@@ -8,8 +9,8 @@ use core::mem::size_of;
 use vibe_abi::{Stat, StatFs, fs as vfs, limits, rights, sys};
 
 use super::SysResult;
-use crate::fs::{self, File, ops};
-use crate::object::{Error, KResult};
+use crate::fs::{self, File, ops, secrets};
+use crate::object::{Error, KResult, Resource};
 use crate::proc::usercopy::{Pod, check_range, copy_from_user, copy_to_user, copy_vec_from_user, write_user};
 use crate::proc;
 
@@ -59,6 +60,14 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         }
         sys::FILE_READ_AT => read_at(a[0], a[1], a[2], a[3]),
         sys::FILE_WRITE_AT => write_at(a[0], a[1], a[2], a[3]),
+        sys::SECRET_READ => secret_read(a[0], a[1], a[2], a[3], a[4]),
+        sys::SECRET_WRITE => secret_write(a[0], a[1], a[2], a[3], a[4]),
+        sys::SECRET_REMOVE => {
+            let (vol, name) = secret_target(a[0], a[1], a[2])?;
+            secrets::remove(&*vol, &name)?;
+            secrets::note("removed", &name, proc::current().pid());
+            Ok(0)
+        }
         sys::FILE_SET_TIMES => {
             let f = file(a[0], rights::WRITE)?;
             let now = crate::drivers::rtc::wall_ns().unwrap_or_else(crate::time::now_ns);
@@ -141,4 +150,53 @@ fn write_at(h: u64, buf: u64, len: u64, off: u64) -> SysResult {
         }
     }
     Ok(done as u64)
+}
+
+/// Checks the authority (a resource with `SECRETS`: handle, type, then rights), copies and
+/// validates the record name, and finds the volume holding the store.
+fn secret_target(
+    res: u64,
+    name: u64,
+    len: u64,
+) -> KResult<(alloc::sync::Arc<dyn fs::FileSystem>, String)> {
+    let res = u32::try_from(res).map_err(|_| Error::BAD_HANDLE)?;
+    proc::current().get::<Resource>(res, rights::SECRETS)?;
+    let len = len as usize;
+    if len == 0 || len > limits::SECRET_NAME_MAX {
+        return Err(Error::INVALID);
+    }
+    let v = copy_vec_from_user(name as usize, len, limits::SECRET_NAME_MAX)?;
+    if !vfs::valid_secret_name(&v) {
+        return Err(Error::INVALID);
+    }
+    let name = String::from_utf8(v).map_err(|_| Error::INVALID)?;
+    let vol = fs::secret_volume().ok_or(Error::NOT_FOUND)?;
+    Ok((vol, name))
+}
+
+fn secret_read(res: u64, name: u64, len: u64, buf: u64, cap: u64) -> SysResult {
+    let (buf, cap) = (buf as usize, cap as usize);
+    let (vol, name) = secret_target(res, name, len)?;
+    check_range(buf, cap)?;
+    let rec = secrets::read(&*vol, &name)?;
+    let data = rec.as_slice();
+    if cap < data.len() {
+        return Err(Error::BUFFER_TOO_SMALL);
+    }
+    copy_to_user(buf, data)?;
+    Ok(data.len() as u64)
+}
+
+fn secret_write(res: u64, name: u64, len: u64, buf: u64, n: u64) -> SysResult {
+    let (buf, n) = (buf as usize, n as usize);
+    let (vol, name) = secret_target(res, name, len)?;
+    if n == 0 || n > limits::SECRET_MAX {
+        return Err(Error::INVALID);
+    }
+    check_range(buf, n)?;
+    let mut data = secrets::SecretBuf::zeroed(n);
+    copy_from_user(data.as_mut_slice(), buf)?;
+    secrets::write(&*vol, &name, data.as_slice())?;
+    secrets::note("replaced", &name, proc::current().pid());
+    Ok(0)
 }

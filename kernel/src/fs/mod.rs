@@ -16,6 +16,7 @@ pub mod disk;
 pub mod fairlock;
 pub mod initrd;
 pub mod ops;
+pub mod secrets;
 pub mod writeback;
 
 #[cfg(feature = "selftest")]
@@ -184,12 +185,20 @@ struct Mount {
     comps: Vec<String>,
     fs: Arc<dyn FileSystem>,
     id: u64,
+    /// The volume holds the secret store ([`vfs::SECRETS_DIR`] at its root): paths into it
+    /// are refused ([`UserPath`]) and listings of its root leave it out.
+    protect: bool,
 }
 
 static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
 
 /// Mounts `fs` at `path` (normalised absolute path).
 pub fn mount(path: &str, fs: Arc<dyn FileSystem>) -> KResult<()> {
+    mount_with(path, fs, false)
+}
+
+/// Mounts `fs` at `path`; `protect`: it holds the secret store (the data volume).
+pub fn mount_with(path: &str, fs: Arc<dyn FileSystem>, protect: bool) -> KResult<()> {
     let comps = normalize(path)?;
     let mut p = String::from("/");
     p.push_str(&comps.join("/"));
@@ -198,12 +207,18 @@ pub fn mount(path: &str, fs: Arc<dyn FileSystem>) -> KResult<()> {
     if m.iter().any(|x| x.path == p) {
         return Err(Error::ALREADY_EXISTS);
     }
-    info!("fs: mounted {} at {}", fs.name(), p);
+    info!(
+        "fs: mounted {} at {}{}",
+        fs.name(),
+        p,
+        if protect { " (secret store)" } else { "" }
+    );
     m.push(Mount {
         path: p,
         comps,
         fs,
         id: new_koid(),
+        protect,
     });
     Ok(())
 }
@@ -219,7 +234,8 @@ pub fn unmount(path: &str) -> KResult<Arc<dyn FileSystem>> {
     Ok(m.remove(i).fs)
 }
 
-/// Splits an absolute path into components, resolving `.` and `..` lexically.
+/// Splits an absolute path into components, resolving `.` and `..` lexically. Kernel-internal
+/// paths only: a path from userspace goes through [`UserPath::parse`].
 pub fn normalize(path: &str) -> KResult<Vec<&str>> {
     if path.len() > limits::PATH_MAX {
         return Err(Error::NAME_TOO_LONG);
@@ -241,6 +257,62 @@ pub fn normalize(path: &str) -> KResult<Vec<&str>> {
     Ok(out)
 }
 
+/// A path from userspace, normalised, that does not reach the secret store. Every
+/// path-taking operation ([`ops`], program loading) takes one, so the refusal cannot be
+/// skipped: the check runs on the final components (after `.`, `..` and repeated slashes are
+/// resolved lexically; there are no symlinks or hard links) and on the mount that will
+/// actually serve the path (longest prefix), before anything is looked up. It does not depend
+/// on whether the store exists, so it reveals nothing.
+pub struct UserPath<'a> {
+    comps: Vec<&'a str>,
+}
+
+impl<'a> UserPath<'a> {
+    pub fn parse(path: &'a str) -> KResult<UserPath<'a>> {
+        let comps = normalize(path)?;
+        if in_secret_store(&comps) {
+            return Err(Error::ACCESS);
+        }
+        Ok(UserPath { comps })
+    }
+
+    pub fn comps(&self) -> &[&'a str] {
+        &self.comps
+    }
+}
+
+/// Index of the mount covering `comps` (longest prefix) in `m`.
+fn covering(m: &[Mount], comps: &[&str]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, mnt) in m.iter().enumerate() {
+        if mnt.comps.len() <= comps.len()
+            && mnt.comps.iter().zip(comps).all(|(a, b)| a == b)
+            && best.is_none_or(|b| mnt.comps.len() > m[b].comps.len())
+        {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// Whether `comps` names the secret store of a protected volume or anything below it.
+fn in_secret_store(comps: &[&str]) -> bool {
+    let m = MOUNTS.lock();
+    covering(&m, comps).is_some_and(|i| {
+        let mnt = &m[i];
+        mnt.protect && comps.get(mnt.comps.len()) == Some(&vfs::SECRETS_DIR)
+    })
+}
+
+/// The volume holding the secret store (the first protected mount), if any.
+pub fn secret_volume() -> Option<Arc<dyn FileSystem>> {
+    MOUNTS
+        .lock()
+        .iter()
+        .find(|m| m.protect)
+        .map(|m| m.fs.clone())
+}
+
 /// A resolved path: the node, its filesystem and the mount's id.
 pub struct Resolved {
     pub node: Arc<dyn Node>,
@@ -251,17 +323,15 @@ pub struct Resolved {
 /// The mount covering `comps` (longest prefix) and how many components it consumes.
 pub(crate) fn mount_for(comps: &[&str]) -> KResult<(Arc<dyn FileSystem>, u64, usize)> {
     let m = MOUNTS.lock();
-    let mut best: Option<&Mount> = None;
-    for mnt in m.iter() {
-        if mnt.comps.len() <= comps.len()
-            && mnt.comps.iter().zip(comps).all(|(a, b)| a == b)
-            && best.is_none_or(|b| mnt.comps.len() > b.comps.len())
-        {
-            best = Some(mnt);
-        }
-    }
-    let b = best.ok_or(Error::NOT_FOUND)?;
+    let b = &m[covering(&m, comps).ok_or(Error::NOT_FOUND)?];
     Ok((b.fs.clone(), b.id, b.comps.len()))
+}
+
+/// Whether `comps` is exactly the root of a protected volume (its listing hides the store).
+fn is_protected_root(comps: &[&str]) -> bool {
+    MOUNTS.lock().iter().any(|m| {
+        m.protect && m.comps.len() == comps.len() && m.comps.iter().zip(comps).all(|(a, b)| a == b)
+    })
 }
 
 /// Resolves normalised components.
@@ -279,9 +349,9 @@ pub fn resolve_comps_open(comps: &[&str]) -> KResult<Resolved> {
     Ok(Resolved { node, fs, fs_id })
 }
 
-/// Resolves an absolute path.
+/// Resolves an absolute path from userspace (refused inside the secret store).
 pub fn resolve(path: &str) -> KResult<Resolved> {
-    resolve_comps(&normalize(path)?)
+    resolve_comps(UserPath::parse(path)?.comps())
 }
 
 /// A node kept open (registered with its filesystem) for as long as this lives: an unlink
@@ -289,8 +359,16 @@ pub fn resolve(path: &str) -> KResult<Resolved> {
 pub struct OpenNode(Arc<dyn Node>);
 
 impl OpenNode {
+    /// Opens a path from userspace (refused inside the secret store).
     pub fn new(path: &str) -> KResult<OpenNode> {
-        Ok(OpenNode(resolve_comps_open(&normalize(path)?)?.node))
+        Ok(OpenNode(
+            resolve_comps_open(UserPath::parse(path)?.comps())?.node,
+        ))
+    }
+
+    /// Takes over a node whose open is already registered.
+    pub fn from_registered(node: Arc<dyn Node>) -> OpenNode {
+        OpenNode(node)
     }
 }
 
@@ -307,7 +385,8 @@ impl Drop for OpenNode {
     }
 }
 
-/// Resolves an absolute path to a node. Also reports whether its filesystem is read-only.
+/// Resolves an absolute path from userspace to a node (refused inside the secret store). Also
+/// reports whether its filesystem is read-only.
 pub fn lookup(path: &str) -> KResult<(Arc<dyn Node>, bool)> {
     let r = resolve(path)?;
     let ro = r.fs.read_only();
@@ -373,6 +452,8 @@ pub struct File {
     tracked: bool,
     /// Directories: mount points directly below (listed after the directory's entries).
     mounts: Vec<String>,
+    /// The root of a protected volume: [`vfs::SECRETS_DIR`] is left out of its listing.
+    hide_secrets: bool,
     state: Mutex<FileState>,
 }
 
@@ -387,6 +468,7 @@ impl File {
             append: false,
             tracked: false,
             mounts: Vec::new(),
+            hide_secrets: false,
             state: Mutex::new(FileState {
                 pos: 0,
                 fs_done: false,
@@ -398,11 +480,9 @@ impl File {
     /// Wraps a resolved node whose open is already registered ([`resolve_comps_open`],
     /// [`FileSystem::create`]); the file's drop closes it.
     pub fn open(r: Resolved, comps: &[&str], append: bool) -> Arc<Self> {
-        let mounts = if r.node.kind() == vfs::KIND_DIR {
-            child_mounts(comps)
-        } else {
-            Vec::new()
-        };
+        let dir = r.node.kind() == vfs::KIND_DIR;
+        let mounts = if dir { child_mounts(comps) } else { Vec::new() };
+        let hide_secrets = dir && is_protected_root(comps);
         Arc::new(Self {
             koid: new_koid(),
             node: r.node,
@@ -411,6 +491,7 @@ impl File {
             append,
             tracked: true,
             mounts,
+            hide_secrets,
             state: Mutex::new(FileState {
                 pos: 0,
                 fs_done: false,
@@ -484,13 +565,22 @@ impl File {
         if out.is_empty() {
             return Ok(0);
         }
-        if !st.fs_done {
+        while !st.fs_done {
             let (n, next) = self.node.readdir(st.pos, out)?;
+            if n == 0 {
+                st.fs_done = true;
+                break;
+            }
+            st.pos = next;
+            let n = if self.hide_secrets {
+                remove_secret_store(&mut out[..n])
+            } else {
+                n
+            };
+            // A batch that held only the store's entry is not the end of the directory.
             if n > 0 {
-                st.pos = next;
                 return Ok(n);
             }
-            st.fs_done = true;
         }
         let mut n = 0;
         while n < out.len() && st.extra < self.mounts.len() {
@@ -531,6 +621,18 @@ impl KernelObject for File {
     fn koid(&self) -> u64 {
         self.koid
     }
+}
+
+/// Drops the secret store's entry from `ents` (keeping the order); returns how many remain.
+fn remove_secret_store(ents: &mut [DirEntry]) -> usize {
+    let mut k = 0;
+    for i in 0..ents.len() {
+        if ents[i].name() != vfs::SECRETS_DIR.as_bytes() {
+            ents[k] = ents[i];
+            k += 1;
+        }
+    }
+    k
 }
 
 /// Builds a `DirEntry` (names longer than `NAME_MAX` are truncated; filesystems never

@@ -33,6 +33,7 @@ mod t_polish;
 mod t_proc;
 mod t_review;
 mod t_sched;
+mod t_secrets;
 mod t_shell;
 mod t_soak;
 mod t_ssh;
@@ -81,6 +82,23 @@ macro_rules! check_eq {
                     stringify!($b),
                     a,
                     b
+                ),
+            );
+        }
+    }};
+    ($a:expr, $b:expr, $($fmt:tt)+) => {{
+        let (a, b) = (&$a, &$b);
+        if a != b {
+            $crate::fail(
+                file!(),
+                line!(),
+                format_args!(
+                    "{} == {}: {:?} != {:?} ({})",
+                    stringify!($a),
+                    stringify!($b),
+                    a,
+                    b,
+                    format_args!($($fmt)+)
                 ),
             );
         }
@@ -216,6 +234,7 @@ static TESTS: &[&[Test]] = &[
     t_ssh::TESTS,
     t_initctl::TESTS,
     t_tls::TESTS,
+    t_secrets::TESTS,
 ];
 
 fn main() -> i32 {

@@ -486,9 +486,13 @@ fn hostile() {
     check_eq!(raw(nr::FILE_TRUNCATE, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
     check_eq!(raw(nr::FILE_WRITE_AT, [rh, byte.as_ptr() as u64, 1, 0, 0, 0]), err(E::ACCESS));
     check_eq!(raw(nr::FILE_SET_TIMES, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
-    // Unused numbers of the range.
-    for n in [nr::FILE_SET_TIMES + 1, nr::FS_LAST] {
+    // Unused numbers of the range (the secret store's calls follow FILE_SET_TIMES).
+    check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
+    for n in [nr::SECRET_REMOVE + 1, nr::FS_LAST] {
         check_eq!(raw(n, [0; 6]), err(E::NOSYS));
+    }
+    for n in [nr::SECRET_READ, nr::SECRET_WRITE, nr::SECRET_REMOVE] {
+        check_eq!(raw(n, [0; 6]), err(E::BAD_HANDLE));
     }
     // Path traversal never escapes: `..` above `/` stays at `/`.
     check!(File::open("/data/../../../../bin/init").is_ok());
