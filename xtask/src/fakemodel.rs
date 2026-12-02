@@ -33,6 +33,8 @@ struct Shared {
     /// `x-api-key` / `authorization` headers received (the relay tests check them).
     auth: Vec<String>,
     requests: u64,
+    /// Requests carrying the tests' leftover marker (`LEAK_MARKER`): must stay 0.
+    marked: u64,
 }
 
 pub struct FakeModel {
@@ -56,6 +58,11 @@ impl FakeModel {
             }
         });
         Ok(FakeModel { port, shared })
+    }
+
+    /// Requests that carried [`LEAK_MARKER`].
+    pub fn marked(&self) -> u64 {
+        self.shared.lock().unwrap().marked
     }
 
     /// Credentials headers received so far (`name: value`).
@@ -164,6 +171,41 @@ pub fn read_request(c: &mut impl Read, max: usize) -> Result<HttpRequest, ReadEr
     Ok(req)
 }
 
+/// The guest tests' marker for input that must never reach a model (text typed or pasted
+/// after a hidden key prompt): a request carrying it fails the run.
+pub const LEAK_MARKER: &str = "LEAKMARK";
+
+/// Whether the request carries [`LEAK_MARKER`] anywhere (path, headers, body).
+pub fn is_marked(req: &HttpRequest) -> bool {
+    let m = LEAK_MARKER.as_bytes();
+    let has = |b: &[u8]| b.windows(m.len()).any(|w| w == m);
+    has(&req.body)
+        || has(req.path.as_bytes())
+        || req
+            .headers
+            .iter()
+            .any(|(n, v)| has(n.as_bytes()) || has(v.as_bytes()))
+}
+
+/// Fills the scripted response's placeholders: the redirect target (`redirect_origin`) and
+/// the credential the request carried (the echo scenarios).
+pub fn fill(r: &mut fake::Response, req: &HttpRequest, redirect_origin: &str) {
+    for h in &mut r.headers {
+        *h = h.replace(fake::REDIRECT_TARGET, redirect_origin);
+    }
+    let cred = req
+        .header("x-api-key")
+        .or_else(|| {
+            req.header("authorization")
+                .map(|v| v.trim_start_matches("Bearer "))
+        })
+        .unwrap_or("")
+        .to_string();
+    for p in &mut r.parts {
+        *p = p.replace(fake::ECHO_CREDENTIAL, &cred);
+    }
+}
+
 /// What to answer a request with.
 pub enum Plan {
     /// A small JSON response.
@@ -270,6 +312,9 @@ fn serve(mut c: TcpStream, sh: &Mutex<Shared>) -> std::io::Result<()> {
     let plan = {
         let mut s = sh.lock().unwrap();
         s.requests += 1;
+        if is_marked(&req) {
+            s.marked += 1;
+        }
         for k in [
             "x-api-key",
             "authorization",
@@ -290,9 +335,7 @@ fn serve(mut c: TcpStream, sh: &Mutex<Shared>) -> std::io::Result<()> {
         }
         Plan::Stream(r) => r,
     };
-    for h in &mut r.headers {
-        *h = h.replace(fake::REDIRECT_TARGET, "http://127.0.0.1:1");
-    }
+    fill(&mut r, &req, "http://127.0.0.1:1");
     write_response(&mut c, &r)?;
     if r.complete {
         c.write_all(b"0\r\n\r\n")?;

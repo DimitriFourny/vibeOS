@@ -18,7 +18,7 @@ use vibe_rt::io::Stream;
 use vibe_rt::lineedit::{Editor, Event, NoComplete};
 use vibe_rt::process;
 use vibe_rt::secret::{self, SecretBuf};
-use vibe_rt::time::Instant;
+use vibe_rt::time::{Duration, Instant};
 use vibe_rt::tty::{Control, Notice};
 
 /// Buffered output (flushed explicitly, before every wait).
@@ -81,6 +81,9 @@ impl core::fmt::Write for Out {
         Ok(())
     }
 }
+
+/// How long input must stay quiet after a secret prompt before it is taken again.
+pub const SECRET_QUIET: Duration = Duration::from_millis(250);
 
 /// Why a wait ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,12 +341,42 @@ impl In {
     }
 
     /// Reads a secret up to Enter: nothing is echoed, no line editor, no history. Backspace
-    /// removes the last byte, Ctrl-U everything, escape sequences (arrows, paste markers) and
-    /// other control bytes are ignored; at most `max` bytes are kept (one more marks it too
-    /// long). `None` for Ctrl-C or the end of input. Consumed input bytes are erased.
+    /// removes the last byte, Ctrl-U everything, escape sequences (arrows) and other control
+    /// bytes are ignored; at most `max` bytes are kept (one more marks it too long). `None`
+    /// for Ctrl-C or the end of input.
+    ///
+    /// A paste is taken whole when the terminal brackets it (mode 2004, turned on for the
+    /// prompt only): line breaks before and after the pasted text are dropped, one inside it
+    /// makes the secret invalid (a space, which no key holds).
+    ///
+    /// Whatever ends the prompt, everything typed or pasted after that point is a part of
+    /// the secret or of a paste that went wrong (a leading line break, a second line, a
+    /// Ctrl-C in the middle): it must never reach the line editor, the model or the session
+    /// log. So every byte still held is erased and dropped, and then input keeps being
+    /// erased and dropped until it has been quiet for [`SECRET_QUIET`] (a paste can arrive
+    /// in several messages: the rest of it may come after the prompt ended).
     pub fn read_secret(&mut self, out: &mut Out, max: usize) -> Option<SecretBuf> {
+        let bracket = self.is_terminal();
+        if bracket {
+            out.esc("\x1b[?2004h");
+        }
+        let r = self.read_secret_line(out, max);
+        if bracket {
+            out.esc("\x1b[?2004l");
+        }
+        out.flush();
+        self.discard_after_secret();
+        r
+    }
+
+    fn read_secret_line(&mut self, out: &mut Out, max: usize) -> Option<SecretBuf> {
         let mut s = SecretBuf::with_capacity(max + 1);
+        // 0: plain; 1: after ESC; 2: in a CSI (`param` collects its number); 3: after ESC O.
         let mut esc = 0u8;
+        let mut param: u32 = 0;
+        let mut in_paste = false;
+        // In a paste, a line break after some of the secret: more text after it is invalid.
+        let mut paste_break = false;
         loop {
             out.flush();
             if self.more().is_some() {
@@ -356,8 +389,25 @@ impl In {
                 used += 1;
                 if esc > 0 {
                     match (esc, b) {
-                        (1, b'[') => esc = 2,
+                        (1, b'[') => {
+                            esc = 2;
+                            param = 0;
+                        }
                         (1, b'O') => esc = 3,
+                        (2, b'0'..=b'9') => {
+                            param = (param * 10 + (b - b'0') as u32).min(10_000);
+                        }
+                        (2, b'~') => {
+                            esc = 0;
+                            match param {
+                                200 => {
+                                    in_paste = true;
+                                    paste_break = false;
+                                }
+                                201 => in_paste = false,
+                                _ => {}
+                            }
+                        }
                         (2, 0x40..=0x7e) | (1, _) | (3, _) => esc = 0,
                         _ => {}
                     }
@@ -365,6 +415,7 @@ impl In {
                 }
                 match b {
                     0x1b => esc = 1,
+                    b'\r' | b'\n' if in_paste => paste_break = !s.is_empty(),
                     b'\r' | b'\n' => {
                         end = Some(true);
                         break;
@@ -383,6 +434,11 @@ impl In {
                     0x15 => s.clear(),
                     b if b < 0x20 => {}
                     b => {
+                        if in_paste && paste_break {
+                            // Two lines pasted: not a key.
+                            let _ = s.push(b" ");
+                            paste_break = false;
+                        }
                         // Full: one byte past `max` is kept, so the caller sees it too long.
                         let _ = s.push(&[b]);
                     }
@@ -403,6 +459,29 @@ impl In {
                     return None;
                 }
                 None => {}
+            }
+        }
+    }
+
+    /// Erases and drops all input held here and in the stream, then keeps doing so until
+    /// the input has been quiet for [`SECRET_QUIET`] (see [`In::read_secret`]). One wait
+    /// with a deadline per arrival: nothing polls.
+    fn discard_after_secret(&mut self) {
+        loop {
+            secret::wipe(&mut self.pending);
+            if let Some(s) = &mut self.s {
+                s.erase_buffered();
+            }
+            if self.eof {
+                return;
+            }
+            let Some(s) = &self.s else { return };
+            match s.handle().wait(
+                signals::READABLE | signals::PEER_CLOSED,
+                Some(Instant::after(SECRET_QUIET)),
+            ) {
+                Ok(_) => self.read_available(),
+                Err(_) => return,
             }
         }
     }

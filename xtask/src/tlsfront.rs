@@ -35,6 +35,8 @@ pub struct Seen {
     /// Credential headers received (`name: value`), with the request path.
     pub auth: Vec<(String, String)>,
     pub requests: u64,
+    /// Requests carrying the tests' leftover marker: must stay 0.
+    pub marked: u64,
     attempts: fakemodel::Attempts,
 }
 
@@ -46,6 +48,7 @@ pub struct TlsFront {
 struct Ctx {
     ossl: String,
     certs: PathBuf,
+    cert: &'static str,
     /// The plain fake model's port (the redirect target).
     plain_port: u16,
     seen: Arc<Mutex<Seen>>,
@@ -54,6 +57,16 @@ struct Ctx {
 impl TlsFront {
     /// Starts the front (or `None` without OpenSSL 3+ or the test certificates).
     pub fn start(root: &Path, plain_port: u16) -> Result<Option<TlsFront>, String> {
+        TlsFront::start_with(root, plain_port, CERT)
+    }
+
+    /// The same front presenting the test kind `cert`'s chain (`untrusted`: a CA the test
+    /// image does not trust, for the image-roots-only test).
+    pub fn start_with(
+        root: &Path,
+        plain_port: u16,
+        cert: &'static str,
+    ) -> Result<Option<TlsFront>, String> {
         let Some(ossl) = crate::tlsserve::openssl() else {
             eprintln!("xtask: agent TLS front skipped (no OpenSSL 3+)");
             return Ok(None);
@@ -62,13 +75,14 @@ impl TlsFront {
             eprintln!("xtask: agent TLS front skipped (no test certificates)");
             return Ok(None);
         };
-        crate::tlsserve::split_chain(&certs, CERT)?;
+        crate::tlsserve::split_chain(&certs, cert)?;
         let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("tls front: {e}"))?;
         let port = l.local_addr().map_err(|e| e.to_string())?.port();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let ctx = Arc::new(Ctx {
             ossl,
             certs,
+            cert,
             plain_port,
             seen: seen.clone(),
         });
@@ -82,13 +96,17 @@ impl TlsFront {
                 });
             }
         });
-        eprintln!("xtask: agent TLS front on 127.0.0.1:{port}");
+        eprintln!("xtask: agent TLS front ({cert}) on 127.0.0.1:{port}");
         Ok(Some(TlsFront { port, seen }))
     }
 
-    /// The kernel command-line token.
-    pub fn cmdline(&self) -> String {
-        format!("agenttls={}", self.port)
+    /// The kernel command-line token (`key`: `agenttls`, `agenttls2`).
+    pub fn cmdline(&self, key: &str) -> String {
+        format!("{key}={}", self.port)
+    }
+
+    pub fn marked(&self) -> u64 {
+        self.seen.lock().unwrap().marked
     }
 
     /// The origin a stored test key is bound to.
@@ -141,11 +159,11 @@ fn conn(guest: TcpStream, ctx: &Ctx) -> Result<(), String> {
         .arg(format!("127.0.0.1:{port}"))
         .args(["-quiet", "-naccept", "1", "-tls1_3", "-alpn", "http/1.1"])
         .arg("-cert")
-        .arg(ctx.certs.join(format!("{CERT}.leaf.pem")))
+        .arg(ctx.certs.join(format!("{}.leaf.pem", ctx.cert)))
         .arg("-cert_chain")
-        .arg(ctx.certs.join(format!("{CERT}.chain.pem")))
+        .arg(ctx.certs.join(format!("{}.chain.pem", ctx.cert)))
         .arg("-key")
-        .arg(ctx.certs.join(format!("{CERT}.key")))
+        .arg(ctx.certs.join(format!("{}.key", ctx.cert)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -185,6 +203,9 @@ fn conn(guest: TcpStream, ctx: &Ctx) -> Result<(), String> {
             let plan = {
                 let mut s = ctx.seen.lock().unwrap();
                 s.requests += 1;
+                if fakemodel::is_marked(&req) {
+                    s.marked += 1;
+                }
                 for k in [
                     "x-api-key",
                     "authorization",
@@ -197,7 +218,7 @@ fn conn(guest: TcpStream, ctx: &Ctx) -> Result<(), String> {
                 }
                 fakemodel::plan(&req, &mut s.attempts)
             };
-            answer(&mut stdin, plan, ctx.plain_port, &guest)
+            answer(&mut stdin, plan, &req, ctx.plain_port, &guest)
         }
         Err(_) => false,
     };
@@ -225,19 +246,20 @@ fn conn(guest: TcpStream, ctx: &Ctx) -> Result<(), String> {
 
 /// Writes the answer to s_server's stdin. Returns whether the connection must be cut
 /// abruptly afterwards.
-fn answer(w: &mut impl Write, plan: Plan, plain_port: u16, guest: &TcpStream) -> bool {
+fn answer(
+    w: &mut impl Write,
+    plan: Plan,
+    req: &fakemodel::HttpRequest,
+    plain_port: u16,
+    guest: &TcpStream,
+) -> bool {
     match plan {
         Plan::Json { status, body } => {
             let _ = fakemodel::write_json(w, status, &body);
             false
         }
         Plan::Stream(mut r) => {
-            for h in &mut r.headers {
-                *h = h.replace(
-                    vibe_agent::fake::REDIRECT_TARGET,
-                    &format!("http://10.0.2.2:{plain_port}"),
-                );
-            }
+            fakemodel::fill(&mut r, req, &format!("http://10.0.2.2:{plain_port}"));
             let _ = fakemodel::write_response(w, &r);
             if r.hang {
                 // Hold the connection until the guest gives up (or 60 s).

@@ -58,6 +58,18 @@ pub static TESTS: &[Test] = &[
         f: killed_mid_request,
     },
     Test {
+        name: "agent_direct::image_roots_only",
+        f: image_roots_only,
+    },
+    Test {
+        name: "agent_direct::server_echo_redacted",
+        f: server_echo_redacted,
+    },
+    Test {
+        name: "agent_direct::hidden_prompt_leftovers",
+        f: hidden_prompt_leftovers,
+    },
+    Test {
         name: "agent_direct::fails_closed_without_entropy",
         f: no_entropy,
     },
@@ -171,30 +183,7 @@ fn spawn(args: &[&str], cap: bool) -> Run {
 
 impl Run {
     fn until(&mut self, want: &str, secs: u64) -> bool {
-        let deadline = Some(Instant::after(Duration::from_secs(secs)));
-        let mut buf = Vec::new();
-        let mut hs = Vec::new();
-        loop {
-            while self.out.read(&mut buf, &mut hs).is_ok() {
-                self.text.push_str(&String::from_utf8_lossy(&buf));
-            }
-            if self.text.contains(want) {
-                return true;
-            }
-            let mut items = [
-                wait_item(&self.out, signals::READABLE | signals::PEER_CLOSED),
-                wait_item(&self.p, signals::TERMINATED),
-            ];
-            if wait_many(&mut items, deadline).is_err() {
-                return false;
-            }
-            if items[0].observed & signals::READABLE == 0 && items[1].observed != 0 {
-                while let Ok(()) = self.out.read(&mut buf, &mut hs) {
-                    self.text.push_str(&String::from_utf8_lossy(&buf));
-                }
-                return self.text.contains(want);
-            }
-        }
+        self.until_after(0, want, secs)
     }
 
     fn finish(&mut self, secs: u64) -> i64 {
@@ -211,6 +200,35 @@ impl Run {
                     line!(),
                     format_args!("agent did not exit; output:\n{}", self.text),
                 );
+            }
+        }
+    }
+
+    /// Like [`Run::until`], looking only at the output after byte `from`.
+    fn until_after(&mut self, from: usize, want: &str, secs: u64) -> bool {
+        let deadline = Some(Instant::after(Duration::from_secs(secs)));
+        let mut buf = Vec::new();
+        let mut hs = Vec::new();
+        let seen = |t: &str| t.get(from..).is_some_and(|t| t.contains(want));
+        loop {
+            while self.out.read(&mut buf, &mut hs).is_ok() {
+                self.text.push_str(&String::from_utf8_lossy(&buf));
+            }
+            if seen(&self.text) {
+                return true;
+            }
+            let mut items = [
+                wait_item(&self.out, signals::READABLE | signals::PEER_CLOSED),
+                wait_item(&self.p, signals::TERMINATED),
+            ];
+            if wait_many(&mut items, deadline).is_err() {
+                return false;
+            }
+            if items[0].observed & signals::READABLE == 0 && items[1].observed != 0 {
+                while let Ok(()) = self.out.read(&mut buf, &mut hs) {
+                    self.text.push_str(&String::from_utf8_lossy(&buf));
+                }
+                return seen(&self.text);
             }
         }
     }
@@ -631,4 +649,198 @@ fn no_entropy() {
     check_eq!(code, 1, "{}", out);
     check!(out.contains("no entropy source"), "{:?}", out);
     check!(t0.elapsed() < Duration::from_secs(30), "slow to fail");
+}
+
+/// The marker of input that must never reach the model, the output or a session file (xtask
+/// also fails the run if a request to the fake model or the TLS front carries it).
+const LEAK: &str = "LEAKMARK";
+
+/// After the hidden key prompt, nothing typed or pasted is taken as a prompt: a leading line
+/// break, a second pasted line, a Ctrl-C in a paste (byte or notice), a paste split across
+/// messages; a bracketed paste is taken whole.
+fn hidden_prompt_leftovers() {
+    let Some(_) = front() else { return };
+    let Some(k) = keeper() else { return };
+    let Some(ws) = workspace("leftover") else {
+        return;
+    };
+    let saved = k.read("deepseek").unwrap();
+    let quiet = || vibe_rt::time::sleep(Duration::from_millis(400));
+    let mut r = spawn(
+        &[
+            "--provider",
+            "deepseek",
+            "--model",
+            "fake",
+            "--workspace",
+            &ws,
+        ],
+        true,
+    );
+    check!(r.until("32m>", 20), "{:?}", r.text);
+    let ask = |r: &mut Run| -> usize {
+        let at = r.text.len();
+        r.send("/key set deepseek\r");
+        check!(r.until_after(at, "typing is hidden", 10), "{:?}", r.text);
+        r.text.len()
+    };
+    // 1. A leading line break (the review's probe): an empty key, the paste's rest dropped.
+    let at = ask(&mut r);
+    r.send("\rsk-fake-LEAKMARK1-0123456789\r");
+    check!(r.until_after(at, "not stored", 10), "{:?}", r.text);
+    quiet();
+    // 2. Two lines in one paste: the first is the key, the second is dropped.
+    let at = ask(&mut r);
+    r.send("sk-fake-firstline-0123456789\nsk-fake-LEAKMARK2-0123456789\n");
+    check!(
+        r.until_after(at, "stored the deepseek key", 10),
+        "{:?}",
+        r.text
+    );
+    check_eq!(
+        stored_key(&k, "deepseek").unwrap().as_slice().to_vec(),
+        b"sk-fake-firstline-0123456789".to_vec()
+    );
+    quiet();
+    // 3. Ctrl-C inside a paste, as a byte and as the terminal's notice.
+    let at = ask(&mut r);
+    r.send("sk-fake-part\x03sk-fake-LEAKMARK3-0123456789\r");
+    check!(r.until_after(at, "nothing stored", 10), "{:?}", r.text);
+    quiet();
+    let at = ask(&mut r);
+    r.send("sk-fake-part");
+    r.ctl.send(Notice::Interrupt).unwrap();
+    r.send("sk-fake-LEAKMARK3b-0123456789\r");
+    check!(r.until_after(at, "nothing stored", 10), "{:?}", r.text);
+    quiet();
+    // 4. A paste split across messages: the line break, then the rest a little later.
+    let at = ask(&mut r);
+    r.send("\r");
+    vibe_rt::time::sleep(Duration::from_millis(100));
+    r.send("sk-fake-LEAKMARK4-0123456789\r");
+    check!(r.until_after(at, "not stored", 10), "{:?}", r.text);
+    quiet();
+    // 5. A bracketed paste with line breaks around the key: taken whole.
+    let at = ask(&mut r);
+    r.send("\x1b[200~\r\nsk-fake-bracketed-0123456789\r\n\x1b[201~\r");
+    check!(
+        r.until_after(at, "stored the deepseek key", 10),
+        "{:?}",
+        r.text
+    );
+    check_eq!(
+        stored_key(&k, "deepseek").unwrap().as_slice().to_vec(),
+        b"sk-fake-bracketed-0123456789".to_vec()
+    );
+    quiet();
+    // 6. Two lines in a bracketed paste: not a key.
+    let at = ask(&mut r);
+    r.send("\x1b[200~sk-fake-aaaa-0123456789\nsk-fake-LEAKMARK6-0123\x1b[201~\r");
+    check!(r.until_after(at, "not stored", 10), "{:?}", r.text);
+    quiet();
+    // Input is taken again once it has been quiet (with the key xtask stored back).
+    k.write("deepseek", saved.as_slice()).unwrap();
+    let at = r.text.len();
+    r.send("say input taken again\r");
+    check!(r.until_after(at, "input taken again", 30), "{:?}", r.text);
+    r.send("\x04");
+    check_eq!(r.finish(10), 0);
+    check!(
+        !r.text.contains(LEAK),
+        "a leftover reached the output: {:?}",
+        r.text
+    );
+    // The command-line form behaves the same.
+    let mut c = spawn(&["key", "set", "deepseek", "--yes"], true);
+    check!(c.until("typing is hidden", 10));
+    c.send("\rsk-fake-LEAKMARK7-0123456789\r");
+    check_eq!(c.finish(20), 1, "{}", c.text);
+    check!(!c.text.contains(LEAK), "{:?}", c.text);
+    // No session file holds a leftover.
+    if let Ok(rd) = fs::read_dir("/data/agent/sessions") {
+        for e in rd.flatten() {
+            let d = fs::read(&format!("/data/agent/sessions/{}", e.name)).unwrap_or_default();
+            check!(!contains(&d, LEAK.as_bytes()), "leftover in {}", e.name);
+        }
+    }
+}
+
+/// Rewrites the record of `p` with the same key bound to `origin`; returns the old record.
+fn rebind(k: &SecretKeeper, p: &str, origin: &str) -> SecretBuf {
+    let saved = k.read(p).unwrap();
+    let key = stored_key(k, p).unwrap();
+    let pid = vibe_agent::ProviderId::parse(p).unwrap();
+    let origin = vibe_agent::keystore::Origin::parse(origin).unwrap();
+    let mut rec = SecretBuf::with_capacity(vibe_agent::keystore::record_len(
+        pid,
+        &origin,
+        key.as_slice(),
+    ));
+    vibe_agent::keystore::encode(pid, &origin, key.as_slice(), rec.vec_mut()).unwrap();
+    k.write(p, rec.as_slice()).unwrap();
+    saved
+}
+
+/// A keyed request trusts the image's roots only: a server certified by a CA that is only
+/// among the user's certificates (`/data/etc/ssl/certs`, which any program can write) is
+/// refused, the key not sent (xtask checks that server received no credential).
+fn image_roots_only() {
+    let Some(_) = front() else { return };
+    let Some(port2) = cmdline_value("agenttls2=").and_then(|v| v.parse::<u16>().ok()) else {
+        println!("  skipped: no second TLS front (agenttls2=)");
+        return;
+    };
+    let Some(k) = keeper() else { return };
+    let Some(ws) = workspace("userca") else {
+        return;
+    };
+    let pem = fs::read("/data/agenttest-ca2.pem").expect("xtask put the second CA on the disk");
+    let _ = fs::create_dir_all("/data/etc/ssl/certs");
+    let ca = "/data/etc/ssl/certs/agenttest-ca2.pem";
+    fs::write(ca, &pem).unwrap();
+    // The user CA is in effect for ordinary HTTPS (a new process loads it): curl gets an
+    // answer from that server...
+    let p = Command::new("/bin/curl")
+        .args(["-s", "-o"])
+        .arg(&format!("{ws}/curl.out"))
+        .arg(&format!("https://tls.test:{port2}/status"))
+        .spawn()
+        .unwrap();
+    let curl = p.wait_deadline(Some(Instant::after(Duration::from_secs(30))));
+    // ...but the agent's keyed request does not trust it.
+    let saved = rebind(&k, "anthropic", &format!("https://tls.test:{port2}"));
+    let (code, out) = print("anthropic", "fake", &ws, "say never", &[]);
+    k.write("anthropic", saved.as_slice()).unwrap();
+    fs::remove_file(ca).unwrap();
+    check_eq!(curl, Ok(0), "curl with the user CA installed");
+    check_eq!(code, 1, "{}", out);
+    check!(
+        out.contains("is not trusted by the system trust store")
+            && out.contains("the key was not sent"),
+        "{:?}",
+        out
+    );
+}
+
+/// A server that echoes the credential in an error body (final or retried): the key is
+/// replaced by `[key]` in every message, never shown nor logged.
+fn server_echo_redacted() {
+    let Some(_) = front() else { return };
+    let Some(k) = keeper() else { return };
+    let Some(ws) = workspace("echo") else { return };
+    for p in PROVIDERS {
+        let key = stored_key(&k, p).unwrap();
+        for model in ["fake-echo-key", "fake-echo-key-5xx"] {
+            let (code, out) = print(p, model, &ws, "say never", &[]);
+            check_eq!(code, 1, "{} {}: {}", p, model, out);
+            check!(
+                !contains(out.as_bytes(), key.as_slice()),
+                "{} {}: the key is in the output",
+                p,
+                model
+            );
+            check!(out.contains("[key]"), "{} {}: {:?}", p, model, out);
+        }
+    }
+    scan_sessions(&k);
 }

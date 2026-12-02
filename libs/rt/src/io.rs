@@ -177,6 +177,13 @@ impl Stream {
         &self.h
     }
 
+    /// Erases the current channel message's bytes (read or not, the whole allocation) and
+    /// drops what was not read yet: for input that may have held a secret.
+    pub fn erase_buffered(&mut self) {
+        crate::secret::wipe(&mut self.pending);
+        self.pos = 0;
+    }
+
     /// Reads available bytes, blocking until at least one is available. `Ok(0)` = end of
     /// stream (peer closed / end of file).
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {

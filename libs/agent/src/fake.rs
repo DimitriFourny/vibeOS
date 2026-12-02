@@ -57,6 +57,10 @@ pub enum Scenario {
     CutFramed,
     /// 307 to [`REDIRECT_TARGET`] (which the server replaces with another origin).
     Redirect,
+    /// 401 whose message repeats the credential the request carried ([`ECHO_CREDENTIAL`]).
+    EchoCredential,
+    /// The same in a retryable 500 (`Retry-After: 0`), every attempt.
+    EchoCredential5xx,
     /// A 200 stream with an error event in the middle.
     ErrorEvent,
     /// The script, one event every [`SLOW_MS`].
@@ -69,6 +73,10 @@ pub const SLOW_MS: u64 = 120;
 
 /// In a `Location` header: the server puts the origin to redirect to here.
 pub const REDIRECT_TARGET: &str = "{redirect-origin}";
+
+/// In a response body: the server puts the credential the request carried here (the key of
+/// `x-api-key`, or of `Authorization: Bearer`).
+pub const ECHO_CREDENTIAL: &str = "{echo-credential}";
 
 impl Scenario {
     pub fn from_model(model: &str) -> Scenario {
@@ -84,6 +92,8 @@ impl Scenario {
             "fake-cut-abrupt" => Scenario::CutAbrupt,
             "fake-cut-framed" => Scenario::CutFramed,
             "fake-redirect" => Scenario::Redirect,
+            "fake-echo-key" => Scenario::EchoCredential,
+            "fake-echo-key-5xx" => Scenario::EchoCredential5xx,
             "fake-error-event" => Scenario::ErrorEvent,
             "fake-slow" => Scenario::Slow,
             "fake-hang" => Scenario::Hang,
@@ -250,6 +260,24 @@ pub fn respond(provider: ProviderId, body: &[u8], attempt: u32) -> Response {
                 }
             ));
             return r;
+        }
+        Scenario::EchoCredential => {
+            return error(
+                provider,
+                401,
+                "authentication_error",
+                &format!("invalid key {ECHO_CREDENTIAL}, check it"),
+                &[],
+            );
+        }
+        Scenario::EchoCredential5xx => {
+            return error(
+                provider,
+                500,
+                "api_error",
+                &format!("upstream failed for key {ECHO_CREDENTIAL}"),
+                &["Retry-After: 0"],
+            );
         }
         Scenario::NoRetry => {
             return error(

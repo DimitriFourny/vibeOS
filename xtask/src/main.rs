@@ -677,6 +677,12 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         Some(m) => tlsfront::TlsFront::start(&root(), m.port)?,
         None => None,
     };
+    // A second front whose CA is not in the image's trust store (the test puts that CA in
+    // /data/etc/ssl/certs: a key must still not be sent there).
+    let front2 = match (&model, &front) {
+        (Some(m), Some(_)) => tlsfront::TlsFront::start_with(&root(), m.port, "untrusted")?,
+        _ => None,
+    };
     let mut append = String::from("test utest data=vdc");
     if o.no_rng {
         append.push_str(" norng");
@@ -695,7 +701,11 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     }
     if let Some(f) = &front {
         append.push(' ');
-        append.push_str(&f.cmdline());
+        append.push_str(&f.cmdline("agenttls"));
+    }
+    if let Some(f) = &front2 {
+        append.push(' ');
+        append.push_str(&f.cmdline("agenttls2"));
     }
     let mut cfg = qemu_config(o, kernel, Display::Headless, &append);
     let drives = disk::test_drives()?;
@@ -713,6 +723,15 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         (vibe_agent::ProviderId::DeepSeek, &key_d),
     ] {
         agentkey::store_record(&test_fs, 0, p, &origin, k.as_bytes())?;
+    }
+    // The second front's CA, for the guest to install as a user certificate.
+    if front2.is_some()
+        && let Some(certs) = tlsserve::test_certs(&root())
+    {
+        let pem = std::fs::read(certs.join("untrusted.chain.pem")).map_err(|e| e.to_string())?;
+        let mut fs = vibe_fs::host::open_image(&test_fs, false)?;
+        ssh::write_file(&mut fs, "/agenttest-ca2.pem", &pem)?;
+        fs.sync().map_err(|e| e.to_string())?;
     }
     cfg.drives.splice(0..0, drives);
     // The limit only bounds a hung guest: generous, since the suite alone takes about 60 s under
@@ -788,8 +807,27 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     let secs = start.elapsed().as_secs_f64();
     // The fake keys: nowhere in the log or on the disk (the store excepted), sent only to the
     // TLS front in their provider's header, never to the plain fake model.
-    let mut key_problems =
-        tlsfront::scan_for_keys(&lines, Some(&test_fs), &[key_a.as_str(), key_d.as_str()]);
+    let mut key_problems = tlsfront::scan_for_keys(
+        &lines,
+        Some(&test_fs),
+        &[key_a.as_str(), key_d.as_str(), fakemodel::LEAK_MARKER],
+    );
+    let marked = model.as_ref().map_or(0, |m| m.marked())
+        + front.as_ref().map_or(0, |f| f.marked())
+        + front2.as_ref().map_or(0, |f| f.marked());
+    if marked > 0 {
+        key_problems.push(format!(
+            "{marked} request(s) to a model carried input typed after a key prompt"
+        ));
+    }
+    if let Some(f) = &front2
+        && !f.auth_seen().is_empty()
+    {
+        key_problems.push(format!(
+            "the front certified only by a user CA received {} credential(s)",
+            f.auth_seen().len()
+        ));
+    }
     if let Some(m) = &model
         && !m.auth_seen().is_empty()
     {

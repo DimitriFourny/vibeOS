@@ -38,7 +38,7 @@ pub fn tls_message(f: TlsFailure, host: &str) -> String {
             "no wall clock: certificates cannot be checked, so the stored key cannot be used; use the relay (cargo xtask relay)",
         ),
         TlsFailure::Untrusted => format!(
-            "the certificate of {host} is not trusted by the system trust store (the image's roots come from the build host's CA bundle: rebuild with --ca-bundle FILE; or something intercepts the connection). The key was not sent"
+            "the certificate of {host} is not trusted by the system trust store (the image's roots come from the build host's CA bundle: rebuild with --ca-bundle FILE; or something intercepts the connection): the key was not sent"
         ),
         TlsFailure::HostMismatch => format!(
             "the certificate presented for {host} is for another name: refused, the key was not sent"
