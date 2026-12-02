@@ -897,3 +897,59 @@ ktest!(
         assert_eq!(spares, 0, "the spare arena stayed");
     }
 );
+
+/// Nanoseconds per page-object alloc+free on each of `n` CPUs at once (`batch` pages taken,
+/// then given back, as a TCP ring does while data flows), from the slowest CPU.
+fn page_objects_smp(n: usize, rounds: usize, batch: usize) -> u64 {
+    let l = Layout::from_size_align(4096, 8).unwrap();
+    let cpus: Vec<usize> = percpu::online_cpus().map(|c| c.id()).take(n).collect();
+    let n = cpus.len();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let worst = Arc::new(AtomicUsize::new(0));
+    let hs: Vec<_> = cpus
+        .iter()
+        .map(|&cpu| {
+            let (arrived, worst) = (arrived.clone(), worst.clone());
+            sched::spawn_on(cpu, "pagebench", move || {
+                let mut v = Vec::with_capacity(batch);
+                arrived.fetch_add(1, Ordering::AcqRel);
+                while arrived.load(Ordering::Acquire) < n {
+                    core::hint::spin_loop();
+                }
+                let t = Instant::now();
+                for _ in 0..rounds {
+                    for _ in 0..batch {
+                        // SAFETY: non-zero size; freed below with the same layout.
+                        v.push(unsafe { alloc::alloc::alloc(l) });
+                    }
+                    for p in v.drain(..) {
+                        assert!(!p.is_null());
+                        // SAFETY: allocated just above with this layout.
+                        unsafe { alloc::alloc::dealloc(p, l) };
+                    }
+                }
+                worst.fetch_max(t.elapsed().as_nanos() as usize, Ordering::Relaxed);
+            })
+            .expect("spawn_on")
+        })
+        .collect();
+    hs.into_iter().for_each(|h| {
+        h.join();
+    });
+    worst.load(Ordering::Relaxed) as u64 / (rounds * batch) as u64
+}
+
+ktest!(
+    fn bench_page_objects_smp() {
+        let n = percpu::online_count();
+        page_objects_smp(n, 10, 16); // warm up
+        let one = page_objects_smp(1, 2000, 16);
+        let all = page_objects_smp(n, 2000, 16);
+        kprint!(
+            "  bench page objects (4 KiB, kpage under ARENAS): alloc+free {} ns on 1 CPU, {} ns each on {} CPUs at once\n",
+            one,
+            all,
+            n
+        );
+    }
+);
