@@ -208,11 +208,7 @@ ktest!(
             assert_eq!(v.write(usize::MAX, b"x"), Err(Error::OUT_OF_RANGE));
         }
         assert_eq!(vmo::committed_pages(), base_committed);
-        assert_eq!(
-            crate::test::free_bytes_exact(),
-            base,
-            "VMO drop must free pages and radix nodes"
-        );
+        crate::test::expect_free_back(base, 0, "VMO drop must free pages and radix nodes");
         assert_eq!(Vmo::new_anon(0).err(), Some(Error::INVALID));
         assert_eq!(
             Vmo::new_anon(limits::VMO_MAX + 1).err(),

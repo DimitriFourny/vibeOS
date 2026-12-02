@@ -688,6 +688,26 @@ pub fn drain_this_cpu() {
     }
 }
 
+/// Self-tests: would [`free_small`] accept `obj` of class `c` on this CPU now? The checks
+/// `free_small` and `Class::put` make (cache head, then the slab descriptor under the class
+/// lock), without freeing: self-tests prove them on deliberately bad frees through this.
+#[cfg(feature = "selftest")]
+pub fn check_free(layout: Layout, obj: usize) -> Result<(), &'static str> {
+    let Kind::Small(c) = kind_of(&layout) else {
+        return Err("not a slab layout");
+    };
+    {
+        let _irq = IrqGuard::new();
+        cache_verdict(
+            percpu::this().heap.mags[c].head.load(Ordering::Relaxed),
+            obj,
+        )?;
+    }
+    let t = kpage::tables();
+    let _cl = SLABS[c].lock();
+    put_verdict(t.at(t.index_of(pa_of(obj))), c, obj).map(|_| ())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeapStats {
     /// Kernel pages holding slabs.

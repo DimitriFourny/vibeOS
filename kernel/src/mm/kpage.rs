@@ -549,3 +549,64 @@ pub fn free_pages() -> (usize, usize) {
         ARENA_FREE.load(Ordering::Relaxed),
     )
 }
+
+/// Self-tests: checks the arena bookkeeping against the descriptors (under the lock): each
+/// active arena's free count against its free list and bump, the slot sets, the counters and
+/// `ARENA_FREE`. Returns the number of active arenas.
+#[cfg(feature = "selftest")]
+pub fn audit() -> Result<usize, &'static str> {
+    let t = tables();
+    let g = ARENAS.lock();
+    let (mut active, mut fully, mut free_sum) = (0, 0, 0);
+    for (s, a) in t.arenas.iter().enumerate() {
+        let on = a.state.load(Ordering::Relaxed) == ACTIVE;
+        if !on {
+            if t.with_free.contains(s) || t.fully_free.contains(s) {
+                return Err("an idle slot is in a slot set");
+            }
+            continue;
+        }
+        active += 1;
+        let free = a.free.load(Ordering::Relaxed) as usize;
+        let bump = a.bump.load(Ordering::Relaxed) as usize;
+        let mut listed = 0;
+        let mut p = a.head.load(Ordering::Relaxed);
+        while p != NIL {
+            listed += 1;
+            if listed > ARENA_PAGES || t.slot(t.base + p as usize) != s {
+                return Err("an arena free list leaves its arena or loops");
+            }
+            if t.pages[p as usize].kind.load(Ordering::Relaxed) != Use::None as u8 {
+                return Err("a page on an arena free list is marked in use");
+            }
+            p = t.pages[p as usize].next.load(Ordering::Relaxed);
+        }
+        if free != listed + (ARENA_PAGES - bump) {
+            return Err("an arena's free count disagrees with its free list");
+        }
+        if t.with_free.contains(s) != (free > 0)
+            || t.fully_free.contains(s) != (free == ARENA_PAGES)
+        {
+            return Err("an arena is in the wrong slot set");
+        }
+        fully += (free == ARENA_PAGES) as usize;
+        free_sum += free;
+    }
+    if active != g.active || fully != g.fully_free {
+        return Err("arena counters disagree with the arenas");
+    }
+    if free_sum != ARENA_FREE.load(Ordering::Relaxed) {
+        return Err("ARENA_FREE disagrees with the arenas");
+    }
+    Ok(active)
+}
+
+/// Self-tests: makes the page at `pa` look handed out again (to probe [`check_free`] on an
+/// impossible state), returning what it was.
+#[cfg(feature = "selftest")]
+pub fn set_kind_for_test(pa: PhysAddr, u: Use) -> u8 {
+    let t = tables();
+    t.pages[t.index(pa.pfn())]
+        .kind
+        .swap(u as u8, Ordering::Relaxed)
+}

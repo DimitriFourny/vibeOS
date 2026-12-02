@@ -156,6 +156,7 @@ pub fn run(mode: &str, args: &[&str]) -> i32 {
         "soakhold" => crate::t_soak::hold_child(),
         "soakctl" => crate::t_soak::controller_child(),
         "soakeat" => crate::t_soak::eat_child(args),
+        "eatcount" => crate::t_mem::eat_count_child(),
         "work" => crate::bench_sched::work_child(args),
         "spinners" => crate::bench_sched::spinners_child(args),
         "schedstat" => crate::bench_sched::schedstat_child(args),

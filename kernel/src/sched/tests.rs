@@ -368,10 +368,7 @@ ktest!(
             before,
             after
         );
-        assert!(
-            after + 8 * 4096 >= before,
-            "threads leaked frames: {before} -> {after}"
-        );
+        crate::test::expect_free_back(before, 8 * 4096, "threads exiting while moved");
     }
 );
 

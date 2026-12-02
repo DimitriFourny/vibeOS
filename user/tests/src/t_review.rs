@@ -236,7 +236,17 @@ fn page_tables_keep_reserve() {
             break;
         }
     }
-    check_eq!(last.1, Error::NO_MEMORY);
+    // With much RAM, 64 children reach their mapping limit before memory runs out: nothing
+    // to check about the reserve then (only that everything comes back).
+    let exhausted = !(last.1 == Error::LIMIT && kids.len() == 64);
+    if exhausted {
+        check_eq!(last.1, Error::NO_MEMORY);
+    } else {
+        vibe_rt::println!(
+            "  64 children hit their mapping limit with {} MiB still free: reserve not reached",
+            low >> 20
+        );
+    }
     check!(
         low >= 3 * 1024 * 1024,
         "free RAM down to {} KiB after {} children (last mapped {} pages)",

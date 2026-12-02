@@ -14,6 +14,10 @@ pub static TESTS: &[Test] = &[
         f: lazy_commit,
     },
     Test {
+        name: "mem::user_memory_until_exhaustion",
+        f: user_memory_until_exhaustion,
+    },
+    Test {
         name: "mem::shared_mapping",
         f: shared_mapping,
     },
@@ -302,5 +306,61 @@ fn large_alloc() {
         "large free not returned: {} -> {}",
         before,
         after
+    );
+}
+
+/// `child:eatcount`: touches pages of a 1 GiB mapping one by one, counting them in the shared
+/// page (startup handle 0) after each, until a fault for lack of memory kills it.
+pub fn eat_count_child() -> i32 {
+    let counter = Vmo::from_handle(vibe_rt::process::take_startup_handle(0).expect("counter"));
+    let c = counter
+        .map(0, 4096, vmo::READ | vmo::WRITE)
+        .expect("map counter");
+    let v = Vmo::create(limits::VMO_MAX).expect("vmo");
+    let m = v
+        .map(0, limits::VMO_MAX, vmo::READ | vmo::WRITE)
+        .expect("map");
+    for p in 0..limits::VMO_MAX / 4096 {
+        // SAFETY: inside our RW mappings.
+        unsafe {
+            m.as_mut_ptr().add(p * 4096).write_volatile(1);
+            (c.as_mut_ptr() as *mut u64).write_volatile(p as u64 + 1);
+        }
+    }
+    0
+}
+
+fn user_memory_until_exhaustion() {
+    // How much an application gets before the kernel says no, against what was reported free:
+    // the gap is the user reserve, page tables, and what the kernel keeps in its arenas.
+    let free = vibe_rt::sysinfo::system().unwrap().free_ram;
+    if free > (limits::VMO_MAX as u64) * 9 / 10 {
+        vibe_rt::println!(
+            "  {} MiB free: more than one VMO can take, skipped",
+            free >> 20
+        );
+        return;
+    }
+    let counter = Vmo::create(4096).unwrap();
+    let c = counter.map(0, 4096, vmo::READ).unwrap();
+    let h = counter.as_handle().duplicate(rights::SAME).unwrap();
+    let p = crate::child("eatcount", &[], alloc::vec![h], None);
+    let code = p.wait().unwrap();
+    // SAFETY: inside our mapping of the shared page.
+    let pages = unsafe { (c.as_ptr() as *const u64).read_volatile() };
+    let got = pages * 4096;
+    vibe_rt::println!(
+        "  user memory: obtained {} KiB of {} KiB free ({} KiB short), child exit {}",
+        got >> 10,
+        free >> 10,
+        free.saturating_sub(got) >> 10,
+        code
+    );
+    // The user reserve is 4 MiB; page tables of the mapping take 2 MiB more.
+    check!(
+        got + (16 << 20) >= free,
+        "only {} KiB of {} KiB free could be committed",
+        got >> 10,
+        free >> 10
     );
 }

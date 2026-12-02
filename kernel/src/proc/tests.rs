@@ -159,12 +159,7 @@ fn no_frame_leak(f: fn(), what: &str) {
     f();
     let base = crate::test::free_bytes_exact();
     f();
-    assert_eq!(
-        crate::test::free_bytes_exact(),
-        base,
-        "{} leaked frames",
-        what
-    );
+    crate::test::expect_free_back(base, 0, what);
 }
 
 ktest!(

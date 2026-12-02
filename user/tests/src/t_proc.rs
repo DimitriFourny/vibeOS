@@ -380,8 +380,9 @@ fn settle() -> u64 {
 
 fn no_leaks() {
     // Warm up kernel caches (stack cache, scheduler structures), then many rounds must give
-    // back every page. The figure counts the kernel heap at the bytes it hands out, so it moves
-    // by a few bytes with objects other threads hold for a moment: less than a page.
+    // back every page and free nothing twice. The figure counts the kernel heap at the bytes it
+    // hands out, so it moves by a few bytes with objects other threads hold for a moment: less
+    // than a page either way.
     churn_round(8);
     let base = settle();
     for _ in 0..4 {
@@ -389,7 +390,7 @@ fn no_leaks() {
     }
     let after = settle();
     check!(
-        after + 4096 > base,
+        after.abs_diff(base) < 4096,
         "frames leaked: {} -> {} free bytes ({} pages)",
         base,
         after,

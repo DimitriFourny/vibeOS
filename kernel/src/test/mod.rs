@@ -147,6 +147,25 @@ pub fn free_bytes_exact() -> usize {
     crate::mm::free_pages() * crate::mm::PAGE_SIZE + h.footprint() - h.in_use
 }
 
+/// Waits (up to 100 ms) for [`free_bytes_exact`] to come back within `slack` bytes of `base`,
+/// either way (other CPUs allocate and free meanwhile); panics with both figures if it does
+/// not: memory leaked, or freed twice.
+#[cfg(feature = "selftest")]
+pub fn expect_free_back(base: usize, slack: usize, what: &str) {
+    let mut now = free_bytes_exact();
+    for _ in 0..50 {
+        if now.abs_diff(base) <= slack {
+            return;
+        }
+        crate::sched::sleep(core::time::Duration::from_millis(2));
+        now = free_bytes_exact();
+    }
+    panic!(
+        "{what}: free memory {base} -> {now} bytes ({} bytes off, {slack} allowed)",
+        now as isize - base as isize
+    );
+}
+
 /// Production kernel: the `test` boot argument is ignored.
 #[cfg(not(feature = "selftest"))]
 pub fn run_all() {

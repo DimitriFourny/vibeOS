@@ -117,6 +117,13 @@ ktest!(
         let (a, f) = smp_round(n, 20_000, false);
         let (ac, fc) = smp_round(n, 20_000, true);
         kprint!(
+            "  PerCpu: {} bytes, align {}, heap cache at {} ({} bytes)\n",
+            core::mem::size_of::<percpu::PerCpu>(),
+            core::mem::align_of::<percpu::PerCpu>(),
+            core::mem::offset_of!(percpu::PerCpu, heap),
+            core::mem::size_of::<crate::mm::heap::CpuCache>()
+        );
+        kprint!(
             "  bench heap smp: 1 CPU alloc {} ns free {} ns; {} CPUs alloc {} ns free {} ns (same CPU), alloc {} ns free {} ns (cross CPU)\n",
             a1,
             f1,
@@ -285,6 +292,8 @@ ktest!(
                         // SAFETY: non-zero size.
                         let p = unsafe { alloc::alloc::alloc(l) };
                         assert!(!p.is_null(), "heap allocation of {} bytes failed", size);
+                        // SAFETY: just allocated, `size` bytes.
+                        unsafe { stamp(p, size, objs.len()) };
                         objs.push((p as usize, l));
                     }
                 }
@@ -317,27 +326,28 @@ ktest!(
                 }
                 drop(asp);
                 frame::free_frame(page);
+                // Every object kept its contents: no page or object was handed out twice.
+                for (i, &(p, l)) in objs.iter().enumerate() {
+                    // SAFETY: allocated and stamped above.
+                    let ok = unsafe { stamped(p as *const u8, l.size(), i) };
+                    assert!(ok, "object {} ({} bytes) overwritten", i, l.size());
+                }
                 for (p, l) in objs {
                     // SAFETY: allocated above with this layout.
                     unsafe { alloc::alloc::dealloc(p as *mut u8, l) };
                 }
-                // Exited threads are reaped at their CPU's next switch.
+                // Exited threads are reaped at their CPU's next switch; then every CPU gives
+                // its cached objects back, so no cache keeps a fallback slab alive.
                 sched::sleep(core::time::Duration::from_millis(5));
-                heap::drain_this_cpu();
+                drain_all_cpus();
                 drop(held);
                 if check {
-                    // Objects other code allocated meanwhile (and still uses, or another CPU
-                    // caches) may keep a few fallback slabs.
+                    // What can remain: objects other code allocated during the window and
+                    // still holds (scheduler bookkeeping nodes: measured 2 pages).
                     let left = kpage::stats().fallback_pages;
                     kprint!("  fallback pages left: {}\n", left);
                     assert!(left <= 4, "{} fallback pages kept", left);
-                    let free1 = crate::test::free_bytes_exact();
-                    assert!(
-                        free1 + (64 << 10) >= free0,
-                        "memory not back: {} -> {} KiB free",
-                        free0 >> 10,
-                        free1 >> 10
-                    );
+                    crate::test::expect_free_back(free0, 64 << 10, "fragmented RAM workload");
                 }
             };
             work(false); // warm up (kernel stack cache, slabs of the scheduler)
@@ -347,6 +357,39 @@ ktest!(
         .join();
     }
 );
+
+/// Fills `size` bytes at `p` with a pattern of `seed`.
+///
+/// # Safety
+/// `p` points to `size` writable bytes owned by the caller.
+unsafe fn stamp(p: *mut u8, size: usize, seed: usize) {
+    for i in 0..size {
+        // SAFETY: inside the object (the contract).
+        unsafe {
+            p.add(i)
+                .write((seed.wrapping_mul(131) ^ i.wrapping_mul(7)) as u8)
+        };
+    }
+}
+
+/// The pattern [`stamp`] wrote is intact.
+///
+/// # Safety
+/// `p` points to `size` readable bytes.
+unsafe fn stamped(p: *const u8, size: usize, seed: usize) -> bool {
+    // SAFETY: inside the object (the contract).
+    (0..size)
+        .all(|i| unsafe { p.add(i).read() } == (seed.wrapping_mul(131) ^ i.wrapping_mul(7)) as u8)
+}
+
+/// Every online CPU gives its heap cache back to the slabs.
+fn drain_all_cpus() {
+    for c in percpu::online_cpus().map(|c| c.id()).collect::<Vec<_>>() {
+        sched::spawn_on(c, "heap-drain", crate::mm::heap::drain_this_cpu)
+            .expect("spawn_on")
+            .join();
+    }
+}
 
 /// Slabs made and freed while `rounds` times `n` objects of 256 bytes are allocated, then
 /// freed, on one CPU.
@@ -393,5 +436,420 @@ ktest!(
         })
         .expect("spawn_on")
         .join();
+    }
+);
+
+// --- integrity checks (M2): each check proven on a deliberately bad free ----------------------
+
+ktest!(
+    fn heap_integrity_checks_catch_bad_frees() {
+        use crate::mm::heap;
+        use crate::mm::kpage::{self, Use};
+        let cpu = percpu::online_cpus().next().unwrap().id();
+        sched::spawn_on(cpu, "heap-checks", || {
+            // kpage::free: a page not handed out; a page first on its arena's free list.
+            let pa = kpage::alloc(Use::HeapPage).expect("page");
+            assert_eq!(kpage::check_free(pa), Ok(()));
+            kpage::free(pa);
+            assert!(
+                kpage::check_free(pa).is_err(),
+                "double free of a page not caught"
+            );
+            let mut caught = false;
+            for _ in 0..10 {
+                let pa = kpage::alloc(Use::HeapPage).expect("page");
+                kpage::free(pa);
+                // Pretend it is still handed out: only the free-list check can catch it now
+                // (unless another CPU freed a page into the same arena in between).
+                kpage::set_kind_for_test(pa, Use::HeapPage);
+                let r = kpage::check_free(pa);
+                kpage::set_kind_for_test(pa, Use::None);
+                if r.is_err() {
+                    caught = true;
+                    break;
+                }
+            }
+            assert!(
+                caught,
+                "a page first on its arena's free list was not caught"
+            );
+            // Heap: wrong class, not a slab, first in this CPU's cache, first free in its slab.
+            let l32 = Layout::from_size_align(32, 8).unwrap();
+            let l16 = Layout::from_size_align(16, 8).unwrap();
+            // SAFETY: non-zero sizes; every object is freed below with its layout.
+            unsafe {
+                let a = alloc::alloc::alloc(l32) as usize;
+                let b = alloc::alloc::alloc(l32) as usize;
+                // The cache then holds `a` alone once it is freed.
+                heap::drain_this_cpu();
+                assert_eq!(heap::check_free(l32, a), Ok(()));
+                assert!(heap::check_free(l16, a).is_err(), "wrong class not caught");
+                let page = alloc::alloc::alloc(Layout::from_size_align(4096, 8).unwrap());
+                assert!(
+                    heap::check_free(l32, page as usize).is_err(),
+                    "a page object freed as a slab object not caught"
+                );
+                alloc::alloc::dealloc(page, Layout::from_size_align(4096, 8).unwrap());
+                alloc::alloc::dealloc(a as *mut u8, l32);
+                assert!(
+                    heap::check_free(l32, a).is_err(),
+                    "a free of the cache's first object not caught"
+                );
+                // Back in its slab (b keeps the slab alive): `a` is its first free object.
+                heap::drain_this_cpu();
+                assert!(
+                    heap::check_free(l32, a).is_err(),
+                    "a free of the slab's first free object not caught"
+                );
+                alloc::alloc::dealloc(b as *mut u8, l32);
+            }
+        })
+        .expect("spawn_on")
+        .join();
+    }
+);
+
+// --- arenas come back (S3a) -------------------------------------------------------------------
+
+fn xorshift(x: &mut u64) -> u64 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    *x
+}
+
+fn shuffle<T>(v: &mut [T], seed: u64) {
+    let mut x = seed;
+    for i in (1..v.len()).rev() {
+        v.swap(i, (xorshift(&mut x) % (i as u64 + 1)) as usize);
+    }
+}
+
+ktest!(
+    fn kpage_arenas_come_back() {
+        use crate::mm::frame;
+        use crate::mm::kpage::{self, Use};
+        let s0 = kpage::stats();
+        kpage::audit().expect("audit before");
+        // Past the free pages the arenas already have: five new arenas.
+        let n = s0.arena_free_pages + 5 * 512;
+        let mut pages: Vec<_> = (0..n)
+            .map(|_| kpage::alloc(Use::HeapPage).expect("kernel page"))
+            .collect();
+        kpage::audit().expect("audit with 5 arenas in use");
+        shuffle(&mut pages, 0x5eed);
+        pages.drain(..).for_each(kpage::free);
+        kpage::audit().expect("audit after");
+        let s1 = kpage::stats();
+        let taken = s1.arenas_taken - s0.arenas_taken;
+        let returned = s1.arenas_returned - s0.arenas_returned;
+        kprint!(
+            "  {} kernel pages: {} arenas taken, {} returned, {} -> {} arenas\n",
+            n,
+            taken,
+            returned,
+            s0.arenas,
+            s1.arenas
+        );
+        assert!(taken >= 5, "only {} arenas taken for {} pages", taken, n);
+        assert!(
+            returned + 1 >= taken,
+            "arenas kept: {} taken, {} returned",
+            taken,
+            returned
+        );
+        assert!(s1.arenas <= s0.arenas + 1);
+        // Again with no free 1 MiB block: fallback pages, all given back.
+        let n = s1.arena_free_pages + 5 * 512;
+        let mut pages = Vec::with_capacity(n);
+        let held = frame::fragment(8);
+        for _ in 0..n {
+            pages.push(kpage::alloc(Use::HeapPage).expect("kernel page"));
+        }
+        let mid = kpage::stats();
+        shuffle(&mut pages, 0xfeed);
+        pages.drain(..).for_each(kpage::free);
+        drop(held);
+        let s2 = kpage::stats();
+        kpage::audit().expect("audit after fallback pages");
+        assert!(
+            mid.fallback_pages > s1.fallback_pages,
+            "no fallback page used"
+        );
+        assert_eq!(s2.fallback_pages, s1.fallback_pages, "fallback pages kept");
+    }
+);
+
+// --- alignment and realloc matrix (S3b) ---------------------------------------------------
+
+ktest!(
+    fn heap_alignment_and_realloc_matrix() {
+        const SIZES: [usize; 26] = [
+            1,
+            8,
+            15,
+            16,
+            17,
+            24,
+            31,
+            32,
+            33,
+            48,
+            100,
+            127,
+            128,
+            129,
+            1000,
+            1360,
+            1361,
+            2047,
+            2048,
+            2049,
+            4095,
+            4096,
+            4097,
+            8191,
+            8193,
+            1 << 20,
+        ];
+        let mut n = 0;
+        for shift in 0..=13 {
+            let align = 1usize << shift;
+            for (k, &size) in SIZES.iter().enumerate() {
+                let l = Layout::from_size_align(size, align).unwrap();
+                // SAFETY: non-zero size; each block is used within its size and freed with
+                // the layout it has at that point.
+                unsafe {
+                    let p = alloc::alloc::alloc(l);
+                    assert!(!p.is_null(), "alloc {} align {}", size, align);
+                    assert!(
+                        (p as usize).is_multiple_of(align),
+                        "{} align {}",
+                        size,
+                        align
+                    );
+                    stamp(p, size, k);
+                    // Smaller, then the same class (when there is one), then larger.
+                    let mut cur = size;
+                    let mut p = p;
+                    for new in [size.div_ceil(2), size + 1, size * 2 + 100] {
+                        let q = alloc::alloc::realloc(
+                            p,
+                            Layout::from_size_align(cur, align).unwrap(),
+                            new,
+                        );
+                        assert!(!q.is_null(), "realloc {} -> {} align {}", cur, new, align);
+                        assert!((q as usize).is_multiple_of(align));
+                        let kept = cur.min(new);
+                        assert!(stamped(q, kept, k), "realloc {} -> {} lost data", cur, new);
+                        stamp(q, new, k);
+                        p = q;
+                        cur = new;
+                    }
+                    alloc::alloc::dealloc(p, Layout::from_size_align(cur, align).unwrap());
+                }
+                n += 1;
+            }
+        }
+        kprint!("  {} layouts allocated, reallocated 3 times, freed\n", n);
+    }
+);
+
+// --- integrity hammer (S3c) -----------------------------------------------------------------
+
+const HAMMER_SIZES: [usize; 12] = [16, 24, 48, 80, 112, 200, 256, 600, 1300, 2048, 4096, 8192];
+
+/// An object of the hammer: address, size, stamp seed.
+type Obj = (usize, usize, usize);
+
+fn hammer_free(o: Obj) {
+    // SAFETY: a hammer object, stamped and owned by the caller.
+    unsafe {
+        assert!(
+            stamped(o.0 as *const u8, o.1, o.2),
+            "object {:#x} ({} bytes) overwritten",
+            o.0,
+            o.1
+        );
+        alloc::alloc::dealloc(o.0 as *mut u8, Layout::from_size_align(o.1, 8).unwrap());
+    }
+}
+
+static IRQ_PENDING: AtomicUsize = AtomicUsize::new(0);
+static IRQ_FREED: AtomicUsize = AtomicUsize::new(0);
+
+/// Timer callback (IRQ context): verifies and frees a batch of objects.
+fn irq_free(arg: usize) {
+    // SAFETY: `arg` is a `Box<Vec<Obj>>` leaked by `hammer_round` for this callback only.
+    let batch = unsafe { alloc::boxed::Box::from_raw(arg as *mut Vec<Obj>) };
+    IRQ_FREED.fetch_add(batch.len(), Ordering::Relaxed);
+    batch.into_iter().for_each(hammer_free);
+    IRQ_PENDING.fetch_sub(1, Ordering::Release);
+}
+
+fn hammer_round(cpu: usize, ops: usize, out: &SpinLock<Vec<Obj>>) {
+    let mut x = 0x9e37_79b9_7f4a_7c15 ^ (cpu as u64 + 1);
+    let mut live: Vec<Obj> = Vec::new();
+    let mut batch: Vec<Obj> = Vec::new();
+    for seq in 0..ops {
+        let r = xorshift(&mut x) as usize;
+        // Between 64 and 512 live objects per CPU (up to ~3 MiB with the 8 KiB ones).
+        if live.len() < 64 || (!r.is_multiple_of(3) && live.len() < 512) {
+            let size = HAMMER_SIZES[r % HAMMER_SIZES.len()];
+            let seed = cpu << 40 | seq;
+            // SAFETY: non-zero size; stamped over its whole length.
+            let p = unsafe { alloc::alloc::alloc(Layout::from_size_align(size, 8).unwrap()) };
+            assert!(!p.is_null());
+            // SAFETY: just allocated, `size` bytes.
+            unsafe { stamp(p, size, seed) };
+            live.push((p as usize, size, seed));
+        } else {
+            let o = live.swap_remove(r % live.len());
+            if r.is_multiple_of(7) {
+                batch.push(o);
+                if batch.len() == 16 {
+                    let arg = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(core::mem::take(
+                        &mut batch,
+                    ))) as usize;
+                    IRQ_PENDING.fetch_add(1, Ordering::AcqRel);
+                    crate::time::timer::add(
+                        Instant::now() + core::time::Duration::from_micros(200),
+                        crate::time::timer::TimerAction::Call(irq_free, arg),
+                    );
+                }
+            } else {
+                hammer_free(o);
+            }
+        }
+    }
+    batch.into_iter().for_each(hammer_free);
+    // Half of what is left is freed by another CPU.
+    let half = live.len() / 2;
+    out.lock().extend(live.drain(..half));
+    live.into_iter().for_each(hammer_free);
+}
+
+ktest!(
+    fn heap_integrity_hammer() {
+        let secs = crate::bootargs::value("soak").and_then(|v| v.parse::<u64>().ok());
+        let ops = if secs.is_some() { 400_000 } else { 20_000 };
+        let cpus: Vec<usize> = percpu::online_cpus().map(|c| c.id()).collect();
+        let n = cpus.len();
+        let handoff: Arc<Vec<SpinLock<Vec<Obj>>>> =
+            Arc::new((0..n).map(|_| SpinLock::new(Vec::new())).collect());
+        let t = Instant::now();
+        let hs: Vec<_> = cpus
+            .iter()
+            .enumerate()
+            .map(|(k, &cpu)| {
+                let h = handoff.clone();
+                sched::spawn_on(cpu, "hammer", move || hammer_round(cpu, ops, &h[k]))
+                    .expect("spawn_on")
+            })
+            .collect();
+        hs.into_iter().for_each(|h| {
+            h.join();
+        });
+        // Each CPU frees the objects its neighbour handed off.
+        let hs: Vec<_> = cpus
+            .iter()
+            .enumerate()
+            .map(|(k, &cpu)| {
+                let h = handoff.clone();
+                sched::spawn_on(cpu, "hammer-free", move || {
+                    let theirs = core::mem::take(&mut *h[(k + 1) % n].lock());
+                    theirs.into_iter().for_each(hammer_free);
+                })
+                .expect("spawn_on")
+            })
+            .collect();
+        hs.into_iter().for_each(|h| {
+            h.join();
+        });
+        let deadline = Instant::now() + core::time::Duration::from_secs(2);
+        while IRQ_PENDING.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "timer frees never ran");
+            sched::sleep(core::time::Duration::from_millis(1));
+        }
+        kprint!(
+            "  {} CPUs x {} operations in {} ms, {} objects freed in interrupt context\n",
+            n,
+            ops,
+            t.elapsed().as_millis(),
+            IRQ_FREED.load(Ordering::Relaxed)
+        );
+        assert!(IRQ_FREED.load(Ordering::Relaxed) > 0);
+    }
+);
+
+// --- kernel pages with many arenas (M3) -----------------------------------------------------
+
+/// Nanoseconds per `kpage::alloc` + `free` pair, `n` pairs.
+fn kpage_pairs(n: usize) -> u64 {
+    use crate::mm::kpage::{self, Use};
+    let t = Instant::now();
+    for _ in 0..n {
+        let pa = kpage::alloc(Use::HeapPage).expect("kernel page");
+        kpage::free(pa);
+    }
+    t.elapsed().as_nanos() as u64 / n as u64
+}
+
+ktest!(
+    fn bench_kpage_many_arenas() {
+        use crate::mm::kpage::{self, ARENA_PAGES, Use};
+        use crate::mm::{PhysAddr, frame};
+        let one = kpage_pairs(20_000);
+        // 150 arenas, all full but the top one: a walk from the lowest arena would cross them
+        // on every allocation.
+        let n = 150 * ARENA_PAGES;
+        let mut pages: Vec<PhysAddr> = Vec::with_capacity(n);
+        for _ in 0..n {
+            pages.push(kpage::alloc(Use::HeapPage).expect("kernel page"));
+        }
+        let arenas = kpage::stats().arenas;
+        for pa in pages.drain(n - 100..) {
+            kpage::free(pa);
+        }
+        let full = kpage_pairs(20_000);
+        // Then each arena pinned by one page only.
+        pages.sort_unstable_by_key(|p| p.as_usize());
+        let mut last = usize::MAX;
+        let mut kept = Vec::new();
+        for pa in pages.drain(..) {
+            let slot = pa.as_usize() >> 21;
+            if slot != last {
+                last = slot;
+                kept.push(pa);
+            } else {
+                kpage::free(pa);
+            }
+        }
+        let pinned = kpage_pairs(20_000);
+        kept.into_iter().for_each(kpage::free);
+        kpage::audit().expect("audit");
+        // The lowest-block search of the buddy (6 lists x 64 blocks at most) with a long
+        // order-9 list: 128 order-9 blocks, every other one free.
+        let blocks: Vec<_> = (0..128).filter_map(|_| frame::alloc_order(9)).collect();
+        for b in blocks.iter().step_by(2) {
+            frame::free_order(*b, 9);
+        }
+        let t = Instant::now();
+        for _ in 0..100 {
+            let b = frame::alloc_lowest(9).expect("block");
+            frame::free_order(b, 9);
+        }
+        let lowest = t.elapsed().as_nanos() as u64 / 100;
+        for b in blocks.iter().skip(1).step_by(2) {
+            frame::free_order(*b, 9);
+        }
+        kprint!(
+            "  bench kpage alloc+free: {} ns with few arenas, {} ns with {} arenas (149 full), {} ns with them each pinned by one page; buddy alloc_lowest(9)+free: {} ns\n",
+            one,
+            full,
+            arenas,
+            pinned,
+            lowest
+        );
     }
 );

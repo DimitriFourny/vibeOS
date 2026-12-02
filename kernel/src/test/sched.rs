@@ -49,11 +49,7 @@ ktest!(
         let after_first = crate::test::free_bytes_exact();
         churn(64);
         sched::sleep(Duration::from_millis(1));
-        let after_second = crate::test::free_bytes_exact();
-        assert!(
-            after_second + 2 * 4096 >= after_first,
-            "thread churn leaks frames: {after_first} -> {after_second} free pages"
-        );
+        crate::test::expect_free_back(after_first, 2 * 4096, "thread churn");
     }
 );
 
