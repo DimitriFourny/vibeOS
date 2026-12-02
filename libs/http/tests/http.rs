@@ -200,6 +200,89 @@ fn post_becomes_get_on_303_and_trace() {
     assert!(sent[1].contains("X-Test: yes\r\n"));
 }
 
+/// Follows one redirect from `from` to `to` with every credential header set; returns the
+/// second request as sent.
+fn redirected_request(from: &str, to: &str, status: u16) -> String {
+    let mut s = Site::default();
+    s.pages.insert(
+        from.into(),
+        page(&format!(
+            "HTTP/1.1 {status} Moved\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
+        )),
+    );
+    s.pages.insert(
+        Url::parse(to).unwrap().to_string(),
+        page("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+    );
+    let mut req = Request::get(Url::parse(from).unwrap());
+    for (n, v) in [
+        ("Authorization", "Bearer A"),
+        ("proxy-authorization", "Basic P"),
+        ("Cookie", "c=1"),
+        ("X-API-Key", "sk-fake"),
+        ("X-Other", "kept"),
+    ] {
+        req.headers.push((n.into(), v.into()));
+    }
+    let mut sent = Vec::new();
+    let r = http::fetch(&mut s, req, &Options::default(), "ua", &mut |t| {
+        if let Trace::RequestSent(b) = t {
+            sent.push(String::from_utf8_lossy(b).to_string());
+        }
+    })
+    .unwrap();
+    assert_eq!(r.head.status, 200);
+    assert_eq!(sent.len(), 2);
+    sent.pop().unwrap()
+}
+
+fn has_credentials(req: &str) -> [bool; 4] {
+    let l = req.to_ascii_lowercase();
+    [
+        l.contains("\r\nauthorization: bearer a\r\n"),
+        l.contains("\r\nproxy-authorization: basic p\r\n"),
+        l.contains("\r\ncookie: c=1\r\n"),
+        l.contains("\r\nx-api-key: sk-fake\r\n"),
+    ]
+}
+
+#[test]
+fn credentials_follow_only_to_the_same_origin() {
+    let none = [false; 4];
+    let all = [true; 4];
+    // Same origin (also with the default port spelled out): kept.
+    for (from, to) in [
+        ("http://h/a", "http://h/b"),
+        ("http://h/a", "/b"),
+        ("https://h/a", "https://h:443/b"),
+        ("http://h:8080/a", "http://h:8080/b"),
+    ] {
+        let to = Url::parse(from).unwrap().join(to).unwrap().to_string();
+        let r = redirected_request(from, &to, 302);
+        assert_eq!(has_credentials(&r), all, "{from} -> {to}");
+        assert!(r.contains("X-Other: kept\r\n"));
+    }
+    // Another host, port or scheme (either way): every credential header dropped, the rest
+    // kept, whatever the status.
+    for (from, to) in [
+        ("http://h/a", "http://g/b"),
+        ("http://h/a", "http://h:8080/b"),
+        ("http://h:8080/a", "http://h/b"),
+        ("https://h/a", "http://h/b"),
+        ("https://h/a", "https://h:8443/b"),
+        ("http://h/a", "https://h/b"),
+        ("https://h/a", "https://api.h/b"),
+    ] {
+        for status in [301, 302, 303, 307, 308] {
+            let r = redirected_request(from, to, status);
+            assert_eq!(has_credentials(&r), none, "{status} {from} -> {to}");
+            assert!(r.contains("X-Other: kept\r\n"), "{status} {from} -> {to}");
+        }
+    }
+    assert!(http::is_credential("X-Api-KEY") && http::is_credential("Proxy-Authorization"));
+    assert!(!http::is_credential("x-api-keys") && !http::is_credential("authorization2"));
+}
+
 #[test]
 fn hostile_responses_are_errors() {
     let cases: &[(&str, &str)] = &[

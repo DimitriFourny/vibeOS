@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::url::{Scheme, Url, UrlError};
+use crate::url::{Url, UrlError};
 
 /// Largest response head (status line + headers).
 pub const MAX_HEAD: usize = 64 * 1024;
@@ -528,6 +528,27 @@ impl Default for Options {
     }
 }
 
+/// Request headers that carry credentials: dropped by a redirect to another origin.
+pub const CREDENTIAL_HEADERS: [&str; 4] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+];
+
+/// Whether `name` is one of [`CREDENTIAL_HEADERS`] (ASCII case-insensitive).
+pub fn is_credential(name: &str) -> bool {
+    CREDENTIAL_HEADERS
+        .iter()
+        .any(|c| name.eq_ignore_ascii_case(c))
+}
+
+/// Same scheme, host and port (the URLs' ports are explicit: a default port equals its
+/// explicit spelling).
+pub fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
 /// Sends `req` and reads the response head, following redirects if asked. The body is
 /// then read from the returned [`Response`].
 pub fn fetch<K: Connector>(
@@ -599,13 +620,10 @@ pub fn fetch<K: Connector>(
             req.headers
                 .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
         }
-        // Credentials-like headers do not follow to another host, nor from https to http.
-        if next.host != req.url.host
-            || (req.url.scheme == Scheme::Https && next.scheme != Scheme::Https)
-        {
-            req.headers.retain(|(n, _)| {
-                !n.eq_ignore_ascii_case("authorization") && !n.eq_ignore_ascii_case("cookie")
-            });
+        // Credentials-like headers follow only to the same origin (scheme, host and port):
+        // never to another host or port, never from https to http.
+        if !same_origin(&req.url, &next) {
+            req.headers.retain(|(n, _)| !is_credential(n));
         }
         req.url = next;
     }

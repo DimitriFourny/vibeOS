@@ -14,9 +14,10 @@
 //! (`/etc/ssl/roots.bin` + `/data/etc/ssl/certs/*.pem`) and the URL's host; there is no
 //! switch to skip the check, and no revocation check (CRL/OCSP).
 //!
-//! Redirects (`-L`), as curl does: a redirect from `https://` to `http://` is followed (only
-//! `Authorization` and `Cookie` headers are dropped, for another host or a downgrade to
-//! http); 307/308 repeat the request with its body, 301/302 after a POST and 303 become a GET.
+//! Redirects (`-L`), as curl does: a redirect from `https://` to `http://` is followed (the
+//! credential headers `Authorization`, `Proxy-Authorization`, `Cookie` and `X-Api-Key` are
+//! dropped when the scheme, host or port changes); 307/308 repeat the request with its body,
+//! 301/302 after a POST and 303 become a GET.
 //!
 //! Exit codes follow curl: 1 unsupported protocol, 2 bad usage, 3 malformed URL, 6 could not
 //! resolve the host, 7 could not connect, 8 weird server reply, 18 partial transfer, 22 HTTP

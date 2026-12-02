@@ -195,7 +195,8 @@ userspace).
   Anything that can write `/data/etc/ssl/certs` controls HTTPS trust. No entropy or no wall clock: fails closed.
   `curl`/`wget` speak `https://` (curl exit 60 certificate refused, 35 handshake/no TLS 1.3/no entropy, 56 truncated;
   wget 5 verification, 4 network; `wget -T` also bounds reads, 900 s by default; curl `--max-time`,
-  `--connect-timeout`). Redirects follow curl/wget: https -> http is followed (credentials dropped), 307/308 resend
+  `--connect-timeout`). Redirects follow curl/wget: https -> http is followed (credential headers — `Authorization`,
+  `Proxy-Authorization`, `Cookie`, `X-Api-Key` — dropped whenever the scheme, host or port changes), 307/308 resend
   the body. Programs that only use `net::HttpConnector` do not link TLS (`tls::HttpsConnector` does both schemes).
 
 ## Graphics and UI
