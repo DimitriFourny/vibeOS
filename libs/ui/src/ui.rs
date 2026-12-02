@@ -503,8 +503,6 @@ impl<M: Clone + 'static> Ui<M> {
         self.kind(id).and_then(Kind::text).unwrap_or("")
     }
 
-    /// Sets the text of a label, button, checkbox, text field or text area. Only that widget
-    /// is repainted; layout runs only if its size changes.
     /// Empties a text field or area, overwriting its text and undo history first
     /// ([`crate::EditBuffer::wipe`]).
     pub fn wipe_text(&mut self, id: WidgetId) {
@@ -525,6 +523,8 @@ impl<M: Clone + 'static> Ui<M> {
         }
     }
 
+    /// Sets the text of a label, button, checkbox, text field or text area. Only that widget
+    /// is repainted; layout runs only if its size changes.
     pub fn set_text(&mut self, id: WidgetId, text: &str) {
         let Some(i) = self.core.index(id) else { return };
         let t = self.core.theme;

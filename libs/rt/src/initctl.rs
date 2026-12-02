@@ -32,8 +32,9 @@
 //!   does, so a later service never changes the meaning of an existing one. Unknown
 //!   operations are ignored; other messages count against the client.
 //! * init → client: [`SshdState`] ([`STATE_LEN`] bytes), a full snapshot: the latest one
-//!   read is the truth ([`Client::latest`]). Snapshots are coalesced per client: a client
-//!   that does not read gets the newest state when it reads again, never a backlog.
+//!   read is the truth ([`Client::latest`]). Snapshots are coalesced per client: what can
+//!   wait in a client's queue is bounded by the channel's queue (64), the newest last, and
+//!   a client that does not read gets the newest state when it reads again.
 //! * sshd → init ([`Reporter`], `sshd --report`: startup handle 0 is a write-only status
 //!   channel): [`Report`]s of [`REPORT_LEN`] bytes, only numbers and fixed codes, so nothing
 //!   sshd sends can put free text on a Settings page. init range-checks every field and

@@ -260,7 +260,12 @@ userspace).
   **Settings -> Remote Login** manages it with the mouse, effective at once: on/off, port, "how to connect"
   (`ssh -p PORT vibe@ADDR`, following the net watch), the host key's fingerprint (from the `.pub` file only),
   `authorized_keys` (list with fingerprints, refused lines shown, add by paste or `.pub` file, remove with a
-  confirmation; private keys refused and never stored or logged). The files stay the truth: the page rewrites
+  confirmation; private keys, also a bare OpenSSH key body, refused and never stored or logged: Settings erases
+  its own copies, the field's text and undo history included, but the compositor's clipboard keeps a paste).
+  `authorized_keys` is bytes for both sshd and the page: each line judged alone, a line that is not UTF-8 is
+  refused (listed, removable). Edits re-read the file first; a removal names the line by number and exact
+  bytes (changed meanwhile: nothing removed). The fingerprint is labelled "from the last start" unless read
+  while the server runs (sshd rewrites a missing or stale `.pub` at every start). The files stay the truth: the page rewrites
   `sshd.conf` with `vibe_ssh::conf::edit` (only `enabled`/`port` change, every other byte kept) and
   `authorized_keys` with `vibe_ssh::authorized` (sshd's own line rule), atomically, then asks init to reload.
   **Service control** (`vibe_rt::initctl`, init's side `initctl::manager`): init runs sshd inside its one wait
@@ -269,11 +274,13 @@ userspace).
   boots give one to `/bin/tests`; sshd, its children, the console shell and other apps never get one. A client
   connects (`CONNECT_MAGIC` + its channel end), receives a state snapshot (`SshdState`: phase, port, open
   sessions, refusal reason as a code, the `sshd=` override) at once and after every change (coalesced per
-  client: the latest wins, never a backlog), and sends `RELOAD_SSHD` (stop, start again, backoff reset; reloads
-  during a start or stop are folded). sshd reports to init on a write-only status channel (`--report`: listening,
+  client: what waits is bounded by the channel's queue, the newest last), and sends `RELOAD_SSHD` (stop, start
+  again, backoff reset; reloads during a start or stop are folded into one; a start that has not reported within
+  15 s counts as started, so it can be stopped). sshd reports to init on a write-only status channel (`--report`: listening,
   refusal code, logged-in count; numbers only, range-checked, cut off when it floods). init's work per wake-up is
-  bounded (connects, messages per client, reports); a client is dropped only for its own behaviour (malformed
-  messages, a queue still full after 30 s). Finding the handle: a CHANNEL startup handle with exactly those
+  bounded (connects, messages per client, reports); a client is dropped for its own behaviour (malformed
+  messages, a queue still full after 30 s, its end closed) or when init cannot write to it (`LIMIT`, other write
+  errors) or wait on it. Finding the handle: a CHANNEL startup handle with exactly those
   rights; indices 0/1 are skipped when they are READ-capable channels (streams). No snapshot within 2 s, or
   PEER_CLOSED: not managed here. Not protected by the capability: any program can write `sshd.conf` and
   `authorized_keys` (no permission bits), which applies at the next boot (keys: next connection); the

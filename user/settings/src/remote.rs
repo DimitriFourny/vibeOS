@@ -13,9 +13,18 @@
 //!   wait) as "not managed here". After writing `sshd.conf` it asks init to reload; the
 //!   status line only ever shows init's snapshots, so it stays true whoever changed what.
 //!   Keys need no reload: sshd reads `authorized_keys` at every connection.
-//! * **Never secret**: the host key is read from its `.pub` file only; a private key pasted or
-//!   chosen by mistake is refused, cleared from the field and its bytes erased; logs carry
-//!   fingerprints, never key lines.
+//! * **Never secret**: the host key is read from its `.pub` file only (sshd rewrites it from
+//!   the key it serves at every start; the fingerprint is labelled as from the last start
+//!   while the server is not running). A private key pasted or chosen by mistake is refused,
+//!   never stored or logged; Settings' own copies are erased (the field's text and undo
+//!   history through `Ui::wipe_text`, the copy taken from it, the file read buffer on every
+//!   path). Not reached: the compositor's clipboard keeps what was pasted, and text the
+//!   toolkit shaped for display is freed without erasing. Logs carry fingerprints, never key
+//!   lines.
+//! * **Edits re-read first**: `sshd.conf` and `authorized_keys` are read again just before
+//!   each edit, and a removal names the line by number and exact bytes, so a change made
+//!   elsewhere meanwhile is kept or makes the removal refuse. Between that read and the
+//!   atomic write there is no lock: a writer racing in that window loses its change.
 //! * **Live without polling**: init's snapshots arrive on a watched channel, the address in
 //!   the "how to connect" line follows the Network page's net watch.
 
@@ -63,10 +72,20 @@ pub enum RemoteMsg {
     RemoveAnswer(Option<usize>),
 }
 
+/// A listed `authorized_keys` line, computed once per read of the file.
+struct KeyRow {
+    line: usize,
+    raw: Vec<u8>,
+    ok: bool,
+    title: String,
+    detail: String,
+}
+
 #[derive(Default)]
 pub struct RemoteIds {
     status: WidgetId,
     status_error: WidgetId,
+    apply_error: WidgetId,
     switch: WidgetId,
     forced: WidgetId,
     connect_row: WidgetId,
@@ -121,6 +140,12 @@ pub fn build(b: &mut Builder<'_, Msg>, ids: &mut RemoteIds) -> WidgetId {
                             .on_toggle(|on| msg(RemoteMsg::Toggle(on)))
                             .bind(&mut ids.switch);
                     });
+                b.label("")
+                    .small()
+                    .tone(Tone::Danger)
+                    .wrap()
+                    .visible(false)
+                    .bind(&mut ids.apply_error);
                 b.caption("").wrap().visible(false).bind(&mut ids.forced);
                 b.caption("").wrap().visible(false).bind(&mut ids.note);
                 ids.connect_row = b.column().spacing(0).visible(false).children(|b| {
@@ -269,17 +294,21 @@ enum ConfFile {
 
 /// `authorized_keys` as the page last read it.
 enum KeysFile {
-    Ok(String),
+    Ok(Vec<u8>),
     Bad(&'static str),
 }
 
-/// What a confirmation is about.
-#[derive(Clone, Copy)]
+/// What a confirmation is about. A removal carries the line's identity (number and exact
+/// bytes), never a row index: the list may be rebuilt while the dialog is open.
 enum Pending {
     Off,
     Port(u16),
-    Remove(usize),
+    Remove { line: usize, raw: Vec<u8> },
 }
+
+/// Session-count log lines: at most this many in a burst, then one per interval.
+const SESSION_LOG_BURST: u32 = 6;
+const SESSION_LOG_INTERVAL_MS: u64 = 5000;
 
 pub struct RemotePage {
     pub ids: RemoteIds,
@@ -293,12 +322,22 @@ pub struct RemotePage {
     state: Option<SshdState>,
     conf: ConfFile,
     keys: KeysFile,
-    /// The rows shown: (line, raw text) of each entry, to remove exactly what was shown.
-    rows: Vec<(usize, String)>,
+    /// The rows shown, computed when the file is read.
+    rows: Vec<KeyRow>,
+    usable: usize,
     pending: Option<Pending>,
+    /// The host key's fingerprint, and whether it was read while the server ran (since it
+    /// last reported Ready): then it is the key being served.
+    host_fp: Option<String>,
+    host_live: bool,
     /// The last status logged (one line per change, for automated checks).
     logged: String,
     logged_fp: String,
+    logged_keys: (usize, usize),
+    /// Session-count lines: the last count logged, tokens left, when the last token came.
+    logged_conns: u16,
+    log_tokens: u32,
+    log_refill: u64,
 }
 
 impl RemotePage {
@@ -313,11 +352,18 @@ impl RemotePage {
             managed: Managed::Checking,
             state: None,
             conf: ConfFile::Missing,
-            keys: KeysFile::Ok(String::new()),
+            keys: KeysFile::Ok(Vec::new()),
             rows: Vec::new(),
+            usable: 0,
             pending: None,
+            host_fp: None,
+            host_live: false,
             logged: String::new(),
             logged_fp: String::new(),
+            logged_keys: (usize::MAX, 0),
+            logged_conns: 0,
+            log_tokens: SESSION_LOG_BURST,
+            log_refill: 0,
         }
     }
 
@@ -366,10 +412,14 @@ impl RemotePage {
         self.managed = Managed::NoAnswer;
     }
 
-    /// Re-reads the files (the page became visible, or after a change).
+    /// Re-reads the files (the page became visible, or after a change); after "no answer",
+    /// tries init again.
     pub fn refresh(&mut self, ui: &mut Ui<Msg>) {
+        if self.managed == Managed::NoAnswer && self.cap.is_some() {
+            self.connect();
+        }
         self.conf = read_conf();
-        self.keys = read_keys();
+        self.read_keys();
         self.show(ui);
         self.sync_port(ui);
         self.show_keys(ui);
@@ -419,16 +469,11 @@ impl RemotePage {
                 ui.set_visible(self.ids.add_error, false);
             }
             RemoteMsg::Add => {
-                let text = String::from(ui.text(self.ids.add_field));
-                let private = authorized::looks_private(&text);
-                let mut bytes = text.into_bytes();
-                if private {
-                    ui.set_text(self.ids.add_field, "");
-                }
-                let ok = self.add_key(ui, &bytes);
+                let mut bytes = String::from(ui.text(self.ids.add_field)).into_bytes();
+                let (ok, private) = self.add_key(ui, &bytes);
                 bytes.zeroize();
-                if ok {
-                    ui.set_text(self.ids.add_field, "");
+                if ok || private {
+                    ui.wipe_text(self.ids.add_field);
                     ui.set_enabled(self.ids.add_button, false);
                 }
             }
@@ -442,17 +487,23 @@ impl RemotePage {
             RemoteMsg::Chosen(Some(path)) => self.add_file(ui, &path),
             RemoteMsg::Chosen(None) => {}
             RemoteMsg::Remove(k) => {
-                let Some((_, raw)) = self.rows.get(k) else {
+                let Some(row) = self.rows.get(k) else {
                     return;
                 };
-                let what = row_title(raw);
-                let mut text = format!("{what} will no longer be able to log in.");
+                let mut text = if row.ok {
+                    format!("{} will no longer be able to log in.", row.title)
+                } else {
+                    format!("Line {} will be removed from authorized_keys.", row.line)
+                };
                 if self.state.is_some_and(|s| s.conns > 0) {
                     text.push_str(
                         " Sessions already open with it stay open: turn Remote Login off and on to close them.",
                     );
                 }
-                self.pending = Some(Pending::Remove(k));
+                self.pending = Some(Pending::Remove {
+                    line: row.line,
+                    raw: row.raw.clone(),
+                });
                 dialogs.message(
                     ui,
                     MessageBox::new("Remove this key?", &text)
@@ -463,10 +514,10 @@ impl RemotePage {
                 );
             }
             RemoteMsg::RemoveAnswer(a) => {
-                if let Some(Pending::Remove(k)) = self.pending.take()
+                if let Some(Pending::Remove { line, raw }) = self.pending.take()
                     && a == Some(0)
                 {
-                    self.remove_key(ui, k);
+                    self.remove_key(ui, line, &raw);
                 }
             }
         }
@@ -483,8 +534,11 @@ impl RemotePage {
                 self.managed = Managed::Yes;
                 let was_running = self.state.is_some_and(|o| o.phase == Phase::Running);
                 self.state = Some(s);
+                if s.phase != Phase::Running {
+                    self.host_live = false;
+                }
                 if first || (!was_running && s.phase == Phase::Running) {
-                    // A first start writes the host key; the file may have been edited.
+                    // A start (re)writes the host key's .pub; the files may have been edited.
                     self.refresh(ui);
                 } else {
                     self.show(ui);
@@ -611,20 +665,39 @@ impl RemotePage {
         ui.set_visible(self.ids.note, !note.is_empty());
         self.check_port(ui);
         self.show_nokeys(ui);
-        let log = format!(
-            "settings: remote login {} | {}{}",
-            status.to_ascii_lowercase(),
-            if on { "on" } else { "off" },
-            if running {
-                format!(" | {line} | sessions {conns}")
-            } else {
-                String::new()
-            }
-        );
+        self.show_host_note(ui);
+        let mut log = String::from("settings: remote login ");
+        log.push_str(&status.to_ascii_lowercase());
+        log.push_str(if on { " | on" } else { " | off" });
+        if running {
+            log.push_str(" | ");
+            log.push_str(&line);
+        }
         if log != self.logged {
             println!("{}", log);
             self.logged = log;
         }
+        self.log_sessions(conns);
+    }
+
+    /// One line per change of the session count, rate-limited (the count comes from sshd,
+    /// which must not be able to keep Settings logging).
+    fn log_sessions(&mut self, conns: u16) {
+        if conns == self.logged_conns {
+            return;
+        }
+        let now = self.cx.now_ms();
+        let refills = (now.saturating_sub(self.log_refill) / SESSION_LOG_INTERVAL_MS) as u32;
+        if refills > 0 {
+            self.log_tokens = (self.log_tokens + refills).min(SESSION_LOG_BURST);
+            self.log_refill = now;
+        }
+        if self.log_tokens == 0 {
+            return;
+        }
+        self.log_tokens -= 1;
+        self.logged_conns = conns;
+        println!("settings: remote login sessions {}", conns);
     }
 
     /// The status line and, for a failure, the reason (red).
@@ -694,16 +767,8 @@ impl RemotePage {
     fn failure_text(&self, st: &SshdState) -> String {
         let arg = st.reason_arg;
         match st.reason {
-            reason::CONF_LINE => {
-                let detail = match &self.conf {
-                    ConfFile::Ok(text, _) => conf::SshdConf::from_file(text).err(),
-                    _ => None,
-                };
-                match detail {
-                    Some(e) => format!("{}: {}.", conf::PATH, e),
-                    None => format!("Line {arg} of {} is not valid.", conf::PATH),
-                }
-            }
+            // (A file the page itself cannot read shows its own message before this.)
+            reason::CONF_LINE => format!("Line {arg} of {} is not valid.", conf::PATH),
             reason::CONF_UNREADABLE => format!("{} cannot be read.", conf::PATH),
             reason::BOOT_ARG => {
                 String::from("The boot argument sshd= is not on, off or a port number.")
@@ -737,8 +802,13 @@ impl RemotePage {
             ui.set_checked(self.ids.switch, true);
             self.pending = Some(Pending::Off);
             let text = format!(
-                "{} open: turning Remote Login off closes {}.",
+                "{} open: turning Remote Login off closes {}. Programs started from {} keep running.",
                 sessions_text(conns),
+                if conns == 1 {
+                    "that SSH connection"
+                } else {
+                    "those SSH connections"
+                },
                 if conns == 1 { "it" } else { "them" }
             );
             dialogs.message(
@@ -795,8 +865,9 @@ impl RemotePage {
         if conns > 0 && self.wanted().is_some_and(|w| w.0) {
             self.pending = Some(Pending::Port(p));
             let text = format!(
-                "The server restarts on port {p}: {} open will be closed.",
-                sessions_text(conns)
+                "The server restarts on port {p}: {} open, and closed by the restart. Programs started from {} keep running.",
+                sessions_text(conns),
+                if conns == 1 { "it" } else { "them" }
             );
             dialogs.message(
                 ui,
@@ -811,12 +882,18 @@ impl RemotePage {
         self.apply(ui, None, Some(p));
     }
 
-    /// Writes `sshd.conf` with the change, then asks init to apply it.
+    /// Writes `sshd.conf` with the change, then asks init to apply it. The file is read again
+    /// first: an edit made elsewhere since the page last read it is kept (see the module docs
+    /// for the window that remains).
     fn apply(&mut self, ui: &mut Ui<Msg>, enabled: Option<bool>, port: Option<u16>) {
+        self.conf = read_conf();
         let text = match &self.conf {
             ConfFile::Ok(t, _) => t.clone(),
             ConfFile::Missing => String::new(),
-            ConfFile::Bad(_) => return,
+            ConfFile::Bad(_) => {
+                self.show(ui);
+                return;
+            }
         };
         let edit = conf::Edit { enabled, port };
         let what = match (enabled, port) {
@@ -840,22 +917,29 @@ impl RemotePage {
                     }
                 })
             });
-        match result {
+        let error = match result {
             Ok(()) => {
                 println!("settings: remote login {} requested", what);
-                if let Some(c) = &self.client
-                    && let Err(e) = c.reload_sshd()
-                {
-                    println!("settings: remote login: reload not sent ({:?})", e);
+                match self.client.as_ref().map(|c| c.reload_sshd()) {
+                    Some(Ok(())) => None,
+                    Some(Err(e)) => {
+                        println!("settings: remote login: reload not sent ({:?})", e);
+                        Some(String::from(
+                            "Saved, but not applied now: the system did not take the request. It applies at the next start.",
+                        ))
+                    }
+                    None => Some(String::from(
+                        "Saved: it applies at the next start (Remote Login is not managed here).",
+                    )),
                 }
-                ui.set_visible(self.ids.port_error, false);
             }
             Err(why) => {
                 println!("settings: remote login {} failed: {}", what, why);
-                ui.set_text(self.ids.port_error, &why);
-                ui.set_visible(self.ids.port_error, true);
+                Some(why)
             }
-        }
+        };
+        ui.set_text(self.ids.apply_error, error.as_deref().unwrap_or(""));
+        ui.set_visible(self.ids.apply_error, error.is_some());
         self.conf = read_conf();
         self.show(ui);
         self.sync_port(ui);
@@ -865,51 +949,88 @@ impl RemotePage {
         matches!(self.keys, KeysFile::Ok(_))
     }
 
-    fn usable_keys(&self) -> usize {
-        match &self.keys {
-            KeysFile::Ok(t) => authorized::entries(t)
-                .iter()
-                .filter(|e| e.key.is_ok())
-                .count(),
-            KeysFile::Bad(_) => 0,
+    /// Reads `authorized_keys` and computes its rows (once per read: listing judges every
+    /// line, an Ed25519 point check each).
+    fn read_keys(&mut self) {
+        self.keys = read_keys();
+        self.rows.clear();
+        if let KeysFile::Ok(file) = &self.keys {
+            for e in authorized::entries(file) {
+                let (title, detail) = match &e.key {
+                    Ok(_) => {
+                        let c = e.comment();
+                        let t = if c.is_empty() {
+                            String::from("Key without a name")
+                        } else {
+                            shown(c, 60)
+                        };
+                        (t, e.fingerprint().unwrap_or_default())
+                    }
+                    Err(why) => {
+                        let mut t = format!("Line {}", e.line);
+                        let ty = e.key_type();
+                        if !ty.is_empty() {
+                            t.push_str(": ");
+                            t.push_str(&shown(ty, 24));
+                        }
+                        let mut d = String::from("Refused by the server: ");
+                        d.push_str(skipped_text(*why));
+                        d.push('.');
+                        (t, d)
+                    }
+                };
+                self.rows.push(KeyRow {
+                    line: e.line,
+                    raw: e.raw.to_vec(),
+                    ok: e.key.is_ok(),
+                    title,
+                    detail,
+                });
+            }
+        }
+        self.usable = self.rows.iter().filter(|r| r.ok).count();
+        let counts = (self.usable, self.rows.len() - self.usable);
+        if counts != self.logged_keys {
+            println!(
+                "settings: remote keys {} usable, {} refused",
+                counts.0, counts.1
+            );
+            self.logged_keys = counts;
         }
     }
 
     fn show_nokeys(&mut self, ui: &mut Ui<Msg>) {
         let on = self.wanted().is_some_and(|w| w.0)
             || self.state.is_some_and(|s| s.phase == Phase::Running);
-        let none = on && self.usable_keys() == 0;
+        let none = on && self.usable == 0;
         ui.set_visible(self.ids.nokeys, none);
     }
 
-    /// Rebuilds the key rows from the file.
+    /// Rebuilds the key rows.
     fn show_keys(&mut self, ui: &mut Ui<Msg>) {
-        let mut rows = Vec::new();
         let ids_box = self.ids.keys_box;
         let editable = self.keys_editable();
-        let (text, bad) = match &self.keys {
-            KeysFile::Ok(t) => (t.as_str(), None),
-            KeysFile::Bad(why) => ("", Some(*why)),
+        let bad = match &self.keys {
+            KeysFile::Ok(_) => None,
+            KeysFile::Bad(why) => Some(*why),
         };
-        let list = authorized::entries(text);
+        let rows = &self.rows;
         ui.rebuild(ids_box, |b| {
             if let Some(why) = bad {
                 b.label(why).tone(Tone::Danger).small().wrap();
                 return;
             }
-            if list.is_empty() {
+            if rows.is_empty() {
                 b.label("No keys yet: add one below.").dim();
                 return;
             }
-            for (k, e) in list.iter().enumerate() {
+            for (k, r) in rows.iter().enumerate() {
                 if k > 0 {
                     b.separator();
                 }
-                key_row(b, k, e, editable);
-                rows.push((e.line, String::from(e.raw)));
+                key_row(b, k, r, editable);
             }
         });
-        self.rows = rows;
         ui.set_enabled(
             self.ids.add_button,
             editable && !ui.text(self.ids.add_field).trim().is_empty(),
@@ -919,7 +1040,9 @@ impl RemotePage {
         self.show_nokeys(ui);
     }
 
+    /// Reads the host key's `.pub` file (sshd rewrote it at its last start).
     fn show_host_key(&mut self, ui: &mut Ui<Msg>) {
+        self.host_live = self.state.is_some_and(|s| s.phase == Phase::Running);
         let fp = read_capped(HOST_KEY_PUB, 4096)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
@@ -928,27 +1051,45 @@ impl RemotePage {
                 vibe_ssh::keys::parse_public_line(l).ok()
             })
             .map(|k| vibe_ssh::keys::fingerprint(&k));
-        let (text, note) = match &fp {
-            Some(f) => (
-                f.as_str(),
-                "ED25519. Check that ssh shows this fingerprint the first time you connect: then you know it is this computer.",
-            ),
-            None if fs::exists(HOST_KEY_PUB) => {
-                ("Unreadable", "The public host key file cannot be read.")
-            }
-            None => (
-                "Not created yet",
-                "The host key is created when the server first starts.",
-            ),
+        let text = match &fp {
+            Some(f) => f.as_str(),
+            None if fs::exists(HOST_KEY_PUB) => "Unreadable",
+            None => "Not created yet",
         };
         ui.set_text(self.ids.host_fp, text);
-        ui.set_text(self.ids.host_note, note);
-        if let Some(f) = fp
-            && f != self.logged_fp
+        if let Some(f) = &fp
+            && *f != self.logged_fp
         {
-            println!("settings: remote host key {}", f);
-            self.logged_fp = f;
+            println!(
+                "settings: remote host key {}{}",
+                f,
+                if self.host_live {
+                    ""
+                } else {
+                    " (from the last start)"
+                }
+            );
+            self.logged_fp = f.clone();
         }
+        self.host_fp = fp;
+        self.show_host_note(ui);
+    }
+
+    /// The note under the fingerprint: authoritative only while the server runs and the
+    /// `.pub` file was read since it last reported Ready.
+    fn show_host_note(&mut self, ui: &mut Ui<Msg>) {
+        let running = self.state.is_some_and(|s| s.phase == Phase::Running);
+        let note = match (&self.host_fp, self.host_live && running) {
+            (Some(_), true) => {
+                "ED25519. Check that ssh shows this fingerprint the first time you connect: then you know it is this computer."
+            }
+            (Some(_), false) => {
+                "ED25519, from the server's last start: it is read again when the server is running."
+            }
+            (None, _) if fs::exists(HOST_KEY_PUB) => "The public host key file cannot be read.",
+            (None, _) => "The host key is created when the server first starts.",
+        };
+        ui.set_text(self.ids.host_note, note);
     }
 
     fn result(&mut self, ui: &mut Ui<Msg>, ok: Option<&str>, err: Option<&str>) {
@@ -959,20 +1100,22 @@ impl RemotePage {
     }
 
     /// Adds a key line given as bytes (pasted or read from a file); never logs or keeps them.
-    fn add_key(&mut self, ui: &mut Ui<Msg>, bytes: &[u8]) -> bool {
-        self.keys = read_keys();
+    /// Returns (added, the text was a private key).
+    fn add_key(&mut self, ui: &mut Ui<Msg>, bytes: &[u8]) -> (bool, bool) {
+        self.read_keys();
         let KeysFile::Ok(file) = &self.keys else {
             self.show_keys(ui);
-            return false;
+            return (false, false);
         };
         let Ok(input) = core::str::from_utf8(bytes) else {
             self.result(ui, None, Some("This is not a text public key line."));
-            return false;
+            return (false, false);
         };
         let added = authorized::add(file, input).and_then(|out| {
             let (key, _) = authorized::check_new(input)?;
             Ok((out, vibe_ssh::keys::fingerprint(&key)))
         });
+        let private = added == Err(AddError::PrivateKey);
         let ok = match added {
             Ok((out, fp)) => match write_keys(&out) {
                 Ok(()) => {
@@ -995,9 +1138,9 @@ impl RemotePage {
                 false
             }
         };
-        self.keys = read_keys();
+        self.read_keys();
         self.show_keys(ui);
-        ok
+        (ok, private)
     }
 
     fn add_file(&mut self, ui: &mut Ui<Msg>, path: &str) {
@@ -1021,19 +1164,18 @@ impl RemotePage {
         }
     }
 
-    fn remove_key(&mut self, ui: &mut Ui<Msg>, k: usize) {
-        let Some((line, raw)) = self.rows.get(k).cloned() else {
-            return;
-        };
-        self.keys = read_keys();
+    /// Removes the line confirmed: number and exact bytes, checked against the file as it is
+    /// now (re-read): if it changed so that they no longer match, nothing is removed.
+    fn remove_key(&mut self, ui: &mut Ui<Msg>, line: usize, raw: &[u8]) {
+        self.read_keys();
         let KeysFile::Ok(file) = &self.keys else {
             self.show_keys(ui);
             return;
         };
-        match authorized::remove(file, line, &raw) {
+        match authorized::remove(file, line, raw) {
             Some(out) => match write_keys(&out) {
                 Ok(()) => {
-                    let fp = authorized::entries(&raw)
+                    let fp = authorized::entries(raw)
                         .first()
                         .and_then(Entry::fingerprint)
                         .unwrap_or_else(|| format!("line {line}"));
@@ -1042,13 +1184,16 @@ impl RemotePage {
                 }
                 Err(why) => self.result(ui, None, Some(why)),
             },
-            None => self.result(
-                ui,
-                None,
-                Some("The file changed in the meantime: here is what it holds now."),
-            ),
+            None => {
+                println!("settings: remote key not removed: the list changed");
+                self.result(
+                    ui,
+                    None,
+                    Some("Nothing removed: the list changed in the meantime. Here is what it holds now."),
+                )
+            }
         }
-        self.keys = read_keys();
+        self.read_keys();
         self.show_keys(ui);
     }
 }
@@ -1074,49 +1219,20 @@ fn shown(s: &str, max: usize) -> String {
     out
 }
 
-/// A row's name in messages: its comment, else its type.
-fn row_title(raw: &str) -> String {
-    let e = authorized::entries(raw);
-    let Some(e) = e.first() else {
-        return String::from("This key");
-    };
-    match (e.key.is_ok(), e.comment()) {
-        (true, c) if !c.is_empty() => format!("\u{201c}{}\u{201d}", shown(c, 40)),
-        (true, _) => String::from("This key"),
-        (false, _) => format!("Line {}", e.line),
-    }
-}
-
-fn key_row(b: &mut Builder<'_, Msg>, k: usize, e: &Entry<'_>, editable: bool) {
+fn key_row(b: &mut Builder<'_, Msg>, k: usize, r: &KeyRow, editable: bool) {
     b.row()
         .spacing(12)
         .min_height(48)
         .align_items(Align::Center)
         .children(|b| {
-            let ok = e.key.is_ok();
-            b.icon(if ok { Icon::Lock } else { Icon::Warning }, 20)
-                .tone(if ok { Tone::Accent } else { Tone::Warning });
-            b.column().spacing(2).fill().children(|b| match &e.key {
-                Ok(_) => {
-                    let c = e.comment();
-                    let title = if c.is_empty() {
-                        String::from("Key without a name")
-                    } else {
-                        shown(c, 60)
-                    };
-                    b.label(&title);
-                    b.label(&e.fingerprint().unwrap_or_default())
-                        .small()
-                        .dim()
-                        .mono();
-                }
-                Err(why) => {
-                    let ty = shown(e.key_type(), 24);
-                    b.label(&format!("Line {}: {}", e.line, ty));
-                    b.label(&format!("Refused by the server: {}.", skipped_text(*why)))
-                        .small()
-                        .tone(Tone::Danger)
-                        .wrap();
+            b.icon(if r.ok { Icon::Lock } else { Icon::Warning }, 20)
+                .tone(if r.ok { Tone::Accent } else { Tone::Warning });
+            b.column().spacing(2).fill().children(|b| {
+                b.label(&r.title);
+                if r.ok {
+                    b.label(&r.detail).small().dim().mono();
+                } else {
+                    b.label(&r.detail).small().tone(Tone::Danger).wrap();
                 }
             });
             b.button("Remove")
@@ -1131,18 +1247,24 @@ fn skipped_text(s: Skipped) -> &'static str {
         Skipped::UnsupportedType => "only ssh-ed25519 keys are supported",
         Skipped::Malformed => "not a valid key",
         Skipped::TooMany => "more than 64 keys",
+        Skipped::NotText => "not valid text (UTF-8)",
     }
 }
 
-/// Reads at most `max` bytes: `TOO_BIG` beyond.
+/// Reads at most `max` bytes: `TOO_BIG` beyond. The buffer is erased on every path that
+/// does not hand it back (a file chosen by mistake may be a private key).
 fn read_capped(path: &str, max: usize) -> Result<Vec<u8>, Error> {
     let f = fs::File::open(path)?;
     let mut v = alloc::vec![0u8; max + 1];
     let mut n = 0;
     while n < v.len() {
-        match f.read(&mut v[n..])? {
-            0 => break,
-            k => n += k,
+        match f.read(&mut v[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) => {
+                v.zeroize();
+                return Err(e);
+            }
         }
     }
     if n > max {
@@ -1170,23 +1292,19 @@ fn read_conf() -> ConfFile {
 
 fn read_keys() -> KeysFile {
     match read_capped(AUTHORIZED_KEYS, authorized::MAX_LEN) {
-        Err(Error::NOT_FOUND) => KeysFile::Ok(String::new()),
+        Err(Error::NOT_FOUND) => KeysFile::Ok(Vec::new()),
         Err(Error::TOO_BIG) => KeysFile::Bad(
             "authorized_keys is larger than 64 KiB: the server reads no key from it. Edit it by hand.",
         ),
         Err(_) => KeysFile::Bad("authorized_keys cannot be read."),
-        // Rewriting must keep every other line byte for byte: text only.
-        Ok(b) => match String::from_utf8(b) {
-            Ok(t) => KeysFile::Ok(t),
-            Err(_) => KeysFile::Bad("authorized_keys is not plain text (UTF-8): edit it by hand."),
-        },
+        // Bytes, as sshd reads them: a line that is not text is listed as refused.
+        Ok(b) => KeysFile::Ok(b),
     }
 }
 
-fn write_keys(text: &str) -> Result<(), &'static str> {
+fn write_keys(bytes: &[u8]) -> Result<(), &'static str> {
     if !fs::exists("/data") {
         return Err("There is no /data disk to save the key on.");
     }
-    fs::write_atomic(AUTHORIZED_KEYS, text.as_bytes())
-        .map_err(|_| "authorized_keys cannot be written.")
+    fs::write_atomic(AUTHORIZED_KEYS, bytes).map_err(|_| "authorized_keys cannot be written.")
 }
