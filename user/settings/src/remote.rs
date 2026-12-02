@@ -324,12 +324,13 @@ impl RemotePage {
     /// Connects to init (the first snapshot arrives through the event loop) and fills the
     /// page from the files.
     pub fn init(&mut self, ui: &mut Ui<Msg>) {
-        self.connect(ui);
+        self.connect();
         self.refresh(ui);
     }
 
-    fn connect(&mut self, ui: &mut Ui<Msg>) {
+    fn connect(&mut self) {
         let Some(cap) = &self.cap else {
+            println!("settings: remote login: not managed here (no capability)");
             self.managed = Managed::NoCapability;
             return;
         };

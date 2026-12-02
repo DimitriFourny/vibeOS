@@ -217,6 +217,25 @@ pub fn looks(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize)
             r.check(n > (20 * pct * pct / 10000) as u32, || {
                 format!("{tag}: no accent icon on the status card ({n} px)")
             });
+            if pct == 100 {
+                // Settings started from a terminal (not by the launcher): no capability.
+                s.chord(&["meta_l"])?;
+                sleep(400);
+                s.type_text("term")?;
+                sleep(200);
+                s.chord(&["ret"])?;
+                s.wait_serial("terminal: first output painted", Duration::from_secs(10))?;
+                sleep(300);
+                s.type_text("/bin/settings\n")?;
+                let line = s.wait_serial(
+                    "settings: remote login: not managed",
+                    Duration::from_secs(10),
+                );
+                r.check(
+                    line.as_ref().is_ok_and(|l| l.contains("(no capability)")),
+                    || format!("{tag}: Settings from a terminal: {line:?}"),
+                );
+            }
             Ok(())
         })();
         let log = s.serial_lines();
