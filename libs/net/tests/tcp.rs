@@ -934,3 +934,160 @@ fn orphan_facing_a_closed_window_is_bounded() {
     assert_eq!(n.s(0).buffer_bytes(), 0);
     let _ = s;
 }
+
+/// An accepted connection holds no port (its listener does): once the listener is closed,
+/// its TIME-WAIT keeps the 4-tuple while the port is free. A connect walking onto that
+/// port towards the same peer must take another port, not fail with AddrInUse.
+#[test]
+fn connect_skips_a_port_whose_four_tuple_is_taken() {
+    let mut n = Net::new(1, 26);
+    let lo = |p| SocketAddr::v4(Ipv4Addr::LOCALHOST, p);
+    // Listener A, client from port C; the server closes first: its side ends in
+    // TIME-WAIT, the client's is freed (port C released). Then the listener goes (A free).
+    let l = n.s(0).socket(Kind::Tcp).unwrap();
+    n.s(0).bind(l, lo(0)).unwrap();
+    n.s(0).listen(l, 4).unwrap();
+    let a = n.s(0).socket_info(l).unwrap().local.port;
+    let c = n.s(0).socket(Kind::Tcp).unwrap();
+    let now = n.now;
+    n.s(0).connect(c, lo(a), now).unwrap();
+    n.pump();
+    let (s, _) = n.s(0).accept(l).unwrap();
+    let cport = n.s(0).socket_info(c).unwrap().local.port;
+    n.s(0).close(s, now);
+    n.pump();
+    n.s(0).close(c, now);
+    n.pump();
+    n.s(0).close(l, now);
+    n.pump();
+    let mut v = Vec::new();
+    n.s(0).sockets(&mut v);
+    assert_eq!(v.len(), 1, "only the accepted side's TIME-WAIT is left");
+    assert_eq!(
+        (v[0].local.port, v[0].remote.map(|r| r.port)),
+        (a, Some(cport))
+    );
+    // Connects to port C walk through the whole ephemeral range, port A included.
+    for k in 0..16384 {
+        let x = n.s(0).socket(Kind::Tcp).unwrap();
+        let now = n.now;
+        assert_eq!(n.s(0).connect(x, lo(cport), now), Ok(()), "connect {k}");
+        assert_ne!(n.s(0).socket_info(x).unwrap().local.port, a);
+        n.s(0).close(x, now);
+    }
+    n.s(0).check_consistency().unwrap();
+}
+
+/// Loopback churn in a small ephemeral range (ports collide all the time): listeners come
+/// and go, connections close in every order, time jumps through TIME-WAIT. No connect may
+/// fail with AddrInUse while a port is left (each blocked port needs a socket of its own,
+/// so fewer sockets than ports means one is free), and the socket table stays consistent.
+#[test]
+fn port_churn_keeps_tables_consistent() {
+    const SPAN: u16 = 48;
+    let lo = |p| SocketAddr::v4(Ipv4Addr::LOCALHOST, p);
+    let mut addr_in_use = 0;
+    let mut connects = 0;
+    for seed in 1..=40u64 {
+        let mut n = Net::with(1, seed, |_, c| {
+            c.ephemeral = (50000, 50000 + SPAN - 1);
+            c.max_sockets = 4096;
+            c.buffer_budget = 1 << 30;
+        });
+        let mut r = Rng(seed * 7 + 1);
+        let mut listeners: Vec<(SocketId, u16)> = Vec::new();
+        let mut open: Vec<SocketId> = Vec::new();
+        let mut gone_ports: Vec<u16> = Vec::new();
+        for step in 0..3000 {
+            let now = n.now;
+            match r.below(100) {
+                0..=7 if listeners.len() < 4 => {
+                    let l = n.s(0).socket(Kind::Tcp).unwrap();
+                    // Sometimes the port of a listener that went away.
+                    let want = match gone_ports.pop() {
+                        Some(p) if r.chance(500) => p,
+                        _ => 0,
+                    };
+                    if n.s(0).bind(l, lo(want)).is_ok() && n.s(0).listen(l, 8).is_ok() {
+                        let p = n.s(0).socket_info(l).unwrap().local.port;
+                        listeners.push((l, p));
+                    } else {
+                        n.s(0).close(l, now);
+                    }
+                }
+                8..=10 if !listeners.is_empty() => {
+                    let (l, p) = listeners.swap_remove(r.below(listeners.len() as u64) as usize);
+                    n.s(0).close(l, now);
+                    gone_ports.push(p);
+                }
+                11..=30 => {
+                    let port = match listeners.len() {
+                        0 => 50000 + r.below(SPAN as u64) as u16,
+                        k => listeners[r.below(k as u64) as usize].1,
+                    };
+                    let c = n.s(0).socket(Kind::Tcp).unwrap();
+                    match n.s(0).connect(c, lo(port), now) {
+                        Ok(()) => {
+                            open.push(c);
+                            connects += 1;
+                        }
+                        Err(Error::AddrInUse) => {
+                            let live = n.s(0).socket_count();
+                            assert!(
+                                live > SPAN as usize,
+                                "seed {seed} step {step}: AddrInUse with {live} sockets"
+                            );
+                            addr_in_use += 1;
+                            n.s(0).close(c, now);
+                        }
+                        Err(e) => panic!("seed {seed} step {step}: connect {e:?}"),
+                    }
+                }
+                41..=60 if !listeners.is_empty() => {
+                    let (l, _) = listeners[r.below(listeners.len() as u64) as usize];
+                    if let Ok((s, _)) = n.s(0).accept(l) {
+                        open.push(s);
+                    }
+                }
+                61..=70 if !open.is_empty() => {
+                    let s = open[r.below(open.len() as u64) as usize];
+                    let _ = n.s(0).send(s, b"data", now);
+                }
+                71..=74 if !open.is_empty() => {
+                    let s = open[r.below(open.len() as u64) as usize];
+                    let mut b = [0u8; 64];
+                    let _ = n.s(0).recv(s, &mut b);
+                    let _ = n.s(0).shutdown(s, Shutdown::Write);
+                }
+                75..=92 if !open.is_empty() => {
+                    let s = open.swap_remove(r.below(open.len() as u64) as usize);
+                    let mut b = [0u8; 64];
+                    // Read first most of the time (a close with unread data resets).
+                    if r.chance(800) {
+                        while matches!(n.s(0).recv(s, &mut b), Ok(k) if k > 0) {}
+                    }
+                    n.s(0).close(s, now);
+                }
+                93..=96 => n.now += r.below(50) * MS,
+                31..=36 | 97..=99 => n.now += (1 + r.below(3)) * S,
+                _ => {}
+            }
+            n.pump();
+            if let Err(e) = n.s(0).check_consistency() {
+                panic!("seed {seed} step {step}: {e}");
+            }
+        }
+        let now = n.now;
+        for s in open.drain(..) {
+            n.s(0).close(s, now);
+        }
+        for (l, _) in listeners.drain(..) {
+            n.s(0).close(l, now);
+        }
+        n.run_for(60 * S);
+        n.s(0).check_consistency().unwrap();
+        assert_eq!(n.s(0).socket_count(), 0, "seed {seed}: sockets left");
+        assert_eq!(n.s(0).buffer_bytes(), 0, "seed {seed}: buffers left");
+    }
+    eprintln!("port churn: {connects} connects, {addr_in_use} found every port taken");
+}

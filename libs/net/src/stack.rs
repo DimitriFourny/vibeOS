@@ -50,6 +50,8 @@ pub struct Config {
     pub max_backlog: usize,
     /// Half-open (SYN-RECEIVED) connections per listener; the oldest is dropped beyond it.
     pub max_half_open: usize,
+    /// Ephemeral port range, inclusive (RFC 6335's dynamic ports by default).
+    pub ephemeral: (u16, u16),
 }
 
 impl Default for Config {
@@ -64,6 +66,7 @@ impl Default for Config {
             buffer_budget: 32 << 20,
             max_backlog: 128,
             max_half_open: 64,
+            ephemeral: (49152, 65535),
         }
     }
 }
@@ -285,7 +288,6 @@ const MAX_CTL: usize = 128;
 const MAX_CTL_BYTES: usize = 256 * 1024;
 const MAX_ARP_OUT: usize = 32;
 const MAX_LOOP: usize = 512;
-const EPHEMERAL: (u16, u16) = (49152, 65535);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AddrMode {
@@ -767,6 +769,73 @@ impl Stack {
         self.live
     }
 
+    /// Checks the socket table's invariants (tests and debugging; it walks everything):
+    ///
+    /// * `tcp_ports` counts, per local port, the sockets holding it (`port_held`): bound
+    ///   sockets, listeners, active opens. Accepted connections hold no port: they share
+    ///   their listener's, and may outlive it (TIME-WAIT, an orphan finishing its close), so
+    ///   a free port can still be part of a live 4-tuple. Port choice for a connect checks
+    ///   `tcp_conns` for that reason.
+    /// * `tcp_listen` maps each listening port to its listener (which holds the port).
+    /// * `tcp_conns` maps each connection's (local, remote) to the one socket that has it,
+    ///   and every connection is there.
+    /// * A child not yet accepted is in its listener's accept or half-open queue.
+    pub fn check_consistency(&self) -> Result<(), &'static str> {
+        let mut held: BTreeMap<u16, u32> = BTreeMap::new();
+        let mut conns = 0;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(s) = &slot.sock else { continue };
+            let Proto::Tcp(t) = &s.proto else { continue };
+            if t.port_held {
+                *held.entry(t.local.port).or_insert(0) += 1;
+            }
+            match &t.mode {
+                TcpMode::Idle => {}
+                TcpMode::Listen(_) => {
+                    if self.tcp_listen.get(&t.local.port) != Some(&(i as u16)) {
+                        return Err("listener missing from tcp_listen");
+                    }
+                    if !t.port_held {
+                        return Err("listener holds no port");
+                    }
+                }
+                TcpMode::Conn(tcb) => {
+                    conns += 1;
+                    if self.tcp_conns.get(&(tcb.local, tcb.remote)) != Some(&(i as u16)) {
+                        return Err("connection missing from tcp_conns");
+                    }
+                    if t.port_held && t.local.port != tcb.local.port {
+                        return Err("connection holds another port than its own");
+                    }
+                }
+            }
+            if let Some(p) = t.parent {
+                let queued = match self.proto(p) {
+                    Some(Proto::Tcp(TcpSock {
+                        mode: TcpMode::Listen(l),
+                        ..
+                    })) => l.accept_q.contains(&(i as u16)) || l.half_open.contains(&(i as u16)),
+                    _ => false,
+                };
+                if !queued {
+                    return Err("unaccepted child not queued by its listener");
+                }
+            }
+        }
+        if held != self.tcp_ports {
+            return Err("tcp_ports differs from the ports sockets hold");
+        }
+        if conns != self.tcp_conns.len() {
+            return Err("tcp_conns has entries no connection owns");
+        }
+        if self.tcp_listen.iter().any(|(&port, &i)| {
+            !matches!(self.proto(i), Some(Proto::Tcp(TcpSock { mode: TcpMode::Listen(_), local, .. })) if local.port == port)
+        }) {
+            return Err("tcp_listen entry is not a listener on that port");
+        }
+        Ok(())
+    }
+
     pub fn buffer_bytes(&self) -> usize {
         self.buffer_used
     }
@@ -818,11 +887,15 @@ impl Stack {
         }
     }
 
+    fn ephemeral_span(&self) -> u32 {
+        let (lo, hi) = self.cfg.ephemeral;
+        hi.saturating_sub(lo) as u32 + 1
+    }
+
     /// A free ephemeral port for `kind` (random start, linear probe).
     fn ephemeral(&mut self, kind: Kind) -> Result<u16, Error> {
-        let span = (EPHEMERAL.1 - EPHEMERAL.0) as u32 + 1;
-        let start = self.rng.below(span as u64) as u32;
-        self.ephemeral_from(kind, start)
+        let start = self.rng.below(self.ephemeral_span() as u64) as u32;
+        self.ephemeral_from(kind, start, None)
     }
 
     /// Port for a connection to `remote` (RFC 6056 algorithm 3: a keyed hash of the
@@ -830,22 +903,44 @@ impl Stack {
     /// whole range before a port comes back, so a port is never reused while the server
     /// may still hold the previous connection in TIME-WAIT (a SYN that hits one is
     /// typically answered with RST: "connection refused").
-    fn ephemeral_for(&mut self, remote: SocketAddr) -> Result<u16, Error> {
+    ///
+    /// A free port is not enough: the 4-tuple must be free too (RFC 6056 3.3.3). An
+    /// accepted connection holds no port of its own (its listener does) and can outlive
+    /// the listener, so `(src:port, remote)` may still be a live connection's, typically
+    /// one in TIME-WAIT, while `port` is free.
+    fn ephemeral_for(&mut self, src: IpAddr, remote: SocketAddr) -> Result<u16, Error> {
         let mut k = [0u8; 6];
         k[..4].copy_from_slice(&remote.ip.v4().0);
         k[4..].copy_from_slice(&remote.port.to_be_bytes());
-        let span = (EPHEMERAL.1 - EPHEMERAL.0) as u32 + 1;
         self.port_counter = self.port_counter.wrapping_add(1);
-        let start = (self.rng.hash(&k) as u32).wrapping_add(self.port_counter) % span;
-        self.ephemeral_from(Kind::Tcp, start)
+        let start =
+            (self.rng.hash(&k) as u32).wrapping_add(self.port_counter) % self.ephemeral_span();
+        self.ephemeral_from(Kind::Tcp, start, Some((src, remote)))
     }
 
-    fn ephemeral_from(&mut self, kind: Kind, start: u32) -> Result<u16, Error> {
-        let span = (EPHEMERAL.1 - EPHEMERAL.0) as u32 + 1;
+    /// First port from `start` (an offset in the range) that no socket of `kind` holds and,
+    /// with `conn`, that leaves the 4-tuple `(conn.0:port, conn.1)` unused.
+    fn ephemeral_from(
+        &self,
+        kind: Kind,
+        start: u32,
+        conn: Option<(IpAddr, SocketAddr)>,
+    ) -> Result<u16, Error> {
+        let span = self.ephemeral_span();
         for k in 0..span {
-            let p = EPHEMERAL.0 + ((start + k) % span) as u16;
+            let p = self
+                .cfg
+                .ephemeral
+                .0
+                .wrapping_add(((start + k) % span) as u16);
             let used = match kind {
-                Kind::Tcp => self.tcp_ports.contains_key(&p) || self.tcp_listen.contains_key(&p),
+                Kind::Tcp => {
+                    self.tcp_ports.contains_key(&p)
+                        || self.tcp_listen.contains_key(&p)
+                        || conn.is_some_and(|(ip, r)| {
+                            self.tcp_conns.contains_key(&(SocketAddr::new(ip, p), r))
+                        })
+                }
                 Kind::Udp => self.udp_ports.contains_key(&p),
                 Kind::Ping => self.ping_ids.contains_key(&p),
             };
@@ -1013,11 +1108,12 @@ impl Stack {
                 let port = if held {
                     bound.port
                 } else {
-                    let p = self.ephemeral_for(remote)?;
+                    let p = self.ephemeral_for(src, remote)?;
                     self.take_tcp_port(p);
                     p
                 };
                 let local = SocketAddr::new(src, port);
+                // Only for a port the application chose (`ephemeral_for` avoided it).
                 if self.tcp_conns.contains_key(&(local, remote)) {
                     if !held {
                         self.release_tcp_port(port);
