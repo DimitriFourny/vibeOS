@@ -224,6 +224,44 @@ ktest!(
 );
 
 ktest!(
+    fn frame_metadata_placement() {
+        use crate::mm::place_top_for_test as place;
+        const G: usize = 1 << 30;
+        const M: usize = 1 << 20;
+        // QEMU `-kernel` with 32 GiB: kernel at +2 MiB, DTB and initrd ~128 MiB up. The ~136 MiB
+        // of metadata go to the top of RAM, not under the initrd.
+        let ram = [(G, G + 32 * G)];
+        let holes = [(G + 2 * M, G + 4 * M), (G + 128 * M, G + 138 * M)];
+        assert_eq!(place(&ram, &holes, 136 * M), Some(G + 32 * G - 136 * M));
+        // A reservation at the very top: the highest gap that still holds it.
+        let holes2 = [(G + 2 * M, G + 4 * M), (G + 32 * G - M, G + 32 * G)];
+        assert_eq!(
+            place(&ram, &holes2, 136 * M),
+            Some(G + 32 * G - M - 136 * M)
+        );
+        // Too big for the top gap: the next one down.
+        let holes3 = [
+            (G + 4 * M, G + 6 * M),
+            (G + 32 * G - 100 * M, G + 32 * G - 99 * M),
+        ];
+        assert_eq!(
+            place(&ram, &holes3, 200 * M),
+            Some(G + 32 * G - 100 * M - 200 * M)
+        );
+        // Two RAM banks: the higher one.
+        let banks = [(G, 2 * G), (4 * G, 5 * G)];
+        assert_eq!(place(&banks, &[], 64 * M), Some(5 * G - 64 * M));
+        // Nothing large enough.
+        assert_eq!(
+            place(&[(G, G + 8 * M)], &[(G + 2 * M, G + 3 * M)], 6 * M),
+            None
+        );
+        // Exactly fits.
+        assert_eq!(place(&[(G, G + 8 * M)], &[], 8 * M), Some(G));
+    }
+);
+
+ktest!(
     fn heap_churn() {
         let mut v: Vec<u64> = Vec::new();
         for i in 0..20_000 {

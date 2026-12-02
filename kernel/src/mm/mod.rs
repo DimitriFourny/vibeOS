@@ -72,6 +72,16 @@ fn fragment_at_boot() {
     );
 }
 
+/// Self-tests of the boot-time placement arithmetic.
+#[cfg(feature = "selftest")]
+pub fn place_top_for_test(
+    ram: &[(usize, usize)],
+    holes: &[(usize, usize)],
+    need: usize,
+) -> Option<usize> {
+    place_top(ram, holes, need)
+}
+
 /// Free RAM in pages: free in the buddy plus free inside kernel arenas (those are available to
 /// kernel allocations only; user pages come from the buddy).
 pub fn free_pages() -> usize {
@@ -139,6 +149,21 @@ fn subtract(start: usize, end: usize, holes: &[(usize, usize)], mut f: impl FnMu
     if cur < end {
         f(cur, end);
     }
+}
+
+/// Where to put `need` bytes (a page multiple) of boot-time metadata: the top of the highest
+/// gap of `ram` (sorted ranges) not covered by `holes` (sorted) that holds it, so the metadata
+/// stays clear of the low addresses where kernel arenas pack. `None` if no gap is large enough.
+fn place_top(ram: &[(usize, usize)], holes: &[(usize, usize)], need: usize) -> Option<usize> {
+    let mut best = None;
+    for &(s, e) in ram {
+        subtract(s, e, holes, |a, b| {
+            if b - a >= need {
+                best = Some(b - need);
+            }
+        });
+    }
+    best
 }
 
 const fn align_up(v: usize, a: usize) -> usize {
@@ -250,19 +275,33 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         mmu::set_ttbr0(empty.as_u64());
     });
 
-    // Buddy allocator over the whole RAM span.
+    // Buddy allocator over the whole RAM span. Its metadata (a byte per page) and the kernel
+    // page descriptors (`kpage`, ~16 bytes per page) grow with RAM: they are carved out of the
+    // highest free RAM gap that holds them, not from the early bump area (bounded by the next
+    // reservation above the kernel, e.g. the initrd ~128 MiB up).
     let lo = ram.as_slice()[0].0 / PAGE_SIZE;
     let hi = ram.as_slice().iter().map(|r| r.1).max().unwrap_or(0) / PAGE_SIZE;
-    let meta = frame::alloc_pages((hi - lo).div_ceil(PAGE_SIZE))
-        .expect("mm: no memory for frame metadata");
-    let kmeta_pages = kpage::table_bytes(lo, hi).div_ceil(PAGE_SIZE);
-    let kmeta = frame::alloc_pages_zeroed(kmeta_pages).expect("mm: no memory for page descriptors");
-    // SAFETY: `meta` is a permanent early allocation of (hi - lo) bytes; RAM pages added below
-    // are unused by anything else (reserved ranges are excluded) and direct-mapped.
-    let mut buddy = unsafe { buddy::Buddy::new(lo, hi, meta.to_virt().as_mut_ptr()) };
     let (es, ee) = frame::early_finish();
     reserved.push(es, ee);
     reserved.sort();
+    let meta_bytes = align_up(hi - lo, PAGE_SIZE);
+    let kmeta_bytes = align_up(kpage::table_bytes(lo, hi), PAGE_SIZE);
+    let meta_pa = place_top(
+        ram.as_slice(),
+        reserved.as_slice(),
+        meta_bytes + kmeta_bytes,
+    )
+    .expect("mm: no free RAM range holds the frame metadata");
+    reserved.push(meta_pa, meta_pa + meta_bytes + kmeta_bytes);
+    reserved.sort();
+    let kmeta = PhysAddr::new(meta_pa + meta_bytes);
+    // SAFETY: the range was just reserved from RAM (direct-mapped by the tables above), so
+    // nothing else uses it; the kernel page tables are zeroed as `kpage::init` requires.
+    unsafe { core::ptr::write_bytes(kmeta.to_virt().as_mut_ptr::<u8>(), 0, kmeta_bytes) };
+    // SAFETY: `meta_pa` starts a permanent reservation of (hi - lo) bytes or more; RAM pages
+    // added below are unused by anything else (reserved ranges are excluded) and direct-mapped.
+    let mut buddy =
+        unsafe { buddy::Buddy::new(lo, hi, PhysAddr::new(meta_pa).to_virt().as_mut_ptr()) };
     for &(s, e) in ram.as_slice() {
         subtract(s, e, reserved.as_slice(), |a, b| {
             buddy.add_range(a / PAGE_SIZE, b / PAGE_SIZE)
@@ -270,7 +309,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     }
     let (free, managed) = (buddy.free_count(), buddy.managed_count());
     frame::install(buddy);
-    // SAFETY: `kmeta` is a permanent, zeroed early allocation of `table_bytes(lo, hi)` bytes
+    // SAFETY: `kmeta` starts a permanent, zeroed reservation of `table_bytes(lo, hi)` bytes
     // (page aligned), direct-mapped.
     unsafe { kpage::init(lo, hi, kmeta) };
 
@@ -279,7 +318,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
 
     let total: usize = ram.as_slice().iter().map(|r| r.1 - r.0).sum();
     crate::info!(
-        "mm: {} MiB RAM, {} KiB free in buddy ({} pages managed), kernel {:#x}..{:#x} ({} KiB), early tables {} KiB (page descriptors {} KiB)",
+        "mm: {} MiB RAM, {} KiB free in buddy ({} pages managed), kernel {:#x}..{:#x} ({} KiB), early tables {} KiB, frame metadata {} KiB at {:#x}",
         total >> 20,
         free * 4,
         managed,
@@ -287,6 +326,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         kernel_end_pa,
         kernel_image_size() >> 10,
         (ee - es) >> 10,
-        kmeta_pages * 4
+        (meta_bytes + kmeta_bytes) >> 10,
+        meta_pa
     );
 }
