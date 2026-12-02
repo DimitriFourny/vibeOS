@@ -121,8 +121,12 @@ pub fn cpus() -> u32 {
     sysinfo::system().map_or(1, |s| s.cpu_count)
 }
 
+/// Free memory in all: what applications can get (`SysInfo::free_ram`) plus the free pages the
+/// kernel keeps in its arenas. Leak checks compare this figure: the kernel taking or returning
+/// an arena moves memory between the two without anything being lost.
 pub fn free_ram() -> u64 {
-    sysinfo::system().expect("sysinfo").free_ram
+    let m = meminfo();
+    m.free_ram + m.arena_free
 }
 
 /// `info::MEMORY` (physical memory and the kernel heap in detail).
@@ -159,7 +163,7 @@ pub fn mem_line(what: &str) {
     println!(
         "  mem {}: free {} KiB, {} % in blocks >= 4 MiB, {} free 4 MiB regions; arenas {} ({} KiB free), fallback pages {}; kernel pages: slab {}, heap {}, tables {}, stacks {}, vmo {}; heap {} KiB held, {} KiB in use; slabs {}/{} made/freed, arenas {}/{} taken/returned",
         what,
-        m.free_ram / 1024,
+        (m.free_ram + m.arena_free) / 1024,
         pct,
         regions,
         m.arenas,
@@ -183,7 +187,7 @@ pub fn mem_line(what: &str) {
 /// space of its slabs come and go with no leak, so leak checks compare this figure.
 pub fn free_ram_exact() -> u64 {
     let m = meminfo();
-    m.free_ram + m.heap_footprint - m.heap_in_use
+    m.free_ram + m.arena_free + m.heap_footprint - m.heap_in_use
 }
 
 static TESTS: &[&[Test]] = &[

@@ -81,7 +81,7 @@ pub fn baseline() -> Baseline {
     Baseline {
         procs: s.process_count,
         threads: s.thread_count,
-        free: s.free_ram,
+        free: crate::free_ram(),
         heap: s.kernel_heap,
     }
 }
@@ -101,12 +101,13 @@ pub fn settle(b: &Baseline, what: &str) {
     // Free RAM comes back except for kernel heap growth (slab pages are kept) and page-table
     // pages of our own address space.
     let heap_grown = s.kernel_heap.saturating_sub(b.heap);
-    let lost = b.free.saturating_sub(s.free_ram);
+    let free = crate::free_ram();
+    let lost = b.free.saturating_sub(free);
     println!(
         "  soak {}: free RAM {} -> {} KiB (lost {} KiB), kernel heap +{} KiB",
         what,
         b.free / 1024,
-        s.free_ram / 1024,
+        free / 1024,
         lost / 1024,
         heap_grown / 1024
     );

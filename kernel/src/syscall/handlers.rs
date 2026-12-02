@@ -770,7 +770,7 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
             }
             let si = SysInfo {
                 total_ram: (f.managed_pages * mm::PAGE_SIZE) as u64,
-                free_ram: (mm::free_pages() * mm::PAGE_SIZE) as u64,
+                free_ram: (f.free_pages * mm::PAGE_SIZE) as u64,
                 uptime_ns: time::now_ns(),
                 cpu_count: percpu::online_count() as u32,
                 process_count: proc::live_processes() as u32,
@@ -790,6 +790,11 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
         }
         info::MEMORY => {
             let (hist, _) = mm::frame::fragmentation();
+            const _: () = assert!(
+                mm::frame::MAX_ORDER < 16,
+                "MemInfo::free_blocks holds 16 orders"
+            );
+            let (buddy_free, arena_free) = mm::kpage::free_pages();
             let k = mm::kpage::stats();
             let hs = mm::heap::stats();
             let u = |x: mm::kpage::Use| k.by_use[x as usize] as u32;
@@ -797,8 +802,8 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
             free_blocks[..hist.len()].copy_from_slice(&hist);
             let mi = vibe_abi::MemInfo {
                 total_ram: (mm::frame::stats().managed_pages * mm::PAGE_SIZE) as u64,
-                free_ram: (mm::free_pages() * mm::PAGE_SIZE) as u64,
-                arena_free: (k.arena_free_pages * mm::PAGE_SIZE) as u64,
+                free_ram: (buddy_free * mm::PAGE_SIZE) as u64,
+                arena_free: (arena_free * mm::PAGE_SIZE) as u64,
                 free_blocks,
                 arenas: k.arenas as u32,
                 fallback_pages: k.fallback_pages as u32,

@@ -1338,6 +1338,8 @@ pub struct ThreadInfo {
 #[derive(Clone, Copy, Debug)]
 pub struct SysInfo {
     pub total_ram: u64,
+    /// Bytes applications can still get (free in the frame allocator). Free pages the kernel
+    /// keeps in its arenas are not counted: see `MemInfo::arena_free`.
     pub free_ram: u64,
     pub uptime_ns: u64,
     pub cpu_count: u32,
@@ -1370,8 +1372,9 @@ pub struct SysInfo {
 pub struct MemInfo {
     /// Bytes managed by the frame allocator (as `SysInfo::total_ram`).
     pub total_ram: u64,
-    /// Free bytes (as `SysInfo::free_ram`): in the frame allocator plus free pages inside
-    /// kernel arenas (`arena_free`, usable by the kernel only).
+    /// Free bytes in the frame allocator (as `SysInfo::free_ram`: what applications can get),
+    /// and free bytes inside kernel arenas (usable by kernel allocations only). Free memory in
+    /// all is their sum.
     pub free_ram: u64,
     pub arena_free: u64,
     /// Free blocks in the frame allocator per order (a block of order k is 4 KiB << k).

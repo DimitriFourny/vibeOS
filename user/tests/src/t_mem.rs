@@ -263,7 +263,7 @@ fn protect() {
 
 fn vmo_lifetime() {
     // Pages live while either a handle or a mapping does; all freed after both go.
-    let base = vibe_rt::sysinfo::system().unwrap().free_ram;
+    let base = crate::free_ram();
     let v = Vmo::create(64 * 4096).unwrap();
     let m = v.map(0, 64 * 4096, vmo::READ | vmo::WRITE).unwrap();
     // SAFETY: inside our mapping.
@@ -275,10 +275,10 @@ fn vmo_lifetime() {
     drop(v);
     // SAFETY: the mapping keeps the VMO alive.
     unsafe { check_eq!(m.as_ptr().add(63 * 4096).read_volatile(), 1) };
-    let used = base.saturating_sub(vibe_rt::sysinfo::system().unwrap().free_ram);
+    let used = base.saturating_sub(crate::free_ram());
     check!(used >= 64 * 4096, "only {} bytes used", used);
     drop(m);
-    let after = vibe_rt::sysinfo::system().unwrap().free_ram;
+    let after = crate::free_ram();
     check!(
         after + 16 * 4096 >= base,
         "pages not freed: {} -> {}",
@@ -288,15 +288,15 @@ fn vmo_lifetime() {
 }
 
 fn large_alloc() {
-    let before = vibe_rt::sysinfo::system().unwrap().free_ram;
+    let before = crate::free_ram();
     let mut v: Vec<u8> = core::hint::black_box(alloc::vec![0x5a; 8 << 20]);
     v[(8 << 20) - 1] = 1;
     core::hint::black_box(&mut v);
     check_eq!(v[12345], 0x5a);
-    let during = vibe_rt::sysinfo::system().unwrap().free_ram;
+    let during = crate::free_ram();
     check!(before - during >= 8 << 20);
     drop(v);
-    let after = vibe_rt::sysinfo::system().unwrap().free_ram;
+    let after = crate::free_ram();
     check!(
         after + (1 << 20) >= before,
         "large free not returned: {} -> {}",
