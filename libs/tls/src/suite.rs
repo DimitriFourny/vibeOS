@@ -369,6 +369,36 @@ impl Sealer {
         s
     }
 
+    /// A sealer whose next record is number `seq` (`u64::MAX`: every seal fails, the
+    /// sequence being exhausted): tests of the record layer's error path only.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn new_at(suite: CipherSuite, secret: &Secret, seq: u64) -> Sealer {
+        let (mut key, mut iv) = ([0u8; 32], [0u8; 12]);
+        traffic_key(suite, secret, &mut key, &mut iv);
+        let s = match suite {
+            CipherSuite::ChaCha20Poly1305Sha256 => {
+                let mut k = Box::new(SealingKey::new_at(ChaCha20Poly1305::unkeyed(), &iv, seq));
+                let _ = k.set_key(&key);
+                Sealer::ChaCha(k)
+            }
+            CipherSuite::Aes128GcmSha256 => {
+                let mut k = Box::new(SealingKey::new_at(Aes128Gcm::unkeyed(), &iv, seq));
+                if let Some(k16) = key.first_chunk::<16>() {
+                    let _ = k.set_key(k16);
+                }
+                Sealer::Aes128(k)
+            }
+            CipherSuite::Aes256GcmSha384 => {
+                let mut k = Box::new(SealingKey::new_at(Aes256Gcm::unkeyed(), &iv, seq));
+                let _ = k.set_key(&key);
+                Sealer::Aes256(k)
+            }
+        };
+        key.zeroize();
+        iv.zeroize();
+        s
+    }
+
     pub fn sequence(&self) -> u64 {
         match self {
             Sealer::ChaCha(k) => k.sequence(),

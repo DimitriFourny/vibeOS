@@ -5,6 +5,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::error::Result;
+use crate::record::{APPLICATION_DATA, RecordOut};
 use crate::suite::{CipherSuite, Opener, Sealer, Secret, expand_label};
 
 /// What must not be found in dead stack after the record keys of `secret` were made (and
@@ -56,4 +58,23 @@ pub fn seal_and_open_record(suite: CipherSuite, secret: &[u8]) -> bool {
         return false;
     };
     open.open(&aad, &mut buf, &tag).is_ok() && buf == [0x55; 300]
+}
+
+/// Appends `data` as application-data records to `out` (any length and capacity: the state
+/// a client's output buffer may be in), exactly as `Client::write` does, with the record
+/// protection of `secret` starting at record `seq` (`u64::MAX`: sealing fails, the error
+/// path). Returns the buffer and the result.
+pub fn push_records(
+    suite: CipherSuite,
+    secret: &[u8],
+    seq: u64,
+    out: Vec<u8>,
+    data: &[u8],
+) -> (Vec<u8>, Result<()>) {
+    let s = Secret::from_slice(secret);
+    let mut o = RecordOut::new();
+    o.key = Some(Sealer::new_at(suite, &s, seq));
+    o.out = out;
+    let r = o.push(APPLICATION_DATA, data);
+    (core::mem::take(&mut o.out), r)
 }

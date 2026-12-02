@@ -195,39 +195,36 @@ pub fn exchange(agent: &mut Agent, dir: &Direct, input: &mut In, ui: &mut Ui) {
         Some(s) => s,
         None => return,
     };
-    // Send: the head (with the key) in records of its own, then the body. The TLS layer
-    // copies plaintext into its output buffer and seals it there; a small first write keeps
-    // that buffer from being reallocated with the key in it (it grows by doubling).
-    let head_len = split + auth_name.len() + 2 + auth_prefix.len() + rec.key.len() + 4;
-    for part in [0..head_len, head_len..wire.len()] {
-        let mut sent = part.start;
-        while sent < part.end {
-            match s.try_write(&wire.as_slice()[sent..part.end]) {
-                Ok(n) => sent += n,
-                Err(e) => {
-                    drop(wire);
-                    return io_failure(agent, ui, &e, host);
-                }
+    // Send. The TLS layer copies plaintext into its output buffer and seals it there, room
+    // for each whole record reserved first, so no copy of the key is left in a freed block
+    // (`vibe-tls` tests/record_heap.rs).
+    let mut sent = 0;
+    while sent < wire.len() {
+        match s.try_write(&wire.as_slice()[sent..]) {
+            Ok(n) => sent += n,
+            Err(e) => {
+                drop(wire);
+                return io_failure(agent, ui, &e, host);
             }
-            if sent < part.end || s.wants_write() {
-                let sig = signals::WRITABLE | signals::PEER_CLOSED;
-                match input.wait(&[wait_item(&s, sig)], Some(Instant::after(IDLE_TIMEOUT))) {
-                    Wake::Interrupt | Wake::Hangup => {
+        }
+        if sent < wire.len() || s.wants_write() {
+            let sig = signals::WRITABLE | signals::PEER_CLOSED;
+            match input.wait(&[wait_item(&s, sig)], Some(Instant::after(IDLE_TIMEOUT))) {
+                Wake::Interrupt | Wake::Hangup => {
+                    drop(wire);
+                    return agent.cancel(&mut |e| ui.event(e));
+                }
+                Wake::Timeout => {
+                    drop(wire);
+                    return agent.transport(
+                        Transport::Other(String::from("timed out sending the request")),
+                        &mut |e| ui.event(e),
+                    );
+                }
+                Wake::Ready => {
+                    if let Err(e) = s.try_flush() {
                         drop(wire);
-                        return agent.cancel(&mut |e| ui.event(e));
-                    }
-                    Wake::Timeout => {
-                        drop(wire);
-                        return agent.transport(
-                            Transport::Other(String::from("timed out sending the request")),
-                            &mut |e| ui.event(e),
-                        );
-                    }
-                    Wake::Ready => {
-                        if let Err(e) = s.try_flush() {
-                            drop(wire);
-                            return io_failure(agent, ui, &e, host);
-                        }
+                        return io_failure(agent, ui, &e, host);
                     }
                 }
             }

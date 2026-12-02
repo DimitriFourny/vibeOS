@@ -17,6 +17,8 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use vibe_crypto::zeroize::Zeroize;
+
 use crate::error::{Error, Result, alert};
 use crate::suite::{Opener, Sealer};
 
@@ -273,7 +275,8 @@ impl RecordOut {
                 Ok(())
             }
             Err(e) => {
-                // Never leave plaintext in the output.
+                // Never leave plaintext in the output, nor in its spare capacity.
+                self.out[at..].zeroize();
                 self.out.truncate(at);
                 Err(e)
             }
