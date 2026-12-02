@@ -117,13 +117,20 @@ pub fn settle(b: &Baseline, what: &str) {
         lost / 1024,
         heap_grown / 1024
     );
-    check!(heap_grown < 16 * 1024 * 1024, "{}: kernel heap grew {} KiB", what, heap_grown / 1024);
+    check!(
+        heap_grown < 16 * 1024 * 1024,
+        "{}: kernel heap grew {} KiB",
+        what,
+        heap_grown / 1024
+    );
 }
 
 fn spawn_child(mode: &str, args: &[&str], hs: Vec<Handle>, cpu: Option<u32>) -> Option<Process> {
     let mut m = alloc::string::String::from("child:");
     m.push_str(mode);
-    let mut cmd = process::Command::new("/bin/tests").arg(&m).args(args.iter().copied());
+    let mut cmd = process::Command::new("/bin/tests")
+        .arg(&m)
+        .args(args.iter().copied());
     for h in hs {
         cmd = cmd.handle(h);
     }
@@ -336,22 +343,23 @@ pub fn hold_child() -> i32 {
                         let v = Vmo::create(64 * 1024).unwrap();
                         let m = v.map(0, 64 * 1024, vmo::READ | vmo::WRITE).unwrap();
                         // SAFETY: inside our own RW mapping.
-                        unsafe { m.as_mut_ptr().add(4096 * (n as usize % 16)).write_volatile(1) };
+                        unsafe {
+                            m.as_mut_ptr()
+                                .add(4096 * (n as usize % 16))
+                                .write_volatile(1)
+                        };
                         let (a, b) = Channel::create().unwrap();
                         let _ = ch2.write(b"v", &mut vec![v.into_handle(), a.into_handle()]);
                         drop(b);
                     }
                     1 => {
-                        let _ = sys::futex_wait(
-                            futex.as_ptr(),
-                            0,
-                            sys::clock_get() + 2_000_000,
-                        );
+                        let _ = sys::futex_wait(futex.as_ptr(), 0, sys::clock_get() + 2_000_000);
                     }
                     2 => {
-                        let _ = ch2.as_handle().wait(signals::READABLE, Some(Instant::after(
-                            Duration::from_millis(3),
-                        )));
+                        let _ = ch2.as_handle().wait(
+                            signals::READABLE,
+                            Some(Instant::after(Duration::from_millis(3))),
+                        );
                     }
                     _ => {
                         let t = sysinfo::Timer::create().unwrap();
@@ -391,7 +399,11 @@ fn spawn_kill_storm() {
             drop(a);
         }
         let code = p.wait().unwrap();
-        check!(code == EXIT_KILLED || ok_exit(code), "hold child exited with {}", code);
+        check!(
+            code == EXIT_KILLED || ok_exit(code),
+            "hold child exited with {}",
+            code
+        );
     };
     round(&mut rng);
     let b = baseline();
@@ -600,7 +612,8 @@ fn display_storm() {
     // Presents still complete.
     let _ = d.present(&[Rect::new(0, 0, 16, 16)]);
     check!(
-        d.wait_present_done(Some(Instant::after(Duration::from_secs(2)))).is_ok(),
+        d.wait_present_done(Some(Instant::after(Duration::from_secs(2))))
+            .is_ok(),
         "present never completed after the storm"
     );
     settle(&b, "display");
@@ -634,7 +647,9 @@ fn timer_storm() {
                     let mut late = 0u64;
                     while Instant::now() < end {
                         match rng.below(6) {
-                            0 if timers.len() < 16 => timers.push(sysinfo::Timer::create().unwrap()),
+                            0 if timers.len() < 16 => {
+                                timers.push(sysinfo::Timer::create().unwrap())
+                            }
                             1 if !timers.is_empty() => {
                                 let i = rng.below(timers.len() as u64) as usize;
                                 timers.swap_remove(i);
@@ -644,7 +659,9 @@ fn timer_storm() {
                                 let dl = match rng.below(4) {
                                     0 => None,
                                     1 => Some(Instant::from_nanos(1)),
-                                    2 => Some(Instant::after(Duration::from_micros(rng.below(500)))),
+                                    2 => {
+                                        Some(Instant::after(Duration::from_micros(rng.below(500))))
+                                    }
                                     _ => Some(Instant::after(Duration::from_secs(3600))),
                                 };
                                 let _ = timers[i].set(dl);
@@ -655,7 +672,10 @@ fn timer_storm() {
                                 let t0 = Instant::now();
                                 if timers[i]
                                     .as_handle()
-                                    .wait(signals::SIGNALED, Some(Instant::after(Duration::from_micros(us))))
+                                    .wait(
+                                        signals::SIGNALED,
+                                        Some(Instant::after(Duration::from_micros(us))),
+                                    )
                                     .is_ok()
                                 {
                                     fired += 1;
@@ -707,7 +727,9 @@ pub fn eat_child(args: &[&str]) -> i32 {
             // report progress first.
             loop {
                 let Ok(v) = Vmo::create(4 << 20) else { break };
-                let Ok(m) = v.map(0, 4 << 20, vmo::READ | vmo::WRITE) else { break };
+                let Ok(m) = v.map(0, 4 << 20, vmo::READ | vmo::WRITE) else {
+                    break;
+                };
                 let _ = ready.write(&n.to_le_bytes(), &mut Vec::new());
                 for p in 0..1024 {
                     // SAFETY: inside our RW mapping.
