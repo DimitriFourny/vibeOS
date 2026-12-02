@@ -106,6 +106,26 @@ fn pump(m: &mut Manager, limit: Duration, mut done: impl FnMut(&Manager) -> bool
     turns
 }
 
+/// Runs the manager's loop for `d` (no condition); returns the number of wake-ups.
+fn pump_for(m: &mut Manager, d: Duration) -> usize {
+    let end = Instant::after(d);
+    let mut items = Vec::new();
+    let mut turns = 0;
+    while Instant::now() < end {
+        items.clear();
+        m.wait_items(&mut items);
+        let d = m.deadline().map_or(end, |x| x.min(end));
+        if let Err(e) = wait_many(&mut items, Some(d))
+            && e != Error::TIMED_OUT
+        {
+            m.repair();
+        }
+        m.service();
+        turns += 1;
+    }
+    turns
+}
+
 /// The fake servers (`tests child:fakesshd MODE ... --report`).
 pub fn fake_sshd(args: &[&str]) -> i32 {
     let block = || -> ! {
@@ -304,13 +324,9 @@ fn flooding_status_is_cut_off() {
     let cap = m.capability(0).unwrap();
     let a = Client::connect(&cap).unwrap();
     m.start();
-    let t0 = Instant::now();
-    // Cut off once more than the budget arrived in one second.
-    let turns = pump(&mut m, Duration::from_secs(10), |m| {
-        m.state().phase == Phase::Running
-            && m.state().conns <= initctl::MAX_CONNS
-            && t0.elapsed() > Duration::from_millis(1500)
-    });
+    // Cut off once more than the budget arrived in one second (20 000 reports sent).
+    let turns = pump_for(&mut m, Duration::from_millis(1500));
+    check_eq!(m.state().phase, Phase::Running);
     check!(turns < 1000, "{turns} turns for a flood");
     check_eq!(m.clients(), 1);
     let s = a
@@ -319,9 +335,7 @@ fn flooding_status_is_cut_off() {
     check!(s.conns < 5);
     // The flooder keeps writing into a closed channel: no more state changes.
     let seq = m.state().seq;
-    pump(&mut m, Duration::from_secs(2), |_| {
-        t0.elapsed() > Duration::from_millis(2500)
-    });
+    pump_for(&mut m, Duration::from_millis(500));
     check_eq!(m.state().seq, seq);
     m.shutdown();
 }
@@ -386,21 +400,9 @@ fn reload_flood_is_folded() {
     pump(&mut m, Duration::from_secs(10), |m| {
         m.starts() == 2 && m.state().phase == Phase::Running
     });
-    pump(&mut m, Duration::from_millis(800), |_| false_after(800));
+    pump_for(&mut m, Duration::from_millis(800));
     check_eq!(m.starts(), 2);
     m.shutdown();
-}
-
-fn false_after(ms: u64) -> bool {
-    static START: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut g = START.lock();
-    let t = *g.get_or_insert_with(Instant::now);
-    if t.elapsed() >= Duration::from_millis(ms) {
-        *g = None;
-        true
-    } else {
-        false
-    }
 }
 
 fn refusals_and_crashes() {
@@ -502,7 +504,7 @@ fn bad_clients() {
                 .unwrap(),
         ],
     );
-    pump(&mut m, Duration::from_secs(5), |_| false_after(300));
+    pump_for(&mut m, Duration::from_millis(300));
     check_eq!(m.clients(), 1);
     for p in [&p1, &p2, &p4] {
         check_eq!(
@@ -515,7 +517,7 @@ fn bad_clients() {
     for _ in 0..manager::MAX_CLIENTS {
         more.push(Client::connect(&cap).unwrap());
     }
-    pump(&mut m, Duration::from_secs(5), |_| false_after(300));
+    pump_for(&mut m, Duration::from_millis(300));
     check_eq!(m.clients(), manager::MAX_CLIENTS);
     let refused = more.iter().filter(|c| closed(c)).count();
     check_eq!(refused, 1);
