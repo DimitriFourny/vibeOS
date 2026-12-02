@@ -10,6 +10,7 @@
 //!
 //! The Network page (`network`) is the exception to "no Apply button": it talks to the kernel,
 //! not the compositor, and a half-typed address must not be applied (see its module docs).
+//! The Remote Login page (`remote`) manages the SSH server through init (see its module docs).
 
 #![no_std]
 #![no_main]
@@ -20,10 +21,12 @@ mod clock;
 mod network;
 mod pages;
 mod preview;
+mod remote;
 
 use alloc::format;
 use alloc::string::String;
 
+use vibe_app::dialogs::{DialogMsg, Dialogs};
 use vibe_app::{Context, Resolution, Setting, Settings, WindowOptions};
 use vibe_rt::fs;
 use vibe_rt::process::Command;
@@ -34,18 +37,20 @@ use pages::Ids;
 vibe_rt::entry!(main);
 
 /// Sidebar sections, in order.
-pub const SECTIONS: [(&str, Icon); 7] = [
+pub const SECTIONS: [(&str, Icon); 8] = [
     ("Appearance", Icon::Sun),
     ("Display", Icon::Grid),
     ("Network", Icon::Network),
+    ("Remote Login", Icon::Terminal),
     ("Keyboard", Icon::Edit),
     ("Date & time", Icon::Clock),
     ("Storage", Icon::Folder),
     ("About", Icon::Info),
 ];
 const NETWORK: usize = 2;
-const DATE_TIME: usize = 4;
-const STORAGE: usize = 5;
+const REMOTE: usize = 3;
+const DATE_TIME: usize = 5;
+const STORAGE: usize = 6;
 
 #[derive(Clone)]
 pub enum Msg {
@@ -65,6 +70,14 @@ pub enum Msg {
     Resolution(usize),
     Scale(usize),
     Net(network::NetMsg),
+    Remote(remote::RemoteMsg),
+    Dialog(DialogMsg),
+}
+
+impl From<DialogMsg> for Msg {
+    fn from(m: DialogMsg) -> Msg {
+        Msg::Dialog(m)
+    }
 }
 
 struct SettingsApp {
@@ -84,6 +97,8 @@ struct SettingsApp {
     /// A resolution was asked for and the compositor has not answered yet.
     pending_res: Option<Resolution>,
     net: network::NetPage,
+    remote: remote::RemotePage,
+    dialogs: Dialogs<Msg>,
 }
 
 impl SettingsApp {
@@ -99,6 +114,7 @@ impl SettingsApp {
         };
         let mut ids = pages::build(ui, &settings);
         let net = network::NetPage::new(core::mem::take(&mut ids.net), cx);
+        let remote = remote::RemotePage::new(core::mem::take(&mut ids.remote), cx);
         cx.watch_settings(|s| Msg::Settings(s.clone()));
         cx.on_visibility(Msg::Visible);
         let mut a = SettingsApp {
@@ -116,8 +132,11 @@ impl SettingsApp {
             modes: alloc::vec::Vec::new(),
             pending_res: None,
             net,
+            remote,
+            dialogs: Dialogs::new(),
         };
         a.net.init(ui);
+        a.remote.init(ui);
         // `settings --page N` opens a section directly (tests, shortcuts).
         let mut args = vibe_rt::process::args().skip(1);
         while let Some(a0) = args.next() {
@@ -138,6 +157,9 @@ impl SettingsApp {
         }
         if self.section == STORAGE {
             self.refresh_storage(ui);
+        }
+        if self.section == REMOTE {
+            self.remote.refresh(ui);
         }
         self.update_ticking(ui);
     }
@@ -212,6 +234,7 @@ impl SettingsApp {
         self.apply_display(ui);
         let s = &self.settings;
         let (tz, h24) = (s.tz_minutes, s.clock_24h);
+        self.dialogs.set_clock(tz, h24);
         self.redraw_tiles(ui);
         self.net.draw_glyph(ui);
         if self.ticking {
@@ -489,7 +512,15 @@ impl App for SettingsApp {
                     self.set(Setting::Scale(p));
                 }
             }
-            Msg::Net(m) => self.net.update(ui, m),
+            Msg::Net(m) => {
+                let changed = matches!(m, network::NetMsg::Changed);
+                self.net.update(ui, m);
+                if changed {
+                    self.remote.net_changed(ui);
+                }
+            }
+            Msg::Remote(m) => self.remote.update(ui, &mut self.dialogs, m),
+            Msg::Dialog(m) => self.dialogs.update(ui, m),
             Msg::OpenAbout => match Command::new("/bin/about").spawn() {
                 Ok(_) => {}
                 Err(e) => vibe_rt::println!("settings: cannot start /bin/about: {:?}", e),
