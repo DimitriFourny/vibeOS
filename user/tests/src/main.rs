@@ -137,6 +137,48 @@ pub fn meminfo() -> vibe_rt::abi::MemInfo {
     m
 }
 
+/// How fragmented free RAM is: (percent of free memory in blocks of 4 MiB or more, fully free
+/// 4 MiB regions).
+pub fn large_free() -> (u64, u64) {
+    let m = meminfo();
+    let (mut big, mut all, mut regions) = (0u64, 0u64, 0u64);
+    for (k, &n) in m.free_blocks.iter().enumerate() {
+        all += (n as u64) << k;
+        if k >= 10 {
+            big += (n as u64) << k;
+            regions += (n as u64) << (k - 10);
+        }
+    }
+    (big * 100 / all.max(1), regions)
+}
+
+/// One line about memory: fragmentation and the kernel's pages.
+pub fn mem_line(what: &str) {
+    let m = meminfo();
+    let (pct, regions) = large_free();
+    println!(
+        "  mem {}: free {} KiB, {} % in blocks >= 4 MiB, {} free 4 MiB regions; arenas {} ({} KiB free), fallback pages {}; kernel pages: slab {}, heap {}, tables {}, stacks {}, vmo {}; heap {} KiB held, {} KiB in use; slabs {}/{} made/freed, arenas {}/{} taken/returned",
+        what,
+        m.free_ram / 1024,
+        pct,
+        regions,
+        m.arenas,
+        m.arena_free / 1024,
+        m.fallback_pages,
+        m.slab_pages,
+        m.heap_pages,
+        m.page_table_pages,
+        m.stack_pages,
+        m.vmo_node_pages,
+        m.heap_footprint / 1024,
+        m.heap_in_use / 1024,
+        m.slabs_made,
+        m.slabs_freed,
+        m.arenas_taken,
+        m.arenas_returned
+    );
+}
+
 /// Free RAM counting the kernel heap at what it hands out: the heap's caches and the free
 /// space of its slabs come and go with no leak, so leak checks compare this figure.
 pub fn free_ram_exact() -> u64 {
@@ -196,6 +238,7 @@ fn main() -> i32 {
         (t.f)();
         println!("utest {} ... ok ({} us)", t.name, s.elapsed().as_micros());
     }
+    mem_line("after the suite");
     println!(
         "VIBEOS-UTEST: PASS ({}/{}) in {} ms",
         selected.len(),

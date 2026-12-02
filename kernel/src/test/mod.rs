@@ -16,6 +16,8 @@
 //! (`cargo xtask test` / `e2e` / `fstest`); a production kernel ignores `test` with one line.
 
 #[cfg(feature = "selftest")]
+mod heap;
+#[cfg(feature = "selftest")]
 mod irq;
 #[cfg(feature = "selftest")]
 mod mm;

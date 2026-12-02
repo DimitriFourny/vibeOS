@@ -199,6 +199,31 @@ ktest!(
 );
 
 ktest!(
+    fn buddy_alloc_lowest_takes_the_lowest_block() {
+        const ORDER: usize = 6;
+        const PAGES: usize = 1 << ORDER;
+        let region = frame::alloc_order(ORDER).expect("256 KiB region");
+        let mut meta = alloc::vec![0u8; PAGES];
+        let base = region.pfn();
+        // SAFETY: the region and metadata are owned by this test for the allocator's lifetime.
+        let mut b = unsafe { Buddy::new(base, base + PAGES, meta.as_mut_ptr()) };
+        b.add_range(base, base + PAGES);
+        // Free blocks of order 2 at 8 and 40, of order 3 at 16 (the rest held).
+        let all = b.alloc(ORDER).unwrap();
+        b.free_pages(all + 40, 4);
+        b.free_pages(all + 16, 8);
+        b.free_pages(all + 8, 4);
+        assert_eq!(b.alloc_lowest(2), Some(base + 8));
+        // From the order-3 block at 16: its lower half, the upper one stays free.
+        assert_eq!(b.alloc_lowest(2), Some(base + 16));
+        assert_eq!(b.alloc_lowest(2), Some(base + 20));
+        assert_eq!(b.alloc_lowest(2), Some(base + 40));
+        assert_eq!(b.alloc_lowest(2), None);
+        frame::free_order(region, ORDER);
+    }
+);
+
+ktest!(
     fn heap_churn() {
         let mut v: Vec<u64> = Vec::new();
         for i in 0..20_000 {

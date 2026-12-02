@@ -110,6 +110,16 @@ pub fn settle(b: &Baseline, what: &str) {
         lost / 1024,
         heap_grown / 1024
     );
+    crate::mem_line(what);
+    // Free memory stays in large blocks: kernel pages are packed into arenas (measured 89-94 %
+    // in blocks of 4 MiB or more after the suite and every storm; 0-1 % before arenas).
+    let (pct, _) = crate::large_free();
+    check!(
+        pct >= 70,
+        "{}: only {} % of free memory in blocks of 4 MiB or more",
+        what,
+        pct
+    );
     check!(
         lost <= heap_grown + 2 * 1024 * 1024,
         "{}: {} KiB of RAM not returned (heap +{} KiB)",

@@ -548,6 +548,24 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 }
 
+/// Self-tests: gives this CPU's cached objects back to their slabs.
+#[cfg(feature = "selftest")]
+pub fn drain_this_cpu() {
+    let _irq = IrqGuard::new();
+    let cache = &percpu::this().heap;
+    for (c, m) in cache.mags.iter().enumerate() {
+        let mut p = m.head.swap(0, Ordering::Relaxed);
+        m.len.store(0, Ordering::Relaxed);
+        let t = kpage::tables();
+        let mut cl = SLABS[c].lock();
+        while p != 0 {
+            let next = link(p);
+            cl.put(t, c, p);
+            p = next;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeapStats {
     /// Kernel pages holding slabs.
