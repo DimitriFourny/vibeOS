@@ -287,6 +287,8 @@ pub struct RemotePage {
     cap: Option<Handle>,
     client: Option<Client>,
     watch: Option<SourceId>,
+    /// The one-shot "no snapshot in time" timer.
+    deadline: Option<SourceId>,
     managed: Managed,
     state: Option<SshdState>,
     conf: ConfFile,
@@ -307,6 +309,7 @@ impl RemotePage {
             cap: initctl::take_startup(),
             client: None,
             watch: None,
+            deadline: None,
             managed: Managed::Checking,
             state: None,
             conf: ConfFile::Missing,
@@ -340,7 +343,11 @@ impl RemotePage {
                     .ok();
                 self.client = Some(c);
                 self.managed = Managed::Checking;
-                ui.after(CONNECT_DEADLINE_MS, msg(RemoteMsg::ConnectDeadline));
+                // The event loop's clock (`Ui::after` counts from the first event).
+                self.deadline = Some(
+                    self.cx
+                        .every(CONNECT_DEADLINE_MS, msg(RemoteMsg::ConnectDeadline)),
+                );
             }
             Err(e) => {
                 println!("settings: remote login: cannot reach init ({:?})", e);
@@ -377,6 +384,9 @@ impl RemotePage {
         match m {
             RemoteMsg::Control => self.read_control(ui),
             RemoteMsg::ConnectDeadline => {
+                if let Some(d) = self.deadline.take() {
+                    self.cx.cancel(d);
+                }
                 if self.managed == Managed::Checking {
                     println!("settings: remote login: no answer from init");
                     self.disconnect();
@@ -465,6 +475,9 @@ impl RemotePage {
         let Some(c) = &self.client else { return };
         match c.latest() {
             Ok(Some(s)) => {
+                if let Some(d) = self.deadline.take() {
+                    self.cx.cancel(d);
+                }
                 let first = self.managed != Managed::Yes;
                 self.managed = Managed::Yes;
                 let was_running = self.state.is_some_and(|o| o.phase == Phase::Running);
@@ -1091,13 +1104,10 @@ fn key_row(b: &mut Builder<'_, Msg>, k: usize, e: &Entry<'_>, editable: bool) {
                         shown(c, 60)
                     };
                     b.label(&title);
-                    b.label(&format!(
-                        "ED25519 \u{b7} {}",
-                        e.fingerprint().unwrap_or_default()
-                    ))
-                    .small()
-                    .dim()
-                    .mono();
+                    b.label(&e.fingerprint().unwrap_or_default())
+                        .small()
+                        .dim()
+                        .mono();
                 }
                 Err(why) => {
                     let ty = shown(e.key_type(), 24);

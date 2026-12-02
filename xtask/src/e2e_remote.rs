@@ -87,19 +87,22 @@ pub fn luma(r: i32, g: i32, b: i32) -> i32 {
     (r * 299 + g * 587 + b * 114) / 1000
 }
 
-/// Places on the page, logical, relative to the content origin.
+/// Places on the page, logical, relative to the content origin (measured at 100 %).
 pub mod at {
     /// Sidebar entry "Remote Login" (the fourth).
     pub const SIDEBAR: (i32, i32) = (80, 71 + 38 * 3);
     /// The on/off switch.
-    pub const SWITCH: (i32, i32) = (740, 130);
-    /// The "paste a key" field and the first key row's Remove button (one key listed).
-    pub const ADD_FIELD: (i32, i32) = (440, 380);
-    pub const REMOVE_FIRST: (i32, i32) = (730, 300);
-    /// The status icon (accent).
+    pub const SWITCH: (i32, i32) = (738, 143);
+    /// The "paste a key" field: off with no key; on with no key (the "to connect" rows and
+    /// the "nobody can log in" warning above it).
+    pub const ADD_FIELD: (i32, i32) = (450, 365);
+    pub const ADD_FIELD_ON_EMPTY: (i32, i32) = (450, 460);
+    /// The first key row's Remove button, on, one key.
+    pub const REMOVE_FIRST: (i32, i32) = (715, 375);
+    /// The status card's icon (accent).
     pub const ICON: super::R = super::R {
         x: 236,
-        y: 100,
+        y: 122,
         w: 44,
         h: 44,
     };
@@ -172,10 +175,13 @@ pub fn looks(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize)
         let mut s = boot(rest, quiet, &disk, extra, None)?;
         let res = (|| -> Result<(), String> {
             let c = open(&mut s, pct)?;
-            let line = s.wait_serial("settings: remote login ", Duration::from_secs(10))?;
-            r.check(line.contains("settings: remote login off | off"), || {
-                format!("{tag}: first status line {line:?}")
-            });
+            // Checking, then init's answer.
+            let line = s.wait_serial("settings: remote login off", Duration::from_secs(10));
+            r.check(
+                line.as_ref()
+                    .is_ok_and(|l| l.contains("settings: remote login off | off")),
+                || format!("{tag}: status line {line:?}"),
+            );
             sleep(500);
             let img = shot(&mut s, &format!("remote-{tag}"), out)?;
             // The page background follows the theme.

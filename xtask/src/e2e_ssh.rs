@@ -487,7 +487,7 @@ fn remote_login_ui(
             )
         });
         // Added again, then switched off → the port is closed.
-        paste(&mut s, at::ADD_FIELD)?;
+        paste(&mut s, at::ADD_FIELD_ON_EMPTY)?;
         s.wait_serial("settings: remote key added", Duration::from_secs(10))?;
         let o = h.ssh("id", &[], Some("echo again"), None)?;
         r.check(o.status == 0 && o.text() == "again\n", || {
