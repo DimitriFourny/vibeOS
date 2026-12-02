@@ -100,7 +100,7 @@ pub mod at {
     /// The first key row's Remove button, on, one key.
     pub const REMOVE_FIRST: (i32, i32) = (715, 375);
     /// The port field once the page is scrolled to its end (on, one key).
-    pub const PORT_FIELD_SCROLLED: (i32, i32) = (420, 300);
+    pub const PORT_FIELD_SCROLLED: (i32, i32) = (420, 351);
     /// The status card's icon (accent).
     pub const ICON: super::R = super::R {
         x: 236,

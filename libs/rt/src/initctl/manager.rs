@@ -249,9 +249,11 @@ impl Manager {
         }
         self.accept();
         self.read_reports();
+        // Before the exit: a reload read together with a stopped server's exit is the start
+        // that follows the stop.
+        self.read_clients();
         self.check_start_limit();
         self.check_exit();
-        self.read_clients();
         if core::mem::take(&mut self.reload) {
             self.apply_reload();
         }
@@ -486,6 +488,7 @@ impl Manager {
             // This start reads the settings as they are now: it is the reload asked during
             // the stop too.
             self.pending_reload = false;
+            self.reload = false;
             self.spawn();
             return;
         }
