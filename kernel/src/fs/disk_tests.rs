@@ -281,8 +281,13 @@ ktest!(
         assert!(fs.sync().is_ok());
         // Garbage instead of a volume: refused cleanly, never a panic.
         let junk = RamDisk::new(2 << 20);
-        for (i, b) in junk.data.lock().iter_mut().enumerate() {
-            *b = (i * 13 % 251) as u8;
+        // A page at a time, made outside the disk's lock: that lock masks IRQs.
+        let mut page = vec![0u8; 4096];
+        for start in (0..2 << 20).step_by(page.len()) {
+            for (i, b) in page.iter_mut().enumerate() {
+                *b = ((start + i) * 13 % 251) as u8;
+            }
+            junk.data.lock()[start..start + page.len()].copy_from_slice(&page);
         }
         let dev: Arc<dyn BlockDevice> = junk;
         assert_eq!(

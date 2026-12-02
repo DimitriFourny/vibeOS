@@ -7,7 +7,14 @@
 //!
 //! The test runner arms it with a bound: a longer section panics at its end, naming where it
 //! began, so the suite fails on the code that delays interrupts (and with them every timer and
-//! wakeup on that CPU). Sections over [`REPORT_NS`] are logged even under the bound.
+//! wakeup on that CPU). Sections over [`REPORT_NS`] are logged even under the bound, and the
+//! runner prints the longest.
+//!
+//! The bound is generous (10 ms on HVF, 25 ms under TCG): the guest cannot tell its own work
+//! from time the host takes, so a host stall (QEMU's thread descheduled, a device exit that takes
+//! milliseconds on a loaded host) counts as masked time; a tight bound would fail healthy runs.
+//! It catches work that grows without limit; the tight checks of particular paths live in
+//! dedicated tests that repeat a measurement before failing (`test::irqoff`).
 //!
 //! [`SpinLock::lock`]: super::SpinLock::lock
 //! [`IrqGuard`]: super::IrqGuard

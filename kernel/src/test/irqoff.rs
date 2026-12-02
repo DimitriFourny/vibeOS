@@ -48,6 +48,9 @@ fn drop_vmo(mib: usize) -> (u64, u64, u64) {
 // interrupts masked for the whole tree (32-48 ms for an OOM-killed process's heap under TCG; every
 // timer and wakeup on that CPU waited). The frames now go back in bounded batches with
 // interrupts open in between: the longest masked section does not grow with the VMO.
+//
+// A host stall (QEMU's thread descheduled) counts as masked time and lateness too, so a size
+// fails only if all of its attempts exceed a bound; the old code exceeded them every time.
 ktest!(
     fn vmo_drop_keeps_interrupts_open() {
         /// Longest masked section allowed during a drop, whatever its size (any CPU's): a batch
@@ -56,31 +59,38 @@ ktest!(
         const BOUND_NS: u64 = 500_000;
         /// As in `sched::tests::periodic_sleeper_not_delayed_by_spinners`.
         const LATE_NS: u64 = 5_000_000;
+        const ATTEMPTS: usize = 3;
         sched::spawn_on(crate::percpu::id(), "irqoff", || {
-            let (mut worst, mut late_worst) = (0, 0);
             for mib in [4, 64, 256] {
-                let (took, masked, late) = drop_vmo(mib);
-                kprint!(
-                    "  drop of a {} MiB VMO ({} pages): {} us, IRQs masked at most {} us, 1 ms sleeper {} us late\n",
-                    mib,
-                    mib << 8,
-                    took / 1000,
-                    masked / 1000,
-                    late / 1000
+                let (mut masked_best, mut late_best) = (u64::MAX, u64::MAX);
+                for attempt in 1..=ATTEMPTS {
+                    let (took, masked, late) = drop_vmo(mib);
+                    kprint!(
+                        "  drop of a {} MiB VMO ({} pages): {} us, IRQs masked at most {} us, 1 ms sleeper {} us late{}\n",
+                        mib,
+                        mib << 8,
+                        took / 1000,
+                        masked / 1000,
+                        late / 1000,
+                        if attempt > 1 { " (again)" } else { "" }
+                    );
+                    masked_best = masked_best.min(masked);
+                    late_best = late_best.min(late);
+                    if masked_best < BOUND_NS && late_best < LATE_NS {
+                        break;
+                    }
+                }
+                assert!(
+                    masked_best < BOUND_NS,
+                    "dropping a {mib} MiB VMO masked IRQs for {} us at best of {ATTEMPTS}",
+                    masked_best / 1000
                 );
-                worst = worst.max(masked);
-                late_worst = late_worst.max(late);
+                assert!(
+                    late_best < LATE_NS,
+                    "a sleeper woke {} us late during a {mib} MiB VMO drop, at best of {ATTEMPTS}",
+                    late_best / 1000
+                );
             }
-            assert!(
-                worst < BOUND_NS,
-                "dropping a VMO masked IRQs for {} us",
-                worst / 1000
-            );
-            assert!(
-                late_worst < LATE_NS,
-                "a sleeper woke {} us late during a VMO drop",
-                late_worst / 1000
-            );
         })
         .expect("spawn")
         .join();

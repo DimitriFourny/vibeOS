@@ -164,23 +164,19 @@ pub fn run_all() {
 const MASKS_IRQS_ON_PURPOSE: &[&str] = &[
     // Its callback spins 5 ms under the observer slot's lock, to check that `set` waits.
     "drivers::observer::observer_slot_set_waits_for_running_notification",
-    // Fills a 2 MiB RAM disk byte by byte under the disk's lock: 0.5-1.1 ms on HVF, 1.7 ms
-    // (release) to 11 ms (dev) under TCG.
-    "fs::disk_tests::diskfs_error_goes_read_only",
 ];
 
 /// Longest a `SpinLock` or `IrqGuard` section may keep IRQs masked during the self-tests (the
-/// kernel's and the userspace suite after them): `irqoff=US` on the command line, else a bound
-/// for the CPU we run on, with one CPU only. TCG (QEMU's `-cpu cortex-a72` here) runs kernel code
-/// about ten times slower than HVF, and a section there also takes whatever the host steals from
-/// QEMU's thread. Longest sections measured outside [`MASKS_IRQS_ON_PURPOSE`]: `proc::vm`
-/// unmapping hundreds of regions at once, 2.2-2.7 ms under TCG, under 0.5 ms on HVF. Dropping an
-/// OOM-killed process's heap used to keep IRQs masked 3 ms (HVF) and 32-48 ms (TCG).
+/// kernel's and the userspace suite after them), with one CPU: `irqoff=US` on the command line,
+/// else 10 ms on HVF and 25 ms under TCG (QEMU's `-cpu cortex-a72` here). Generous on purpose:
+/// see `sync::irqwatch`. Longest sections measured on healthy runs (1 CPU): `proc::vm`
+/// unmapping hundreds of regions at once, 2.2-2.7 ms under TCG; a device exit to QEMU (RTC
+/// read, UART write) up to 3.9 ms on a loaded HVF host. Dropping an OOM-killed process's heap
+/// used to keep IRQs masked 3 ms (HVF) and 32-48 ms (TCG).
 ///
 /// With several CPUs sections are only logged: there a section includes the wait for its lock,
 /// and the host may stop the vCPU holding it, or the whole VM (8 CPUs on HVF: several CPUs masked
-/// for the same 1.1-1.4 ms at once, and once 8.9 ms in the handle-table lock), which says
-/// nothing about the kernel's own work.
+/// for the same 1.1-1.4 ms at once, and once 8.9 ms in the handle-table lock).
 #[cfg(feature = "selftest")]
 fn irq_off_bound_ns() -> u64 {
     if let Some(us) = bootargs::value("irqoff").and_then(|v| v.parse::<u64>().ok()) {
@@ -190,9 +186,9 @@ fn irq_off_bound_ns() -> u64 {
     if crate::percpu::online_count() > 1 {
         u64::MAX
     } else if crate::arch::cpu::midr() & 0xff0f_fff0 == CORTEX_A72 {
-        10_000_000
+        25_000_000
     } else {
-        2_000_000
+        10_000_000
     }
 }
 
