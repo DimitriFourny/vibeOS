@@ -452,6 +452,48 @@ fn remote_login_ui(
                 )
             },
         );
+        // A session open: the page counts it, and switching off asks first (Escape: kept on).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = std::thread::scope(|sc| -> Result<bool, String> {
+            let t = sc.spawn(|| {
+                h.ssh(
+                    "id",
+                    &[],
+                    Some("cat"),
+                    Some(vec![
+                        Step::Send(b"ping\n".to_vec()),
+                        Step::Expect("ping"),
+                        Step::Gate(rx),
+                    ]),
+                )
+            });
+            let counted = s
+                .wait_serial("| sessions 1", Duration::from_secs(20))
+                .is_ok();
+            let (x, y) = pos(c, at::SWITCH, 100);
+            click(&mut s, x, y)?;
+            sleep(500);
+            crate::e2e::shot(&mut s, "ssh-ui-2b-confirm-off", out)?;
+            s.chord(&["esc"])?;
+            sleep(300);
+            let _ = tx.send(());
+            let _ = t.join();
+            Ok(counted)
+        })?;
+        r.check(held, || {
+            "remote login: the open session was not counted".into()
+        });
+        r.check(
+            !s.serial_lines()
+                .iter()
+                .any(|l| l.contains("settings: remote login off requested")),
+            || "remote login: switched off without confirming with a session open".into(),
+        );
+        r.check(
+            s.wait_serial("| sessions 0", Duration::from_secs(20))
+                .is_ok(),
+            || "remote login: the closed session is still counted".into(),
+        );
         // The page's host key fingerprint is the one ssh saw.
         let kh = std::fs::read_to_string(dir.join("known_hosts")).unwrap_or_default();
         let khf = dir.join("known_hosts.pub");

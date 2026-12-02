@@ -616,7 +616,7 @@ impl RemotePage {
             status.to_ascii_lowercase(),
             if on { "on" } else { "off" },
             if running {
-                format!(" | {line}")
+                format!(" | {line} | sessions {conns}")
             } else {
                 String::new()
             }
