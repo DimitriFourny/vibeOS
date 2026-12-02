@@ -12,17 +12,25 @@
 //! * sshd's status channel: at most [`REPORTS_PER_TURN`] reports, each range-checked; more
 //!   than [`REPORT_BUDGET`] in one second, or [`REPORT_GARBAGE`] malformed ones, and the
 //!   channel is closed for that run (one log line); the state then follows the process alone;
+//! * a start that has not reported within [`START_LIMIT`] (a server that never says Ready,
+//!   or a program that ignores `--report` and keeps the channel open): counted as settled,
+//!   shown as running without a port, so a reload can stop it;
 //! * sshd's exit, if it has exited: the phase, a restart deadline;
-//! * each client: at most [`MESSAGES_PER_TURN`] messages; a client is dropped only for its
-//!   own behaviour: [`CLIENT_STRIKES`] malformed messages, or its queue still full
-//!   [`CLIENT_STALL`] after a snapshot could not be delivered;
+//! * each client: at most [`MESSAGES_PER_TURN`] messages. A client is dropped for its own
+//!   behaviour ([`CLIENT_STRIKES`] malformed messages, its queue still full [`CLIENT_STALL`]
+//!   after a snapshot could not be delivered, its end closed) or when init cannot write to
+//!   it otherwise (`LIMIT`: init's share of unread channel bytes exhausted, or any other
+//!   write error) or cannot wait on its handle ([`Manager::repair`]);
 //! * reloads: folded, at most one stop/start in flight (a reload asked while sshd starts or
-//!   stops is applied once it has settled);
+//!   stops is applied once, after it has settled; one asked during a stop is the start that
+//!   follows the stop);
 //! * snapshots: one write per client whose view is out of date; a full queue keeps the newest
-//!   state for when the client reads (`WRITABLE` is waited on only then).
+//!   state for when the client reads (`WRITABLE` is waited on only then). What waits in a
+//!   client's queue is bounded by the channel's queue (64 snapshots): the newest is last.
 //!
 //! Every wait item it adds is cleared by that work (or bounded and progressing), so the
-//! owner's loop never spins.
+//! owner's loop never spins: a connector that cannot be read (an error other than
+//! `SHOULD_WAIT`, e.g. init's handle table full) is closed for good, with one log line.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -42,6 +50,10 @@ pub const CONNECTS_PER_TURN: usize = 4;
 pub const MESSAGES_PER_TURN: usize = 8;
 pub const CLIENT_STRIKES: u32 = 8;
 pub const CLIENT_STALL: Duration = Duration::from_secs(30);
+/// A start that has not reported Ready (or a refusal) by then counts as settled.
+pub const START_LIMIT: Duration = Duration::from_secs(15);
+/// At most one "refused a client" line per this interval.
+const REFUSED_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub const REPORTS_PER_TURN: usize = 8;
 pub const REPORT_BUDGET: u32 = 64;
 pub const REPORT_GARBAGE: u32 = 4;
@@ -86,7 +98,8 @@ struct Client {
 }
 
 pub struct Manager {
-    connector: Channel,
+    /// `None` once it could not be read (closed for good, see the module docs).
+    connector: Option<Channel>,
     cap: Handle,
     clients: Vec<Client>,
     program: Program,
@@ -98,6 +111,9 @@ pub struct Manager {
     reload: bool,
     pending_reload: bool,
     starts: u32,
+    start_limit: Duration,
+    client_stall: Duration,
+    refused_logged: Option<Instant>,
     buf: Vec<u8>,
     handles: Vec<Handle>,
 }
@@ -111,7 +127,7 @@ impl Manager {
             .into_handle()
             .duplicate(rights::DUPLICATE | CAP_RIGHTS)?;
         let m = Manager {
-            connector,
+            connector: Some(connector),
             cap,
             clients: Vec::new(),
             run: None,
@@ -126,6 +142,9 @@ impl Manager {
             reload: false,
             pending_reload: false,
             starts: 0,
+            start_limit: START_LIMIT,
+            client_stall: CLIENT_STALL,
+            refused_logged: None,
             buf: Vec::new(),
             handles: Vec::new(),
         };
@@ -154,6 +173,17 @@ impl Manager {
         self.clients.len()
     }
 
+    /// Shorter limits for tests: [`START_LIMIT`] and [`CLIENT_STALL`].
+    pub fn set_limits(&mut self, start: Duration, stall: Duration) {
+        self.start_limit = start;
+        self.client_stall = stall;
+    }
+
+    /// Whether the current run's status channel is still read (tests: cut-offs).
+    pub fn status_open(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.status.is_some())
+    }
+
     /// Programs started so far (tests: folded reloads).
     pub fn starts(&self) -> u32 {
         self.starts
@@ -176,7 +206,9 @@ impl Manager {
 
     /// Adds what to wait for (all cleared or progressed by [`Manager::service`]).
     pub fn wait_items(&self, items: &mut Vec<WaitItem>) {
-        items.push(wait_item(&self.connector, signals::READABLE));
+        if let Some(c) = &self.connector {
+            items.push(wait_item(c, signals::READABLE));
+        }
         if let Some(r) = &self.run {
             items.push(wait_item(&r.proc, signals::TERMINATED));
             if let Some(s) = &r.status {
@@ -196,12 +228,14 @@ impl Manager {
         let stall = self
             .clients
             .iter()
-            .filter_map(|c| c.full_since.map(|t| t + CLIENT_STALL))
+            .filter_map(|c| c.full_since.map(|t| t + self.client_stall))
             .min();
-        match (self.restart_at, stall) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let start = self
+            .run
+            .as_ref()
+            .filter(|r| !r.settled && !r.killing)
+            .map(|_| self.started + self.start_limit);
+        [self.restart_at, stall, start].into_iter().flatten().min()
     }
 
     /// Does whatever is due (see the module docs for the bounds).
@@ -215,6 +249,7 @@ impl Manager {
         }
         self.accept();
         self.read_reports();
+        self.check_start_limit();
         self.check_exit();
         self.read_clients();
         if core::mem::take(&mut self.reload) {
@@ -246,6 +281,9 @@ impl Manager {
                 r.settled = true;
             }
             if bad(r.proc.as_handle()) {
+                // Never forget a server that may still run (it would hold its port).
+                let _ = r.proc.kill();
+                println!("init: lost track of {}; killed it", self.program.path);
                 self.run = None;
                 self.state.phase = Phase::Off;
             }
@@ -300,10 +338,22 @@ impl Manager {
     }
 
     fn accept(&mut self) {
+        let Some(connector) = &self.connector else {
+            return;
+        };
         for _ in 0..CONNECTS_PER_TURN {
-            match self.connector.read(&mut self.buf, &mut self.handles) {
+            match connector.read(&mut self.buf, &mut self.handles) {
                 Ok(()) => {}
-                Err(_) => break,
+                Err(Error::SHOULD_WAIT) => break,
+                Err(e) => {
+                    // The message stays queued (READABLE stays set): close it rather than spin.
+                    println!(
+                        "init: service control: cannot read connects ({:?}); closed",
+                        e
+                    );
+                    self.connector = None;
+                    break;
+                }
             }
             // Dropping refused handles closes them: the client sees PEER_CLOSED.
             let mut hs = core::mem::take(&mut self.handles);
@@ -321,9 +371,14 @@ impl Manager {
                     full_since: None,
                     strikes: 0,
                 });
-            } else if ok {
+            } else if ok
+                && self
+                    .refused_logged
+                    .is_none_or(|t| t.elapsed() >= REFUSED_LOG_INTERVAL)
+            {
+                self.refused_logged = Some(Instant::now());
                 println!(
-                    "init: service control: {} clients already, refused one",
+                    "init: service control: {} clients already, refusing more",
                     MAX_CLIENTS
                 );
             }
@@ -397,6 +452,26 @@ impl Manager {
         }
     }
 
+    /// A start that has not reported in time counts as settled (see the module docs).
+    fn check_start_limit(&mut self) {
+        let Some(r) = &mut self.run else { return };
+        if r.settled || r.killing || self.started.elapsed() < self.start_limit {
+            return;
+        }
+        println!(
+            "init: {} has not reported in {} s; counted as started",
+            self.program.path,
+            self.start_limit.as_secs()
+        );
+        r.settled = true;
+        if self.state.phase == Phase::Starting {
+            self.state.phase = Phase::Running;
+        }
+        if core::mem::take(&mut self.pending_reload) {
+            self.reload = true;
+        }
+    }
+
     fn check_exit(&mut self) {
         let Some(r) = &self.run else { return };
         let code = match r.proc.try_wait() {
@@ -408,6 +483,9 @@ impl Manager {
         self.state.port = 0;
         self.state.conns = 0;
         if r.killing {
+            // This start reads the settings as they are now: it is the reload asked during
+            // the stop too.
+            self.pending_reload = false;
             self.spawn();
             return;
         }
@@ -515,6 +593,7 @@ impl Manager {
     fn flush(&mut self) {
         let snap = self.state.encode();
         let now = Instant::now();
+        let stall = self.client_stall;
         self.clients.retain_mut(|c| {
             if c.dirty {
                 match c.ch.write(&snap, &mut Vec::new()) {
@@ -524,7 +603,7 @@ impl Manager {
                     }
                     Err(Error::SHOULD_WAIT) => {
                         let since = *c.full_since.get_or_insert(now);
-                        if now - since >= CLIENT_STALL {
+                        if now - since >= stall {
                             println!(
                                 "init: service control: a client stopped reading; disconnected"
                             );
