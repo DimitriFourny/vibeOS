@@ -11,6 +11,7 @@ mod e2e_editor;
 mod e2e_files;
 mod e2e_net;
 mod e2e_netui;
+mod e2e_remote;
 mod e2e_settings;
 mod e2e_ssh;
 mod e2e_terminal;

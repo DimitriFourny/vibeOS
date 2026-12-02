@@ -296,6 +296,7 @@ pub struct RemotePage {
     pending: Option<Pending>,
     /// The last status logged (one line per change, for automated checks).
     logged: String,
+    logged_fp: String,
 }
 
 impl RemotePage {
@@ -313,6 +314,7 @@ impl RemotePage {
             rows: Vec::new(),
             pending: None,
             logged: String::new(),
+            logged_fp: String::new(),
         }
     }
 
@@ -927,6 +929,12 @@ impl RemotePage {
         };
         ui.set_text(self.ids.host_fp, text);
         ui.set_text(self.ids.host_note, note);
+        if let Some(f) = fp
+            && f != self.logged_fp
+        {
+            println!("settings: remote host key {}", f);
+            self.logged_fp = f;
+        }
     }
 
     fn result(&mut self, ui: &mut Ui<Msg>, ok: Option<&str>, err: Option<&str>) {

@@ -10,6 +10,11 @@
 //!    the key's fingerprint and never the host key.
 //! 2. Reboot on the same disk: the host key is the same (`StrictHostKeyChecking=yes`
 //!    against the known_hosts the first boot wrote) and matches the `.pub` file on disk.
+//! 3. Settings → Remote Login (desktop boot, no `sshd=`, a fresh disk): the throw-away
+//!    public key pasted into the page, Remote Login switched on: the client logs in with
+//!    it; Remove (confirmed): refused; added again and switched off: connection refused.
+//!    The page's fingerprint line matches `ssh-keygen -lf`; `sshd.conf` and
+//!    `authorized_keys` read back from the host.
 //!
 //! Hermetic and private: keys and known_hosts under `target/e2e/ssh/`; every `ssh` runs
 //! with `-F /dev/null`, `IdentitiesOnly`, no agent, `BatchMode`, a connect timeout; nothing
@@ -352,7 +357,187 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
         !log.iter().any(|l| l.contains("generated a new host key")),
         || "the second boot generated a new host key".into(),
     );
+
+    // ---- third boot: managed from Settings → Remote Login --------------------------------
+    bad += remote_login_ui(rest, quiet, out, &dir, &mut r)?;
     Ok((r, bad))
+}
+
+/// `ssh-keygen -lf FILE`'s fingerprint.
+fn keygen_fingerprint(pubfile: &Path) -> Result<String, String> {
+    let o = Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(pubfile)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("ssh-keygen -lf: {e}"))?;
+    String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .nth(1)
+        .map(String::from)
+        .ok_or_else(|| "ssh-keygen -lf: no fingerprint".into())
+}
+
+/// Boot 3 (see the module docs); returns the count of kernel warning/error lines.
+fn remote_login_ui(
+    rest: &[String],
+    quiet: bool,
+    out: &Path,
+    dir: &Path,
+    r: &mut Report,
+) -> Result<usize, String> {
+    use crate::e2e_remote::{at, click, open, pos, sleep};
+    let disk = out.join("ssh-ui.img");
+    let _ = std::fs::remove_file(&disk);
+    let port = free_port()?;
+    let mut s = crate::e2e_remote::boot(
+        rest,
+        quiet,
+        &disk,
+        "",
+        Some(format!("tcp:127.0.0.1:{port}-:22")),
+    )?;
+    let pub_line = std::fs::read_to_string(dir.join("id.pub")).map_err(|e| e.to_string())?;
+    let pub_line = pub_line.trim().to_string();
+    let fp = keygen_fingerprint(&dir.join("id.pub"))?;
+    let _ = std::fs::remove_file(dir.join("known_hosts"));
+    let h = Host {
+        dir: dir.to_path_buf(),
+        port,
+        strict: "accept-new",
+    };
+    let res = (|| -> Result<(), String> {
+        let c = open(&mut s, 100)?;
+        s.wait_serial("settings: remote login off | off", Duration::from_secs(10))?;
+        // Paste the key: typed into the field, Enter adds it.
+        let paste = |s: &mut Session, p: (i32, i32)| -> Result<(), String> {
+            let (x, y) = pos(c, p, 100);
+            click(s, x, y)?;
+            sleep(150);
+            s.type_text(&pub_line)?;
+            sleep(100);
+            s.chord(&["ret"])
+        };
+        paste(&mut s, at::ADD_FIELD)?;
+        let added = s.wait_serial("settings: remote key added", Duration::from_secs(10));
+        r.check(added.as_ref().is_ok_and(|l| l.contains(&fp)), || {
+            format!("remote login: key not added with fingerprint {fp}: {added:?}")
+        });
+        crate::e2e::shot(&mut s, "ssh-ui-1-key", out)?;
+        // Switch on.
+        let (x, y) = pos(c, at::SWITCH, 100);
+        click(&mut s, x, y)?;
+        s.wait_serial(
+            "settings: remote login on requested",
+            Duration::from_secs(10),
+        )?;
+        let line = s.wait_serial(
+            "settings: remote login on: listening on port 22",
+            Duration::from_secs(30),
+        )?;
+        r.check(line.contains("ssh vibe@10.0.2.15"), || {
+            format!("remote login: how-to-connect line {line:?}")
+        });
+        sleep(500);
+        crate::e2e::shot(&mut s, "ssh-ui-2-on", out)?;
+        let o = h.ssh("id", &[], Some("echo managed from Settings"), None)?;
+        r.check(
+            o.status == 0 && o.text() == "managed from Settings\n",
+            || {
+                format!(
+                    "login after switching on: status {} {:?} {}",
+                    o.status,
+                    o.text(),
+                    o.stderr
+                )
+            },
+        );
+        // The page's host key fingerprint is the one ssh saw.
+        let kh = std::fs::read_to_string(dir.join("known_hosts")).unwrap_or_default();
+        let khf = dir.join("known_hosts.pub");
+        let host_line = kh
+            .lines()
+            .next()
+            .and_then(|l| l.split_once(' '))
+            .map(|x| x.1.to_string())
+            .unwrap_or_default();
+        std::fs::write(&khf, format!("{host_line}\n")).map_err(|e| e.to_string())?;
+        let host_fp = keygen_fingerprint(&khf).unwrap_or_default();
+        let shown = s
+            .serial_lines()
+            .iter()
+            .any(|l| l.contains("settings: remote host key") && l.contains(&host_fp));
+        r.check(!host_fp.is_empty() && shown, || {
+            format!("remote login: the page did not show the host key fingerprint {host_fp}")
+        });
+        // Remove (confirmed with Enter: the default button) → refused.
+        let (x, y) = pos(c, at::REMOVE_FIRST, 100);
+        click(&mut s, x, y)?;
+        sleep(400);
+        crate::e2e::shot(&mut s, "ssh-ui-3-confirm", out)?;
+        s.chord(&["ret"])?;
+        s.wait_serial("settings: remote key removed", Duration::from_secs(10))?;
+        let o = h.ssh("id", &[], Some("echo should not run"), None)?;
+        r.check(o.status == 255 && o.text().is_empty(), || {
+            format!(
+                "login after Remove: status {} {:?} {}",
+                o.status,
+                o.text(),
+                o.stderr
+            )
+        });
+        // Added again, then switched off → the port is closed.
+        paste(&mut s, at::ADD_FIELD)?;
+        s.wait_serial("settings: remote key added", Duration::from_secs(10))?;
+        let o = h.ssh("id", &[], Some("echo again"), None)?;
+        r.check(o.status == 0 && o.text() == "again\n", || {
+            format!("login after adding again: status {} {}", o.status, o.stderr)
+        });
+        let (x, y) = pos(c, at::SWITCH, 100);
+        click(&mut s, x, y)?;
+        s.wait_serial(
+            "settings: remote login off requested",
+            Duration::from_secs(10),
+        )?;
+        s.wait_serial("settings: remote login off | off", Duration::from_secs(30))?;
+        sleep(300);
+        crate::e2e::shot(&mut s, "ssh-ui-4-off", out)?;
+        let o = h.ssh("id", &[], Some("echo off"), None)?;
+        r.check(o.status == 255 && o.text().is_empty(), || {
+            format!(
+                "login after switching off: status {} {:?} {}",
+                o.status,
+                o.text(),
+                o.stderr
+            )
+        });
+        Ok(())
+    })();
+    let log = s.serial_lines();
+    let _ = std::fs::write(out.join("serial-ssh-3.log"), log.join("\n") + "\n");
+    s.quit();
+    res?;
+    // The private key never reached the guest's log; the files read back as written.
+    let private = std::fs::read_to_string(dir.join("id")).unwrap_or_default();
+    let body: String = private
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let all = log.join("\n");
+    r.check(
+        !all.contains(&body[..body.len().min(40)]) && !all.contains(&pub_line),
+        || "key material in the serial log".into(),
+    );
+    let mut fs = vibe_fs::host::open_image(&disk, true)?;
+    let conf = crate::ssh::read_file(&mut fs, "/etc/sshd.conf")?.unwrap_or_default();
+    let keys = crate::ssh::read_file(&mut fs, "/etc/ssh/authorized_keys")?.unwrap_or_default();
+    r.check(conf == "enabled = no\n", || {
+        format!("sshd.conf after the UI: {conf:?}")
+    });
+    r.check(keys.trim() == pub_line, || {
+        format!("authorized_keys after the UI: {keys:?}")
+    });
+    Ok(crate::e2e::bad_log_lines(&log))
 }
 
 fn count(s: &Session, text: &str) -> usize {

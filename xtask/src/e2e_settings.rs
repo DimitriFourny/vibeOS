@@ -12,7 +12,10 @@
 //! 4. A corrupted `desktop.conf` (binary garbage + bad values): the desktop boots with the
 //!    defaults and exactly one warning line.
 //!
-//! Screenshots: `target/e2e/settings-*.png`.
+//! 5. Settings → Remote Login on fresh disks at 100 % light and 150 % dark
+//!    (`e2e_remote::looks`).
+//!
+//! Screenshots: `target/e2e/settings-*.png`, `target/e2e/remote-*.png`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -282,6 +285,10 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     r.check(warnings == 1, || {
         format!("boot 4: {warnings} warning lines (want exactly 1)")
     });
-    let bad = p.bad;
+    // 5. Settings → Remote Login on fresh disks: 100 % light, 150 % dark.
+    let (r5, bad5) = crate::e2e_remote::looks(rest, quiet, out)?;
+    r.checks += r5.checks;
+    r.failures.extend(r5.failures);
+    let bad = p.bad + bad5;
     Ok((r, bad))
 }
