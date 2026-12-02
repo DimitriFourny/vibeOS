@@ -3,14 +3,28 @@
 //!
 //! # Policy
 //! * **Fair share.** A CPU's queue ([`rq::RunQueue`]) is ordered by virtual runtime: CPU time
-//!   used, in counter ticks, relative to the CPU's `min_vruntime`. The lowest runs next. A
-//!   thread that slept gets at most [`SLEEPER_BONUS`] of credit, so a thread that blocks often
-//!   (compositor, input, a shell) runs first after waking, yet threads that take turns
-//!   sleeping cannot starve a CPU-bound one: the credit is bounded, the debt is kept.
+//!   used, in counter ticks, relative to the CPU's `min_vruntime`. The lowest runs next (but
+//!   see woken threads under Preemption). A thread that slept gets at most [`SLEEPER_BONUS`]
+//!   of credit, so a thread that blocks often (compositor, input, a shell) runs first after
+//!   waking, yet threads that take turns sleeping cannot starve a CPU-bound one: the credit is
+//!   bounded, the debt is kept.
 //! * **Preemption.** The running thread is switched out when its [`TIME_SLICE`] ends while
-//!   others wait, when it yields, or when a thread woken onto its CPU is more than
-//!   [`WAKE_GRANULARITY`] behind it in virtual runtime. A CPU running a single thread arms no
-//!   timer (tickless); an idle CPU sleeps in `wfi` with nothing armed.
+//!   others wait, when it yields, or when a woken thread is due: more than [`WAKE_GRANULARITY`]
+//!   behind it in virtual runtime, at the wake-up if it is already, else at a one-shot deadline
+//!   armed for the moment it will be, if that comes before the slice ends (tickless: nothing
+//!   else would look again until then). A CPU watches one woken thread at a time, its buddy:
+//!   the earliest due that the wake-up path stored, else a woken thread at the front of its
+//!   queue, so that once the buddy runs the next woken thread gets its deadline. A due buddy
+//!   runs next even if a queued thread is lower (say a hog level with the queue's clock, where
+//!   a new thread starts too, which would otherwise take a fresh slice and make it wait all of
+//!   it), but only within [`WAKE_GRANULARITY`] of the lowest: further above, the lowest runs
+//!   first. A buddy that is not due does not jump the queue: if the running thread blocks
+//!   first, the lowest runs and the deadline is re-armed against it. Virtual runtimes are left
+//!   as they are. A wake-up interrupts a busy CPU (an IPI if it is another one) only if the
+//!   deadline it brings is at least [`WAKE_GRANULARITY`] before the event armed there, which
+//!   otherwise picks it up. A short-burst thread woken by the running thread of its CPU runs
+//!   next at once (hand-off: the waker is about to block). A CPU running a single thread arms
+//!   no timer; an idle CPU sleeps in `wfi` with nothing armed.
 //! * **Placement** ([`balance::select_cpu`], at wake-up and creation), cheapest first:
 //!   woken from an IRQ that interrupted this CPU's idle thread -> run right here (no IPI);
 //!   a short-burst thread woken by a thread that is alone on its CPU -> that CPU (the waker
@@ -126,11 +140,15 @@ pub struct CpuSched {
     /// once we are off its stack.
     reap: AtomicPtr<Thread>,
     need_resched: AtomicBool,
-    /// Thread just woken by the running thread of this CPU (a hand-off): it runs next even if
-    /// it is not the lowest in virtual runtime, as the waker usually blocks or waits for it
-    /// right away. A hint: compared by address against queued threads, never dereferenced.
+    /// The woken thread this CPU watches (see Preemption): it runs at the next switch if
+    /// `handoff`, else once the running thread is `WAKE_GRANULARITY` ahead of it (the timer is
+    /// armed for that) and it is within `WAKE_GRANULARITY` of the lowest. A hint, under the
+    /// run-queue lock: only used while found in the queue.
     buddy: AtomicPtr<Thread>,
-    /// Absolute counter value when the slice timer fires; 0 = not armed.
+    /// `buddy` is a hand-off; taken together with it.
+    handoff: AtomicBool,
+    /// Absolute counter value when the slice timer fires (the slice end, or earlier when the
+    /// buddy is due to preempt); 0 = not armed.
     slice_end: AtomicU64,
     /// Counter value when the current thread's slice began.
     slice_start: AtomicU64,
@@ -164,6 +182,7 @@ impl CpuSched {
             reap: AtomicPtr::new(ptr::null_mut()),
             need_resched: AtomicBool::new(false),
             buddy: AtomicPtr::new(ptr::null_mut()),
+            handoff: AtomicBool::new(false),
             slice_end: AtomicU64::new(0),
             slice_start: AtomicU64::new(0),
             min_vruntime: AtomicU64::new(0),
@@ -229,6 +248,12 @@ impl Default for CpuSched {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The front of `rq` if it was woken and has not run since (`burst` is reset at wake-up and
+/// grows at every switch-out): the earliest due of the woken threads not stored as the buddy.
+fn woken_front(rq: &RunQueue) -> Option<&Arc<Thread>> {
+    rq.front().filter(|f| f.burst.load(Ordering::Relaxed) == 0)
 }
 
 fn vruntime(t: &Thread) -> u64 {
@@ -321,11 +346,11 @@ fn home_cpu() -> usize {
 }
 
 fn prepare_new(t: &Thread) {
-    let home = percpu::get(t.cpu());
-    t.vruntime.store(
-        home.sched.min_vruntime.load(Ordering::Relaxed),
-        Ordering::Relaxed,
-    );
+    let home = &percpu::get(t.cpu()).sched;
+    // The live clock: the stored one lags on a CPU running one thread alone, and the first
+    // wake-up would turn that lag into sleeper credit (up to `SLEEPER_BONUS`).
+    let clock = home.update_min_vruntime(&home.rq.lock(), time::ticks());
+    t.vruntime.store(clock, Ordering::Relaxed);
     // Unknown burst: never placed wake-affine before it has run once.
     t.burst.store(u64::MAX, Ordering::Relaxed);
 }
@@ -410,27 +435,43 @@ unsafe fn schedule_locked(cpu: &'static PerCpu, yielding: bool) {
     let now = time::ticks();
     let slice = tune(&TUNE.slice);
     let mut expired = false;
-    let buddy_ptr = s.buddy.swap(ptr::null_mut(), Ordering::Relaxed);
-    let buddy = !buddy_ptr.is_null() && rq.contains(buddy_ptr);
+    let gran = tune(&TUNE.gran);
+    let stored = s.buddy.swap(ptr::null_mut(), Ordering::Relaxed);
+    let handoff = s.handoff.swap(false, Ordering::Relaxed) && rq.get(stored).is_some();
+    // The thread to watch: the buddy the wake-up path stored, else a woken thread at the front
+    // (the earliest due of the others: due order is virtual-runtime order).
+    let (buddy_ptr, buddy_v) = match rq.get(stored).or_else(|| woken_front(rq)) {
+        Some(b) => (Arc::as_ptr(b), Some(vruntime(b))),
+        None => (ptr::null(), None),
+    };
+    let front_v = rq.front().map(|f| vruntime(f));
 
     if running {
+        let live = live_vruntime(prev, now);
         let switch = if rq.is_empty() {
             false
         } else if prev_idle {
             true
         } else {
             expired = now >= s.slice_start.load(Ordering::Relaxed) + slice;
-            let beaten = rq.front().is_some_and(|f| {
-                vruntime(f) + tune(&TUNE.gran) < live_vruntime(prev, now)
-            });
-            yielding || expired || beaten || buddy
+            // The front is never above the buddy: this covers a buddy that is due too.
+            let beaten = rq.front().is_some_and(|f| vruntime(f) + gran < live);
+            yielding || expired || beaten || handoff
         };
         if !switch {
-            // Keep running; arm the slice timer only if someone is waiting.
+            // Keep running; arm the slice timer only if someone is waiting, and for the moment
+            // the buddy is due if that comes first (`live` advances with the counter).
             let end = if rq.is_empty() {
                 0
             } else {
-                s.slice_start.load(Ordering::Relaxed) + slice
+                let end = s.slice_start.load(Ordering::Relaxed) + slice;
+                match buddy_v {
+                    Some(v) => {
+                        s.buddy.store(buddy_ptr as *mut _, Ordering::Relaxed);
+                        end.min(now + (v + gran + 1).saturating_sub(live))
+                    }
+                    None => end,
+                }
             };
             s.slice_end.store(end, Ordering::Relaxed);
             timer::reprogram(cpu);
@@ -439,6 +480,19 @@ unsafe fn schedule_locked(cpu: &'static PerCpu, yielding: bool) {
             return;
         }
     }
+
+    // The buddy goes ahead of the lowest queued thread as a hand-off, or when it is due against
+    // the running thread and within `gran` of the lowest (further above, it would delay the
+    // lowest by its whole run, and a chain of such wake-ups by a slice each). Otherwise (the
+    // running thread blocked first, say) the lowest runs, and the buddy waits for its deadline
+    // against that one.
+    let pick_buddy = handoff
+        || buddy_v.is_some_and(|v| {
+            running
+                && !prev_idle
+                && v + gran < live_vruntime(prev, now)
+                && front_v.is_none_or(|f| v <= f + gran)
+        });
 
     // Close the outgoing slice. `run_start` first: see `Thread::cpu_time_ns`.
     let ran = now.saturating_sub(prev.run_start.load(Ordering::Relaxed));
@@ -467,7 +521,7 @@ unsafe fn schedule_locked(cpu: &'static PerCpu, yielding: bool) {
         s.reap.store(prev_ptr, Ordering::Relaxed);
     }
 
-    let next = if buddy {
+    let next = if pick_buddy {
         rq.take(buddy_ptr)
     } else {
         rq.pop_front()
@@ -490,10 +544,18 @@ unsafe fn schedule_locked(cpu: &'static PerCpu, yielding: bool) {
     s.slice_start.store(now, Ordering::Relaxed);
     s.update_min_vruntime(rq, now);
     s.publish(rq);
-    s.slice_end.store(
-        if rq.is_empty() { 0 } else { now + slice },
-        Ordering::Relaxed,
-    );
+    // Watch the buddy that did not run, else the next woken thread at the front, against the
+    // incoming thread (its virtual runtime is its live one: its slice starts now).
+    let mut end = if rq.is_empty() { 0 } else { now + slice };
+    let watch = match rq.get(buddy_ptr) {
+        Some(b) if !pick_buddy => Some(b),
+        _ => woken_front(rq),
+    };
+    if let Some(b) = watch {
+        s.buddy.store(Arc::as_ptr(b) as *mut _, Ordering::Relaxed);
+        end = end.min(now + (vruntime(b) + gran + 1).saturating_sub(vruntime(next)));
+    }
+    s.slice_end.store(end, Ordering::Relaxed);
     timer::reprogram(cpu);
     if expired && rq.movable() > 0 {
         // Threads wait here: move one to a CPU running at least two fewer.
@@ -679,22 +741,30 @@ fn wake_irqs_off(t: &Arc<Thread>, me: usize) -> Option<usize> {
         rq.insert(t.clone());
         let s = &to.sched;
         s.publish(rq);
-        // Interrupt the target if it idles, if its slice timer is not armed (it was running
-        // alone), or if `t` deserves the CPU more than the running thread. A short-burst
-        // thread woken by the running thread here, not far ahead of it, runs next (hand-off).
+        // `t` becomes the target's buddy (unless a hand-off or a buddy due no earlier is
+        // there): it runs once the running thread is `gran` ahead of it, now or at a deadline
+        // the target's scheduler arms. Interrupt the target if it idles, for a hand-off (a
+        // short-burst thread woken by the running thread here, not far ahead of it), if no
+        // timer is armed there (it was running alone), or if that deadline comes at least
+        // `gran` before the target's armed event: an interruption (an IPI if remote) that
+        // would save less waits for that event, which picks `t` up.
         let need = s.running_idle() || {
             // SAFETY: `current` holds a strong reference while we hold the target's lock.
             let cur = unsafe { &*s.current.load(Ordering::Relaxed) };
             let (v, cur_v) = (vruntime(t), live_vruntime(cur, now));
             let gran = tune(&TUNE.gran);
-            let handoff = short_burst
-                && dst == me
-                && !s.in_irq.load(Ordering::Relaxed)
-                && v <= cur_v + gran;
-            if handoff {
+            let handoff =
+                short_burst && dst == me && !s.in_irq.load(Ordering::Relaxed) && v <= cur_v + gran;
+            let old = rq.get(s.buddy.load(Ordering::Relaxed));
+            let keep = !handoff
+                && old.is_some_and(|b| s.handoff.load(Ordering::Relaxed) || vruntime(b) <= v);
+            if !keep {
                 s.buddy.store(Arc::as_ptr(t) as *mut _, Ordering::Relaxed);
+                s.handoff.store(handoff, Ordering::Relaxed);
             }
-            handoff || v + gran < cur_v || s.slice_end.load(Ordering::Relaxed) == 0
+            let end = s.slice_end.load(Ordering::Relaxed);
+            let due = now + (v + gran + 1).saturating_sub(cur_v);
+            handoff || end == 0 || due + gran < end
         };
         drop((gs, gd));
         if need {
@@ -771,7 +841,8 @@ pub fn ipi_reschedule() {
     s.need_resched.store(true, Ordering::Release);
 }
 
-/// Called by the timer interrupt: flags the end of the time slice.
+/// Called by the timer interrupt: flags the end of the time slice, or the moment the buddy is
+/// due to preempt (`slice_end` holds the earlier).
 pub fn slice_check(now: u64) {
     let s = &percpu::this().sched;
     let end = s.slice_end.load(Ordering::Relaxed);

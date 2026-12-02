@@ -69,8 +69,12 @@ impl RunQueue {
         Some(t)
     }
 
-    pub fn contains(&self, t: *const Thread) -> bool {
-        self.q.iter().any(|x| core::ptr::eq(Arc::as_ptr(x), t))
+    /// The queued thread at address `t`, if any (none for null, without a scan).
+    pub fn get(&self, t: *const Thread) -> Option<&Arc<Thread>> {
+        if t.is_null() {
+            return None;
+        }
+        self.q.iter().find(|x| core::ptr::eq(Arc::as_ptr(x), t))
     }
 
     /// Removes `t` (compared by address).

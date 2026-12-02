@@ -124,6 +124,8 @@ pub(super) fn push(me: &'static PerCpu, rq: &mut RunQueue, prev: *const Thread, 
     g.insert(t);
     to.sched.publish(&g);
     to.sched.migrations.fetch_add(1, Ordering::Relaxed);
+    // No timer armed there: it runs one thread alone, or its timer fired and is not handled
+    // yet (it reschedules then anyway).
     let wake = to.sched.running_idle() || to.sched.slice_end.load(Ordering::Relaxed) == 0;
     drop(g);
     if wake {
