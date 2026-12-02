@@ -578,7 +578,27 @@ fn remote_login_ui(
         )?;
         // A session open: the page counts it; switching off asks first (Escape: kept on);
         // a port change asks too, and goes ahead (Enter).
-        let ink_before = sessions_ink(&crate::e2e::shot(&mut s, "ssh-ui-2a-no-session", out)?, c);
+        // The baseline first: the sessions above have ended, so the page must come back to
+        // "None" and the log to "sessions 0" (a line the limiter held back arrives when its
+        // window reopens). Taken too early, the baseline is the previous session's count.
+        let mut ink_before = u32::MAX;
+        let mut idle = false;
+        for _ in 0..40 {
+            let img = crate::e2e::shot(&mut s, "ssh-ui-2a-no-session", out)?;
+            ink_before = sessions_ink(&img, c);
+            if ink_before < SESSION_INK && last_sessions_line(&s).ends_with("sessions 0") {
+                idle = true;
+                break;
+            }
+            sleep(500);
+        }
+        r.check(idle, || {
+            format!(
+                "remote login: the count did not come back to none after the sessions ended \
+                 (ink {ink_before}, log \"{}\")",
+                last_sessions_line(&s)
+            )
+        });
         let logins = count(&s, "authenticated 'vibe'");
         let (tx, rx) = std::sync::mpsc::channel();
         let held = std::thread::scope(|sc| -> Result<bool, String> {
@@ -601,14 +621,15 @@ fn remote_login_ui(
             for _ in 0..20 {
                 let img = crate::e2e::shot(&mut s, "ssh-ui-2a-session", out)?;
                 let ink = sessions_ink(&img, c);
-                if ink > 150 && ink > 2 * ink_before {
+                if ink > SESSION_INK && ink > 2 * ink_before {
                     shown = true;
                     break;
                 }
                 sleep(500);
             }
+            // The last line was "sessions 0" (checked above), so this one is the new session's.
             let mut logged = false;
-            for _ in 0..40 {
+            for _ in 0..60 {
                 if last_sessions_line(&s).ends_with("sessions 1") {
                     logged = true;
                     break;
@@ -725,6 +746,10 @@ fn remote_login_ui(
     });
     Ok(crate::e2e::bad_log_lines(&log))
 }
+
+/// Text pixels in the "Open sessions" value: "None" stays under it, "1 remote session" is
+/// well over (229 at 100 %).
+const SESSION_INK: u32 = 150;
 
 /// Text pixels of the "Open sessions" value (on, one key, page at the top, 100 %).
 fn sessions_ink(img: &crate::e2e::Image, c: crate::e2e_remote::R) -> u32 {
