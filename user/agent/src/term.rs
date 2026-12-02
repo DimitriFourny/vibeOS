@@ -17,7 +17,7 @@ use vibe_rt::handle::{wait_item, wait_many};
 use vibe_rt::io::Stream;
 use vibe_rt::lineedit::{Editor, Event, NoComplete};
 use vibe_rt::process;
-use vibe_rt::secret::SecretBuf;
+use vibe_rt::secret::{self, SecretBuf};
 use vibe_rt::time::Instant;
 use vibe_rt::tty::{Control, Notice};
 
@@ -231,6 +231,8 @@ impl In {
     }
 
     /// Reads what the input has now (without blocking) into `pending`.
+    /// Input can be a key typed at the hidden prompt: the pending buffer grows only by moving
+    /// to a new allocation and erasing the old one, and the read buffer is erased after use.
     fn read_available(&mut self) {
         let Some(s) = &mut self.s else { return };
         let mut b = [0u8; 512];
@@ -238,15 +240,22 @@ impl In {
             match s.try_read(&mut b) {
                 Ok(0) => {
                     self.eof = true;
-                    return;
+                    break;
                 }
-                Ok(n) => self.pending.extend_from_slice(&b[..n]),
-                Err(Error::SHOULD_WAIT) => return,
+                Ok(n) => {
+                    secret::reserve_wiped(&mut self.pending, n);
+                    self.pending.extend_from_slice(&b[..n]);
+                }
+                Err(Error::SHOULD_WAIT) => break,
                 Err(_) => {
                     self.eof = true;
-                    return;
+                    break;
                 }
             }
+        }
+        for x in &mut b {
+            // SAFETY: a valid, aligned, exclusively borrowed byte.
+            unsafe { core::ptr::write_volatile(x, 0) };
         }
     }
 

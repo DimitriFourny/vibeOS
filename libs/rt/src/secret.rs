@@ -111,6 +111,30 @@ impl fmt::Debug for SecretBuf {
     }
 }
 
+/// Makes room for `additional` more bytes in `v` without leaving its old contents behind: when
+/// the allocation must grow, the bytes move to a new one and the old one is erased (whole
+/// capacity) before it is freed. For buffers that may hold secret bytes (typed input).
+pub fn reserve_wiped(v: &mut Vec<u8>, additional: usize) {
+    if v.capacity() - v.len() >= additional {
+        return;
+    }
+    let want = (v.len() + additional).max(v.capacity() * 2);
+    let mut n = Vec::with_capacity(want);
+    n.extend_from_slice(v);
+    let cap = v.capacity();
+    v.resize(cap, 0);
+    v.as_mut_slice().zeroize();
+    *v = n;
+}
+
+/// Erases a buffer's whole allocation (spare capacity included) and empties it.
+pub fn wipe(v: &mut Vec<u8>) {
+    let cap = v.capacity();
+    v.resize(cap, 0);
+    v.as_mut_slice().zeroize();
+    v.clear();
+}
+
 /// The capability to use the secret store.
 pub struct SecretKeeper {
     h: Handle,
@@ -184,5 +208,44 @@ pub fn error_text(e: Error) -> &'static str {
         Error::INVALID => "invalid record",
         Error::IO => "disk I/O error",
         _ => "key store error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_buf_never_reallocates() {
+        let mut b = SecretBuf::with_capacity(8);
+        let p = b.as_slice().as_ptr();
+        assert!(b.push(b"12345"));
+        assert!(!b.push(b"6789"), "past the capacity: refused");
+        assert_eq!(b.as_slice(), b"12345");
+        assert!(b.push(b"678"));
+        assert!(!b.push(b"9"));
+        assert_eq!(b.as_slice().as_ptr(), p);
+        assert_eq!(b.pop(), Some(b'8'));
+        b.truncate(2);
+        assert_eq!(b.as_slice(), b"12");
+        assert_eq!(alloc::format!("{b:?}"), "SecretBuf([redacted])");
+    }
+
+    #[test]
+    fn reserve_wiped_moves_without_growing_in_place() {
+        let mut v: Vec<u8> = Vec::with_capacity(4);
+        v.extend_from_slice(b"key!");
+        let before = v.as_ptr();
+        reserve_wiped(&mut v, 0);
+        assert_eq!(v.as_ptr(), before, "room already: nothing moves");
+        reserve_wiped(&mut v, 10);
+        assert!(v.capacity() >= 14);
+        assert_eq!(v, b"key!");
+        // Now growing within the capacity never reallocates.
+        let p = v.as_ptr();
+        v.extend_from_slice(b"0123456789");
+        assert_eq!(v.as_ptr(), p);
+        wipe(&mut v);
+        assert!(v.is_empty());
     }
 }

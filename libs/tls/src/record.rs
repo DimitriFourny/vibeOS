@@ -9,7 +9,9 @@
 //!
 //! [`RecordOut`] appends finished records to an output buffer the glue drains. Plaintext is
 //! cut into records of at most 2^14 bytes; protected records get the inner content type and
-//! no padding.
+//! no padding. Room for a whole record is reserved before its plaintext is copied into the
+//! buffer, so the buffer is never reallocated between that copy and the sealing in place: no
+//! plaintext (an API key in a request header, say) is left behind in a freed block.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -207,6 +209,13 @@ pub(crate) struct RecordOut {
     /// Version written in the header of unprotected records: 0x0301 for the first
     /// ClientHello (as RFC 8446 section 5.1 permits, for old middleboxes), else 0x0303.
     pub plain_version: u16,
+    /// Tests: a protected record's buffer moved after its plaintext was copied in, before it
+    /// was sealed (the plaintext left in the freed block).
+    #[cfg(test)]
+    pub moved_before_seal: bool,
+    /// Tests: ... or at all before the record was complete.
+    #[cfg(test)]
+    pub moved_after_copy: bool,
 }
 
 impl RecordOut {
@@ -215,6 +224,10 @@ impl RecordOut {
             out: Vec::new(),
             key: None,
             plain_version: 0x0301,
+            #[cfg(test)]
+            moved_before_seal: false,
+            #[cfg(test)]
+            moved_after_copy: false,
         }
     }
 
@@ -243,10 +256,18 @@ impl RecordOut {
         let l = (len as u16).to_be_bytes();
         let header = [APPLICATION_DATA, 0x03, 0x03, l[0], l[1]];
         let at = self.out.len();
+        // The whole record before any plaintext: no reallocation until it is sealed.
+        self.out.reserve(HEADER + len);
         self.out.extend_from_slice(&header);
         self.out.extend_from_slice(chunk);
+        #[cfg(test)]
+        let copied_at = self.out.as_ptr();
         self.out.push(typ);
-        match key.seal(&header, &mut self.out[at + HEADER..]) {
+        #[cfg(test)]
+        {
+            self.moved_before_seal |= copied_at != self.out.as_ptr();
+        }
+        let r = match key.seal(&header, &mut self.out[at + HEADER..]) {
             Ok(tag) => {
                 self.out.extend_from_slice(tag.as_bytes());
                 Ok(())
@@ -256,6 +277,11 @@ impl RecordOut {
                 self.out.truncate(at);
                 Err(e)
             }
+        };
+        #[cfg(test)]
+        {
+            self.moved_after_copy |= copied_at != self.out.as_ptr();
         }
+        r
     }
 }

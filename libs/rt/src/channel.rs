@@ -81,8 +81,11 @@ impl Channel {
                     return Ok(());
                 }
                 Err(Error::BUFFER_TOO_SMALL) => {
+                    // The buffer may still hold an earlier message (typed input can be a
+                    // secret): grow into a new allocation and erase the old one.
                     let need = (actual.bytes as usize).max(cap * 2);
-                    buf.reserve(need.saturating_sub(buf.len()));
+                    buf.clear();
+                    crate::secret::reserve_wiped(buf, need);
                 }
                 Err(e) => {
                     buf.clear();

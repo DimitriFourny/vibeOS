@@ -10,6 +10,7 @@
 mod fuzz;
 mod kat;
 mod paths;
+mod record_out;
 #[cfg(target_arch = "aarch64")]
 mod residue;
 mod rfc8448;
