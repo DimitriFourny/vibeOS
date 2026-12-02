@@ -1159,6 +1159,8 @@ pub mod info {
     /// `SYS_INFO`: the kernel command line (UTF-8 bytes, no terminator). Copies up to `len`
     /// bytes and returns the full length.
     pub const CMDLINE: u32 = 19;
+    /// `SYS_INFO`: `MemInfo` (physical memory and the kernel heap in detail).
+    pub const MEMORY: u32 = 20;
 }
 
 /// Exit codes the kernel assigns.
@@ -1342,7 +1344,8 @@ pub struct SysInfo {
     pub process_count: u32,
     pub thread_count: u32,
     pub _reserved: u32,
-    /// Bytes used by the kernel heap (slabs + large allocations).
+    /// Bytes held by the kernel heap (slab pages, page-sized objects, large allocations).
+    /// `MemInfo::heap_in_use` is what is handed out of it.
     pub kernel_heap: u64,
     pub context_switches: u64,
     /// Per-CPU time spent idle.
@@ -1359,6 +1362,42 @@ pub struct SysInfo {
     /// Interrupts taken, and reschedule IPIs among them, since boot (all CPUs).
     pub irqs: u64,
     pub ipis: u64,
+}
+
+/// `info::MEMORY`: physical memory and the kernel's own use of it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemInfo {
+    /// Bytes managed by the frame allocator (as `SysInfo::total_ram`).
+    pub total_ram: u64,
+    /// Free bytes (as `SysInfo::free_ram`): in the frame allocator plus free pages inside
+    /// kernel arenas (`arena_free`, usable by the kernel only).
+    pub free_ram: u64,
+    pub arena_free: u64,
+    /// Free blocks in the frame allocator per order (a block of order k is 4 KiB << k).
+    pub free_blocks: [u32; 16],
+    /// Kernel arenas (2 MiB each, where kernel pages are packed) and kernel pages outside
+    /// arenas (taken when no 2 MiB block was free).
+    pub arenas: u32,
+    pub fallback_pages: u32,
+    /// Kernel pages by use.
+    pub slab_pages: u32,
+    pub heap_pages: u32,
+    pub page_table_pages: u32,
+    pub stack_pages: u32,
+    pub vmo_node_pages: u32,
+    pub _reserved: u32,
+    /// Kernel heap: bytes held (`SysInfo::kernel_heap`) and bytes handed out (small objects at
+    /// their size class). The difference is cached and free space in slabs.
+    pub heap_footprint: u64,
+    pub heap_in_use: u64,
+    /// Since boot: slabs created and released, arenas taken and returned, kernel pages taken
+    /// outside arenas.
+    pub slabs_made: u64,
+    pub slabs_freed: u64,
+    pub arenas_taken: u64,
+    pub arenas_returned: u64,
+    pub fallback_taken: u64,
 }
 
 /// `info::VMO`.

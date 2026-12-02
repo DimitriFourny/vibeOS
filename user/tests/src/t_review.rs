@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use vibe_rt::abi::{limits, vm};
 use vibe_rt::channel::Channel;
 use vibe_rt::vmo::Vmo;
-use vibe_rt::{Error, Handle, service, sys, sysinfo};
+use vibe_rt::{Error, Handle, service, sys};
 
 use crate::{Test, check, check_eq};
 
@@ -45,8 +45,10 @@ pub static TESTS: &[Test] = &[
     },
 ];
 
+/// Bytes the kernel heap hands out (not what it holds: its caches and spare slabs come and go,
+/// so growth of this figure is what a leak looks like).
 fn kernel_heap() -> u64 {
-    sysinfo::system().expect("sysinfo").kernel_heap
+    crate::meminfo().heap_in_use
 }
 
 /// `VM_PROTECT` / `VM_UNMAP` split regions; the split pieces count against

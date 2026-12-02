@@ -9,7 +9,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use super::{JoinHandle, State};
-use crate::mm::frame;
 use crate::sync::{Mutex, Semaphore, SpinLock, WaitQueue};
 use crate::time::Instant;
 use crate::{kprint, ktest, percpu, sched};
@@ -358,13 +357,21 @@ ktest!(
         let before = {
             churn_waves();
             sched::sleep(Duration::from_millis(2));
-            frame::stats().free_pages
+            crate::test::free_bytes_exact()
         };
         let moved = with_bouncer(churn_waves);
         sched::sleep(Duration::from_millis(2));
-        let after = frame::stats().free_pages;
-        kprint!("  {} migrations, free pages {} -> {}\n", moved, before, after);
-        assert!(after + 8 >= before, "threads leaked frames: {before} -> {after}");
+        let after = crate::test::free_bytes_exact();
+        kprint!(
+            "  {} migrations, free bytes {} -> {}\n",
+            moved,
+            before,
+            after
+        );
+        assert!(
+            after + 8 * 4096 >= before,
+            "threads leaked frames: {before} -> {after}"
+        );
     }
 );
 

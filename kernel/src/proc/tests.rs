@@ -9,7 +9,6 @@ use super::elf::{self, Image};
 use super::usercopy::check_range;
 use super::vm::{FaultKind, GUARD, MMAP_BASE, Vm};
 use crate::ktest;
-use crate::mm::frame;
 use crate::object::vmo::Vmo;
 use crate::object::{Error, KResult};
 
@@ -158,9 +157,14 @@ fn elf_load_body() {
 /// Runs `f` once to warm up kernel heap slabs, then checks a second run frees every frame.
 fn no_frame_leak(f: fn(), what: &str) {
     f();
-    let base = frame::stats().free_pages;
+    let base = crate::test::free_bytes_exact();
     f();
-    assert_eq!(frame::stats().free_pages, base, "{} leaked frames", what);
+    assert_eq!(
+        crate::test::free_bytes_exact(),
+        base,
+        "{} leaked frames",
+        what
+    );
 }
 
 ktest!(

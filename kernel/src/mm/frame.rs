@@ -126,6 +126,19 @@ pub fn alloc_upto(n: usize) -> Option<(PhysAddr, usize)> {
     r.map(|(p, n)| (PhysAddr::from_pfn(p), n))
 }
 
+/// Like [`alloc_order`], but the lowest such block in RAM (see `Buddy::alloc_lowest`); no
+/// failure report (callers fall back to smaller allocations).
+pub fn alloc_lowest(order: usize) -> Option<PhysAddr> {
+    if !READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut g = FRAMES.lock();
+    let b = g.as_mut()?;
+    let r = b.alloc_lowest(order);
+    publish(b);
+    r.map(PhysAddr::from_pfn)
+}
+
 /// Allocates 2^order pages aligned to their size.
 pub fn alloc_order(order: usize) -> Option<PhysAddr> {
     if !READY.load(Ordering::Acquire) {

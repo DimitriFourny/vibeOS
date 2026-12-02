@@ -9,6 +9,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::cpu;
+use crate::mm::heap::CpuCache as HeapCache;
 use crate::sched::CpuSched;
 use crate::time::timer::CpuTimers;
 
@@ -24,6 +25,8 @@ pub struct PerCpu {
     online: AtomicBool,
     pub sched: CpuSched,
     pub timers: CpuTimers,
+    /// This CPU's kernel heap caches (touched only by this CPU, with IRQs masked).
+    pub heap: HeapCache,
 }
 
 #[repr(C, align(16))]
@@ -49,6 +52,7 @@ impl PerCpu {
             online: AtomicBool::new(false),
             sched: CpuSched::new(),
             timers: CpuTimers::new(),
+            heap: HeapCache::new(),
         }
     }
 

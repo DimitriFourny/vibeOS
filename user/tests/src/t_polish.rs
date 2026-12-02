@@ -136,7 +136,7 @@ pub fn ring(n: usize) -> vibe_rt::Result<()> {
 /// collector the loop hits `LIMIT` after ~500 rounds.
 fn channel_cycles_freed() {
     let base = settle_channels(chan_stats());
-    let heap0 = sysinfo::system().unwrap().kernel_heap;
+    let heap0 = crate::meminfo().heap_in_use;
     for i in 0..2000 {
         if let Err(e) = two_cycle() {
             check!(false, "2-cycle {}: {:?}", i, e);
@@ -173,7 +173,7 @@ fn channel_cycles_freed() {
     drop((a1, hs, k0, k1));
     let after = settle_channels(base);
     check_eq!(after, base);
-    let heap = sysinfo::system().unwrap().kernel_heap;
+    let heap = crate::meminfo().heap_in_use;
     check!(
         heap <= heap0 + 512 * 1024,
         "kernel heap {} -> {} KiB",

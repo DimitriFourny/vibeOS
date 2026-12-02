@@ -770,13 +770,13 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
             }
             let si = SysInfo {
                 total_ram: (f.managed_pages * mm::PAGE_SIZE) as u64,
-                free_ram: (f.free_pages * mm::PAGE_SIZE) as u64,
+                free_ram: (mm::free_pages() * mm::PAGE_SIZE) as u64,
                 uptime_ns: time::now_ns(),
                 cpu_count: percpu::online_count() as u32,
                 process_count: proc::live_processes() as u32,
                 thread_count: proc::live_threads() as u32,
                 _reserved: 0,
-                kernel_heap: (hs.slab_pages * mm::PAGE_SIZE + hs.large_bytes) as u64,
+                kernel_heap: hs.footprint() as u64,
                 context_switches: switches,
                 idle_ns: idle,
                 channel_bytes: crate::object::channel::global_bytes() as u64,
@@ -787,6 +787,36 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
                 ipis,
             };
             put_info(buf as u64, len as u64, &si)
+        }
+        info::MEMORY => {
+            let (hist, _) = mm::frame::fragmentation();
+            let k = mm::kpage::stats();
+            let hs = mm::heap::stats();
+            let u = |x: mm::kpage::Use| k.by_use[x as usize] as u32;
+            let mut free_blocks = [0u32; 16];
+            free_blocks[..hist.len()].copy_from_slice(&hist);
+            let mi = vibe_abi::MemInfo {
+                total_ram: (mm::frame::stats().managed_pages * mm::PAGE_SIZE) as u64,
+                free_ram: (mm::free_pages() * mm::PAGE_SIZE) as u64,
+                arena_free: (k.arena_free_pages * mm::PAGE_SIZE) as u64,
+                free_blocks,
+                arenas: k.arenas as u32,
+                fallback_pages: k.fallback_pages as u32,
+                slab_pages: u(mm::kpage::Use::Slab),
+                heap_pages: u(mm::kpage::Use::HeapPage),
+                page_table_pages: u(mm::kpage::Use::PageTable),
+                stack_pages: u(mm::kpage::Use::Stack),
+                vmo_node_pages: u(mm::kpage::Use::VmoNode),
+                _reserved: 0,
+                heap_footprint: hs.footprint() as u64,
+                heap_in_use: hs.in_use as u64,
+                slabs_made: hs.slabs_made,
+                slabs_freed: hs.slabs_freed,
+                arenas_taken: k.arenas_taken,
+                arenas_returned: k.arenas_returned,
+                fallback_taken: k.fallback_taken,
+            };
+            put_info(buf as u64, len as u64, &mi)
         }
         info::PROCESSES => {
             let all = proc::all_processes();

@@ -485,11 +485,11 @@ fn churn_no_leak() {
     round(20);
     let before = socket_ids();
     let base = crate::t_soak::baseline();
-    let heap0 = sysinfo::system().unwrap().kernel_heap;
+    let heap0 = crate::meminfo().heap_in_use;
     round(300);
     // TIME-WAIT lasts 2 s.
     settle_new(&before, 3000, false, "connection churn");
-    let heap1 = sysinfo::system().unwrap().kernel_heap;
+    let heap1 = crate::meminfo().heap_in_use;
     println!(
         "  300 connections: kernel heap {} -> {} KiB",
         heap0 / 1024,
@@ -989,7 +989,7 @@ fn dns_lookups() {
 fn fetch_churn() {
     // Earlier tests may leave TIME-WAITs (they only expire) and an orphan in FIN-WAIT-2.
     let before = socket_ids();
-    let heap0 = sysinfo::system().unwrap().kernel_heap;
+    let heap0 = crate::meminfo().heap_in_use;
     let ext = servers().filter(|_| net::interface().is_ok_and(|i| i.addr.is_some()));
     let n = 200;
     if let Some((port, ..)) = ext {
@@ -1050,7 +1050,7 @@ fn fetch_churn() {
     );
     settle_new(&before, 3000, false, "fetch churn");
     check_buffers_free("fetch churn");
-    let heap1 = sysinfo::system().unwrap().kernel_heap;
+    let heap1 = crate::meminfo().heap_in_use;
     check!(
         heap1 <= heap0 + 256 * 1024,
         "kernel heap grew {} KiB",

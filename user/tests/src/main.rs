@@ -125,6 +125,25 @@ pub fn free_ram() -> u64 {
     sysinfo::system().expect("sysinfo").free_ram
 }
 
+/// `info::MEMORY` (physical memory and the kernel heap in detail).
+pub fn meminfo() -> vibe_rt::abi::MemInfo {
+    let mut m = vibe_rt::abi::MemInfo::default();
+    vibe_rt::sys::sys_info(
+        vibe_rt::abi::info::MEMORY,
+        &mut m as *mut vibe_rt::abi::MemInfo as *mut u8,
+        size_of::<vibe_rt::abi::MemInfo>(),
+    )
+    .expect("sys_info MEMORY");
+    m
+}
+
+/// Free RAM counting the kernel heap at what it hands out: the heap's caches and the free
+/// space of its slabs come and go with no leak, so leak checks compare this figure.
+pub fn free_ram_exact() -> u64 {
+    let m = meminfo();
+    m.free_ram + m.heap_footprint - m.heap_in_use
+}
+
 static TESTS: &[&[Test]] = &[
     t_basic::TESTS,
     t_mem::TESTS,

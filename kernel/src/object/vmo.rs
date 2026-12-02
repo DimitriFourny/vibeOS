@@ -20,6 +20,7 @@ use vibe_abi::obj;
 use super::{Error, KResult, KernelObject, new_koid};
 use crate::arch::mmu::MapFlags;
 use crate::mm::frame::{self, PAGE_SIZE};
+use crate::mm::kpage::{self, Use};
 use crate::mm::{PhysAddr, VirtAddr};
 use crate::sync::SpinLock;
 
@@ -81,7 +82,7 @@ impl PageTree {
         let dir = match self.dir {
             Some(d) => d,
             None => {
-                let d = frame::alloc_zeroed_frame().ok_or(Error::NO_MEMORY)?;
+                let d = kpage::alloc_zeroed(Use::VmoNode).ok_or(Error::NO_MEMORY)?;
                 self.dir = Some(d);
                 d
             }
@@ -90,7 +91,7 @@ impl PageTree {
         unsafe {
             let mut leaf = slot(dir, idx / FANOUT).read();
             if leaf == 0 {
-                leaf = frame::alloc_zeroed_frame()
+                leaf = kpage::alloc_zeroed(Use::VmoNode)
                     .ok_or(Error::NO_MEMORY)?
                     .as_u64();
                 slot(dir, idx / FANOUT).write(leaf);
@@ -119,9 +120,9 @@ impl PageTree {
                     freed += 1;
                 }
             }
-            frame::free_frame(PhysAddr::new(leaf as usize));
+            kpage::free(PhysAddr::new(leaf as usize));
         }
-        frame::free_frame(dir);
+        kpage::free(dir);
         self.count = 0;
         freed
     }

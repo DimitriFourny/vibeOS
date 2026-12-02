@@ -137,6 +137,14 @@ pub fn run_all() {
     }
 }
 
+/// Free memory in bytes counting the kernel heap at what it hands out (its caches and the free
+/// space of its slabs come and go without a leak): leak checks compare this figure.
+#[cfg(feature = "selftest")]
+pub fn free_bytes_exact() -> usize {
+    let h = crate::mm::heap::stats();
+    crate::mm::free_pages() * crate::mm::PAGE_SIZE + h.footprint() - h.in_use
+}
+
 /// Production kernel: the `test` boot argument is ignored.
 #[cfg(not(feature = "selftest"))]
 pub fn run_all() {

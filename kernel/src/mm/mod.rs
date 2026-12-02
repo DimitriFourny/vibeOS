@@ -13,6 +13,7 @@ pub mod asid;
 pub mod buddy;
 pub mod frame;
 pub mod heap;
+pub mod kpage;
 pub mod kstack;
 pub mod layout;
 pub mod mmio;
@@ -52,6 +53,12 @@ fn rodata_end() -> usize {
 }
 fn kend() -> usize {
     &raw const sym::__kernel_end as usize
+}
+
+/// Free RAM in pages: free in the buddy plus free inside kernel arenas (those are available to
+/// kernel allocations only; user pages come from the buddy).
+pub fn free_pages() -> usize {
+    frame::stats().free_pages + kpage::arena_free_pages()
 }
 
 /// Size of the loaded kernel image in memory (including .bss).
@@ -231,6 +238,8 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     let hi = ram.as_slice().iter().map(|r| r.1).max().unwrap_or(0) / PAGE_SIZE;
     let meta = frame::alloc_pages((hi - lo).div_ceil(PAGE_SIZE))
         .expect("mm: no memory for frame metadata");
+    let kmeta_pages = kpage::table_bytes(lo, hi).div_ceil(PAGE_SIZE);
+    let kmeta = frame::alloc_pages_zeroed(kmeta_pages).expect("mm: no memory for page descriptors");
     // SAFETY: `meta` is a permanent early allocation of (hi - lo) bytes; RAM pages added below
     // are unused by anything else (reserved ranges are excluded) and direct-mapped.
     let mut buddy = unsafe { buddy::Buddy::new(lo, hi, meta.to_virt().as_mut_ptr()) };
@@ -244,16 +253,20 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     }
     let (free, managed) = (buddy.free_count(), buddy.managed_count());
     frame::install(buddy);
+    // SAFETY: `kmeta` is a permanent, zeroed early allocation of `table_bytes(lo, hi)` bytes
+    // (page aligned), direct-mapped.
+    unsafe { kpage::init(lo, hi, kmeta) };
 
     let total: usize = ram.as_slice().iter().map(|r| r.1 - r.0).sum();
     crate::info!(
-        "mm: {} MiB RAM, {} KiB free in buddy ({} pages managed), kernel {:#x}..{:#x} ({} KiB), early tables {} KiB",
+        "mm: {} MiB RAM, {} KiB free in buddy ({} pages managed), kernel {:#x}..{:#x} ({} KiB), early tables {} KiB (page descriptors {} KiB)",
         total >> 20,
         free * 4,
         managed,
         kernel_pa,
         kernel_end_pa,
         kernel_image_size() >> 10,
-        (ee - es) >> 10
+        (ee - es) >> 10,
+        kmeta_pages * 4
     );
 }

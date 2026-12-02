@@ -375,12 +375,13 @@ fn settle() -> u64 {
     // Exited threads are reaped by the scheduler on their CPU at the next switch; give every
     // CPU a moment.
     vibe_rt::time::sleep(Duration::from_millis(20));
-    crate::free_ram()
+    crate::free_ram_exact()
 }
 
 fn no_leaks() {
-    // Warm up kernel caches (heap slabs, stack cache), then many rounds must return to the
-    // exact same number of free pages.
+    // Warm up kernel caches (stack cache, scheduler structures), then many rounds must give
+    // back every page. The figure counts the kernel heap at the bytes it hands out, so it moves
+    // by a few bytes with objects other threads hold for a moment: less than a page.
     churn_round(8);
     let base = settle();
     for _ in 0..4 {
@@ -388,7 +389,7 @@ fn no_leaks() {
     }
     let after = settle();
     check!(
-        after == base,
+        after + 4096 > base,
         "frames leaked: {} -> {} free bytes ({} pages)",
         base,
         after,

@@ -235,6 +235,8 @@ unsafe impl Pod for vibe_abi::ProcInfo {}
 unsafe impl Pod for vibe_abi::ThreadInfo {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::SysInfo {}
+// SAFETY: plain `repr(C)` integers and arrays of them, no padding.
+unsafe impl Pod for vibe_abi::MemInfo {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::VmoInfo {}
 // SAFETY: as above.

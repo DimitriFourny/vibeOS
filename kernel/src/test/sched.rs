@@ -5,7 +5,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use crate::mm::frame;
 use crate::sched::{self, State};
 use crate::time::Instant;
 use crate::{kprint, ktest, percpu};
@@ -47,12 +46,12 @@ ktest!(
     fn thread_churn_no_leak() {
         churn(64);
         sched::sleep(Duration::from_millis(1));
-        let after_first = frame::stats().free_pages;
+        let after_first = crate::test::free_bytes_exact();
         churn(64);
         sched::sleep(Duration::from_millis(1));
-        let after_second = frame::stats().free_pages;
+        let after_second = crate::test::free_bytes_exact();
         assert!(
-            after_second + 2 >= after_first,
+            after_second + 2 * 4096 >= after_first,
             "thread churn leaks frames: {after_first} -> {after_second} free pages"
         );
     }

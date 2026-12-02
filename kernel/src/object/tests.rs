@@ -182,7 +182,7 @@ ktest!(
 ktest!(
     fn vmo_accounting_returns_every_frame() {
         let _ = Vmo::new_anon(4096).unwrap().page(0); // warm up heap slabs
-        let base = frame::stats().free_pages;
+        let base = crate::test::free_bytes_exact();
         let base_committed = vmo::committed_pages();
         {
             let v = Vmo::new_anon(64 << 20).unwrap();
@@ -209,7 +209,7 @@ ktest!(
         }
         assert_eq!(vmo::committed_pages(), base_committed);
         assert_eq!(
-            frame::stats().free_pages,
+            crate::test::free_bytes_exact(),
             base,
             "VMO drop must free pages and radix nodes"
         );

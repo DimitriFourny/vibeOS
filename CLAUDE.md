@@ -119,8 +119,15 @@ Small monolithic kernel with a handle-based object model (drivers live in the ke
 userspace).
 
 - **Memory**: 4 KiB pages, 48-bit VA. Kernel in the upper half (TTBR1) with a direct map of physical RAM;
-  each process owns a lower-half address space (TTBR0, ASID-tagged). Physical frame allocator + kernel heap.
-  W^X everywhere; kernel text read-only.
+  each process owns a lower-half address space (TTBR0, ASID-tagged). W^X everywhere; kernel text read-only.
+  Physical frames: a buddy allocator (`mm/buddy.rs`, `mm/frame.rs`); user pages come from it directly. Kernel
+  pages (heap slabs, page tables, kernel stacks, VMO tree nodes) come from `mm/kpage.rs`: 2 MiB arenas taken at
+  the lowest free address and returned when empty (one spare kept), else single fallback pages when no 2 MiB
+  block is free, so kernel memory never pins RAM all over and never fails while pages are free; a 16-byte
+  descriptor per page (0.4 % of RAM). Kernel heap (`mm/heap.rs`): 20 size classes up to 2 KiB on one-page
+  slabs behind per-CPU caches (IRQs masked, no shared lock), page-sized objects as kernel pages, larger ones
+  from the buddy; empty slabs go back (8 spare per class). `SysInfo::free_ram` counts free pages inside
+  arenas; `info::MEMORY` (`MemInfo`) gives the free-block histogram, arenas and the heap's held vs in-use bytes.
 - **Scheduling**: preemptive, per-CPU run queues ordered by fair-share virtual runtime, tickless (one-shot
   timer deadlines, no periodic balancer). Threads migrate unless pinned: placement at wake-up, idle stealing,
   push at slice expiry (invariants in `kernel/src/sched/mod.rs`; "current CPU" is stable only with IRQs

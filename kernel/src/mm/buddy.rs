@@ -10,6 +10,8 @@ use crate::mm::addr::PhysAddr;
 /// Largest block: 2^14 pages = 64 MiB (enough for a 4K framebuffer).
 pub const MAX_ORDER: usize = 14;
 const NOT_FREE: u8 = 0xff;
+/// Blocks per list [`Buddy::alloc_lowest`] looks at.
+pub const LOWEST_SCAN: usize = 64;
 const NIL: usize = usize::MAX;
 
 #[repr(C)]
@@ -197,6 +199,35 @@ impl Buddy {
         if (1 << order) > n {
             self.free_range(pfn + n, pfn + (1 << order));
         }
+        Some(pfn)
+    }
+
+    /// Allocates the free block of `order` pages at the lowest address among the first
+    /// [`LOWEST_SCAN`] blocks of each list of `order` and above (for rare, long-lived
+    /// allocations, which then stay packed at the bottom of RAM; the bound keeps the walk, done
+    /// with IRQs masked, short on large machines). The block is split from a larger one keeping
+    /// its lowest part.
+    pub fn alloc_lowest(&mut self, order: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for (k, &head) in self.heads.iter().enumerate().skip(order) {
+            let mut p = head;
+            let mut seen = 0;
+            while p != NIL && seen < LOWEST_SCAN {
+                seen += 1;
+                if best.is_none_or(|(b, _)| p < b) {
+                    best = Some((p, k));
+                }
+                // SAFETY: `p` is on the free list of `k`, so its node is valid.
+                p = unsafe { Self::node(p).read() }.next;
+            }
+        }
+        let (pfn, mut k) = best?;
+        self.unlink(pfn, k);
+        while k > order {
+            k -= 1;
+            self.push(pfn + (1 << k), k);
+        }
+        self.free_pages -= 1 << order;
         Some(pfn)
     }
 

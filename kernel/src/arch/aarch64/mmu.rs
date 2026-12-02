@@ -13,7 +13,7 @@ use core::fmt;
 use core::ops::BitOr;
 
 use crate::mm::addr::{PhysAddr, VirtAddr};
-use crate::mm::frame;
+use crate::mm::kpage::{self, Use};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: usize = 12;
@@ -198,7 +198,7 @@ fn adjust_count(parent: u64, idx: usize, delta: i64) -> u64 {
 impl PageTable {
     /// Kernel (TTBR1) table: global, never ASID-tagged.
     pub fn new_kernel() -> Result<Self, MapError> {
-        let root = frame::alloc_zeroed_frame().ok_or(MapError::NoMemory)?;
+        let root = kpage::alloc_zeroed(Use::PageTable).ok_or(MapError::NoMemory)?;
         Ok(Self {
             root,
             asid: 0,
@@ -208,7 +208,7 @@ impl PageTable {
 
     /// User (TTBR0) table with the given ASID; all mappings are non-global.
     pub fn new_user(asid: u16) -> Result<Self, MapError> {
-        let root = frame::alloc_zeroed_frame().ok_or(MapError::NoMemory)?;
+        let root = kpage::alloc_zeroed(Use::PageTable).ok_or(MapError::NoMemory)?;
         Ok(Self {
             root,
             asid,
@@ -294,7 +294,7 @@ impl PageTable {
             let idx = index(va, l);
             let e = read_entry(table, idx);
             let next = if e & DESC_VALID == 0 {
-                let new = frame::alloc_zeroed_frame().ok_or(MapError::NoMemory)?;
+                let new = kpage::alloc_zeroed(Use::PageTable).ok_or(MapError::NoMemory)?;
                 // Zeroed contents must be visible to the walker before the table is linked.
                 // SAFETY: barrier only.
                 unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
@@ -489,7 +489,7 @@ impl PageTable {
         // No CPU can walk through the unlinked tables any more.
         while freed != 0 {
             let next = read_entry(freed, 0);
-            frame::free_frame(PhysAddr::new(freed as usize));
+            kpage::free(PhysAddr::new(freed as usize));
             freed = next;
         }
         result
@@ -589,7 +589,7 @@ impl PageTable {
                 }
             }
         }
-        frame::free_frame(PhysAddr::new((table & ADDR_MASK) as usize));
+        kpage::free(PhysAddr::new((table & ADDR_MASK) as usize));
     }
 }
 

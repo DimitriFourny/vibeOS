@@ -328,7 +328,7 @@ ktest!(
         let mut asp = AddressSpace::new().expect("address space");
         let page = PhysPages::zeroed(1).expect("frame");
         let _irq = IrqGuard::new();
-        let before = frame::stats().free_pages;
+        let before = crate::mm::free_pages();
         // Scattered single pages: every one needs its own L3 (and often L2/L1) table.
         let mut va = 0x20_0000usize;
         let mut addrs = Vec::new();
@@ -342,7 +342,7 @@ ktest!(
                 addrs.push(v);
             }
         }
-        assert!(frame::stats().free_pages < before - 64, "tables allocated");
+        assert!(crate::mm::free_pages() < before - 64, "tables allocated");
         // Unmap half one page at a time, the rest with one range call each.
         for (i, v) in addrs.iter().enumerate() {
             if i % 2 == 0 {
@@ -355,7 +355,7 @@ ktest!(
                 asp.unmap(base, 1 << 21, |_, _| {}).expect("unmap range");
             }
         }
-        assert_eq!(frame::stats().free_pages, before, "page tables not freed");
+        assert_eq!(crate::mm::free_pages(), before, "page tables not freed");
         // Two pages sharing a table: the table survives the first unmap.
         let a = VirtAddr::new(0x7_0000_0000);
         let b = a.add(PAGE_SIZE);
@@ -365,9 +365,9 @@ ktest!(
             .unwrap();
         asp.unmap(a, PAGE_SIZE, |_, _| {}).unwrap();
         assert!(asp.translate(b).is_some());
-        assert!(frame::stats().free_pages < before);
+        assert!(crate::mm::free_pages() < before);
         asp.unmap(b, PAGE_SIZE, |_, _| {}).unwrap();
-        assert_eq!(frame::stats().free_pages, before);
+        assert_eq!(crate::mm::free_pages(), before);
     }
 );
 
