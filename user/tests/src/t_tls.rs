@@ -48,6 +48,10 @@ pub static TESTS: &[Test] = &[
         f: failures,
     },
     Test {
+        name: "tls::nonblocking_same_answers",
+        f: nonblocking_same_answers,
+    },
+    Test {
         name: "tls::https_fetch",
         f: https_fetch,
     },
@@ -411,6 +415,105 @@ fn failures() {
         "{:?}",
         e
     );
+}
+
+/// Waits for what the non-blocking stream needs (`READABLE`, plus `WRITABLE` while it has
+/// records to send), until `end`.
+fn nb_wait(s: &TlsStream, end: Option<Instant>) -> Result<(), TlsError> {
+    use vibe_rt::AsHandle;
+    use vibe_rt::abi::signals;
+    let mut sig = signals::READABLE | signals::PEER_CLOSED;
+    if s.wants_write() {
+        sig |= signals::WRITABLE;
+    }
+    s.as_handle()
+        .wait(sig, end)
+        .map(|_| ())
+        .map_err(TlsError::Io)
+}
+
+/// `GET /hello` through the event-loop API (`start`, `try_handshake`, `try_write`,
+/// `try_read`): the body, or the error.
+fn nb_get(host: &str, port: u16, cfg: Arc<Config>) -> Result<Vec<u8>, TlsError> {
+    let end = deadline(30);
+    let addr = net::resolve(host).map_err(TlsError::Io)?[0];
+    let tcp =
+        vibe_rt::net::TcpStream::connect_deadline(vibe_rt::net::SocketAddr::v4(addr, port), end)
+            .map_err(TlsError::Io)?;
+    let mut s = TlsStream::start(tcp, host, cfg)?;
+    check!(s.is_handshaking());
+    while !s.try_handshake()? {
+        nb_wait(&s, end)?;
+    }
+    check!(!s.is_handshaking());
+    let req = alloc::format!("GET /hello HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let mut sent = 0;
+    while sent < req.len() || s.wants_write() {
+        sent += s.try_write(&req.as_bytes()[sent..])?;
+        if sent < req.len() || s.wants_write() {
+            nb_wait(&s, end)?;
+            s.try_flush()?;
+        }
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.try_read(&mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(TlsError::Io(vibe_rt::Error::SHOULD_WAIT)) => nb_wait(&s, end)?,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The non-blocking API accepts and refuses exactly what the blocking one does, and the
+/// image-roots-only configuration trusts the image's anchors (the test CA among them).
+fn nonblocking_same_answers() {
+    if !servers() {
+        return;
+    }
+    for cfg in [
+        tls::config(&[b"http/1.1"]),
+        tls::config_system_only(&[b"http/1.1"]),
+    ] {
+        for kind in ["rsa2048", "p256", "p384", "ed25519"] {
+            let body = nb_get("tls.test", port(kind).unwrap(), cfg.clone())
+                .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            check!(
+                body.ends_with(HELLO),
+                "{kind}: {:?}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let cases: [(&str, &str, Problem); 5] = [
+            ("expired", "tls.test", Problem::Expired),
+            ("wronghost", "tls.test", Problem::HostMismatch),
+            ("untrusted", "tls.test", Problem::Untrusted),
+            ("tls12", "tls.test", Problem::NoTls13),
+            ("p256", "other.test", Problem::HostMismatch),
+        ];
+        for (kind, host, want) in cases {
+            let e = nb_get(host, port(kind).unwrap(), cfg.clone()).unwrap_err();
+            let blocking = TlsStream::connect(host, port(kind).unwrap(), deadline(30)).unwrap_err();
+            check_eq!(e.problem(), want, "{kind} as {host}: {e}");
+            check_eq!(e.problem(), blocking.problem(), "{kind} as {host}");
+        }
+        // Not a TLS server: the same protocol error as the blocking handshake.
+        let e = nb_get("10.0.2.2", nettest(1), cfg.clone()).unwrap_err();
+        check!(
+            matches!(
+                e,
+                TlsError::Tls(vibe_tls::Error::Protocol { alert: 10, .. })
+            ),
+            "{:?}",
+            e
+        );
+    }
+    // The image's anchors are a subset of the system store (which adds the user's).
+    let img = tls::image_roots();
+    check!(img.len() <= tls::system_roots().len());
+    check!(Arc::ptr_eq(&img, &tls::image_roots()));
 }
 
 /// A port of the plain network test servers (`nettest=HTTP,TCPECHO,UDPECHO,DNS`).

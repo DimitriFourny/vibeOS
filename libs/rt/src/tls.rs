@@ -21,7 +21,13 @@
 //! Blocking calls honour the stream's deadline ([`TlsStream::set_deadline`]). For event loops
 //! the stream is also usable without blocking: wait on [`AsHandle::as_handle`] (`READABLE`,
 //! and `WRITABLE` while [`TlsStream::wants_write`]), then [`TlsStream::try_read`] /
-//! [`TlsStream::try_flush`].
+//! [`TlsStream::try_flush`] / [`TlsStream::try_write`]; the handshake too
+//! ([`TlsStream::start`], then [`TlsStream::try_handshake`] until it says done). Both ways run
+//! the same protocol with the same checks.
+//!
+//! * **Image roots only** ([`config_system_only`], [`image_roots`]): `/etc/ssl/roots.bin`
+//!   without the user's certificates, which any program can write — for connections that
+//!   carry a credential (the agent's stored API key).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -151,14 +157,24 @@ impl TlsError {
 }
 
 static ROOTS: Once<Arc<RootStore>> = Once::new();
+static IMAGE_ROOTS: Once<Arc<RootStore>> = Once::new();
 
 /// The system trust store (loaded on first use; see the module docs).
 pub fn system_roots() -> Arc<RootStore> {
     ROOTS.get_or_init(|| Arc::new(load_roots())).clone()
 }
 
-fn load_roots() -> RootStore {
-    let mut store = match crate::fs::map_static(ROOTS_FILE) {
+/// The image's trust anchors only (`/etc/ssl/roots.bin`), without the user's certificates in
+/// `/data/etc/ssl/certs` (any program can write those): for connections that carry a
+/// credential.
+pub fn image_roots() -> Arc<RootStore> {
+    IMAGE_ROOTS
+        .get_or_init(|| Arc::new(load_image_roots()))
+        .clone()
+}
+
+fn load_image_roots() -> RootStore {
+    match crate::fs::map_static(ROOTS_FILE) {
         Ok(b) => match RootStore::from_static(b) {
             Ok(s) => s,
             Err(e) => {
@@ -176,7 +192,11 @@ fn load_roots() -> RootStore {
             ));
             RootStore::new()
         }
-    };
+    }
+}
+
+fn load_roots() -> RootStore {
+    let mut store = load_image_roots();
     // The user's own certificates: a CA (cA=TRUE, keyCertSign if keyUsage, serverAuth or
     // anyExtendedKeyUsage if extKeyUsage) may issue; anything else is pinned (accepted only as
     // the exact certificate a server presents). Whoever can write this directory controls
@@ -287,6 +307,14 @@ pub fn config(alpn: &[&[u8]]) -> Arc<Config> {
     Arc::new(c)
 }
 
+/// A client configuration trusting the image's roots only ([`image_roots`]), for
+/// connections that carry a credential.
+pub fn config_system_only(alpn: &[&[u8]]) -> Arc<Config> {
+    let mut c = Config::new(image_roots());
+    c.alpn = alpn.iter().map(|p| p.to_vec()).collect();
+    Arc::new(c)
+}
+
 fn now_unix() -> Result<u64> {
     crate::time::wall_clock_ns()
         .map(|ns| ns / 1_000_000_000)
@@ -320,8 +348,8 @@ impl TlsStream {
         Err(TlsError::Io(last))
     }
 
-    /// Runs the handshake for `host` over an open TCP connection (its deadline applies).
-    pub fn handshake(tcp: TcpStream, host: &str, config: Arc<Config>) -> Result<TlsStream> {
+    /// The protocol state for `host`, with the ClientHello queued (nothing sent yet).
+    fn new_client(tcp: TcpStream, host: &str, config: Arc<Config>) -> Result<TlsStream> {
         let now = now_unix()?;
         let mut seed = [0u8; 32];
         if crate::random::fill(&mut seed).is_err() {
@@ -331,11 +359,16 @@ impl TlsStream {
         seed.zeroize();
         let tls = Client::new(config, host, now, &mut rng)?;
         drop(rng);
-        let mut s = TlsStream {
+        Ok(TlsStream {
             tcp,
             tls,
             eof: false,
-        };
+        })
+    }
+
+    /// Runs the handshake for `host` over an open TCP connection (its deadline applies).
+    pub fn handshake(tcp: TcpStream, host: &str, config: Arc<Config>) -> Result<TlsStream> {
+        let mut s = TlsStream::new_client(tcp, host, config)?;
         while s.tls.is_handshaking() {
             s.flush()?;
             if !s.fill()? {
@@ -462,6 +495,72 @@ impl TlsStream {
     }
 
     // ---- without blocking -------------------------------------------------------------------
+
+    /// Starts the handshake for `host` without blocking: sends what fits of the ClientHello
+    /// and returns. Drive it with [`try_handshake`](Self::try_handshake) until it is done.
+    pub fn start(tcp: TcpStream, host: &str, config: Arc<Config>) -> Result<TlsStream> {
+        let mut s = TlsStream::new_client(tcp, host, config)?;
+        s.try_flush()?;
+        Ok(s)
+    }
+
+    pub fn is_handshaking(&self) -> bool {
+        self.tls.is_handshaking()
+    }
+
+    /// Advances the handshake with what has arrived, without blocking. `Ok(true)`: done (the
+    /// certificate checked); `Ok(false)`: wait for `READABLE` (and `WRITABLE` while
+    /// [`wants_write`](Self::wants_write)), then call again. The end of the connection
+    /// before the handshake completes is `Truncated { in_handshake: true }`.
+    pub fn try_handshake(&mut self) -> Result<bool> {
+        loop {
+            self.try_flush()?;
+            if !self.tls.is_handshaking() {
+                return Ok(true);
+            }
+            if let Some(e) = self.tls.error() {
+                return Err(e.into());
+            }
+            if self.eof {
+                return Err(TlsError::Tls(ProtocolError::Truncated {
+                    in_handshake: true,
+                }));
+            }
+            let space = self.tls.input_space();
+            if space.is_empty() {
+                return Err(TlsError::Tls(ProtocolError::Internal(
+                    "receive buffer full",
+                )));
+            }
+            match self.tcp.try_read(space) {
+                Ok(0) | Err(Error::CONN_RESET) | Err(Error::PEER_CLOSED) => {
+                    self.eof = true;
+                    self.tls.input_eof()?;
+                    return Err(TlsError::Tls(ProtocolError::Truncated {
+                        in_handshake: true,
+                    }));
+                }
+                Ok(n) => {
+                    let r = self.tls.input_filled(n);
+                    // A fatal alert we queued goes out before the error is reported.
+                    let _ = self.try_flush();
+                    r?;
+                }
+                Err(Error::SHOULD_WAIT) | Err(Error::TIMED_OUT) => return Ok(false),
+                Err(e) => return Err(TlsError::Io(e)),
+            }
+        }
+    }
+
+    /// Hands `data` to the TLS layer as far as it takes it now (nothing during the handshake
+    /// or while its output queue is full) and sends what fits; returns how many bytes were
+    /// taken. Wait for `WRITABLE` while [`wants_write`](Self::wants_write).
+    pub fn try_write(&mut self, data: &[u8]) -> Result<usize> {
+        self.try_flush()?;
+        let n = self.tls.write(data)?;
+        self.try_flush()?;
+        Ok(n)
+    }
 
     /// Whether TLS records wait to be sent (wait for `WRITABLE`, then [`try_flush`]).
     ///
