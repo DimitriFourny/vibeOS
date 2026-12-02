@@ -62,6 +62,8 @@ pub enum RemoteMsg {
     Control,
     /// No snapshot in time.
     ConnectDeadline,
+    /// A suppressed session-count line may be logged now.
+    SessionLog,
     Toggle(bool),
     ToggleAnswer(Option<usize>),
     PortEdited,
@@ -340,6 +342,7 @@ pub struct RemotePage {
     logged_conns: u16,
     log_tokens: u32,
     log_refill: u64,
+    session_timer: Option<SourceId>,
 }
 
 impl RemotePage {
@@ -366,6 +369,7 @@ impl RemotePage {
             logged_conns: 0,
             log_tokens: SESSION_LOG_BURST,
             log_refill: 0,
+            session_timer: None,
         }
     }
 
@@ -436,6 +440,13 @@ impl RemotePage {
     pub fn update(&mut self, ui: &mut Ui<Msg>, dialogs: &mut Dialogs<Msg>, m: RemoteMsg) {
         match m {
             RemoteMsg::Control => self.read_control(ui),
+            RemoteMsg::SessionLog => {
+                if let Some(t) = self.session_timer.take() {
+                    self.cx.cancel(t);
+                }
+                let conns = self.state.map_or(0, |s| s.conns);
+                self.log_sessions(conns);
+            }
             RemoteMsg::ConnectDeadline => {
                 if let Some(d) = self.deadline.take() {
                     self.cx.cancel(d);
@@ -683,7 +694,8 @@ impl RemotePage {
     }
 
     /// One line per change of the session count, rate-limited (the count comes from sshd,
-    /// which must not be able to keep Settings logging).
+    /// which must not be able to keep Settings logging). A change held back is not lost: a
+    /// one-shot timer logs the count as it is then when the window reopens.
     fn log_sessions(&mut self, conns: u16) {
         if conns == self.logged_conns {
             return;
@@ -695,6 +707,13 @@ impl RemotePage {
             self.log_refill = now;
         }
         if self.log_tokens == 0 {
+            if self.session_timer.is_none() {
+                let wait = SESSION_LOG_INTERVAL_MS
+                    - now
+                        .saturating_sub(self.log_refill)
+                        .min(SESSION_LOG_INTERVAL_MS - 1);
+                self.session_timer = Some(self.cx.every(wait, msg(RemoteMsg::SessionLog)));
+            }
             return;
         }
         self.log_tokens -= 1;

@@ -578,6 +578,8 @@ fn remote_login_ui(
         )?;
         // A session open: the page counts it; switching off asks first (Escape: kept on);
         // a port change asks too, and goes ahead (Enter).
+        let ink_before = sessions_ink(&crate::e2e::shot(&mut s, "ssh-ui-2a-no-session", out)?, c);
+        let logins = count(&s, "authenticated 'vibe'");
         let (tx, rx) = std::sync::mpsc::channel();
         let held = std::thread::scope(|sc| -> Result<bool, String> {
             let t = sc.spawn(|| {
@@ -592,9 +594,31 @@ fn remote_login_ui(
                     ]),
                 )
             });
-            let counted = s
-                .wait_serial("settings: remote login sessions 1", Duration::from_secs(20))
-                .is_ok();
+            // The page itself: "None" becomes "1 remote session" (the snapshot path), then
+            // the log converges to the current count within the limiter's window.
+            wait_count(&s, "authenticated 'vibe'", logins + 1)?;
+            let mut shown = false;
+            for _ in 0..20 {
+                let img = crate::e2e::shot(&mut s, "ssh-ui-2a-session", out)?;
+                let ink = sessions_ink(&img, c);
+                if ink > 150 && ink > 2 * ink_before {
+                    shown = true;
+                    break;
+                }
+                sleep(500);
+            }
+            let mut logged = false;
+            for _ in 0..40 {
+                if last_sessions_line(&s).ends_with("sessions 1") {
+                    logged = true;
+                    break;
+                }
+                sleep(250);
+            }
+            let counted = shown && logged;
+            if !counted {
+                eprintln!("e2e ssh: session count on screen {shown}, in the log {logged}");
+            }
             let (x, y) = pos(c, at::SWITCH, 100);
             click(&mut s, x, y)?;
             sleep(500);
@@ -700,6 +724,27 @@ fn remote_login_ui(
         format!("authorized_keys after the UI: {keys:?}")
     });
     Ok(crate::e2e::bad_log_lines(&log))
+}
+
+/// Text pixels of the "Open sessions" value (on, one key, page at the top, 100 %).
+fn sessions_ink(img: &crate::e2e::Image, c: crate::e2e_remote::R) -> u32 {
+    let r = crate::e2e_remote::R {
+        x: c.x + 370,
+        y: c.y + 208,
+        w: 240,
+        h: 22,
+    };
+    crate::e2e_remote::count(img, r, |r, g, b| crate::e2e_remote::luma(r, g, b) < 110)
+}
+
+/// The last session-count line Settings logged.
+fn last_sessions_line(s: &Session) -> String {
+    s.serial_lines()
+        .iter()
+        .rev()
+        .find(|l| l.contains("settings: remote login sessions "))
+        .map(|l| l.trim_end().to_string())
+        .unwrap_or_default()
 }
 
 fn count(s: &Session, text: &str) -> usize {
