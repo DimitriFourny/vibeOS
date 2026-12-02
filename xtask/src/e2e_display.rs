@@ -11,6 +11,9 @@
 //! 3. `--res 1920x1200 --scale 150` and 4. `--res 2560x1600 --scale 200`, no disk: the device
 //!    boots in that mode; launcher → Terminal: the window is the 100 % size times the scale,
 //!    the terminal keeps its 80x24 grid with scaled cells, its prompt is drawn, clean log.
+//! 5. Boot 3 again with free memory fragmented from boot on (`--append fragment=7`, a self-test
+//!    option): the kernel log shows the framebuffers pieced from many runs, and the panel and
+//!    the terminal are the same pixels as in boot 3.
 //!
 //! On a display whose mode is fixed by firmware (`--uefi --gpu ramfb`: the GOP framebuffer
 //! handed over as a `simple-framebuffer`), boot 1 instead checks that the desktop says so
@@ -203,15 +206,30 @@ fn launch(s: &mut Session, query: &str, shown: &str, title: &str) -> Result<(R, 
     Ok(g)
 }
 
-/// Boot with `--res` / `--scale`: Terminal at that scale.
+/// What a scaled boot saw: the serial log, the screenshot and the terminal's content.
+struct Seen {
+    log: Vec<String>,
+    img: Image,
+    content: R,
+}
+
+/// Boot with `--res` / `--scale` (and `extra` options): Terminal at that scale.
 fn scaled_boot(
     p: &mut Phase<'_>,
     r: &mut Report,
     res: (i32, i32),
     scale: i32,
-) -> Result<(), String> {
+    extra: &[&str],
+) -> Result<Seen, String> {
     let (rs, ss) = (format!("{}x{}", res.0, res.1), scale.to_string());
-    let mut s = p.boot(&["--res", &rs, "--scale", &ss], false)?;
+    let mut opts = vec!["--res", &rs, "--scale", &ss];
+    opts.extend_from_slice(extra);
+    let mut s = p.boot(&opts, false)?;
+    let name = if extra.is_empty() {
+        format!("{rs}-{scale}")
+    } else {
+        format!("{rs}-{scale}-fragmented")
+    };
     let tag = format!("{}x{}@{}", res.0, res.1, scale);
     r.check(s.screen == (res.0 as u32, res.1 as u32), || {
         format!("{tag}: device mode {:?}", s.screen)
@@ -233,11 +251,11 @@ fn scaled_boot(
         .find(|l| l.contains("compositor: window c"))
         .unwrap_or_default();
     let (_, c) = geom(&line).unwrap_or_default();
-    let img = shot(&mut s, &format!("display-{}-{}-terminal", rs, scale), p.out)?;
+    let img = shot(&mut s, &format!("display-{name}-terminal"), p.out)?;
     r.check((img.w, img.h) == (res.0 as u32, res.1 as u32), || {
         format!("{tag}: screenshot {}x{}", img.w, img.h)
     });
-    p.finish(s, &format!("{rs}-{scale}"));
+    let log = p.finish(s, &name);
     r.check(
         !grids.is_empty() && grids.iter().all(|g| g.contains("grid 80x24")),
         || format!("{tag}: terminal grid changed: {grids:?}"),
@@ -257,6 +275,64 @@ fn scaled_boot(
     let ink = drawn(&img, c.x + pad, c.y + pad, px(9, scale) * 8, cell_h);
     r.check(ink > (scale * scale / 100) as u32, || {
         format!("{tag}: no prompt drawn ({ink} px)")
+    });
+    Ok(Seen {
+        log,
+        img,
+        content: c,
+    })
+}
+
+/// Pixels that differ between two screenshots in a rectangle.
+fn differ(a: &Image, b: &Image, x0: i32, y0: i32, w: i32, h: i32) -> u32 {
+    let mut n = 0;
+    for y in y0.max(0)..(y0 + h).min(a.h.min(b.h) as i32) {
+        for x in x0.max(0)..(x0 + w).min(a.w.min(b.w) as i32) {
+            if a.at(x as u32, y as u32) != b.at(x as u32, y as u32) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Boot 5: boot 3 again with free memory fragmented from boot on (`fragment=7`, a self-test
+/// option: no free block of 512 KiB or more), so every framebuffer is pieced together from
+/// many runs: the kernel log says so, and the panel and the terminal's first rows are the same
+/// pixels as in boot 3 (pages attached out of order would move rows).
+fn fragmented_boot(p: &mut Phase<'_>, r: &mut Report, plain: &Seen) -> Result<(), String> {
+    let seen = scaled_boot(p, r, (1920, 1200), 150, &["--append", "fragment=7"])?;
+    let log = &seen.log;
+    let fragmented = log.iter().any(|l| l.contains("mm: free memory fragmented"));
+    let runs: Vec<usize> = log
+        .iter()
+        .filter_map(|l| {
+            let (_, rest) = l.split_once("framebuffer in ")?;
+            rest.split_whitespace().next()?.parse().ok()
+        })
+        .collect();
+    r.check(fragmented, || {
+        "fragmented: no `fragment=` line in the log".into()
+    });
+    r.check(!runs.is_empty() && runs.iter().all(|&n| n > 8), || {
+        format!("fragmented: framebuffers not pieced (runs {runs:?})")
+    });
+    let (a, b) = (&plain.img, &seen.img);
+    let h = a.h as i32;
+    let panel = differ(a, b, 0, h - px(64, 150), px(400, 150), px(64, 150));
+    r.check(panel == 0, || {
+        format!("fragmented: {panel} panel pixels differ from the plain boot")
+    });
+    let c = seen.content;
+    r.check(c == plain.content, || {
+        format!(
+            "fragmented: terminal at {c:?}, plain boot {:?}",
+            plain.content
+        )
+    });
+    let rows = differ(a, b, c.x, c.y, c.w, c.h / 4);
+    r.check(rows == 0, || {
+        format!("fragmented: {rows} terminal pixels differ from the plain boot")
     });
     Ok(())
 }
@@ -384,8 +460,10 @@ pub fn run(rest: &[String], quiet: bool, out: &Path) -> Result<(Report, usize), 
     );
 
     // 3, 4. Booted in a mode and scale from the command line.
-    scaled_boot(&mut p, &mut r, (1920, 1200), 150)?;
-    scaled_boot(&mut p, &mut r, (2560, 1600), 200)?;
+    let plain = scaled_boot(&mut p, &mut r, (1920, 1200), 150, &[])?;
+    scaled_boot(&mut p, &mut r, (2560, 1600), 200, &[])?;
+    // 5. Fragmented memory: pieced framebuffers.
+    fragmented_boot(&mut p, &mut r, &plain)?;
     let bad = p.bad;
     Ok((r, bad))
 }

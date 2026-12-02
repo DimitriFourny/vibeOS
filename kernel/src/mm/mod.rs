@@ -55,6 +55,23 @@ fn kend() -> usize {
     &raw const sym::__kernel_end as usize
 }
 
+/// Self-test builds: `fragment=K` on the command line leaves no free block of order `K` or
+/// more for the whole run (one page held in every 2^K, `frame::fragment`), as a long-running
+/// machine can be: everything from the first framebuffer on must cope (e2e display phase).
+#[cfg(feature = "selftest")]
+fn fragment_at_boot() {
+    let Some(k) = crate::bootargs::value("fragment").and_then(|v| v.parse::<usize>().ok()) else {
+        return;
+    };
+    let held = frame::fragment(k.clamp(1, buddy::MAX_ORDER));
+    core::mem::forget(held);
+    crate::info!(
+        "mm: free memory fragmented for the run: no free block of order {} or more ({} KiB free)",
+        k,
+        frame::stats().free_pages * 4
+    );
+}
+
 /// Free RAM in pages: free in the buddy plus free inside kernel arenas (those are available to
 /// kernel allocations only; user pages come from the buddy).
 pub fn free_pages() -> usize {
@@ -256,6 +273,9 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     // SAFETY: `kmeta` is a permanent, zeroed early allocation of `table_bytes(lo, hi)` bytes
     // (page aligned), direct-mapped.
     unsafe { kpage::init(lo, hi, kmeta) };
+
+    #[cfg(feature = "selftest")]
+    fragment_at_boot();
 
     let total: usize = ram.as_slice().iter().map(|r| r.1 - r.0).sum();
     crate::info!(
