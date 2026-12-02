@@ -179,7 +179,8 @@ pub fn fake_sshd(args: &[&str]) -> i32 {
             2
         }
         "garble" => {
-            // Malformed reports, paced the same way, forever.
+            // Malformed reports forever, 20 a second: under the flood budget, so only the
+            // malformed-report cut-off can close the channel.
             if let Some(h) = process::take_startup_handle(0) {
                 let ch = Channel::from_handle(h);
                 let bad: [&[u8]; 6] = [
@@ -195,6 +196,7 @@ pub fn fake_sshd(args: &[&str]) -> i32 {
                         if ch.write_blocking(b, &mut Vec::new()).is_err() {
                             break 'out;
                         }
+                        sleep(Duration::from_millis(50));
                     }
                 }
                 block()
