@@ -13,6 +13,9 @@
 //! * Title from OSC 0/2, colours follow the desktop theme, the cursor blinks only while focused.
 //! * The program exiting with 0 closes the window; otherwise the exit status is shown.
 //! * Ctrl+Shift+F11 logs the visible text (`terminal: row NN |...`) — for tests.
+//! * A startup resource with exactly the secret store's launch rights (the launcher's
+//!   `secrets` capability, given to `/bin/terminal /bin/agent` only) is moved into the program
+//!   it starts and kept nowhere else; a plain `terminal` (a shell) never has one.
 
 #![no_std]
 #![no_main]
@@ -678,7 +681,14 @@ fn main() -> i32 {
     let cmd = Command::new(&path)
         .args(rest.iter().copied())
         .env_remove("TERM");
-    let sess = match Session::spawn(cmd, Some(win_size(&term, px))) {
+    // The secret store's capability goes to the program the launcher named, after its
+    // streams (`Session::spawn_with`): moved, not copied. Only when a program was named.
+    let extra = if args.is_empty() {
+        Vec::new()
+    } else {
+        vibe_rt::secret::take_for_launch().into_iter().collect()
+    };
+    let sess = match Session::spawn_with(cmd, Some(win_size(&term, px)), extra) {
         Ok(s) => s,
         Err(e) => {
             println!("terminal: cannot start {}: {}", path, e);

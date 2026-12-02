@@ -918,8 +918,10 @@ impl Compositor {
 
 impl Compositor {
     /// The startup handles `apps.conf` grants `command`: a duplicate of the root resource
-    /// reduced to what `process`/`network` need (never power off), and for `services` a
-    /// write-only duplicate of init's service-control channel. None for other commands.
+    /// reduced to what `process`/`network` need (never power off), for `secrets` a separate
+    /// duplicate with exactly `BASIC | SECRETS` (so no other right travels with it into the
+    /// terminal and the program it runs), and for `services` a write-only duplicate of
+    /// init's service-control channel. None for other commands.
     fn grant(&self, command: &str) -> Vec<Handle> {
         use vibe_rt::abi::rights;
         let mut out = Vec::new();
@@ -938,6 +940,14 @@ impl Compositor {
                 .root
                 .as_ref()
                 .and_then(|root| root.duplicate(rights::BASIC | r).ok())
+        {
+            out.push(h);
+        }
+        if g.caps & options::caps::SECRETS != 0
+            && let Some(h) = self
+                .root
+                .as_ref()
+                .and_then(|root| root.duplicate(vibe_rt::secret::LAUNCH_RIGHTS).ok())
         {
             out.push(h);
         }

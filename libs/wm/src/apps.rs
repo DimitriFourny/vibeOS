@@ -25,6 +25,10 @@ pub mod caps {
     /// (Settings → Remote Login): a write-only duplicate of init's service-control channel
     /// (`vibe_rt::initctl`).
     pub const SERVICES: u32 = 4;
+    /// `secrets`: may use the protected secret store (the Agent's stored API key): a resource
+    /// handle with exactly `BASIC | SECRETS`, separate from any other. The command is
+    /// expected to be `/bin/terminal PROGRAM`: the terminal moves it into that program only.
+    pub const SECRETS: u32 = 8;
 
     /// The flag of a capability name.
     pub fn from_name(name: &str) -> Option<u32> {
@@ -32,6 +36,7 @@ pub mod caps {
             "process" => Some(PROCESS),
             "network" => Some(NETWORK),
             "services" => Some(SERVICES),
+            "secrets" => Some(SECRETS),
             _ => None,
         }
     }
@@ -148,6 +153,23 @@ mod tests {
             .map(|g| g.command.as_str())
             .collect();
         assert_eq!(with, ["/bin/settings"]);
+    }
+
+    #[test]
+    fn the_shipped_list_grants_secrets_to_the_agent_only() {
+        let a = parse(include_str!("../../../assets/etc/apps.conf"));
+        let with: Vec<(&str, u32)> = a
+            .grants
+            .iter()
+            .filter(|g| g.caps & caps::SECRETS != 0)
+            .map(|g| (g.command.as_str(), g.caps))
+            .collect();
+        // Exactly the Agent entry, and nothing else rides along with it.
+        assert_eq!(with, [("/bin/terminal /bin/agent", caps::SECRETS)]);
+        assert_eq!(Apps::caps_of(&a.grants, "/bin/terminal"), 0);
+        assert_eq!(Apps::caps_of(&a.grants, "/bin/agent"), 0);
+        assert_eq!(Apps::caps_of(&a.grants, "/bin/terminal /bin/agent "), 0);
+        assert_eq!(Apps::caps_of(&a.grants, "/bin/terminal /bin/sh"), 0);
     }
 
     #[test]
