@@ -680,3 +680,53 @@ fn openssh_client() {
         t.elapsed().as_millis()
     );
 }
+
+/// `ssh-keygen -lf` and Settings → Remote Login agree on fingerprints (user keys and the
+/// host key's `.pub` line), and a real OpenSSH private key file is refused as one. Keys are
+/// throw-away, under `target/ssh-interop/`.
+#[test]
+#[ignore]
+fn fingerprints_match_ssh_keygen() {
+    use crate::authorized::{self, AddError};
+    if !ssh_available() {
+        eprintln!("ssh or ssh-keygen not installed: skipped");
+        return;
+    }
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let keygen_fp = |pub_path: &Path| -> String {
+        let out = Command::new("ssh-keygen")
+            .arg("-lf")
+            .arg(pub_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        // `256 SHA256:... comment (ED25519)`
+        let s = String::from_utf8(out.stdout).unwrap();
+        s.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let mut file = String::new();
+    for i in 0..3 {
+        let p = d.join(format!("fp{i}"));
+        keygen(&p);
+        let pub_path = p.with_extension("pub");
+        let line = std::fs::read_to_string(&pub_path).unwrap();
+        file = authorized::add(&file, &line).unwrap();
+        let e = authorized::entries(&file);
+        let last = e.last().unwrap();
+        assert_eq!(last.fingerprint().unwrap(), keygen_fp(&pub_path));
+        assert_eq!(last.comment(), "interop");
+        // The private half: refused without being kept.
+        let private = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(authorized::check_new(&private), Err(AddError::PrivateKey));
+    }
+    // The host key's `.pub` line as sshd writes it.
+    let hk = HostKey::from_seed(&[0x42; 32]);
+    let pub_path = d.join("hostkey.pub");
+    std::fs::write(
+        &pub_path,
+        crate::keys::openssh_line(hk.public(), "vibeOS host key") + "\n",
+    )
+    .unwrap();
+    assert_eq!(hk.fingerprint(), keygen_fp(&pub_path));
+}

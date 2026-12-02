@@ -138,18 +138,14 @@ impl AuthorizedKeys {
 
     /// Parses an `authorized_keys` file. Blank lines and `#` comments are ignored; every
     /// other line either adds a key or is reported with its 1-based number.
+    /// The same walk as [`crate::authorized::entries`] (Settings' list), by construction.
     pub fn parse(text: &str) -> (AuthorizedKeys, Vec<(usize, Skipped)>) {
         let mut keys = Vec::new();
         let mut skipped = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            match parse_public_line(line) {
-                Ok(_) if keys.len() >= Self::MAX => skipped.push((i + 1, Skipped::TooMany)),
+        for e in crate::authorized::entries(text) {
+            match e.key {
                 Ok(k) => keys.push(k),
-                Err(e) => skipped.push((i + 1, e)),
+                Err(why) => skipped.push((e.line, why)),
             }
         }
         (AuthorizedKeys { keys }, skipped)

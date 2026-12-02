@@ -13,7 +13,8 @@
 //! | [`keys`] | the host key and its file, key and signature blobs, `authorized_keys`, fingerprints |
 //! | [`wire`] | RFC 4251 data types (bounds-checked reader), mpint, base64 |
 //! | [`msg`] | message numbers and algorithm names |
-//! | [`conf`] | `sshd`'s settings (`/data/etc/sshd.conf`, the `sshd=` boot argument) |
+//! | [`authorized`] | `authorized_keys` as a list to show and edit (add/remove lines, keep the rest), on `sshd`'s own line rule |
+//! | [`conf`] | `sshd`'s settings (`/data/etc/sshd.conf`, the `sshd=` boot argument) and the rewrite Settings uses |
 //! | [`admit`] | which connections to keep when a new one arrives (unauthenticated ones are dropped oldest first) |
 //! | [`typed`] | keys typed in a remote terminal: Ctrl-C after the bytes typed before it |
 //! | `client` | (feature `client`, tests only) the client half: drives a server in tests |
@@ -97,6 +98,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod admit;
+pub mod authorized;
 pub mod conf;
 pub mod error;
 pub mod kex;
