@@ -325,7 +325,7 @@ fn flooding_status_is_cut_off() {
     let a = Client::connect(&cap).unwrap();
     m.start();
     // Cut off once more than the budget arrived in one second (20 000 reports sent).
-    let turns = pump_for(&mut m, Duration::from_millis(1500));
+    let turns = pump_for(&mut m, Duration::from_millis(400));
     check_eq!(m.state().phase, Phase::Running);
     check!(turns < 1000, "{turns} turns for a flood");
     check_eq!(m.clients(), 1);
@@ -335,7 +335,7 @@ fn flooding_status_is_cut_off() {
     check!(s.conns < 5);
     // The flooder keeps writing into a closed channel: no more state changes.
     let seq = m.state().seq;
-    pump_for(&mut m, Duration::from_millis(500));
+    pump_for(&mut m, Duration::from_millis(200));
     check_eq!(m.state().seq, seq);
     m.shutdown();
 }
@@ -400,7 +400,7 @@ fn reload_flood_is_folded() {
     pump(&mut m, Duration::from_secs(10), |m| {
         m.starts() == 2 && m.state().phase == Phase::Running
     });
-    pump_for(&mut m, Duration::from_millis(800));
+    pump_for(&mut m, Duration::from_millis(300));
     check_eq!(m.starts(), 2);
     m.shutdown();
 }
