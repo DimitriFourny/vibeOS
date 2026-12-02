@@ -157,10 +157,13 @@ userspace).
   (`vibe_abi::fs::SECRETS_DIR` at the root of the data volume). No path-taking call reaches it: every path from
   userspace becomes a `fs::UserPath` (normalised lexically: `.`, `..`, repeated slashes; then the mount that serves
   it), which refuses the store and anything below it with `ACCESS`, whether or not it exists (open, create, mkdir,
-  unlink, rmdir, rename from or to, stat, statfs, spawn); listings of the volume's root leave it out. Only
+  unlink, rmdir, rename from or to, stat, statfs, spawn); listings of the volume's root leave it out. Record names
+  and contents are protected; that a store exists, and that it changed, is visible (`stat("/data").size` counts its
+  entry, the root's mtime and `statfs` move). Only
   `SECRET_READ`/`SECRET_WRITE`/`SECRET_REMOVE` (83..=85) reach it, with a resource carrying `rights::SECRETS`;
   names `[a-z0-9_-]{1,32}`, records up to 4 KiB of opaque bytes, written to a temporary file, renamed and
-  committed before the call returns. `SecretKeeper::from_startup` keeps the handle reduced to exactly
+  committed before the call returns (a temporary file a crash left behind is removed with the record).
+  `SecretKeeper::from_startup` keeps the handle reduced to exactly
   `SECRETS` (it can be neither moved nor duplicated). Not protected: the disk image on the host (no encryption
   at rest), old blocks of a replaced or removed record (copy-on-write, no secure delete), and a kernel without
   this guard booted on the same disk.
@@ -374,7 +377,9 @@ server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`) and, fo
 behind real TLS 1.3 (`xtask/src/tlsfront.rs`, `agenttls=PORT`: one `openssl s_server -quiet` per connection as a byte
 pipe, the guest's `tls.test`); `test` stores fresh fake keys bound to it in the test disk and afterwards checks that
 they reached only the front, in their provider's header, and appear in no serial line and no file of the disk but
-their records. No test uses a real API key.
+their records; a second front (`agenttls2=`) is certified by a CA the image does not trust (the test installs it as a
+user certificate: no key may reach it), and no request to any fake server may carry the `LEAKMARK` input the tests type
+after a key prompt. No test uses a real API key.
 
 The agent (`/bin/agent`, launcher entry "Agent") reaches the model in one of two ways (`vibe_agent::config::choose_route`):
 **directly** over HTTPS with an API key kept in the protected secret store (`/data/.secrets/anthropic|deepseek`,
@@ -393,11 +398,16 @@ environment or the session file (`status` shows the origin and the first 8 hex d
 are redacted). It gets there by `/key set anthropic|deepseek [https://host[:port]]` in a session (hidden input;
 `/key status`, `/key remove`; `agent key ...` on the command line, with the capability only) or from the host:
 `cargo xtask run --agent-key anthropic|deepseek [--agent-origin URL]` reads `ANTHROPIC_API_KEY`/`DEEPSEEK_API_KEY`
-then and writes the record into the data disk image (which then holds the key **in clear** on the host; `xtask disk
-cat/get/mv` refuse the store). Without the capability (a terminal, SSH, the serial console) the agent uses the relay.
+then and writes the record into the data disk image (which then holds the key **in clear** on the host: xtask sets
+the file's mode to 0600; copies and backups carry the key; `xtask disk cat/get/mv` refuse the store; refused with the
+test configuration). At the hidden prompt, everything after the line that ends it (a second pasted line, what follows a
+Ctrl-C, the rest of a paste split across messages) is erased and dropped until the input has been quiet for 250 ms; a
+bracketed paste is taken whole. Without the capability (a terminal, SSH, the serial console) the agent uses the relay.
 Not protected: the host's disk image, the running agent's memory, the terminal and compositor the key is typed
-through, a program writing `agent.conf` (it can switch the agent to a relay: the key is then not used, but the
-conversation goes there). The provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`,
+through, a **pasted key, which stays in the compositor's clipboard where other GUI apps can read it** (type it, or use
+`--agent-key`), fragments of the key a server might echo (`redact` replaces the exact whole key only), a program
+writing `agent.conf` (it can switch the agent to a relay: the key is then not used, but the conversation goes
+there). The provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`,
 `max_tokens`, `effort`; `fallbacks = on` enables Anthropic's beta server-side refusal fallback, off by default) or,
 when unset, from the stored keys or the relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
 

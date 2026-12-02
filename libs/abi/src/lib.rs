@@ -244,8 +244,11 @@ pub mod sys {
     // Records live in the directory `SECRETS_DIR` at the root of the data volume (`/data`).
     // Every path-taking call refuses a path into it (`ACCESS`, whether or not it exists:
     // open, create, mkdir, unlink, rmdir, rename from or to, stat, statfs, spawn) and
-    // directory listings of the volume's root leave it out. Only these calls reach it, and
-    // only with a `RESOURCE` handle carrying `rights::SECRETS` (`MANAGE` does not imply it).
+    // directory listings of the volume's root leave it out. Record names and contents are
+    // protected; that a store exists (and that it changed) is visible (the root's
+    // `Stat::size` counts its entry, the root's mtime and the volume's usage move). Only these
+    // calls reach it, and only with a `RESOURCE` handle carrying `rights::SECRETS` (`MANAGE`
+    // does not imply it).
     // A record name is 1..=`limits::SECRET_NAME_MAX` bytes of `[a-z0-9_-]`; a record is
     // 1..=`limits::SECRET_MAX` opaque bytes. Common errors: `ACCESS`, `WRONG_TYPE`,
     // `BAD_HANDLE`, `INVALID` (name, length), `NOT_FOUND` (no record, or no data volume).

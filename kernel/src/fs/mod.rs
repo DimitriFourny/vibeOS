@@ -261,8 +261,10 @@ pub fn normalize(path: &str) -> KResult<Vec<&str>> {
 /// path-taking operation ([`ops`], program loading) takes one, so the refusal cannot be
 /// skipped: the check runs on the final components (after `.`, `..` and repeated slashes are
 /// resolved lexically; there are no symlinks or hard links) and on the mount that will
-/// actually serve the path (longest prefix), before anything is looked up. It does not depend
-/// on whether the store exists, so it reveals nothing.
+/// actually serve the path (longest prefix), before anything is looked up. The answer does not
+/// depend on what the store holds: record names and contents are protected. That a store
+/// exists (and that it changed) is visible: the root's entry count, its mtime and the
+/// volume's usage include it; only listings leave its entry out.
 pub struct UserPath<'a> {
     comps: Vec<&'a str>,
 }

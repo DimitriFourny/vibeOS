@@ -916,6 +916,12 @@ impl Compositor {
     }
 }
 
+// The `process`/`network` grants (BASIC plus these rights) never carry the secret store's.
+const _: () = {
+    use vibe_rt::abi::rights;
+    assert!((rights::BASIC | rights::OPEN_PROCESS | rights::NET_ADMIN) & rights::SECRETS == 0);
+};
+
 impl Compositor {
     /// The startup handles `apps.conf` grants `command`: a duplicate of the root resource
     /// reduced to what `process`/`network` need (never power off), for `secrets` a separate

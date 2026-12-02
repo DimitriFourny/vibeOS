@@ -149,7 +149,13 @@ pub fn remove(fs: &dyn FileSystem, name: &str) -> KResult<()> {
         return Err(Error::READ_ONLY);
     }
     let dir = store(fs, false)?;
-    fs.unlink(&*dir, name)?;
+    // A write that a crash cut between creating the temporary file and renaming it leaves
+    // the record's bytes there: they go with the record.
+    let tmp_gone = fs.unlink(&*dir, &format!(".tmp-{name}")).is_ok();
+    match fs.unlink(&*dir, name) {
+        Err(Error::NOT_FOUND) if tmp_gone => {}
+        r => r?,
+    }
     fs.sync()
 }
 

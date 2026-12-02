@@ -119,10 +119,17 @@ pub fn store_from_env(
     let start = raw.0.iter().take_while(|b| b.is_ascii_whitespace()).count();
     let key = &raw.0[start..];
     store_record(image, size, p, &origin, key)?;
+    // Only the host user may read the image now that it holds a key.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(image, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: chmod 600: {e}", image.display()))?;
+    }
     Ok(format!(
         "xtask: stored the {} key from {var} (SHA-256 {}) in {}, sent only to {origin}.\n\
-         xtask: that disk image file now holds the key IN CLEAR: anyone who can read it can read \
-         the key (remove it with: cargo xtask disk rm /.secrets/{})",
+         xtask: that disk image file now holds the key IN CLEAR (its mode is now 0600: only you \
+         can read it; copies and backups of it carry the key) (remove it with: cargo xtask disk \
+         rm /.secrets/{})",
         p.name(),
         keystore::fingerprint(key),
         image.display(),
@@ -185,6 +192,15 @@ mod tests {
         let line =
             store_from_env(&img, 16 << 20, ProviderId::Anthropic, None, var, &lookup).unwrap();
         assert!(!line.contains(fake) && line.contains("IN CLEAR") && line.contains("SHA-256"));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&img).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "the image is readable by its owner only"
+            );
+        }
         let files = all_files(&img).unwrap();
         let (_, rec) = files
             .iter()

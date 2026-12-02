@@ -672,7 +672,30 @@ ktest!(
         assert_eq!(n, [&"a".repeat(32)[..], "anthropic", "big", "deepseek-1_x"]);
         secrets::remove(fs, "anthropic").unwrap();
         assert_eq!(secrets::read(fs, "anthropic").err(), Some(Error::NOT_FOUND));
+        // A temporary file a crash left behind goes with the record, or alone.
+        for with_record in [true, false] {
+            if with_record {
+                secrets::write(fs, "deepseek", b"record").unwrap();
+            }
+            let tmp = fs
+                .create(&*store_dir(fs), ".tmp-deepseek", vfs::KIND_FILE, true)
+                .unwrap();
+            assert_eq!(tmp.write_at(0, b"crashed write"), Ok(13));
+            tmp.close();
+            secrets::remove(fs, "deepseek").unwrap();
+            let mut left = names(&*store_dir(fs), 8);
+            left.retain(|n| n == "deepseek" || n == ".tmp-deepseek");
+            assert!(left.is_empty(), "{left:?}");
+        }
+        assert_eq!(
+            secrets::remove(fs, "deepseek").err(),
+            Some(Error::NOT_FOUND)
+        );
         // Committed: a remount sees the same records.
         assert!(!fs.read_only());
     }
 );
+
+fn store_dir(fs: &dyn FileSystem) -> Arc<dyn Node> {
+    fs.root().lookup(vfs::SECRETS_DIR).unwrap()
+}

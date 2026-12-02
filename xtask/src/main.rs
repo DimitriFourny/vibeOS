@@ -879,6 +879,32 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     }
 }
 
+/// A real key goes only into the disk `run` boots with the production image: never with the
+/// test configuration (`test`, `e2e`, `fstest`, `--selftest`), whose image trusts the
+/// throw-away test CA (its private key is under target/tls-test/) and gives `/bin/tests` the
+/// store's right.
+fn agent_key_allowed(args: &[String]) -> Result<(), String> {
+    let wants = args
+        .iter()
+        .any(|a| a == "--agent-key" || a == "--agent-origin");
+    if !wants {
+        return Ok(());
+    }
+    if args.first().map(String::as_str) != Some("run") {
+        return Err(
+            "--agent-key/--agent-origin are for `run` only (test boots use fake keys)".into(),
+        );
+    }
+    if args.iter().any(|a| a == "--selftest") {
+        return Err(
+            "--agent-key is refused with --selftest: the test image trusts the throw-away test CA \
+             and lets /bin/tests read the secret store"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
@@ -888,15 +914,8 @@ fn main() -> ExitCode {
     if matches!(cmd.as_str(), "test" | "e2e" | "fstest") {
         SELFTEST.store(true, Ordering::Relaxed);
     }
-    // A real key goes only into the disk `run` boots, never into a test image.
-    if cmd != "run"
-        && args
-            .iter()
-            .any(|a| a == "--agent-key" || a == "--agent-origin")
-    {
-        eprintln!(
-            "xtask: --agent-key/--agent-origin are for `run` only (test boots use fake keys)"
-        );
+    if let Err(e) = agent_key_allowed(&args) {
+        eprintln!("xtask: {e}");
         return ExitCode::FAILURE;
     }
     // Commands with their own positional arguments (they use `parse` for the common options).
@@ -937,6 +956,40 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("xtask: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_key_allowed;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn agent_key_only_for_a_production_run() {
+        assert!(agent_key_allowed(&args("run --agent-key anthropic")).is_ok());
+        assert!(
+            agent_key_allowed(&args(
+                "run --release --agent-key deepseek --agent-origin https://h"
+            ))
+            .is_ok()
+        );
+        assert!(agent_key_allowed(&args("run --selftest")).is_ok());
+        assert!(agent_key_allowed(&args("test")).is_ok());
+        for bad in [
+            "run --selftest --agent-key anthropic",
+            "run --agent-key anthropic --selftest",
+            "run --agent-origin https://h --selftest",
+            "test --agent-key anthropic",
+            "e2e --agent-key anthropic",
+            "fstest --agent-key anthropic",
+            "build --agent-key anthropic",
+            "screenshot x.png --agent-key anthropic",
+        ] {
+            assert!(agent_key_allowed(&args(bad)).is_err(), "{bad}");
         }
     }
 }

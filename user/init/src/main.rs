@@ -84,6 +84,7 @@ static SESSIONS: &[Session] = &[
 /// The serial console shell's resource: the root's rights except the secret store.
 const CONSOLE_ROOT_RIGHTS: u32 =
     rights::BASIC | rights::MANAGE | rights::OPEN_PROCESS | rights::NET_ADMIN;
+const _: () = assert!(CONSOLE_ROOT_RIGHTS & rights::SECRETS == 0);
 
 /// Session started when no flag of [`SESSIONS`] is given (`nogui` and the kernel's own
 /// `gfxdemo` suppress it).
