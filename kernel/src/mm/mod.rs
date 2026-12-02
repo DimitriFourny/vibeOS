@@ -82,10 +82,11 @@ pub fn place_top_for_test(
     place_top(ram, holes, need)
 }
 
-/// Free RAM in pages: free in the buddy plus free inside kernel arenas (those are available to
-/// kernel allocations only; user pages come from the buddy).
+/// Free pages in the buddy plus free inside kernel arenas (those are available to kernel
+/// allocations only; user pages come from the buddy), as one consistent snapshot.
 pub fn free_pages() -> usize {
-    frame::stats().free_pages + kpage::arena_free_pages()
+    let (buddy, arenas) = kpage::free_pages();
+    buddy + arenas
 }
 
 /// Size of the loaded kernel image in memory (including .bss).

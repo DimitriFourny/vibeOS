@@ -24,8 +24,7 @@ use crate::mm::kpage::{self, Use};
 use crate::mm::{PhysAddr, VirtAddr};
 use crate::sync::SpinLock;
 
-/// Frames kept back from userspace for the kernel (4 MiB).
-pub const RESERVE_PAGES: usize = 1024;
+pub use crate::mm::frame::RESERVE_PAGES;
 
 /// Committed anonymous pages in all VMOs (for statistics and leak tests).
 static COMMITTED: AtomicUsize = AtomicUsize::new(0);

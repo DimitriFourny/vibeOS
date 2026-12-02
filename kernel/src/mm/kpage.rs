@@ -12,15 +12,20 @@
 //!   free address. A kernel page comes from the lowest arena that has a free page. An arena
 //!   whose pages are all free again goes back to the buddy, except one fully free arena kept as
 //!   a spare (so that a steady pattern at the boundary does not move 2 MiB back and forth).
-//! * **Fallback**: when no arena has a free page and the buddy has no free 2 MiB block (free
-//!   memory fragmented by user pages), a kernel page is any single buddy page. So a kernel
-//!   allocation fails only when the buddy has no page at all, never because free memory is in
-//!   small blocks. Fallback pages are taken last and given back first (the heap never keeps an
-//!   empty slab on a fallback page, and prefers arena slabs to fallback ones).
-//! * **Descriptors**: one 16-byte [`PageDesc`] per page of RAM and one 16-byte arena descriptor
-//!   per 2 MiB, indexed by page frame number, allocated at boot (0.4 % of RAM). Nothing is
-//!   stored in the pages themselves, so the heap finds a page's descriptor from any pointer and
-//!   a fallback page is described like an arena page.
+//!   Two slot sets (one bit per 2 MiB of RAM, a few levels of 64-bit words) give the lowest
+//!   arena with a free page and the highest fully free one in O(levels): the cost of a kernel
+//!   page does not grow with the number of arenas.
+//! * **Fallback**: when no arena has a free page and no new arena can be taken (no free 2 MiB
+//!   block, or taking one would push the buddy under the user reserve [`RESERVE_PAGES`] plus one
+//!   arena), a kernel page is any single buddy page. So a kernel page fails only when the buddy
+//!   has no page at all, never because free memory is in small blocks. Fallback pages are taken
+//!   last and given back first (the heap never keeps an empty slab on a fallback page, and
+//!   prefers arena slabs to fallback ones).
+//! * **Descriptors**: one 16-byte [`PageDesc`] per page of RAM, one 16-byte arena descriptor
+//!   per 2 MiB and the slot sets, indexed by page frame number, carved at boot out of the
+//!   highest free RAM range (`mm::init`; ~0.4 % of RAM). Nothing is stored in the pages
+//!   themselves, so the heap finds a page's descriptor from any pointer and a fallback page is
+//!   described like an arena page.
 //!
 //! # Invariants
 //! * A 2 MiB slot is an arena (`ArenaDesc::state == ACTIVE`) exactly while the whole block is
@@ -28,7 +33,10 @@
 //!   out by [`alloc`]. A page handed out by [`alloc`] in a slot that is not an arena is a
 //!   fallback page (its slot cannot become an arena while it is allocated).
 //! * `ArenaDesc::free` = pages on the arena's free list + pages from `bump` to the end (never
-//!   handed out since the arena was taken).
+//!   handed out since the arena was taken). An active arena is in `with_free` iff `free > 0`,
+//!   in `fully_free` iff `free == ARENA_PAGES`; `ARENA_FREE` is the sum of `free`.
+//! * Integrity (all builds, a broken invariant panics): [`free`] of a page that is not handed
+//!   out, or that is already first on its arena's free list, is a double free.
 //! * Descriptor fields are atomics accessed `Relaxed`: each is written only by the current
 //!   owner of the page or arena (the `ARENAS` lock for arena state and free pages, the heap's
 //!   class lock for a slab page, the caller of [`alloc`] in between), and ownership moves
@@ -38,7 +46,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::mm::addr::PhysAddr;
-use crate::mm::frame::{self, PAGE_SIZE};
+use crate::mm::frame::{self, PAGE_SIZE, RESERVE_PAGES};
 use crate::sync::{Once, SpinLock};
 
 /// Arena size: 2^9 pages = 2 MiB.
@@ -89,11 +97,102 @@ struct ArenaDesc {
     bump: AtomicU16,
     /// First page of the free list (linked through `PageDesc::next`).
     head: AtomicU32,
-    /// Next active arena by address (slot index).
-    next: AtomicU32,
+    _pad: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<ArenaDesc>() == 16);
+
+/// Levels of a [`SlotSet`]: 64^4 slots of 2 MiB cover 32 PiB.
+const LEVELS: usize = 4;
+
+/// A set of slot numbers with O(levels) insert, remove, lowest and highest: a hierarchy of
+/// 64-bit words in which a bit at level k+1 says that word of level k is not empty. Changed
+/// under `ARENAS` only (atomics for safe shared statics, `Relaxed`).
+struct SlotSet {
+    words: &'static [AtomicU64],
+    /// Start of each level in `words` (level 0: one bit per slot), and the number of levels.
+    off: [usize; LEVELS],
+    levels: usize,
+}
+
+/// Words per level for `slots` slots, the number of levels and the total.
+fn set_shape(slots: usize) -> ([usize; LEVELS], usize, usize) {
+    let mut sizes = [0; LEVELS];
+    let (mut n, mut levels) = (slots.div_ceil(64).max(1), 0);
+    loop {
+        sizes[levels] = n;
+        levels += 1;
+        if n == 1 {
+            break;
+        }
+        assert!(levels < LEVELS, "kpage: too much RAM for the slot sets");
+        n = n.div_ceil(64);
+    }
+    (sizes, levels, sizes.iter().sum())
+}
+
+impl SlotSet {
+    fn new(words: &'static [AtomicU64], slots: usize) -> Self {
+        let (sizes, levels, _) = set_shape(slots);
+        let mut off = [0; LEVELS];
+        for l in 1..levels {
+            off[l] = off[l - 1] + sizes[l - 1];
+        }
+        Self { words, off, levels }
+    }
+
+    fn word(&self, level: usize, i: usize) -> &AtomicU64 {
+        &self.words[self.off[level] + i]
+    }
+
+    fn insert(&self, slot: usize) {
+        let mut i = slot;
+        for l in 0..self.levels {
+            let w = self.word(l, i / 64);
+            let old = w.load(Ordering::Relaxed);
+            w.store(old | 1 << (i % 64), Ordering::Relaxed);
+            if old != 0 {
+                break;
+            }
+            i /= 64;
+        }
+    }
+
+    fn remove(&self, slot: usize) {
+        let mut i = slot;
+        for l in 0..self.levels {
+            let w = self.word(l, i / 64);
+            let new = w.load(Ordering::Relaxed) & !(1 << (i % 64));
+            w.store(new, Ordering::Relaxed);
+            if new != 0 {
+                break;
+            }
+            i /= 64;
+        }
+    }
+
+    fn contains(&self, slot: usize) -> bool {
+        self.word(0, slot / 64).load(Ordering::Relaxed) & 1 << (slot % 64) != 0
+    }
+
+    /// The lowest (`low`) or highest slot in the set.
+    fn extreme(&self, low: bool) -> Option<usize> {
+        let mut i = 0;
+        for l in (0..self.levels).rev() {
+            let w = self.word(l, i).load(Ordering::Relaxed);
+            if w == 0 {
+                return None;
+            }
+            let bit = if low {
+                w.trailing_zeros()
+            } else {
+                63 - w.leading_zeros()
+            };
+            i = i * 64 + bit as usize;
+        }
+        Some(i)
+    }
+}
 
 /// The descriptor tables ([`tables`]).
 pub struct Tables {
@@ -101,6 +200,9 @@ pub struct Tables {
     base: usize,
     pages: &'static [PageDesc],
     arenas: &'static [ArenaDesc],
+    /// Active arenas with a free page; active arenas with every page free.
+    with_free: SlotSet,
+    fully_free: SlotSet,
 }
 
 impl Tables {
@@ -144,10 +246,8 @@ impl Tables {
 
 static TABLES: Once<Tables> = Once::new();
 
-/// Arena bookkeeping: the active arenas in address order.
+/// Arena counters (the arenas themselves are in the tables), under the `ARENAS` lock.
 struct Arenas {
-    /// Lowest active arena (slot index), `NIL` if none.
-    first: u32,
     active: usize,
     /// Active arenas with every page free.
     fully_free: usize,
@@ -156,7 +256,6 @@ struct Arenas {
 }
 
 static ARENAS: SpinLock<Arenas> = SpinLock::new(Arenas {
-    first: NIL,
     active: 0,
     fully_free: 0,
     taken: 0,
@@ -164,15 +263,20 @@ static ARENAS: SpinLock<Arenas> = SpinLock::new(Arenas {
 });
 
 static USED: [AtomicUsize; USES] = [const { AtomicUsize::new(0) }; USES];
-/// Free pages in arenas (updated under `ARENAS`; read lock-free for free-RAM figures).
+/// Free pages in arenas (updated under `ARENAS`; read lock-free for statistics).
 static ARENA_FREE: AtomicUsize = AtomicUsize::new(0);
 static FALLBACK: AtomicUsize = AtomicUsize::new(0);
 static FALLBACK_TAKEN: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of descriptor tables for page frames `[lo, hi)` (allocated at boot by `mm::init`).
+/// Slots (2 MiB) covering page frames `[lo, hi)`.
+fn slots(lo: usize, hi: usize) -> usize {
+    ((hi - 1) >> ARENA_ORDER) - (lo >> ARENA_ORDER) + 1
+}
+
+/// Bytes of descriptor tables for page frames `[lo, hi)` (carved at boot by `mm::init`).
 pub(super) fn table_bytes(lo: usize, hi: usize) -> usize {
-    let slots = ((hi - 1) >> ARENA_ORDER) - (lo >> ARENA_ORDER) + 1;
-    (hi - lo) * size_of::<PageDesc>() + slots * size_of::<ArenaDesc>()
+    let n = slots(lo, hi);
+    (hi - lo) * size_of::<PageDesc>() + n * size_of::<ArenaDesc>() + 2 * set_shape(n).2 * 8
 }
 
 /// Installs the descriptor tables for page frames `[lo, hi)` at `mem` (zeroed,
@@ -182,24 +286,28 @@ pub(super) fn table_bytes(lo: usize, hi: usize) -> usize {
 /// `mem` must be zeroed memory of `table_bytes(lo, hi)` bytes, 16-byte aligned, reachable
 /// through the direct map and owned by this module for the kernel's lifetime.
 pub(super) unsafe fn init(lo: usize, hi: usize, mem: PhysAddr) {
-    let npages = hi - lo;
-    let slots = ((hi - 1) >> ARENA_ORDER) - (lo >> ARENA_ORDER) + 1;
+    let (npages, n) = (hi - lo, slots(lo, hi));
+    let words = set_shape(n).2;
     let p = mem.to_virt().as_usize();
+    let arenas_at = p + npages * size_of::<PageDesc>();
+    let sets_at = arenas_at + n * size_of::<ArenaDesc>();
     // SAFETY: guaranteed by the caller; all-zero bytes are valid atomics (kind None, arena
-    // IDLE), and the two slices do not overlap.
-    let (pages, arenas) = unsafe {
+    // IDLE, empty sets), and the four slices do not overlap and are aligned (16-byte
+    // descriptors, then 8-byte words).
+    let (pages, arenas, a, b) = unsafe {
         (
             core::slice::from_raw_parts(p as *const PageDesc, npages),
-            core::slice::from_raw_parts(
-                (p + npages * size_of::<PageDesc>()) as *const ArenaDesc,
-                slots,
-            ),
+            core::slice::from_raw_parts(arenas_at as *const ArenaDesc, n),
+            core::slice::from_raw_parts(sets_at as *const AtomicU64, words),
+            core::slice::from_raw_parts((sets_at + words * 8) as *const AtomicU64, words),
         )
     };
     let _ = TABLES.set(Tables {
         base: lo,
         pages,
         arenas,
+        with_free: SlotSet::new(a, n),
+        fully_free: SlotSet::new(b, n),
     });
 }
 
@@ -232,36 +340,38 @@ pub fn in_arena(pa: PhysAddr) -> bool {
 impl Arenas {
     /// A free page of the lowest arena that has one.
     fn take(&mut self, t: &Tables) -> Option<usize> {
-        let mut s = self.first;
-        while s != NIL {
-            let a = &t.arenas[s as usize];
-            let free = a.free.load(Ordering::Relaxed);
-            if free > 0 {
-                let head = a.head.load(Ordering::Relaxed);
-                let pfn = if head != NIL {
-                    let next = t.pages[head as usize].next.load(Ordering::Relaxed);
-                    a.head.store(next, Ordering::Relaxed);
-                    t.base + head as usize
-                } else {
-                    let b = a.bump.load(Ordering::Relaxed);
-                    a.bump.store(b + 1, Ordering::Relaxed);
-                    t.slot_pfn(s as usize) + b as usize
-                };
-                if free as usize == ARENA_PAGES {
-                    self.fully_free -= 1;
-                }
-                a.free.store(free - 1, Ordering::Relaxed);
-                ARENA_FREE.fetch_sub(1, Ordering::Relaxed);
-                return Some(pfn);
-            }
-            s = a.next.load(Ordering::Relaxed);
+        let s = t.with_free.extreme(true)?;
+        let a = &t.arenas[s];
+        let free = a.free.load(Ordering::Relaxed);
+        let head = a.head.load(Ordering::Relaxed);
+        let pfn = if head != NIL {
+            let next = t.pages[head as usize].next.load(Ordering::Relaxed);
+            a.head.store(next, Ordering::Relaxed);
+            t.base + head as usize
+        } else {
+            let b = a.bump.load(Ordering::Relaxed);
+            a.bump.store(b + 1, Ordering::Relaxed);
+            t.slot_pfn(s) + b as usize
+        };
+        if free as usize == ARENA_PAGES {
+            t.fully_free.remove(s);
+            self.fully_free -= 1;
         }
-        None
+        if free == 1 {
+            t.with_free.remove(s);
+        }
+        a.free.store(free - 1, Ordering::Relaxed);
+        ARENA_FREE.fetch_sub(1, Ordering::Relaxed);
+        Some(pfn)
     }
 
-    /// Takes a new arena from the buddy (the lowest free 2 MiB block) into the address-ordered
-    /// list.
+    /// Takes a new arena from the buddy (the lowest free 2 MiB block), unless that would leave
+    /// the buddy under the user reserve plus one arena: near exhaustion one kernel page must
+    /// not take 2 MiB away from applications.
     fn grow(&mut self, t: &Tables) -> Option<()> {
+        if frame::stats().free_pages < RESERVE_PAGES + 2 * ARENA_PAGES {
+            return None;
+        }
         let pa = frame::alloc_lowest(ARENA_ORDER)?;
         let slot = t.slot(pa.pfn());
         let a = &t.arenas[slot];
@@ -269,19 +379,8 @@ impl Arenas {
         a.bump.store(0, Ordering::Relaxed);
         a.head.store(NIL, Ordering::Relaxed);
         a.state.store(ACTIVE, Ordering::Relaxed);
-        let slot = slot as u32;
-        let mut prev = NIL;
-        let mut s = self.first;
-        while s != NIL && s < slot {
-            prev = s;
-            s = t.arenas[s as usize].next.load(Ordering::Relaxed);
-        }
-        a.next.store(s, Ordering::Relaxed);
-        if prev == NIL {
-            self.first = slot;
-        } else {
-            t.arenas[prev as usize].next.store(slot, Ordering::Relaxed);
-        }
+        t.with_free.insert(slot);
+        t.fully_free.insert(slot);
         self.active += 1;
         self.fully_free += 1;
         ARENA_FREE.fetch_add(ARENA_PAGES, Ordering::Relaxed);
@@ -289,34 +388,26 @@ impl Arenas {
         Some(())
     }
 
-    /// Gives fully free arenas beyond the spare back to the buddy, highest address first.
+    /// Gives fully free arenas beyond the spare back to the buddy, highest address first (no
+    /// spare while the buddy is near the user reserve).
     fn trim(&mut self, t: &Tables) {
-        while self.fully_free > SPARE_ARENAS {
-            // The highest fully free arena and its predecessor in the list.
-            let (mut prev, mut s) = (NIL, self.first);
-            let mut victim = (NIL, NIL);
-            while s != NIL {
-                let a = &t.arenas[s as usize];
-                if a.free.load(Ordering::Relaxed) as usize == ARENA_PAGES {
-                    victim = (prev, s);
-                }
-                prev = s;
-                s = a.next.load(Ordering::Relaxed);
-            }
-            let (prev, s) = victim;
-            let a = &t.arenas[s as usize];
-            let next = a.next.load(Ordering::Relaxed);
-            if prev == NIL {
-                self.first = next;
-            } else {
-                t.arenas[prev as usize].next.store(next, Ordering::Relaxed);
-            }
-            a.state.store(IDLE, Ordering::Relaxed);
+        let keep = if frame::stats().free_pages >= RESERVE_PAGES + ARENA_PAGES {
+            SPARE_ARENAS
+        } else {
+            0
+        };
+        while self.fully_free > keep {
+            let Some(s) = t.fully_free.extreme(false) else {
+                break;
+            };
+            t.fully_free.remove(s);
+            t.with_free.remove(s);
+            t.arenas[s].state.store(IDLE, Ordering::Relaxed);
             self.active -= 1;
             self.fully_free -= 1;
             ARENA_FREE.fetch_sub(ARENA_PAGES, Ordering::Relaxed);
             self.returned += 1;
-            frame::free_order(PhysAddr::from_pfn(t.slot_pfn(s as usize)), ARENA_ORDER);
+            frame::free_order(PhysAddr::from_pfn(t.slot_pfn(s)), ARENA_ORDER);
         }
     }
 }
@@ -357,22 +448,44 @@ pub fn alloc_zeroed(u: Use) -> Option<PhysAddr> {
     Some(pa)
 }
 
-/// Gives back a page from [`alloc`].
+/// The free-time check (all builds): `kind` is the page's use when it is freed, `first` says
+/// whether it is already the first free page of its arena.
+fn free_verdict(kind: u8, first: bool) -> Result<(), &'static str> {
+    if kind == Use::None as u8 || kind as usize >= USES {
+        Err("not handed out (double free?)")
+    } else if first {
+        Err("already first on its arena's free list (double free)")
+    } else {
+        Ok(())
+    }
+}
+
+/// Would [`free`] accept the page at `pa` now? The same check `free` makes, without freeing
+/// (self-tests prove the check on deliberately bad frees through this).
+pub fn check_free(pa: PhysAddr) -> Result<(), &'static str> {
+    let t = tables();
+    let idx = t.index(pa.pfn());
+    let a = &t.arenas[t.slot(pa.pfn())];
+    let _g = ARENAS.lock();
+    let first =
+        a.state.load(Ordering::Relaxed) == ACTIVE && a.head.load(Ordering::Relaxed) == idx as u32;
+    free_verdict(t.pages[idx].kind.load(Ordering::Relaxed), first)
+}
+
+/// Gives back a page from [`alloc`]. A double free panics (see the module docs).
 pub fn free(pa: PhysAddr) {
     let Some(t) = TABLES.get() else {
         frame::free_frame(pa);
         return;
     };
     let pfn = pa.pfn();
-    let d = &t.pages[t.index(pfn)];
-    let u = d.kind.swap(Use::None as u8, Ordering::Relaxed) as usize;
-    debug_assert!(
-        u != Use::None as usize,
-        "kpage: free of a page not handed out"
-    );
-    if let Some(n) = USED.get(u) {
-        n.fetch_sub(1, Ordering::Relaxed);
+    let idx = t.index(pfn);
+    let d = &t.pages[idx];
+    let u = d.kind.swap(Use::None as u8, Ordering::Relaxed);
+    if let Err(e) = free_verdict(u, false) {
+        panic!("kpage: free of page {pa}: {e}");
     }
+    USED[u as usize].fetch_sub(1, Ordering::Relaxed);
     let slot = t.slot(pfn);
     let a = &t.arenas[slot];
     // The page is allocated in this slot, so the slot cannot change state under us.
@@ -382,13 +495,20 @@ pub fn free(pa: PhysAddr) {
         return;
     }
     let mut g = ARENAS.lock();
-    d.next
-        .store(a.head.load(Ordering::Relaxed), Ordering::Relaxed);
-    a.head.store(t.index(pfn) as u32, Ordering::Relaxed);
+    let head = a.head.load(Ordering::Relaxed);
+    if let Err(e) = free_verdict(u, head == idx as u32) {
+        panic!("kpage: free of page {pa}: {e}");
+    }
+    d.next.store(head, Ordering::Relaxed);
+    a.head.store(idx as u32, Ordering::Relaxed);
     let free = a.free.load(Ordering::Relaxed) + 1;
     a.free.store(free, Ordering::Relaxed);
     ARENA_FREE.fetch_add(1, Ordering::Relaxed);
+    if free == 1 {
+        t.with_free.insert(slot);
+    }
     if free as usize == ARENA_PAGES {
+        t.fully_free.insert(slot);
         g.fully_free += 1;
         g.trim(t);
     }
@@ -397,7 +517,7 @@ pub fn free(pa: PhysAddr) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KpageStats {
     pub arenas: usize,
-    /// Free pages inside arenas (counted as free RAM, usable by the kernel only).
+    /// Free pages inside arenas (usable by the kernel only).
     pub arena_free_pages: usize,
     pub fallback_pages: usize,
     /// Pages handed out, by [`Use`].
@@ -420,7 +540,12 @@ pub fn stats() -> KpageStats {
     }
 }
 
-/// Free pages inside arenas (lock-free snapshot).
-pub fn arena_free_pages() -> usize {
-    ARENA_FREE.load(Ordering::Relaxed)
+/// Free pages in the buddy and inside arenas, one consistent snapshot: arenas move between the
+/// two only under `ARENAS`, held here.
+pub fn free_pages() -> (usize, usize) {
+    let _g = ARENAS.lock();
+    (
+        frame::stats().free_pages,
+        ARENA_FREE.load(Ordering::Relaxed),
+    )
 }

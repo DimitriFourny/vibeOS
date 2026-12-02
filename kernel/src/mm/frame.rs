@@ -11,6 +11,10 @@ use crate::sync::SpinLock;
 
 pub const PAGE_SIZE: usize = 4096;
 
+/// Free frames kept back from userspace for the kernel (4 MiB): committing user pages fails
+/// under it (`object::vmo`), and kernel arenas are not taken if that would cross it (`kpage`).
+pub const RESERVE_PAGES: usize = 1024;
+
 static FRAMES: SpinLock<Option<Buddy>> = SpinLock::new(None);
 static READY: AtomicBool = AtomicBool::new(false);
 /// Mirrors of the allocator's counters, updated under its lock: [`stats`] (read on every
