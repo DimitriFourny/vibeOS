@@ -6,8 +6,8 @@
 //! (`name`, `description`, `input_schema`; `eager_input_streaming: true` streams large inputs
 //! as they are written, unvalidated, so the client validates), a top-level `cache_control`
 //! (automatic prompt caching) and optionally `output_config.effort` and, only when
-//! `agent.conf` turns it on, `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`). The relay adds `x-api-key` and
-//! `anthropic-version`. The stream is `message_start`, then per block `content_block_start`
+//! `agent.conf` turns it on, `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`). The relay (or, on the direct
+//! path, the agent) adds `x-api-key` and `anthropic-version` ([`ANTHROPIC_VERSION`]). The stream is `message_start`, then per block `content_block_start`
 //! / `content_block_delta` (`text_delta`, `input_json_delta`, `thinking_delta`,
 //! `signature_delta`) / `content_block_stop`, then `message_delta` (stop reason, cumulative
 //! usage) and `message_stop`; `ping` and unknown events may appear; `error` events report a
@@ -32,6 +32,10 @@ use crate::message::{Block, Message, ProviderId, ToolUse};
 use crate::tool::ToolSpec;
 
 pub struct Anthropic;
+
+/// The API version header sent with every request (by the relay, or by the agent on the
+/// direct path).
+pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 
 /// Beta header that enables `fallbacks: "default"`.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";

@@ -90,6 +90,9 @@ pub enum Transport {
     Refused,
     /// Anything else (unreachable, timeout, reset), with the system's words.
     Other(String),
+    /// A failure that retrying cannot fix (a refused certificate, no entropy source): the
+    /// whole message, shown as is.
+    Fatal(String),
 }
 
 enum State {
@@ -129,6 +132,8 @@ pub struct Agent {
     requests: u32,
     usage: Usage,
     endpoint: String,
+    /// The provider is called directly with a stored key (not through the relay).
+    direct: bool,
 }
 
 impl Agent {
@@ -150,6 +155,21 @@ impl Agent {
             requests: 0,
             usage: Usage::default(),
             endpoint: String::from(endpoint),
+            direct: false,
+        }
+    }
+
+    /// The provider is called directly at `origin` with a stored key: messages say so, and a
+    /// redirect is refused as such.
+    pub fn set_direct(&mut self, origin: &str) {
+        self.direct = true;
+        self.endpoint = String::from(origin);
+    }
+
+    /// Rewrites the message of a failed turn (the direct path redacts what a server echoed).
+    pub fn map_failure(&mut self, f: &dyn Fn(&str) -> String) {
+        if let State::Done(Outcome::Failed(fl)) = &mut self.state {
+            fl.message = f(&fl.message);
         }
     }
 
@@ -321,13 +341,20 @@ impl Agent {
         if started {
             let why = match &t {
                 Transport::Refused => String::from("connection refused"),
-                Transport::Other(s) => s.clone(),
+                Transport::Other(s) | Transport::Fatal(s) => s.clone(),
             };
             return self.fail_stream(&format!(
                 "the connection broke in the middle of the response ({why})"
             ));
         }
         match t {
+            Transport::Refused if self.direct => self.retry_or_fail(
+                None,
+                FailKind::Network,
+                format!("cannot reach {} (connection refused)", self.endpoint),
+                sink,
+            ),
+            Transport::Fatal(msg) => self.fail(FailKind::Network, msg),
             Transport::Refused => self.fail(
                 FailKind::Unreachable,
                 format!(
@@ -485,6 +512,13 @@ impl Agent {
         let status = rx.status;
         let body = core::mem::take(&mut rx.body);
         let (retry_after, should_retry) = (rx.retry_after, rx.should_retry);
+        if self.direct && (300..400).contains(&status) {
+            // Never followed: the request carried the key.
+            return self.fail(
+                FailKind::Http(status),
+                crate::direct::redirect_message(status),
+            );
+        }
         let e = self.provider.error(status, &body);
         let detail = if e.message.is_empty() {
             String::from("(no details)")
@@ -499,6 +533,9 @@ impl Agent {
         } && !spend_cap;
         let what = match status {
             400 | 422 => "the request was rejected",
+            401 | 403 if self.direct => {
+                "the stored API key was refused (replace it with /key set, or check it with the provider)"
+            }
             401 => "authentication failed (check the API key on the host)",
             402 => "billing problem (balance or payment)",
             403 => "permission denied",

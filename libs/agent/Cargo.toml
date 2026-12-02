@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 vibe-json = { workspace = true }
 vibe-http = { workspace = true }
+vibe-crypto = { workspace = true }

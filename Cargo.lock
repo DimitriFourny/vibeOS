@@ -241,6 +241,7 @@ version = "0.1.0"
 name = "vibe-agent"
 version = "0.1.0"
 dependencies = [
+ "vibe-crypto",
  "vibe-http",
  "vibe-json",
 ]

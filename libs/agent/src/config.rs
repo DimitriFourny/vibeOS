@@ -9,6 +9,13 @@
 //! Provider choice ([`choose_provider`]): the command line, else the file, else the model's
 //! name (`claude-*`, `deepseek-*`), else what the relay says it can serve (`GET /status`),
 //! preferring Anthropic when it can serve both.
+//!
+//! Route ([`choose_route`]): an explicit `endpoint` (file or command line; always `http://`)
+//! means the relay, even with a stored key (which is then not used, and the agent says so).
+//! Otherwise, when the agent can read the secret store and holds a key for the provider
+//! (configured, implied by the model, or the only stored one, Anthropic if both), it calls the
+//! provider directly over HTTPS at the origin stored with the key. Otherwise the relay, as
+//! before.
 
 use alloc::format;
 use alloc::string::String;
@@ -16,6 +23,7 @@ use alloc::vec::Vec;
 
 use vibe_json::Value;
 
+use crate::keystore::Origin;
 use crate::message::ProviderId;
 
 pub const DEFAULT_ENDPOINT: &str = "http://10.0.2.2:8787";
@@ -109,6 +117,94 @@ impl Config {
 
     pub fn endpoint(&self) -> &str {
         self.endpoint.as_deref().unwrap_or(DEFAULT_ENDPOINT)
+    }
+}
+
+/// The keys the secret store holds (their origins; never the keys).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredKeys {
+    pub anthropic: Option<Origin>,
+    pub deepseek: Option<Origin>,
+}
+
+impl StoredKeys {
+    pub fn get(&self, p: ProviderId) -> Option<&Origin> {
+        match p {
+            ProviderId::Anthropic => self.anthropic.as_ref(),
+            ProviderId::DeepSeek => self.deepseek.as_ref(),
+        }
+    }
+
+    /// The provider used when none is configured: the only stored one, Anthropic if both.
+    pub fn preferred(&self) -> Option<ProviderId> {
+        if self.anthropic.is_some() {
+            Some(ProviderId::Anthropic)
+        } else if self.deepseek.is_some() {
+            Some(ProviderId::DeepSeek)
+        } else {
+            None
+        }
+    }
+}
+
+/// How the agent reaches the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// HTTPS to `origin` with the stored key of `provider`.
+    Direct {
+        provider: ProviderId,
+        origin: Origin,
+    },
+    /// The relay (`Config::endpoint`). `provider`: configured or implied by the model (`None`:
+    /// ask the relay). `key_unused`: a key is stored for this provider (or, none being
+    /// configured, for one of them) but the configuration names the relay.
+    Relay {
+        provider: Option<ProviderId>,
+        key_unused: Option<ProviderId>,
+    },
+}
+
+/// The configured provider, or the one the model's name implies.
+pub fn configured_provider(c: &Config) -> Option<ProviderId> {
+    c.provider
+        .or_else(|| c.model.as_deref().and_then(provider_of_model))
+}
+
+/// Picks the route (see the module docs). `stored`: `None` when the agent has no access to
+/// the secret store.
+pub fn choose_route(c: &Config, stored: Option<&StoredKeys>) -> Route {
+    let p = configured_provider(c);
+    if c.endpoint.is_some() {
+        let key_unused = stored.and_then(|s| match p {
+            Some(p) => s.get(p).map(|_| p),
+            None => s.preferred(),
+        });
+        return Route::Relay {
+            provider: p,
+            key_unused,
+        };
+    }
+    let Some(s) = stored else {
+        return Route::Relay {
+            provider: p,
+            key_unused: None,
+        };
+    };
+    match p.or_else(|| s.preferred()) {
+        Some(p) => match s.get(p) {
+            Some(o) => Route::Direct {
+                provider: p,
+                origin: o.clone(),
+            },
+            None => Route::Relay {
+                provider: Some(p),
+                key_unused: None,
+            },
+        },
+        None => Route::Relay {
+            provider: None,
+            key_unused: None,
+        },
     }
 }
 

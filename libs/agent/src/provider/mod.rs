@@ -126,6 +126,32 @@ pub trait Provider {
     fn default_model(&self) -> &'static str;
 }
 
+/// The provider's own path for a request the encoder addressed to the relay (`relay_path`:
+/// [`Outgoing::path`]); `None` for a path this provider does not use.
+pub fn direct_path(id: ProviderId, relay_path: &str) -> Option<&'static str> {
+    match (id, relay_path) {
+        (ProviderId::Anthropic, "/v1/messages") => Some("/v1/messages"),
+        (ProviderId::DeepSeek, "/deepseek/chat/completions") => Some("/chat/completions"),
+        _ => None,
+    }
+}
+
+/// The header carrying the key on the direct path: its name and what precedes the key.
+pub fn auth_header(id: ProviderId) -> (&'static str, &'static str) {
+    match id {
+        ProviderId::Anthropic => ("x-api-key", ""),
+        ProviderId::DeepSeek => ("authorization", "Bearer "),
+    }
+}
+
+/// Headers the relay adds besides the key, which the direct path adds itself.
+pub fn direct_headers(id: ProviderId) -> &'static [(&'static str, &'static str)] {
+    match id {
+        ProviderId::Anthropic => &[("anthropic-version", anthropic::ANTHROPIC_VERSION)],
+        ProviderId::DeepSeek => &[],
+    }
+}
+
 pub fn make(id: ProviderId) -> Box<dyn Provider> {
     match id {
         ProviderId::Anthropic => Box::new(anthropic::Anthropic),

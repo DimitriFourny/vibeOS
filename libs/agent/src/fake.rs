@@ -48,8 +48,15 @@ pub enum Scenario {
     NoRetry,
     /// A 200 stream with an event that is not JSON.
     Malformed,
-    /// A 200 stream cut in the middle (no end).
+    /// A 200 stream cut in the middle (no end). Over TLS (the test front): the server ends
+    /// the session properly (close_notify) in the middle.
     Cut,
+    /// Like `Cut`; over TLS the TCP connection is cut (no close_notify).
+    CutAbrupt,
+    /// The HTTP body ends properly (last chunk) but before the provider's end event.
+    CutFramed,
+    /// 307 to [`REDIRECT_TARGET`] (which the server replaces with another origin).
+    Redirect,
     /// A 200 stream with an error event in the middle.
     ErrorEvent,
     /// The script, one event every [`SLOW_MS`].
@@ -59,6 +66,9 @@ pub enum Scenario {
 }
 
 pub const SLOW_MS: u64 = 120;
+
+/// In a `Location` header: the server puts the origin to redirect to here.
+pub const REDIRECT_TARGET: &str = "{redirect-origin}";
 
 impl Scenario {
     pub fn from_model(model: &str) -> Scenario {
@@ -71,6 +81,9 @@ impl Scenario {
             "fake-500-noretry" => Scenario::NoRetry,
             "fake-malformed" => Scenario::Malformed,
             "fake-cut" => Scenario::Cut,
+            "fake-cut-abrupt" => Scenario::CutAbrupt,
+            "fake-cut-framed" => Scenario::CutFramed,
+            "fake-redirect" => Scenario::Redirect,
             "fake-error-event" => Scenario::ErrorEvent,
             "fake-slow" => Scenario::Slow,
             "fake-hang" => Scenario::Hang,
@@ -94,6 +107,9 @@ pub struct Response {
     pub complete: bool,
     /// After the pieces: keep the connection open without sending (until the client goes).
     pub hang: bool,
+    /// After the pieces (not complete): cut the connection without a clean end (TLS: no
+    /// close_notify).
+    pub abrupt: bool,
 }
 
 impl Response {
@@ -136,6 +152,7 @@ pub fn chunk(data: &[u8]) -> Vec<u8> {
 fn reason(s: u16) -> &'static str {
     match s {
         200 => "OK",
+        307 => "Temporary Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -223,6 +240,17 @@ pub fn respond(provider: ProviderId, body: &[u8], attempt: u32) -> Response {
                 &[],
             );
         }
+        Scenario::Redirect => {
+            let mut r = error(provider, 307, "redirect", "moved", &[]);
+            r.headers.push(format!(
+                "Location: {REDIRECT_TARGET}{}",
+                match provider {
+                    ProviderId::Anthropic => "/v1/messages",
+                    ProviderId::DeepSeek => "/chat/completions",
+                }
+            ));
+            return r;
+        }
         Scenario::NoRetry => {
             return error(
                 provider,
@@ -247,16 +275,19 @@ pub fn respond(provider: ProviderId, body: &[u8], attempt: u32) -> Response {
         pause_ms: 0,
         complete: true,
         hang: false,
+        abrupt: false,
     };
     match sc {
         Scenario::Malformed => {
             let k = parts.len() / 2;
             parts.insert(k, String::from("data: {\"type\": oops not json\n\n"));
         }
-        Scenario::Cut => {
+        Scenario::Cut | Scenario::CutAbrupt => {
             parts.truncate(parts.len() / 2);
             r.complete = false;
+            r.abrupt = sc == Scenario::CutAbrupt;
         }
+        Scenario::CutFramed => parts.truncate(parts.len() / 2),
         Scenario::ErrorEvent => {
             let k = parts.len() / 2;
             parts.truncate(k);
@@ -312,6 +343,7 @@ pub fn error(
         pause_ms: 0,
         complete: true,
         hang: false,
+        abrupt: false,
     }
 }
 

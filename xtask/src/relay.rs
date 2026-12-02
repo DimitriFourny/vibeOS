@@ -30,8 +30,9 @@ use crate::fakemodel::{ReadError, read_request, respond_json};
 pub const DEFAULT_PORT: u16 = 8787;
 pub const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const DEEPSEEK_URL: &str = "https://api.deepseek.com/chat/completions";
-/// The API version header sent with Anthropic requests.
-pub const ANTHROPIC_VERSION: &str = "2026-10-21";
+/// The API version header sent with Anthropic requests (the agent's direct path sends the
+/// same).
+pub use vibe_agent::provider::anthropic::ANTHROPIC_VERSION;
 const BODY_MAX: usize = 32 << 20;
 /// The name of the variable curl reads the key from (its own environment only).
 const CURL_KEY_VAR: &str = "VIBE_RELAY_KEY";
