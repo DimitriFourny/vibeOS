@@ -245,6 +245,30 @@ pub fn free_frame(pa: PhysAddr) {
     free_pages(pa, 1);
 }
 
+/// Most frames [`free_frames`] takes in one call: the frees share one lock acquisition, and
+/// interrupts stay masked for all of them, so a caller freeing many frames does it in batches
+/// of at most this many with interrupts open in between (each free costs a few hundred ns under
+/// TCG, a few tens on HVF).
+pub const FREE_BATCH: usize = 64;
+
+/// Frees single frames from [`alloc_frame`], at most [`FREE_BATCH`] of them.
+pub fn free_frames(frames: &[PhysAddr]) {
+    assert!(
+        frames.len() <= FREE_BATCH,
+        "frame: batch of {} frames",
+        frames.len()
+    );
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(b) = FRAMES.lock().as_mut() {
+        for pa in frames {
+            b.free_pages(pa.pfn(), 1);
+        }
+        publish(b);
+    }
+}
+
 #[allow(unused_imports)]
 pub use buddy::{MAX_ORDER, order_for};
 

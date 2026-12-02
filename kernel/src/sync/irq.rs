@@ -4,21 +4,51 @@
 use crate::arch::cpu;
 
 /// Masks IRQs on the local CPU until dropped (nests correctly).
-pub struct IrqGuard(u64);
+pub struct IrqGuard(u64, Mark);
 
 impl IrqGuard {
     #[inline]
+    #[cfg_attr(feature = "selftest", track_caller)]
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        IrqGuard(cpu::irq_save())
+        IrqGuard(cpu::irq_save(), Mark::now())
     }
 }
 
 impl Drop for IrqGuard {
     #[inline]
     fn drop(&mut self) {
-        restore(self.0);
+        restore_marked(self.0, self.1);
     }
+}
+
+/// Where and when a guard masked IRQs, for the self-test watchdog ([`super::irqwatch`]);
+/// nothing in other builds.
+#[derive(Clone, Copy)]
+pub struct Mark(#[cfg(feature = "selftest")] super::irqwatch::Mark);
+
+impl Mark {
+    #[inline]
+    #[cfg_attr(feature = "selftest", track_caller)]
+    pub fn now() -> Self {
+        Mark(
+            #[cfg(feature = "selftest")]
+            super::irqwatch::Mark::now(),
+        )
+    }
+}
+
+/// [`restore`] ending a section begun at `mark`: when this re-enables IRQs, self-test builds
+/// measure how long they were masked.
+#[inline]
+pub fn restore_marked(saved: u64, mark: Mark) {
+    #[cfg(feature = "selftest")]
+    if !cpu::daif_irqs_masked(saved) {
+        super::irqwatch::ended(mark.0);
+    }
+    #[cfg(not(feature = "selftest"))]
+    let _ = mark;
+    restore(saved);
 }
 
 /// Restores a DAIF value saved by [`cpu::irq_save`]. When this re-enables IRQs and a reschedule

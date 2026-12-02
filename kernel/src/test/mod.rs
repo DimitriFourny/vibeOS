@@ -20,6 +20,8 @@ mod heap;
 #[cfg(feature = "selftest")]
 mod irq;
 #[cfg(feature = "selftest")]
+mod irqoff;
+#[cfg(feature = "selftest")]
 mod mm;
 #[cfg(feature = "selftest")]
 mod sched;
@@ -35,6 +37,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::arch::psci;
 #[cfg(feature = "selftest")]
 use crate::console::panic_write;
+#[cfg(feature = "selftest")]
+use crate::sync::irqwatch;
 #[cfg(feature = "selftest")]
 use crate::time::Instant;
 #[cfg(feature = "selftest")]
@@ -108,8 +112,11 @@ pub fn run_all() {
         .filter(|t| filter.is_none_or(|f| t.name.contains(f)))
         .count();
     kprint!("VIBEOS-TEST: BEGIN {} tests\n", selected);
+    let bound = irq_off_bound_ns();
+    irqwatch::arm(bound);
     let start = Instant::now();
     let mut passed = 0;
+
     for (i, t) in tests.iter().enumerate() {
         if filter.is_some_and(|f| !t.name.contains(f)) {
             continue;
@@ -125,6 +132,15 @@ pub fn run_all() {
         passed += 1;
     }
     CURRENT.store(usize::MAX, Ordering::Release);
+    if let (ns, Some(at)) = irqwatch::worst() {
+        kprint!(
+            "  IRQs masked at most {} us (bound {} us), from {}:{}\n",
+            ns / 1000,
+            bound / 1000,
+            at.file(),
+            at.line()
+        );
+    }
     let user = bootargs::has("utest");
     kprint!(
         "{}: PASS ({}/{}) in {} ms\n",
@@ -136,6 +152,27 @@ pub fn run_all() {
     RUNNING.store(false, Ordering::Release);
     if !user {
         psci::system_off()
+    }
+}
+
+/// Longest a `SpinLock` or `IrqGuard` section may keep IRQs masked during the self-tests (the
+/// kernel's and the userspace suite after them): `irqoff=US` on the command line, else a bound
+/// for the CPU we run on. TCG (QEMU's `-cpu cortex-a72` here) runs kernel code about ten times
+/// slower than HVF, and a section there also takes whatever the host steals from QEMU's
+/// thread. Longest sections measured (1 CPU): HVF 0.5 ms release / 1.1 ms dev, TCG 2.4 ms
+/// release / 8.9 ms dev: `fs::disk_tests` filling a RAM disk under its lock (TCG 1.7 / 8.9 ms)
+/// and `proc::vm` unmapping hundreds of regions at once (TCG 2.4 / 2.7 ms). Dropping an
+/// OOM-killed process's heap used to keep IRQs masked 3 ms (HVF) and 32-48 ms (TCG).
+#[cfg(feature = "selftest")]
+fn irq_off_bound_ns() -> u64 {
+    if let Some(us) = bootargs::value("irqoff").and_then(|v| v.parse::<u64>().ok()) {
+        return us.max(1) * 1000;
+    }
+    const CORTEX_A72: u64 = 0x410f_d080;
+    if crate::arch::cpu::midr() & 0xff0f_fff0 == CORTEX_A72 {
+        15_000_000
+    } else {
+        2_000_000
     }
 }
 

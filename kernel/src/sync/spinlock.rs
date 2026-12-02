@@ -10,7 +10,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch::cpu;
-use crate::sync::irq;
+use crate::sync::irq::{self, Mark};
 
 pub struct SpinLock<T: ?Sized> {
     next: AtomicU32,
@@ -26,8 +26,9 @@ unsafe impl<T: ?Sized + Send> Send for SpinLock<T> {}
 
 pub struct SpinLockGuard<'a, T: ?Sized> {
     lock: &'a SpinLock<T>,
-    /// Saved DAIF to restore on drop; `None` when the caller manages IRQ state itself.
-    irq: Option<u64>,
+    /// Saved DAIF to restore on drop (and when IRQs were masked); `None` when the caller
+    /// manages IRQ state itself.
+    irq: Option<(u64, Mark)>,
 }
 
 impl<T> SpinLock<T> {
@@ -42,17 +43,24 @@ impl<T> SpinLock<T> {
     pub fn into_inner(self) -> T {
         self.data.into_inner()
     }
+
+    /// The value, through exclusive access to the lock (no locking needed).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
 }
 
 impl<T: ?Sized> SpinLock<T> {
     /// Acquires the lock with local IRQs masked until the guard is dropped.
     #[inline]
+    #[cfg_attr(feature = "selftest", track_caller)]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let saved = cpu::irq_save();
+        let mark = Mark::now();
         self.acquire();
         SpinLockGuard {
             lock: self,
-            irq: Some(saved),
+            irq: Some((saved, mark)),
         }
     }
 
@@ -69,8 +77,10 @@ impl<T: ?Sized> SpinLock<T> {
         }
     }
 
+    #[cfg_attr(feature = "selftest", track_caller)]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let saved = cpu::irq_save();
+        let mark = Mark::now();
         let ticket = self.serving.load(Ordering::Relaxed);
         if self
             .next
@@ -84,7 +94,7 @@ impl<T: ?Sized> SpinLock<T> {
         {
             Some(SpinLockGuard {
                 lock: self,
-                irq: Some(saved),
+                irq: Some((saved, mark)),
             })
         } else {
             irq::restore(saved);
@@ -151,8 +161,8 @@ impl<T: ?Sized> Drop for SpinLockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.serving.fetch_add(1, Ordering::Release);
-        if let Some(saved) = self.irq {
-            irq::restore(saved);
+        if let Some((saved, mark)) = self.irq {
+            irq::restore_marked(saved, mark);
         }
     }
 }

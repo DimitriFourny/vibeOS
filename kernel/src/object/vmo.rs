@@ -101,10 +101,14 @@ impl PageTree {
         Ok(())
     }
 
-    /// Frees every page and node.
+    /// Frees every page and node. Runs without the VMO's lock (the tree is no longer shared)
+    /// so interrupts stay masked for one batch of frees at a time, never for the whole tree:
+    /// a VMO of 1 GiB holds 262144 frames.
     fn clear(&mut self) -> usize {
         let Some(dir) = self.dir.take() else { return 0 };
         let mut freed = 0;
+        let mut batch = [PhysAddr::new(0); frame::FREE_BATCH];
+        let mut n = 0;
         for i in 0..FANOUT {
             // SAFETY: tree-owned frames, direct-mapped; the tree is being destroyed.
             let leaf = unsafe { slot(dir, i).read() };
@@ -115,12 +119,18 @@ impl PageTree {
                 // SAFETY: as above.
                 let pa = unsafe { slot(PhysAddr::new(leaf as usize), j).read() };
                 if pa != 0 {
-                    frame::free_frame(PhysAddr::new(pa as usize));
+                    batch[n] = PhysAddr::new(pa as usize);
+                    n += 1;
+                    if n == batch.len() {
+                        frame::free_frames(&batch);
+                        n = 0;
+                    }
                     freed += 1;
                 }
             }
             kpage::free(PhysAddr::new(leaf as usize), Use::VmoNode);
         }
+        frame::free_frames(&batch[..n]);
         kpage::free(dir, Use::VmoNode);
         self.count = 0;
         freed
@@ -353,8 +363,9 @@ impl Vmo {
 impl Drop for Vmo {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
-        if let Kind::Anon { pages } = &self.kind {
-            let n = pages.lock().clear();
+        if let Kind::Anon { pages } = &mut self.kind {
+            // Not under the lock: it would mask interrupts for the whole tree.
+            let n = pages.get_mut().clear();
             COMMITTED.fetch_sub(n, Ordering::Relaxed);
         }
     }

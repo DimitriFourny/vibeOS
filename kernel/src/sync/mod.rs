@@ -9,6 +9,8 @@
 
 pub mod event;
 pub mod irq;
+#[cfg(feature = "selftest")]
+pub mod irqwatch;
 pub mod mutex;
 pub mod once;
 pub mod semaphore;
