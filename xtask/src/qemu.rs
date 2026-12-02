@@ -222,6 +222,10 @@ impl QemuConfig {
 
     pub fn command(&self) -> Command {
         let mut c = Command::new("qemu-system-aarch64");
+        // The host's API keys stay in xtask (the relay, `run --agent-key`): not in QEMU's
+        // environment.
+        c.env_remove("ANTHROPIC_API_KEY")
+            .env_remove("DEEPSEEK_API_KEY");
         // EDK2 hands the OS either ACPI or the device tree, not both: acpi=off makes it
         // install QEMU's device tree (vibeOS does not parse ACPI).
         let acpi = if self.uefi.is_some() { ",acpi=off" } else { "" };

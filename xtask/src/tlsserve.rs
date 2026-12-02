@@ -171,6 +171,20 @@ pub fn test_certs(root: &Path) -> Option<PathBuf> {
     .clone()
 }
 
+/// Writes `KIND.leaf.pem` and `KIND.chain.pem` (what s_server takes) from `KIND.pem`.
+pub fn split_chain(certs: &Path, kind: &str) -> Result<(), String> {
+    let pem =
+        std::fs::read_to_string(certs.join(format!("{kind}.pem"))).map_err(|e| e.to_string())?;
+    let end = "-----END CERTIFICATE-----\n";
+    let i = pem.find(end).ok_or("bad PEM")? + end.len();
+    let w = |p: PathBuf, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
+    w(certs.join(format!("{kind}.leaf.pem")), &pem.as_bytes()[..i])?;
+    w(
+        certs.join(format!("{kind}.chain.pem")),
+        &pem.as_bytes()[i..],
+    )
+}
+
 /// The order of the ports in `tlstest=`.
 pub const KINDS: [&str; 11] = [
     "rsa2048",
@@ -250,15 +264,7 @@ impl TlsServers {
             "wronghost",
             "untrusted",
         ] {
-            let pem = std::fs::read_to_string(certs.join(format!("{kind}.pem")))
-                .map_err(|e| e.to_string())?;
-            let end = "-----END CERTIFICATE-----\n";
-            let i = pem.find(end).ok_or("bad PEM")? + end.len();
-            w(certs.join(format!("{kind}.leaf.pem")), &pem.as_bytes()[..i])?;
-            w(
-                certs.join(format!("{kind}.chain.pem")),
-                &pem.as_bytes()[i..],
-            )?;
+            split_chain(&certs, kind)?;
         }
         let mut s = TlsServers {
             ports: Vec::new(),

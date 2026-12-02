@@ -431,3 +431,16 @@ fn children_get_nothing() {
     );
     check_eq!(p.wait(), Ok(1));
 }
+
+/// `tests child:termhandles`: one line per live `terminal` process with its handle count
+/// (the e2e test compares the Agent's terminal with a plain one: the capability was moved into
+/// the agent, not copied), then `termhandles: done`.
+pub fn termhandles_child() -> i32 {
+    for p in vibe_rt::sysinfo::processes().unwrap_or_default() {
+        if vibe_rt::sysinfo::name_str(&p.name) == "terminal" && p.state != 3 {
+            vibe_rt::println!("termhandles: pid {} handles {}", p.pid, p.handles);
+        }
+    }
+    vibe_rt::println!("termhandles: done");
+    0
+}

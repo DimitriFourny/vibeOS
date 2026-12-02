@@ -15,6 +15,21 @@
 //! * on the disk afterwards: the file, the session log with both turns, `agent.conf` as
 //!   written by the test (endpoint only).
 //!
+//! Then the direct path, through the fake model behind real TLS (`tlsfront`; skipped without
+//! OpenSSL 3+), with the launcher's capability:
+//!
+//! * `/key set anthropic https://tls.test:PORT`: a confirmation for the custom origin, the key
+//!   typed at a hidden prompt (never on the screen), stored; `/key status` shows its origin
+//!   and fingerprint;
+//! * with `agent.conf` (which names the relay) removed from the serial console, the Agent
+//!   entry again: the banner names the origin and the stored key, a prompt is answered over
+//!   TLS;
+//! * from the serial console: a probe finds no way into the store (every handle number, the
+//!   paths), and the terminal that ran the agent holds no more handles than a plain one (it
+//!   moved the capability into the agent, kept no copy);
+//! * afterwards, on the host: the key reached the TLS front in `x-api-key` and appears in no
+//!   serial line, no screen dump and no file of the disk but its record.
+//!
 //! Screenshots: `target/e2e/agent-*.png`.
 
 use std::path::{Path, PathBuf};
@@ -27,6 +42,12 @@ use crate::screenshot::Session;
 
 /// The relay's port for this phase (set by `e2e::main` before the boot).
 pub static RELAY_PORT: OnceLock<u16> = OnceLock::new();
+
+/// The TLS front for the direct path (set by `e2e::main` when OpenSSL 3+ is there).
+pub static FRONT: OnceLock<crate::tlsfront::TlsFront> = OnceLock::new();
+
+/// The fake key typed in this run (letters, digits and dashes: typeable through QMP).
+static FAKE_KEY: OnceLock<String> = OnceLock::new();
 
 const DISK_MIB: u64 = 48;
 
@@ -150,6 +171,11 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         || format!("agent exit: {l:?}"),
     );
 
+    match FRONT.get() {
+        Some(f) => direct(s, out, &mut r, f.port)?,
+        None => eprintln!("xtask: e2e agent: direct path skipped (no TLS front: OpenSSL 3+)"),
+    }
+
     let log = s.serial_lines();
     let bad: Vec<&String> = log
         .iter()
@@ -157,6 +183,148 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
         .collect();
     r.check(bad.is_empty(), || format!("bad log lines: {bad:?}"));
     Ok(r)
+}
+
+fn launch_agent(s: &mut Session) -> Result<(), String> {
+    s.chord(&["alt", "f1"])?;
+    sleep(300);
+    s.type_text("agent")?;
+    s.chord(&["ret"])?;
+    Ok(())
+}
+
+/// The direct path (see the module docs).
+fn direct(s: &mut Session, out: &Path, r: &mut Report, port: u16) -> Result<(), String> {
+    let (key, _) = crate::tlsfront::fake_keys()?;
+    let key = FAKE_KEY.get_or_init(|| key).clone();
+    let fp = vibe_agent::keystore::fingerprint(key.as_bytes());
+    let origin = format!("https://tls.test:{port}");
+
+    // 5. Store a key from the session (the relay is still configured).
+    let before = s.serial_lines().len();
+    launch_agent(s)?;
+    s.wait_serial("terminal: window shown", Duration::from_secs(10))?;
+    wait_rows(s, "Ctrl-C cancels", 20)?;
+    type_line(s, &format!("/key set anthropic {origin}"))?;
+    let rows = wait_rows(s, "(y/n)", 10)?;
+    r.check(has(&rows, &format!("to be sent only to {origin}")), || {
+        format!("custom origin confirmation: {rows:?}")
+    });
+    s.type_text("y")?;
+    let rows = wait_rows(s, "typing is hidden", 10)?;
+    r.check(has(&rows, "anthropic API key"), || {
+        format!("hidden prompt: {rows:?}")
+    });
+    s.type_text(&key)?;
+    let rows = dump(s)?;
+    r.check(!has(&rows, &key) && !has(&rows, &key[8..]), || {
+        format!("the typed key is on the screen: {rows:?}")
+    });
+    shot(s, "agent-05-key-typed", out)?;
+    s.chord(&["ret"])?;
+    let rows = wait_rows(s, "stored the anthropic key", 20)?;
+    r.check(
+        has(
+            &rows,
+            &format!("stored the anthropic key (SHA-256 {fp}), sent only to {origin}"),
+        ),
+        || format!("stored: {rows:?}"),
+    );
+    type_line(s, "/key status")?;
+    let rows = wait_rows(s, "anthropic: key stored", 10)?;
+    r.check(
+        has(
+            &rows,
+            &format!("anthropic: key stored, sent only to {origin}, SHA-256 {fp}"),
+        ),
+        || format!("/key status: {rows:?}"),
+    );
+    shot(s, "agent-06-key-status", out)?;
+    type_line(s, "/exit")?;
+    s.wait_serial("terminal: program exited with", Duration::from_secs(10))?;
+    let _ = before;
+
+    // 6. Without the relay in agent.conf: the Agent entry calls the provider directly.
+    s.serial_line("rm /data/etc/agent.conf; /bin/tests child:secretprobe")?;
+    let probe = s.wait_serial("secretprobe: ", Duration::from_secs(20));
+    r.check(
+        probe
+            .as_deref()
+            .is_ok_and(|l| l.ends_with("secretprobe: no access")),
+        || format!("probe from the serial console: {probe:?}"),
+    );
+    launch_agent(s)?;
+    s.wait_serial("terminal: window shown", Duration::from_secs(10))?;
+    let rows = wait_rows(s, "Ctrl-C cancels", 20)?;
+    // The banner may wrap at the terminal's width.
+    let joined = rows.concat();
+    r.check(
+        joined.contains(&format!("via {origin} (stored key)"))
+            && has(&rows, "vibeOS agent: anthropic /"),
+        || format!("direct banner: {rows:?}"),
+    );
+    type_line(s, "say Answered over TLS from the launcher.")?;
+    let rows = wait_rows(s, "Answered over TLS from the launcher.", 30)?;
+    r.check(has(&rows, "Answered over TLS from the launcher."), || {
+        format!("direct answer: {rows:?}")
+    });
+    shot(s, "agent-07-direct", out)?;
+
+    // 7. A plain Terminal next to it: the agent's terminal holds no more handles.
+    s.chord(&["alt", "f1"])?;
+    sleep(300);
+    s.type_text("terminal")?;
+    s.chord(&["ret"])?;
+    sleep(1500);
+    let mark = s.serial_lines().len();
+    s.serial_line("/bin/tests child:termhandles")?;
+    s.wait_serial("termhandles: done", Duration::from_secs(10))?;
+    let counts: Vec<(String, u32)> = s.serial_lines()[mark..]
+        .iter()
+        .filter_map(|l| {
+            let rest = l.split("termhandles: pid ").nth(1)?;
+            let mut it = rest.split_whitespace();
+            let pid = it.next()?.to_string();
+            let h = it.nth(1)?.parse().ok()?;
+            Some((pid, h))
+        })
+        .collect();
+    r.check(counts.len() == 2 && counts[0].1 == counts[1].1, || {
+        format!("terminal handle counts (agent's and a plain one): {counts:?}")
+    });
+    Ok(())
+}
+
+/// After the boot: where the key went (the front) and where it never appears.
+pub fn check_keys(out: &Path, log: &[String], r: &mut Report) -> Result<(), String> {
+    let (Some(f), Some(key)) = (FRONT.get(), FAKE_KEY.get()) else {
+        return Ok(());
+    };
+    let seen = f.auth_seen();
+    r.check(
+        !seen.is_empty()
+            && seen
+                .iter()
+                .all(|(h, p)| *h == format!("x-api-key: {key}") && p == "/v1/messages"),
+        || {
+            format!(
+                "the front received {} credential(s), not just the stored key",
+                seen.len()
+            )
+        },
+    );
+    let leaks = crate::tlsfront::scan_for_keys(log, Some(&disk_path(out)), &[key.as_str()]);
+    r.check(leaks.is_empty(), || {
+        format!("the key appears in: {leaks:?}")
+    });
+    let files = crate::agentkey::all_files(&disk_path(out))?;
+    r.check(
+        files.iter().any(|(p, b)| {
+            p == "/.secrets/anthropic" && b.windows(key.len()).any(|w| w == key.as_bytes())
+        }),
+        || "the key's record is not in the store".to_string(),
+    );
+    Ok(())
 }
 
 /// After the boot: the file and the session on the disk.
@@ -175,12 +343,16 @@ pub fn check_disk(out: &Path, r: &mut Report) -> Result<(), String> {
         format!("/hello.txt on the disk: {hello:?}")
     });
     let dir = fs.resolve("/agent/sessions").and_then(|d| fs.read_dir(d));
-    let names: Vec<String> = dir
+    let mut names: Vec<String> = dir
         .map(|v| v.iter().map(|e| e.name().to_string()).collect())
         .unwrap_or_default();
-    r.check(names.len() == 1 && names[0].ends_with(".jsonl"), || {
-        format!("sessions on the disk: {names:?}")
-    });
+    // The relay session, then (with the TLS front) the direct one and the /key one.
+    names.sort();
+    let want = if FRONT.get().is_some() { 3 } else { 1 };
+    r.check(
+        names.len() == want && names.iter().all(|n| n.ends_with(".jsonl")),
+        || format!("sessions on the disk: {names:?}"),
+    );
     if let Some(n) = names.first() {
         let text = read(&mut fs, &format!("/agent/sessions/{n}"))
             .map(|b| String::from_utf8_lossy(&b).into_owned())

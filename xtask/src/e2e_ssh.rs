@@ -921,6 +921,20 @@ fn first_boot(
     r.check(o.status == 127, || {
         format!("unknown command: status {}", o.status)
     });
+    // The secret store: no handle reaches it and no path does (probe on every handle
+    // number); the agent there has no access to it either.
+    ssh_says(
+        h,
+        r,
+        "/bin/tests child:secretprobe",
+        "secretprobe: no access",
+        "secret store from ssh",
+    )?;
+    let o = h.ssh("id", &[], Some("agent key status"), None)?;
+    r.check(
+        o.status == 1 && o.text().contains("no access to the key store"),
+        || format!("agent key status over ssh: {} {:?}", o.status, o.text()),
+    );
     eprintln!("e2e ssh: exec checks done ({} ms)", t.elapsed().as_millis());
 
     // 1 MiB up through stdin, then back down.

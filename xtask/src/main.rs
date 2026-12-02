@@ -1,5 +1,6 @@
 //! vibeOS build tool: `cargo xtask <build|run|test> [options]`.
 
+mod agentkey;
 mod disk;
 mod e2e;
 mod e2e_agent;
@@ -27,6 +28,7 @@ mod qmp;
 mod relay;
 mod screenshot;
 mod ssh;
+mod tlsfront;
 mod tlsserve;
 mod uefi;
 mod userland;
@@ -131,6 +133,13 @@ options:
                         (default 2222) to it: `ssh -p 2222 vibe@127.0.0.1`
   --ssh-key FILE.pub    run: authorize the ssh-ed25519 key(s) of FILE.pub in the data disk
                         (/data/etc/ssh/authorized_keys; a blank disk is formatted first)
+  --agent-key PROVIDER  run: store the agent's API key (anthropic|deepseek) in the data disk's
+                        protected secret store (/data/.secrets), read from the host's
+                        ANTHROPIC_API_KEY / DEEPSEEK_API_KEY now; the agent started from the
+                        launcher then calls the provider directly over HTTPS (no relay).
+                        The disk image FILE then holds the key in clear (run only)
+  --agent-origin URL    run, with --agent-key: send that key only to this https://host[:port]
+                        instead of the provider's own API
   --timeout SECS        kill QEMU after SECS (test default 120, 240 with software emulation)
   --qemu-log FILE       TCG: log interrupts and guest errors to FILE
   -- ARGS...            extra raw QEMU arguments
@@ -171,6 +180,10 @@ struct Opts {
     ssh: Option<u16>,
     /// `run --ssh-key`: a public key file to authorize.
     ssh_key: Option<String>,
+    /// `run --agent-key`: the provider whose key to store from the host's environment.
+    agent_key: Option<String>,
+    /// `run --agent-origin`: where that key may be sent (default: the provider's API).
+    agent_origin: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -199,6 +212,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         relay: false,
         ssh: None,
         ssh_key: None,
+        agent_key: None,
+        agent_origin: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -253,6 +268,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.ssh = Some(port.filter(|&p| p != 0).unwrap_or(ssh::DEFAULT_PORT));
             }
             "--ssh-key" => o.ssh_key = Some(val("--ssh-key")?),
+            "--agent-key" => o.agent_key = Some(val("--agent-key")?),
+            "--agent-origin" => o.agent_origin = Some(val("--agent-origin")?),
             "--kbd" => o.desktop.push(format!("kbd={}", val("--kbd")?)),
             "--theme" => o.desktop.push(format!("theme={}", val("--theme")?)),
             "--swcursor" => o.desktop.push("swcursor".into()),
@@ -557,6 +574,26 @@ fn run(o: &Opts) -> Result<ExitCode, String> {
     } else if o.ssh.is_some() {
         eprintln!("xtask: (authorize a key once with --ssh-key FILE.pub)");
     }
+    if let Some(p) = &o.agent_key {
+        let p = vibe_agent::ProviderId::parse(p)
+            .filter(|_| p == "anthropic" || p == "deepseek")
+            .ok_or("--agent-key takes anthropic or deepseek")?;
+        let disk = o.disk.as_ref().ok_or("--agent-key needs a data disk")?;
+        disk::user_drive(disk)?;
+        let var = agentkey::env_var(p);
+        // The host's variable, read here and now; QEMU's environment never has it.
+        let line = agentkey::store_from_env(
+            Path::new(disk),
+            64 << 20,
+            p,
+            o.agent_origin.as_deref(),
+            var,
+            &|v| std::env::var_os(v),
+        )?;
+        eprintln!("{line}");
+    } else if o.agent_origin.is_some() {
+        return Err("--agent-origin goes with --agent-key".into());
+    }
     let o = &o;
     let kernel = build(o)?;
     if o.relay {
@@ -635,6 +672,11 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         Some(s) => tlsserve::TlsServers::start(&root(), s.http)?,
         None => None,
     };
+    // The agent's direct path: the fake model behind real TLS (when OpenSSL 3+ is there).
+    let front = match &model {
+        Some(m) => tlsfront::TlsFront::start(&root(), m.port)?,
+        None => None,
+    };
     let mut append = String::from("test utest data=vdc");
     if o.no_rng {
         append.push_str(" norng");
@@ -651,8 +693,28 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         append.push(' ');
         append.push_str(&m.cmdline());
     }
+    if let Some(f) = &front {
+        append.push(' ');
+        append.push_str(&f.cmdline());
+    }
     let mut cfg = qemu_config(o, kernel, Display::Headless, &append);
-    cfg.drives.splice(0..0, disk::test_drives()?);
+    let drives = disk::test_drives()?;
+    // Fake keys for this run in the test disk's secret store, bound to the front (or to a
+    // port where nothing listens): the agent's direct-path tests use them, the scans below
+    // look for them.
+    let (key_a, key_d) = tlsfront::fake_keys()?;
+    let test_fs = drives[2].path.clone();
+    let origin = front
+        .as_ref()
+        .map_or_else(|| String::from("https://tls.test:1"), |f| f.origin());
+    let origin = vibe_agent::keystore::Origin::parse(&origin).map_err(|e| e.to_string())?;
+    for (p, k) in [
+        (vibe_agent::ProviderId::Anthropic, &key_a),
+        (vibe_agent::ProviderId::DeepSeek, &key_d),
+    ] {
+        agentkey::store_record(&test_fs, 0, p, &origin, k.as_bytes())?;
+    }
+    cfg.drives.splice(0..0, drives);
     // The limit only bounds a hung guest: generous, since the suite alone takes about 60 s under
     // software emulation (and several times its usual time with tens of GiB of RAM to set up).
     let default_secs = if cfg.accel == Accel::Tcg { 240 } else { 120 };
@@ -696,6 +758,7 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     let deadline = start + timeout;
     let mut verdict: Option<bool> = None;
     let mut out = std::io::stdout();
+    let mut lines: Vec<String> = Vec::new();
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -704,6 +767,7 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         match rx.recv_timeout(deadline - now) {
             Ok(line) => {
                 let _ = writeln!(out, "{line}");
+                lines.push(line.clone());
                 if line.contains("VIBEOS-TEST: PASS") && verdict.is_none() {
                     verdict = Some(true);
                 } else if line.contains("VIBEOS-TEST: FAIL") || line.contains("VIBEOS-PANIC") {
@@ -722,6 +786,38 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     let _ = child.kill();
     let _ = child.wait();
     let secs = start.elapsed().as_secs_f64();
+    // The fake keys: nowhere in the log or on the disk (the store excepted), sent only to the
+    // TLS front in their provider's header, never to the plain fake model.
+    let mut key_problems =
+        tlsfront::scan_for_keys(&lines, Some(&test_fs), &[key_a.as_str(), key_d.as_str()]);
+    if let Some(m) = &model
+        && !m.auth_seen().is_empty()
+    {
+        key_problems.push(format!(
+            "the plain fake model received {} credential header(s)",
+            m.auth_seen().len()
+        ));
+    }
+    if let Some(f) = &front {
+        if let Err(e) = tlsfront::check_auth(&f.auth_seen(), &key_a, &key_d) {
+            key_problems.push(e);
+        }
+        let filtered = o.append.contains("utest=");
+        if verdict == Some(true) && !o.no_rng && !filtered && f.auth_seen().is_empty() {
+            key_problems.push("the direct path never reached the TLS front".into());
+        }
+        eprintln!(
+            "xtask: TLS front: {} request(s), {} with a key",
+            f.requests(),
+            f.auth_seen().len()
+        );
+    }
+    if !key_problems.is_empty() {
+        for p in &key_problems {
+            eprintln!("xtask: KEY CHECK FAILED: {p}");
+        }
+        verdict = Some(false);
+    }
     match verdict {
         Some(true) => {
             eprintln!("xtask: tests PASSED in {secs:.2}s");
@@ -753,6 +849,17 @@ fn main() -> ExitCode {
     };
     if matches!(cmd.as_str(), "test" | "e2e" | "fstest") {
         SELFTEST.store(true, Ordering::Relaxed);
+    }
+    // A real key goes only into the disk `run` boots, never into a test image.
+    if cmd != "run"
+        && args
+            .iter()
+            .any(|a| a == "--agent-key" || a == "--agent-origin")
+    {
+        eprintln!(
+            "xtask: --agent-key/--agent-origin are for `run` only (test boots use fake keys)"
+        );
+        return ExitCode::FAILURE;
     }
     // Commands with their own positional arguments (they use `parse` for the common options).
     let own = match cmd.as_str() {

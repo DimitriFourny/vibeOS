@@ -23,10 +23,13 @@ use vibe_agent::fake;
 /// Largest request body accepted.
 const BODY_MAX: usize = 32 << 20;
 
+/// Requests seen per provider and body (for the scenarios that fail a few times first).
+pub type Attempts = HashMap<(u8, u64), u32>;
+
 #[derive(Default)]
 struct Shared {
     /// Requests seen per body (for the scenarios that fail a few times first).
-    attempts: HashMap<(u8, u64), u32>,
+    attempts: Attempts,
     /// `x-api-key` / `authorization` headers received (the relay tests check them).
     auth: Vec<String>,
     requests: u64,
@@ -56,7 +59,6 @@ impl FakeModel {
     }
 
     /// Credentials headers received so far (`name: value`).
-    #[cfg(test)]
     pub fn auth_seen(&self) -> Vec<String> {
         self.shared.lock().unwrap().auth.clone()
     }
@@ -105,7 +107,7 @@ pub enum ReadError {
 }
 
 /// Reads one request: a head of at most 64 KiB, a `Content-Length` body of at most `max`.
-pub fn read_request(c: &mut TcpStream, max: usize) -> Result<HttpRequest, ReadError> {
+pub fn read_request(c: &mut impl Read, max: usize) -> Result<HttpRequest, ReadError> {
     let mut buf = Vec::new();
     let mut b = [0u8; 8192];
     let end = loop {
@@ -162,9 +164,75 @@ pub fn read_request(c: &mut TcpStream, max: usize) -> Result<HttpRequest, ReadEr
     Ok(req)
 }
 
+/// What to answer a request with.
+pub enum Plan {
+    /// A small JSON response.
+    Json { status: u16, body: String },
+    /// A scripted response (`vibe_agent::fake`).
+    Stream(fake::Response),
+}
+
+/// The answer to `req` (the routes and scenarios of the module docs).
+pub fn plan(req: &HttpRequest, attempts: &mut Attempts) -> Plan {
+    let provider = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/status") => {
+            return Plan::Json {
+                status: 200,
+                body: String::from(
+                    r#"{"relay":"vibeos-fake","providers":{"anthropic":true,"deepseek":true}}"#,
+                ),
+            };
+        }
+        ("POST", "/v1/messages") => ProviderId::Anthropic,
+        ("POST", "/deepseek/chat/completions" | "/chat/completions") => ProviderId::DeepSeek,
+        _ => {
+            return Plan::Json {
+                status: 404,
+                body: String::from(
+                    r#"{"error":{"type":"not_found_error","message":"no such route"}}"#,
+                ),
+            };
+        }
+    };
+    let n = attempts
+        .entry((provider as u8, hash(&req.body)))
+        .or_insert(0);
+    *n += 1;
+    Plan::Stream(fake::respond(provider, &req.body, *n))
+}
+
+/// Writes a JSON response with its reason phrase.
+pub fn write_json(c: &mut impl Write, status: u16, body: &str) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Rejected",
+    };
+    respond_json(c, status, reason, body)
+}
+
+/// Writes a scripted response: the head, each piece as a chunk (with its pause), and the last
+/// chunk when it is complete.
+pub fn write_response(c: &mut impl Write, r: &fake::Response) -> std::io::Result<()> {
+    c.write_all(r.head().as_bytes())?;
+    c.flush()?;
+    for p in &r.parts {
+        if r.pause_ms > 0 {
+            thread::sleep(Duration::from_millis(r.pause_ms));
+        }
+        c.write_all(&fake::chunk(p.as_bytes()))?;
+        c.flush()?;
+    }
+    if r.complete {
+        c.write_all(b"0\r\n\r\n")?;
+        c.flush()?;
+    }
+    Ok(())
+}
+
 /// A small JSON response (`Content-Length`, close).
 pub fn respond_json(
-    c: &mut TcpStream,
+    c: &mut impl Write,
     status: u16,
     reason: &str,
     body: &str,
@@ -199,57 +267,33 @@ fn serve(mut c: TcpStream, sh: &Mutex<Shared>) -> std::io::Result<()> {
             );
         }
     };
-    {
+    let plan = {
         let mut s = sh.lock().unwrap();
         s.requests += 1;
-        for k in ["x-api-key", "authorization"] {
+        for k in [
+            "x-api-key",
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+        ] {
             if let Some(v) = req.header(k) {
                 s.auth.push(format!("{k}: {v}"));
             }
         }
-    }
-    let provider = match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/status") => {
-            respond_json(
-                &mut c,
-                200,
-                "OK",
-                r#"{"relay":"vibeos-fake","providers":{"anthropic":true,"deepseek":true}}"#,
-            )?;
+        plan(&req, &mut s.attempts)
+    };
+    let mut r = match plan {
+        Plan::Json { status, body } => {
+            write_json(&mut c, status, &body)?;
             linger(&mut c, 5);
             return Ok(());
         }
-        ("POST", "/v1/messages") => ProviderId::Anthropic,
-        ("POST", "/deepseek/chat/completions" | "/chat/completions") => ProviderId::DeepSeek,
-        _ => {
-            respond_json(
-                &mut c,
-                404,
-                "Not Found",
-                r#"{"error":{"type":"not_found_error","message":"no such route"}}"#,
-            )?;
-            linger(&mut c, 5);
-            return Ok(());
-        }
+        Plan::Stream(r) => r,
     };
-    let attempt = {
-        let mut s = sh.lock().unwrap();
-        let n = s
-            .attempts
-            .entry((provider as u8, hash(&req.body)))
-            .or_insert(0);
-        *n += 1;
-        *n
-    };
-    let r = fake::respond(provider, &req.body, attempt);
-    c.write_all(r.head().as_bytes())?;
-    for p in &r.parts {
-        if r.pause_ms > 0 {
-            thread::sleep(Duration::from_millis(r.pause_ms));
-        }
-        c.write_all(&fake::chunk(p.as_bytes()))?;
-        c.flush()?;
+    for h in &mut r.headers {
+        *h = h.replace(fake::REDIRECT_TARGET, "http://127.0.0.1:1");
     }
+    write_response(&mut c, &r)?;
     if r.complete {
         c.write_all(b"0\r\n\r\n")?;
         linger(&mut c, 5);

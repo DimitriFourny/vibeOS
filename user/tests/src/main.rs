@@ -17,6 +17,7 @@ mod bench;
 mod bench_sched;
 mod child;
 mod t_agent;
+mod t_agent_direct;
 mod t_basic;
 mod t_chan;
 mod t_crypto;
@@ -230,6 +231,7 @@ static TESTS: &[&[Test]] = &[
     t_soak::TESTS,
     t_net::TESTS,
     t_agent::TESTS,
+    t_agent_direct::TESTS,
     t_crypto::TESTS,
     t_ssh::TESTS,
     t_initctl::TESTS,

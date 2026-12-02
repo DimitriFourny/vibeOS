@@ -82,7 +82,10 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              the network — Settings -> Network (each a resource handle reduced to
                              that one right); `services` asks init to apply service settings now —
                              Settings -> Remote Login (a write-only duplicate of init's
-                             service-control channel, `vibe_rt::initctl`))
+                             service-control channel, `vibe_rt::initctl`); `secrets` uses the
+                             protected secret store — the Agent entry only (a separate resource
+                             with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
+                             program it starts, `vibe_rt::secret::take_for_launch`))
 ```
 
 Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for
@@ -337,6 +340,8 @@ cargo xtask image --check    # UEFI-bootable GPT disk image target/vibeos/<profi
 cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
 cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http://10.0.2.2:8787); keys from the
                              # host's ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `run --relay` starts it with QEMU
+cargo xtask run --agent-key anthropic   # store the key from the host's ANTHROPIC_API_KEY in the data disk's secret
+                             # store (the image then holds it in clear); the launcher's Agent calls the API directly
 cargo xtask screenshot F.png # boot headless, optionally inject input (--script "move 10 20; click; type hi"), dump a PNG
 cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222) forwarded; authorizes FILE.pub
                              # in the data disk (target/vibeos/disk.img unless --disk)
@@ -365,13 +370,36 @@ HTTP routes, TCP/UDP echo, DNS) and pass their ports as `nettest=`; tests needin
 With OpenSSL 3+ on the host, `openssl s_server` peers (`xtask/src/tlsserve.rs`, ports as `tlstest=`) serve HTTPS with
 a throw-away CA under `target/tls-test/` that the test image trusts (its `/etc/hosts` maps `tls.test`, `x.wild.test`,
 `other.test` to 10.0.2.2). Nothing reaches the Internet or the host's DNS. The agent's tests use a scripted fake model
-server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`); no test uses an API key.
+server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`) and, for the direct path, the same server
+behind real TLS 1.3 (`xtask/src/tlsfront.rs`, `agenttls=PORT`: one `openssl s_server -quiet` per connection as a byte
+pipe, the guest's `tls.test`); `test` stores fresh fake keys bound to it in the test disk and afterwards checks that
+they reached only the front, in their provider's header, and appear in no serial line and no file of the disk but
+their records. No test uses a real API key.
 
-The agent (`/bin/agent`, launcher entry "Agent") speaks plain HTTP to the relay, which holds the keys (never in the
-guest, a command line or a log) and forwards over HTTPS with the host's curl. The provider comes from
-`/data/etc/agent.conf` (`provider`, `endpoint`, `model`, `max_tokens`, `effort`; `fallbacks = on` enables Anthropic's
-beta server-side refusal fallback, off by default) or, when unset, from the relay's `GET /status`. Sessions:
-`/data/agent/sessions/*.jsonl`.
+The agent (`/bin/agent`, launcher entry "Agent") reaches the model in one of two ways (`vibe_agent::config::choose_route`):
+**directly** over HTTPS with an API key kept in the protected secret store (`/data/.secrets/anthropic|deepseek`,
+format `vibe_agent::keystore`: version, provider, origin, key), or through the **relay** on the host, which holds the
+keys and forwards over HTTPS with the host's curl. An `endpoint` (agent.conf or `--endpoint`; always `http://`) means
+the relay, even with a stored key (the agent then says the key is not used). Otherwise, when the agent holds the
+store's capability (only the launcher's Agent entry gives it: compositor -> `/bin/terminal` -> `/bin/agent`, which
+keeps it reduced to exactly `SECRETS`, so no child can receive it) and a key is stored for the provider (configured,
+implied by the model, else the only stored one, Anthropic if both), it calls the origin stored with the key and
+nothing else: `https://api.anthropic.com` (`x-api-key`, `anthropic-version`) or `https://api.deepseek.com`
+(`/chat/completions`, `Authorization: Bearer`) unless a custom `https://host[:port]` was stored deliberately.
+Certificates are checked against the image's roots only (`/etc/ssl/roots.bin`; never `/data/etc/ssl/certs`, which
+any program can write); a 3xx is refused, never followed; no entropy or no clock fails closed. The key is read from
+the store per request, copied once into an erasing buffer, and never printed, logged, put in an argument, an
+environment or the session file (`status` shows the origin and the first 8 hex digits of its SHA-256; error bodies
+are redacted). It gets there by `/key set anthropic|deepseek [https://host[:port]]` in a session (hidden input;
+`/key status`, `/key remove`; `agent key ...` on the command line, with the capability only) or from the host:
+`cargo xtask run --agent-key anthropic|deepseek [--agent-origin URL]` reads `ANTHROPIC_API_KEY`/`DEEPSEEK_API_KEY`
+then and writes the record into the data disk image (which then holds the key **in clear** on the host; `xtask disk
+cat/get/mv` refuse the store). Without the capability (a terminal, SSH, the serial console) the agent uses the relay.
+Not protected: the host's disk image, the running agent's memory, the terminal and compositor the key is typed
+through, a program writing `agent.conf` (it can switch the agent to a relay: the key is then not used, but the
+conversation goes there). The provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`,
+`max_tokens`, `effort`; `fallbacks = on` enables Anthropic's beta server-side refusal fallback, off by default) or,
+when unset, from the stored keys or the relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
 
 ## Conventions
 

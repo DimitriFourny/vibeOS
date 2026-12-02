@@ -183,6 +183,26 @@ pub fn main(args: &[String]) -> Result<std::process::ExitCode, String> {
             _ => {}
         }
     }
+    // Records of the secret store (the agent's API key) are not printed or copied out
+    // (terminal scrollback, stray files); `ls`/`tree`/`stat` show names, `rm` removes.
+    let exports: &[usize] = match cmd.as_str() {
+        "cat" | "get" => &[1],
+        "mv" => &[1, 2],
+        "put" | "import" => &[2],
+        _ => &[],
+    };
+    for &i in exports {
+        if rest
+            .get(i)
+            .is_some_and(|p| crate::agentkey::in_secret_store(p))
+        {
+            return Err(format!(
+                "{}: the secret store is not exported by `disk {cmd}` (it holds the agent's \
+                 key; `disk rm` removes a record, `run --agent-key` stores one)",
+                rest[i]
+            ));
+        }
+    }
     let mut a = vec![cmd, img.display().to_string()];
     a.extend(rest.into_iter().skip(1));
     Ok(exit(vibe_fs::host::cli(&a)))

@@ -412,6 +412,11 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
             let port = crate::relay::start(0, cfg)?;
             let _ = crate::e2e_agent::RELAY_PORT.set(port);
             common.disk = Some(crate::e2e_agent::prepare_disk(&out, port)?);
+            // The direct path: the same fake model behind real TLS (skipped, with a
+            // message, without OpenSSL 3+).
+            if let Some(f) = crate::tlsfront::TlsFront::start(&crate::root(), m.port)? {
+                let _ = crate::e2e_agent::FRONT.set(f);
+            }
             _model = Some(m);
         }
         if !common.append.is_empty() {
@@ -441,6 +446,7 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
         }
         if name == "agent" {
             crate::e2e_agent::check_disk(&out, &mut r)?;
+            crate::e2e_agent::check_keys(&out, &log, &mut r)?;
         }
         let b = bad_log_lines(&log);
         eprintln!(
