@@ -234,7 +234,14 @@ pub fn fake_sshd(args: &[&str]) -> i32 {
         "nocap" => {
             let found =
                 initctl::take_startup().is_some() || initctl::take_startup_for_launcher().is_some();
-            println!("nocap: {}", if found { "FOUND" } else { "none" });
+            // On the output stream (a terminal, an ssh session), else the console; taken after
+            // the search so the search sees the streams as they were passed.
+            let mut io = vibe_rt::cli::Io::take();
+            let _ = core::fmt::Write::write_fmt(
+                &mut io.out,
+                format_args!("nocap: {}\n", if found { "FOUND" } else { "none" }),
+            );
+            io.out.flush();
             found as i32
         }
         "hascap" => initctl::take_startup().is_some() as i32 * 7,
