@@ -401,7 +401,7 @@ fn failures() {
     for (kind, host, want) in cases {
         let e = TlsStream::connect(host, port(kind).unwrap(), deadline(30)).unwrap_err();
         println!("  {kind} as {host}: {e}");
-        check_eq!(e.problem(), want);
+        check_eq!(e.problem(), want, "{kind} as {host}: {e:?}");
     }
     // A peer that is not a TLS server: the TCP echo server sends our ClientHello back.
     let echo = nettest(1);
@@ -496,8 +496,12 @@ fn nonblocking_same_answers() {
         for (kind, host, want) in cases {
             let e = nb_get(host, port(kind).unwrap(), cfg.clone()).unwrap_err();
             let blocking = TlsStream::connect(host, port(kind).unwrap(), deadline(30)).unwrap_err();
-            check_eq!(e.problem(), want, "{kind} as {host}: {e}");
-            check_eq!(e.problem(), blocking.problem(), "{kind} as {host}");
+            check_eq!(e.problem(), want, "{kind} as {host}: {e} ({e:?})");
+            check_eq!(
+                e.problem(),
+                blocking.problem(),
+                "{kind} as {host}: blocking {blocking} ({blocking:?})"
+            );
         }
         // Not a TLS server: the same protocol error as the blocking handshake.
         let e = nb_get("10.0.2.2", nettest(1), cfg.clone()).unwrap_err();

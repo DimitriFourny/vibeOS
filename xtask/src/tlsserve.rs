@@ -214,7 +214,8 @@ pub const HELLO: &[u8] = b"hello over TLS 1.3\n";
 
 pub struct TlsServers {
     pub ports: Vec<u16>,
-    children: Vec<Child>,
+    /// `(kind, process, log file)`.
+    children: Vec<(&'static str, Child, PathBuf)>,
 }
 
 impl TlsServers {
@@ -266,6 +267,10 @@ impl TlsServers {
         ] {
             split_chain(&certs, kind)?;
         }
+        // Each server's output (stderr, and stdout after its ACCEPT line) goes to a log
+        // file: a server that failed or exited explains itself (see `check`).
+        let logs = root.join("target/tls-test/logs");
+        std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
         let mut s = TlsServers {
             ports: Vec::new(),
             children: Vec::new(),
@@ -287,8 +292,9 @@ impl TlsServers {
             };
             extra.extend(["-alpn", "http/1.1"]);
             let dir = if kind == "rsa2048" { &http } else { &www };
-            let (child, port) = spawn(&ossl, &certs, cert, &extra, dir)?;
-            s.children.push(child);
+            let log = logs.join(format!("{kind}.log"));
+            let (child, port) = spawn(&ossl, &certs, cert, &extra, dir, &log)?;
+            s.children.push((kind, child, log));
             s.ports.push(port);
         }
         eprintln!("xtask: TLS test servers on 127.0.0.1: {}", s.cmdline());
@@ -305,11 +311,26 @@ impl TlsServers {
         let i = KINDS.iter().position(|k| *k == kind).expect("kind");
         self.ports[i]
     }
+
+    /// The servers that are no longer running (each with its exit status and log file):
+    /// every later connection to one of them is refused, whatever the guest does.
+    pub fn exited(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (kind, c, log) in &mut self.children {
+            if let Ok(Some(st)) = c.try_wait() {
+                out.push(format!(
+                    "s_server {kind} exited ({st}), see {}",
+                    log.display()
+                ));
+            }
+        }
+        out
+    }
 }
 
 impl Drop for TlsServers {
     fn drop(&mut self) {
-        for c in &mut self.children {
+        for (_, c, _) in &mut self.children {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -361,7 +382,10 @@ fn spawn(
     cert: &str,
     extra: &[&str],
     dir: &Path,
+    log: &Path,
 ) -> Result<(Child, u16), String> {
+    let err = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let mut out_log = err.try_clone().map_err(|e| e.to_string())?;
     // Find a free port, then let s_server take it (a short race nothing else here joins).
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -382,7 +406,7 @@ fn spawn(
         // An open, empty pipe (kept by the child handle): interactive mode never sees EOF.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(err)
         .spawn()
         .map_err(|e| format!("{ossl}: {e}"))?;
     let mut out = BufReader::new(child.stdout.take().ok_or("stdout")?);
@@ -403,8 +427,7 @@ fn spawn(
         }
     }
     std::thread::spawn(move || {
-        let mut sink = [0u8; 4096];
-        while matches!(out.read(&mut sink), Ok(n) if n > 0) {}
+        let _ = std::io::copy(&mut out, &mut out_log);
     });
     Ok((child, port))
 }

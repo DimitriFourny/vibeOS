@@ -668,7 +668,7 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         Some(fakemodel::FakeModel::start()?)
     };
     // TLS peers (openssl s_server on the host loopback), when OpenSSL 3+ is there.
-    let tls_servers = match &servers {
+    let mut tls_servers = match &servers {
         Some(s) => tlsserve::TlsServers::start(&root(), s.http)?,
         None => None,
     };
@@ -683,7 +683,12 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         (Some(m), Some(_)) => tlsfront::TlsFront::start_with(&root(), m.port, "untrusted")?,
         _ => None,
     };
-    let mut append = String::from("test utest data=vdc");
+    // `--append utest=FILTER` runs only those tests (init takes the first `utest`).
+    let mut append = String::from(if o.append.contains("utest=") {
+        "test data=vdc"
+    } else {
+        "test utest data=vdc"
+    });
     if o.no_rng {
         append.push_str(" norng");
     }
@@ -805,6 +810,12 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     let _ = child.kill();
     let _ = child.wait();
     let secs = start.elapsed().as_secs_f64();
+    // A TLS peer that died refuses every later connection: say so next to the failure.
+    if let Some(t) = &mut tls_servers {
+        for e in t.exited() {
+            eprintln!("xtask: {e}");
+        }
+    }
     // The fake keys: nowhere in the log or on the disk (the store excepted), sent only to the
     // TLS front in their provider's header, never to the plain fake model.
     let mut key_problems = tlsfront::scan_for_keys(
