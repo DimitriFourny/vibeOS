@@ -81,6 +81,10 @@ pub static TESTS: &[Test] = &[
         name: "web::agent_fetch_typeahead_never_answers",
         f: agent_typeahead,
     },
+    Test {
+        name: "web::agent_fetch_late_typing_never_answers",
+        f: agent_late_typing,
+    },
 ];
 
 fn cmdline_ports(key: &str) -> Option<Vec<u16>> {
@@ -500,6 +504,31 @@ fn local_input() {
             && out == "Local\n\nfrom a file [1]\n\nlinks:\n[1] http://site.test/dir/next.html\n",
         "{code} {out:?}"
     );
+    // --links lists the links of the same bounded window (not of the whole rendering).
+    let mut many = String::from("<p>");
+    for i in 0..200 {
+        many.push_str(&format!("<a href=a{i}>link{i}</a> "));
+    }
+    fs::write(&format!("{dir}/many.html"), &many).unwrap();
+    let (code, out) = sh(&format!(
+        "web --base http://site.test/ --links --max 30 {dir}/many.html"
+    ));
+    check!(
+        code == 0
+            && out.starts_with("[1] http://site.test/a0\n[2] http://site.test/a1\n")
+            && out.matches("http://site.test/a").count() < 10
+            && out.contains(&format!(
+                "web --links --offset 30 --max 30 {dir}/many.html]"
+            )),
+        "{code} {out:?}"
+    );
+    let big = format!("<p>{}</p>", "a ".repeat(700_000));
+    fs::write(&format!("{dir}/big.html"), &big).unwrap();
+    let (code, out) = sh(&format!("web --links {dir}/big.html"));
+    check!(
+        code == 0 && out.contains(&format!("web --links --offset 1000000 {dir}/big.html]")),
+        "{code} {out:?}"
+    );
     let _ = fs::remove_dir_all(dir);
     // URLs refused before anything is sent.
     for (url, code, want) in [
@@ -706,7 +735,7 @@ fn agent_interactive() {
     r.send(&script);
     r.send("\r");
     check!(
-        r.until("[y]es [n]o [a]lways: ", 20),
+        r.until("[y]es / [a]lways / [n]o, then Enter: ", 20),
         "no question: {:?}",
         r.text
     );
@@ -734,48 +763,64 @@ fn agent_interactive() {
         "{:?}",
         r.text
     );
-    r.send("y");
+    r.send("y\r");
     check!(
         r.until("result: fetch result: content from the web.", 30),
         "{:?}",
         r.text
     );
-    check!(r.until_n("[y]es [n]o [a]lways: ", 2, 20), "{:?}", r.text);
-    r.send("n");
+    check!(
+        r.until_n("[y]es / [a]lways / [n]o, then Enter: ", 2, 20),
+        "{:?}",
+        r.text
+    );
+    r.send("n\r");
     check!(
         r.until("result: the user declined this fetch call", 20),
         "{:?}",
         r.text
     );
-    check!(r.until_n("[y]es [n]o [a]lways: ", 3, 20), "{:?}", r.text);
-    r.send("a");
+    check!(
+        r.until_n("[y]es / [a]lways / [n]o, then Enter: ", 3, 20),
+        "{:?}",
+        r.text
+    );
+    r.send("a\r");
     // The chain (same host) ran without a question and was followed.
     check!(
         r.until(&format!("url: {base}/web/article"), 30),
         "{:?}",
         r.text
     );
-    check!(r.until_n("[y]es [n]o [a]lways: ", 4, 20), "{:?}", r.text);
+    check!(
+        r.until_n("[y]es / [a]lways / [n]o, then Enter: ", 4, 20),
+        "{:?}",
+        r.text
+    );
     check!(
         r.text
             .contains(&format!("allow fetch from http://10.0.2.2:{a}?")),
         "{:?}",
         r.text
     );
-    r.send("n");
+    r.send("n\r");
     check!(
         r.until_n("result: the user declined", 2, 20),
         "{:?}",
         r.text
     );
-    check!(r.until_n("[y]es [n]o [a]lways: ", 5, 20), "{:?}", r.text);
+    check!(
+        r.until_n("[y]es / [a]lways / [n]o, then Enter: ", 5, 20),
+        "{:?}",
+        r.text
+    );
     check!(
         r.text
             .contains(&format!("allow fetch from http://other.test:{h}?")),
         "{:?}",
         r.text
     );
-    r.send("n");
+    r.send("n\r");
     check!(
         r.until_n("result: the user declined", 3, 20),
         "{:?}",
@@ -784,7 +829,12 @@ fn agent_interactive() {
     check!(r.until(" out]", 10));
     r.send("\x04");
     check_eq!(r.finish(10), 0);
-    check_eq!(r.text.matches("[y]es [n]o [a]lways: ").count(), 5);
+    check_eq!(
+        r.text
+            .matches("[y]es / [a]lways / [n]o, then Enter: ")
+            .count(),
+        5
+    );
 }
 
 fn agent_policy() {
@@ -991,7 +1041,7 @@ fn agent_typeahead() {
     );
     r.send(&format!("{script}\rand then summarise, yes now"));
     check!(
-        r.until("[y]es [n]o [a]lways: ", 20),
+        r.until("[y]es / [a]lways / [n]o, then Enter: ", 20),
         "no question: {:?}",
         r.text
     );
@@ -1001,14 +1051,18 @@ fn agent_typeahead() {
         "answered by type-ahead: {:?}",
         r.text
     );
-    r.send("n");
+    r.send("n\r");
     check!(
         r.until("result: the user declined this fetch call", 20),
         "{:?}",
         r.text
     );
-    check!(r.until_n("[y]es [n]o [a]lways: ", 2, 20), "{:?}", r.text);
-    r.send("n");
+    check!(
+        r.until_n("[y]es / [a]lways / [n]o, then Enter: ", 2, 20),
+        "{:?}",
+        r.text
+    );
+    r.send("n\r");
     check!(
         r.until_n("result: the user declined", 2, 20),
         "{:?}",
@@ -1018,4 +1072,92 @@ fn agent_typeahead() {
     r.send("\x04");
     check_eq!(r.finish(10), 0);
     check!(!r.text.contains("fetch result: content"), "{:?}", r.text);
+}
+
+/// Input that arrives after the question is shown is an answer only as a whole line: a
+/// sentence holding an `a` (the review's "please summarise"), a bracketed paste holding
+/// "yes" (with or without a line break inside) are refused and the question asked again;
+/// the second fetch (`?leak=SECRET`) never runs without its own answer.
+fn agent_late_typing() {
+    let Some((a, h)) = agent_servers() else {
+        return;
+    };
+    let ep = format!("http://10.0.2.2:{a}");
+    let base = format!("http://10.0.2.2:{h}");
+    const Q: &str = "[y]es / [a]lways / [n]o, then Enter: ";
+    for (what, late, why) in [
+        ("typing", "please summarise", "not an answer"),
+        ("typing with Enter", "please summarise\r", "not an answer"),
+        (
+            "paste",
+            "\x1b[200~ok yes go\x1b[201~",
+            "a paste is not an answer",
+        ),
+        (
+            "paste with Enter",
+            "\x1b[200~yes\r\x1b[201~\r",
+            "a paste is not an answer",
+        ),
+    ] {
+        let mut r = spawn(&agent_args(
+            &ep,
+            "anthropic",
+            &["--fetch-private", "10.0.2.2"],
+        ));
+        check!(r.until("32m>", 20), "{what}: no prompt: {:?}", r.text);
+        let script = format!(
+            "{} ;; echo + {} ;; echo",
+            fetch_call(&format!("{base}/web/article?late=1")),
+            fetch_call(&format!("{base}/web/soup?leak=SECRET")),
+        );
+        r.send(&format!("{script}\r"));
+        check!(r.until(Q, 20), "{what}: no question: {:?}", r.text);
+        r.send(late);
+        // Not answered: no result within 2 s.
+        check!(
+            !r.until("result: ", 2),
+            "{what}: answered by {late:?}: {:?}",
+            r.text
+        );
+        if what != "typing" {
+            // The line (or the paste) ended: refused, the question asked again.
+            check!(
+                r.text
+                    .contains(&format!("{why}: type y, a or n, then Enter\n"))
+                    && r.until_n(Q, 2, 10),
+                "{what}: {:?}",
+                r.text
+            );
+        } else {
+            // Still typing: finish the line with something else that is no answer.
+            r.send(" yes\r");
+            check!(
+                r.until("not an answer: type y, a or n, then Enter\n", 10) && r.until_n(Q, 2, 10),
+                "{what}: {:?}",
+                r.text
+            );
+        }
+        let asked = r.text.matches(Q).count();
+        r.send("n\r");
+        check!(
+            r.until("result: the user declined this fetch call", 20),
+            "{what}: {:?}",
+            r.text
+        );
+        check!(r.until_n(Q, asked + 1, 20), "{what}: {:?}", r.text);
+        r.send("no\r");
+        check!(
+            r.until_n("result: the user declined", 2, 20),
+            "{what}: {:?}",
+            r.text
+        );
+        check!(r.until(" out]", 10));
+        r.send("\x04");
+        check_eq!(r.finish(10), 0);
+        check!(
+            !r.text.contains("fetch result: content"),
+            "{what}: {:?}",
+            r.text
+        );
+    }
 }

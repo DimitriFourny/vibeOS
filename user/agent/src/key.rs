@@ -13,7 +13,7 @@ use vibe_agent::ProviderId;
 use vibe_agent::keystore::{self, Origin};
 use vibe_rt::secret::{self, SecretBuf, SecretKeeper};
 
-use crate::term::{In, Out};
+use crate::term::{In, Out, Reply};
 
 pub const NO_ACCESS: &str = "no access to the key store: only the agent started from the launcher's Agent entry can read or store a key (not one started in a terminal, over SSH or on the serial console)";
 
@@ -86,19 +86,29 @@ pub fn parse(words: &[&str]) -> Result<(Cmd, bool), String> {
     }
 }
 
-/// Asks a yes/no question; `true` for `y`.
+/// Asks a yes/no question; `true` for a line `y` or `yes` typed after it is shown (see
+/// `main.rs`'s `ask`: the whole line is the answer, a paste never is one).
 fn confirm(input: &mut In, out: &mut Out, q: &str) -> bool {
-    out.flush();
-    if input.discard_typeahead().is_some() {
+    loop {
+        out.flush();
+        let gone = input.discard_typeahead().is_some();
         out.str(q);
-        out.str(" (y/n) no\n");
-        return false;
+        out.str(" [y]es / [n]o, then Enter: ");
+        if gone {
+            out.str("^C\n");
+            return false;
+        }
+        let why = match input.read_answer(out) {
+            None => return false,
+            Some(Reply::Paste) => "a paste is not an answer",
+            Some(Reply::Line(l)) => match l.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => return true,
+                "n" | "no" => return false,
+                _ => "not an answer",
+            },
+        };
+        out.str(&format!("{why}: type y or n, then Enter\n"));
     }
-    out.str(q);
-    out.str(" (y/n) ");
-    let a = input.read_key(out);
-    out.str(if a == Some(b'y') { "yes\n" } else { "no\n" });
-    a == Some(b'y')
 }
 
 /// Runs one command; returns the text to show (or an error message).

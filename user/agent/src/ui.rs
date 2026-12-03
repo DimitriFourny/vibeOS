@@ -186,7 +186,7 @@ impl Ui {
             let s = format!("  | {}\n", one_line(l, 150));
             self.paint(DIM, &s);
         }
-        let s = format!("  {question} [y]es [n]o [a]lways: ");
+        let s = format!("  {question} {CHOICES}");
         self.paint(YELLOW, &s);
         self.flush();
     }
@@ -220,6 +220,9 @@ impl Ui {
 }
 
 /// `s` cut to `max` characters, control characters made visible.
+/// The end of every approval question: the answer is a line.
+pub const CHOICES: &str = "[y]es / [a]lways / [n]o, then Enter: ";
+
 pub fn one_line(s: &str, max: usize) -> String {
     let mut o = String::new();
     for (i, c) in s.chars().enumerate() {

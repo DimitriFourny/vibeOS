@@ -110,7 +110,7 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
 
     // 1. A prompt: streamed reasoning and text, then an approval question.
     type_line(s, PROMPT)?;
-    let rows = wait_rows(s, "[y]es [n]o [a]lways", 30)?;
+    let rows = wait_rows(s, "[n]o, then Enter", 30)?;
     r.check(has(&rows, "reasoning for step 0"), || {
         format!("reasoning shown: {rows:?}")
     });
@@ -126,14 +126,14 @@ pub fn run(s: &mut Session, out: &Path) -> Result<Report, String> {
     r.check(
         has(
             &rows,
-            "allow write hello.txt (17 bytes)? [y]es [n]o [a]lways:",
+            "allow write hello.txt (17 bytes)? [y]es / [a]lways / [n]o, then Enter:",
         ),
         || format!("approval prompt: {rows:?}"),
     );
     shot(s, "agent-02-approval", out)?;
 
     // 2. Approve: the result, then the model's answer that saw it.
-    s.type_text("y")?;
+    type_line(s, "y")?;
     let rows = wait_rows(s, "result: created hello.txt (17 bytes)", 30)?;
     r.check(has(&rows, "  -> created hello.txt (17 bytes)"), || {
         format!("tool result line: {rows:?}")
@@ -206,11 +206,11 @@ fn direct(s: &mut Session, out: &Path, r: &mut Report, port: u16) -> Result<(), 
     s.wait_serial("terminal: window shown", Duration::from_secs(10))?;
     wait_rows(s, "Ctrl-C cancels", 20)?;
     type_line(s, &format!("/key set anthropic {origin}"))?;
-    let rows = wait_rows(s, "(y/n)", 10)?;
+    let rows = wait_rows(s, "[n]o, then Enter", 10)?;
     r.check(has(&rows, &format!("to be sent only to {origin}")), || {
         format!("custom origin confirmation: {rows:?}")
     });
-    s.type_text("y")?;
+    type_line(s, "y")?;
     let rows = wait_rows(s, "typing is hidden", 10)?;
     r.check(has(&rows, "anthropic API key"), || {
         format!("hidden prompt: {rows:?}")

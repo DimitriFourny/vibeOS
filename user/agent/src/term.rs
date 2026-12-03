@@ -108,12 +108,18 @@ pub struct In {
     ctl: Option<Control>,
     pending: Vec<u8>,
     eof: bool,
-    /// Inside an escape sequence (while reading an answer key): skip it.
-    esc: u8,
     /// The prompt's line editor (the shell's), with its history.
     editor: Editor,
     /// Terminal width from the last WINSIZE.
     cols: usize,
+}
+
+/// What [`In::read_answer`] read.
+pub enum Reply {
+    /// A typed line (at most 16 printable ASCII characters; `?` for anything longer).
+    Line(String),
+    /// A bracketed paste: never an answer.
+    Paste,
 }
 
 pub enum Line {
@@ -135,7 +141,6 @@ pub fn open() -> (In, Out) {
             ctl,
             pending: Vec::new(),
             eof: false,
-            esc: 0,
             editor: Editor::new(80),
             cols: 80,
         },
@@ -490,7 +495,7 @@ impl In {
         }
     }
 
-    /// Call right before showing a question that [`In::read_key`] answers: erases and drops
+    /// Call right before showing a question that [`In::read_answer`] answers: erases and drops
     /// the input typed ahead (held here or buffered in the stream), then keeps dropping
     /// arrivals until the input has been quiet for [`ANSWER_QUIET`], so that only a key
     /// pressed after the question is shown answers it. The wait covers a paste or a line
@@ -503,7 +508,6 @@ impl In {
                 return Some(w);
             }
             secret::wipe(&mut self.pending);
-            self.esc = 0;
             if let Some(s) = &mut self.s {
                 s.erase_buffered();
             }
@@ -530,31 +534,111 @@ impl In {
         }
     }
 
-    /// One answer key for a question (`y`, `n`, `a`...), lower-cased; `None` for Ctrl-C or
-    /// the end of input. Show the question after [`In::discard_typeahead`].
-    pub fn read_key(&mut self, out: &mut Out) -> Option<u8> {
+    /// The reply to a question: a line typed and ended with Enter (shown as typed;
+    /// Backspace edits). `None` for Ctrl-C or the end of input. A bracketed paste (mode 2004
+    /// is on while this reads) is never a reply, whatever it holds: [`Reply::Paste`] as soon
+    /// as it ends, its content dropped. Escape sequences (arrows) and other control bytes
+    /// are ignored. Show the question after [`In::discard_typeahead`].
+    pub fn read_answer(&mut self, out: &mut Out) -> Option<Reply> {
+        let bracket = self.is_terminal();
+        if bracket {
+            out.esc("\x1b[?2004h");
+        }
+        let r = self.read_answer_line(out);
+        if bracket {
+            out.esc("\x1b[?2004l");
+        }
+        out.flush();
+        r
+    }
+
+    fn read_answer_line(&mut self, out: &mut Out) -> Option<Reply> {
+        // Longer than any valid answer: what is typed beyond it only makes the line wrong.
+        const MAX: usize = 16;
+        let mut line = String::new();
+        let mut long = false;
+        // 0: plain; 1: after ESC; 2: in a CSI (`param` collects its number); 3: after ESC O.
+        let mut esc = 0u8;
+        let mut param: u32 = 0;
+        let mut in_paste = false;
         loop {
             out.flush();
             if self.more().is_some() {
+                out.str("^C\n");
                 return None;
             }
-            while !self.pending.is_empty() {
-                let b = self.pending.remove(0);
-                if self.esc > 0 {
-                    match (self.esc, b) {
-                        (1, b'[') => self.esc = 2,
-                        (1, b'O') => self.esc = 3,
-                        (2, 0x40..=0x7e) | (1, _) | (3, _) => self.esc = 0,
+            let mut used = 0;
+            let mut end = None;
+            for &b in self.pending.iter() {
+                used += 1;
+                if esc > 0 {
+                    match (esc, b) {
+                        (1, b'[') => {
+                            esc = 2;
+                            param = 0;
+                        }
+                        (1, b'O') => esc = 3,
+                        (2, b'0'..=b'9') => {
+                            param = (param * 10 + (b - b'0') as u32).min(10_000);
+                        }
+                        (2, b'~') => {
+                            esc = 0;
+                            match param {
+                                200 => in_paste = true,
+                                201 if in_paste => {
+                                    end = Some(Some(Reply::Paste));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        (2, 0x40..=0x7e) | (1, _) | (3, _) => esc = 0,
                         _ => {}
                     }
                     continue;
                 }
                 match b {
-                    0x1b => self.esc = 1,
-                    0x04 => return None,
-                    b'\r' | b'\n' | b' ' => {}
-                    b => return Some(b.to_ascii_lowercase()),
+                    0x1b => esc = 1,
+                    _ if in_paste => {}
+                    b'\r' | b'\n' => {
+                        end = Some(Some(Reply::Line(if long {
+                            String::from("?")
+                        } else {
+                            core::mem::take(&mut line)
+                        })));
+                        break;
+                    }
+                    0x04 => {
+                        end = Some(None);
+                        break;
+                    }
+                    0x7f | 0x08 => {
+                        if line.pop().is_some() {
+                            out.raw(b"\x08 \x08");
+                        }
+                    }
+                    b if b < 0x20 => {}
+                    b => {
+                        if line.len() < MAX && b.is_ascii() {
+                            line.push(b as char);
+                            out.raw(&[b]);
+                        } else {
+                            long = true;
+                        }
+                    }
                 }
+            }
+            self.pending.drain(..used);
+            match end {
+                Some(Some(r)) => {
+                    out.str("\n");
+                    return Some(r);
+                }
+                Some(None) => {
+                    out.str("^D\n");
+                    return None;
+                }
+                None => {}
             }
         }
     }

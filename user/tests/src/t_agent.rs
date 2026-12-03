@@ -522,7 +522,7 @@ fn interactive() {
         r.send(r#"call write {"path":"i.txt","content":"typed"} ;; echo ;; say second turn ;; say resumed"#);
         r.send("\r");
         check!(
-            r.until("[y]es [n]o [a]lways: ", 20),
+            r.until("[y]es / [a]lways / [n]o, then Enter: ", 20),
             "{}: no approval question: {:?}",
             p,
             r.text
@@ -534,7 +534,7 @@ fn interactive() {
             p,
             r.text
         );
-        r.send("a");
+        r.send("a\r");
         check!(
             r.until("result: created i.txt (5 bytes)", 20),
             "{}: {:?}",

@@ -6,11 +6,12 @@
 //!                              3 stopped early, 130 interrupted)
 //! ```
 //!
-//! Options: `--yes` (approve write/edit/run without asking; not fetch), `--continue` (resume
-//! the latest session), `--workspace DIR` (default: the working directory), `--provider
+//! Options: `--yes` (approve write/edit/run without asking; not fetch), `--continue` (resume the
+//! latest session), `--workspace DIR` (default: the working directory), `--provider
 //! anthropic|deepseek`, `--model M`, `--endpoint URL`, `--max-tokens N`, `--fetch-origin URL`
-//! (fetch from that origin — scheme, host, port — without asking; repeatable), `--fetch-private ADDR[:PORT]` (a local or
-//! private address fetch may reach; repeatable, adds to agent.conf's `fetch_private`).
+//! (fetch from that origin — scheme, host, port — without asking; repeatable), `--fetch-private
+//! ADDR[:PORT]` (a local or private address fetch may reach; repeatable, adds to agent.conf's
+//! `fetch_private`).
 //!
 //! The model is reached in one of two ways (`vibe_agent::config::choose_route`):
 //!
@@ -24,14 +25,15 @@
 //! `agent key status|set|remove` and `/key ...` in a session manage the stored key (`key`).
 //! Configuration: `/data/etc/agent.conf` (`vibe_agent::config`); sessions:
 //! `/data/agent/sessions/*.jsonl` (`vibe_agent::session`).
-//! Tools: read, list, search run freely; write, edit, run ask first (yes / no / always);
-//! with `-p` and without `--yes` they are refused. fetch (a web page as text, through the
-//! code of `/bin/web`) asks for each call with the full URL; "always" approves that origin
-//! for the session; `--yes` does not cover it, so with `-p` only `--fetch-origin` origins are
-//! fetched. A question is answered only by a key pressed after it is shown (what was typed
-//! ahead is dropped: `term::In::discard_typeahead`). Local and private addresses are refused unless `fetch_private` lists them, and
-//! the relay's address and port always are. Ctrl-C cancels the current request or tool and
-//! keeps the conversation; Ctrl-D (or `/exit`) quits.
+//! Tools: read, list, search run freely; write, edit, run ask first (yes / no / always); with `-p`
+//! and without `--yes` they are refused. fetch (a web page as text, through the code of `/bin/web`)
+//! asks for each call with the full URL; "always" approves that origin for the session; `--yes`
+//! does not cover it, so with `-p` only `--fetch-origin` origins are fetched. An approval question
+//! is answered only by a whole line typed after it is shown (`y`/`yes`, `a`/`always`, `n`/`no`,
+//! then Enter; what was typed ahead is dropped first: `term::In::discard_typeahead`; a paste is
+//! never an answer). Local and private addresses are refused unless `fetch_private` lists them, and
+//! the relay's address and port always are. Ctrl-C cancels the current request or tool and keeps
+//! the conversation; Ctrl-D (or `/exit`) quits.
 
 #![no_std]
 #![no_main]
@@ -67,7 +69,7 @@ use vibe_rt::time::{DateTime, Duration, Instant};
 
 use direct::Direct;
 use net::Endpoint;
-use term::{Line, Wake};
+use term::{Line, Reply, Wake};
 use tools::{Ctx, FetchConf, Workspace};
 use ui::Ui;
 
@@ -637,35 +639,51 @@ fn ask(
         }
         _ => format!("allow {summary}?"),
     };
-    // Only a key pressed after the question is shown answers it.
-    ui.flush();
-    if cx.input.discard_typeahead().is_some() {
-        ui.ask(&preview(spec.name, input), &question);
-        ui.out.str("^C\n");
-        return Answer::Cancel;
-    }
-    ui.ask(&preview(spec.name, input), &question);
+    // Only a line typed after the question is shown answers it: the whole line must be an
+    // answer, so a key inside a sentence still being typed (or a paste) never is one.
+    let mut preview = preview(spec.name, input);
     loop {
-        match cx.input.read_key(&mut ui.out) {
-            Some(b'y') => {
-                ui.out.str("yes\n");
-                return Answer::Yes;
-            }
-            Some(b'a') => {
-                ui.out.str("always\n");
-                approvals.allow_always(spec, scope);
-                return Answer::Yes;
-            }
-            Some(b'n') => {
-                ui.out.str("no\n");
-                return Answer::No;
-            }
-            Some(_) => {}
-            None => {
-                ui.out.str("^C\n");
-                return Answer::Cancel;
-            }
+        ui.flush();
+        if cx.input.discard_typeahead().is_some() {
+            ui.ask(&preview, &question);
+            ui.out.str("^C\n");
+            return Answer::Cancel;
         }
+        ui.ask(&preview, &question);
+        // Asked again: the call is already on the screen.
+        preview.clear();
+        let why = match cx.input.read_answer(&mut ui.out) {
+            None => return Answer::Cancel,
+            Some(Reply::Paste) => "a paste is not an answer",
+            Some(Reply::Line(l)) => match parse_answer(&l) {
+                Some(Choice::Yes) => return Answer::Yes,
+                Some(Choice::Always) => {
+                    approvals.allow_always(spec, scope);
+                    return Answer::Yes;
+                }
+                Some(Choice::No) => return Answer::No,
+                None => "not an answer",
+            },
+        };
+        ui.out
+            .str(&format!("  {why}: type y, a or n, then Enter\n"));
+    }
+}
+
+enum Choice {
+    Yes,
+    Always,
+    No,
+}
+
+/// A whole line as an answer to an approval question: `y`/`yes`, `a`/`always`, `n`/`no`,
+/// any case, spaces around ignored.
+fn parse_answer(line: &str) -> Option<Choice> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(Choice::Yes),
+        "a" | "always" => Some(Choice::Always),
+        "n" | "no" => Some(Choice::No),
+        _ => None,
     }
 }
 

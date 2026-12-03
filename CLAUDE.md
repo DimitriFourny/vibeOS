@@ -457,28 +457,32 @@ there). The provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, 
 `max_tokens`, `effort`; `fallbacks = on` enables Anthropic's beta server-side refusal fallback, off by default) or,
 when unset, from the stored keys or the relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
 
-The agent's **`fetch`** tool (`url`, `offset`, `max`, `raw`) reads a web page as text through the same code as `/bin/web`
-(`user/web/src/lib.rs`: one GET, `Accept-Encoding: gzip` decoded as it streams, a generic User-Agent, no cookies,
-credentials or referrer; 30 s in all, DNS included, 10 s to connect, 5 redirects, 4 MiB of body received and 4 MiB
-decoded; a damaged gzip body is an error, never a short page; Ctrl-C stops it between steps; http and https with the
+The agent's **`fetch`** tool (`url`, `offset`, `max`, `raw`) reads a web page as text through the same code as
+`/bin/web` (`user/web/src/lib.rs`: one GET, `Accept-Encoding: gzip` decoded as it streams, a generic User-Agent, no
+cookies, credentials or referrer; 30 s in all, DNS included, 10 s to connect, 5 redirects, 4 MiB of body received and 4
+MiB decoded; a damaged gzip body is an error, never a short page; Ctrl-C stops it between steps; http and https with the
 system trust store; never the secret store or the direct-HTTPS code). It is `Permission::Network`: every call asks with
 the full URL; "always" approves that **origin** (scheme, host, port) for the session; `--yes` does not cover it (with
-`-p`, only `--fetch-origin URL` origins are fetched). A question is answered only by a key pressed after it is shown:
-input typed ahead is dropped, then input must be quiet for 250 ms before the question appears (a paste or a line still
-arriving is dropped with it). Addresses are checked where they are connected to, every redirect hop included: loopback,
-private, CGNAT, link-local, benchmarking, documentation, multicast, broadcast, reserved and the machine's own addresses
-are refused unless agent.conf `fetch_private = ADDR[:PORT], ...` (or `--fetch-private`) lists them, and the relay's
-configured address and port never ("this address is not allowed"); numeric host forms other than dotted quads
-(`2130706433`, `0x7f.1`, `127.1`) are refused. A redirect to another origin is not followed (so "always" cannot be
-widened by an open redirect): the result shows its target inside the frame, as data. The result is framed as untrusted
-data between `--- BEGIN/END WEB PAGE <random nonce> ---` lines: outside them only fixed text, numbers and the URL as
-approved; everything the response decided (final URL, type, charset, title, text, links, notes, redirect target) is
-inside, with lookalike markers neutralised (whitespace and dash runs, fullwidth forms, case, the nonce itself). Not
-protected: what the user approves (a URL can carry data out; the prompt tells the model never to put file contents or
-secrets in one), a page's content steering the model's answers (text hidden by CSS classes reaches the model too), a
-`fetch_private` entry (it allows whatever name resolves to that address), the relay under another address or name than
-the configured endpoint, a weak nonce without an entropy source (then only `http://` is fetched and neutralising is the
-only defence), and `run`, which with `--yes` can reach the network with curl or web.
+`-p`, only `--fetch-origin URL` origins are fetched). Every approval question (write, edit, run, fetch, the key store's
+confirmations) is answered by a whole line typed after it is shown: `y`/`yes`, `a`/`always`, `n`/`no`, then Enter;
+anything else, and any bracketed paste whatever it holds, is refused and the question asked again. Before it is shown,
+input typed ahead is dropped and input must be quiet for 250 ms (a paste or a line still arriving is dropped with it).
+Addresses are checked where they are connected to, every redirect hop included: loopback, private, CGNAT, link-local,
+benchmarking, documentation, multicast, broadcast, reserved and the machine's own addresses are refused unless
+agent.conf `fetch_private = ADDR[:PORT], ...` (or `--fetch-private`) lists them, and the relay's configured address and
+port never ("this address is not allowed"); numeric host forms other than dotted quads (`2130706433`, `0x7f.1`, `127.1`)
+are refused. A redirect to another origin is not followed (so "always" cannot be widened by an open redirect): the
+result shows its target inside the frame, as data. The result is framed as untrusted data between `--- BEGIN/END WEB
+PAGE <random nonce> ---` lines: outside them only fixed text, numbers and the URL as approved; everything the response
+decided (final URL, type, charset, title, text, links, notes, redirect target) is inside. The random nonce is the
+boundary (a page does not know it); a neutraliser is a second line that catches the common lookalike markers (whitespace
+and dash runs, fullwidth forms, case, the nonce itself) and is not complete (other punctuation between the words, other
+scripts' letters, combining accents pass it). Not protected: what the user approves (a URL can carry data out; the
+prompt tells the model never to put file contents or secrets in one), a page's content steering the model's answers
+(text hidden by CSS classes reaches the model too), a `fetch_private` entry (it allows whatever name resolves to that
+address), the relay under another address or name than the configured endpoint, a weak nonce without an entropy source
+(then only `http://` is fetched and neutralising is the only defence), and `run`, which with `--yes` can reach the
+network with curl or web.
 
 ## Conventions
 
