@@ -40,3 +40,12 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+
+# The web reader (HTML extraction, the fetch path) optimized for size: -76 KiB in /bin/agent,
+# -124 KiB in /bin/web, for extraction at ~130 MiB/s instead of ~165 MiB/s (a 4 MiB page in
+# 30 ms instead of 24).
+[profile.release.package.vibe-html]
+opt-level = "s"
+
+[profile.release.package.web]
+opt-level = "s"
