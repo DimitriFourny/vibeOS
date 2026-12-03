@@ -570,7 +570,7 @@ fn pathological_regex() {
     expect(&d, "grep -cE '(a*)*b' a", "0\n", 1);
     expect(&d, "grep -cE '(a|aa)+$' a", "1\n", 0);
     expect(&d, "grep -cE '((a{1,4}){1,4}){1,4}b' a", "0\n", 1);
-    expect(&d, "sed -E 's/(a*)*b/x/g' a | wc -c", "  100001\n", 0);
+    expect(&d, "sed -E 's/(a*)*b/x/g' a | wc -c", " 100001\n", 0);
     let ms = t0.elapsed().as_millis();
     // Linear: each run is ~10^6 VM steps; backtracking would never finish.
     check!(ms < 20_000, "pathological patterns took {} ms", ms);
