@@ -430,22 +430,151 @@ ktest!(
         })
         .expect("spawn");
         let t0 = Instant::now();
-        while super::ROOM_WAITERS.load(Ordering::Acquire) == 0 {
+        while waiting_level().is_none() {
             assert!(
                 t0.elapsed() < Duration::from_secs(5),
                 "the writer never waited"
             );
             crate::sched::sleep(Duration::from_millis(1));
         }
-        let before = super::ROOM_WAKES.load(Ordering::Relaxed);
+        let before = room_wakes();
         uart.write_fifo(&buf[..n]);
         TX_BUSY.store(false, Ordering::Release);
         writer.join();
         assert!(drained(5000), "console never drained");
-        let wakes = super::ROOM_WAKES.load(Ordering::Relaxed) - before;
+        let wakes = room_wakes() - before;
         crate::kprint!("  the writer was woken {wakes} time(s)\n");
         assert!(wakes <= 3, "a waiting writer was woken {wakes} times");
         no_masked_writes();
+    }
+);
+
+ktest!(
+    fn text_without_a_newline_waits_for_some_room_only() {
+        // `write_bytes` queues whole lines, but text with no newline in reach is queued in
+        // pieces: a writer of such text waits for some room (a quarter of what userspace may
+        // use), not for room for all of it.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        assert!(drained(5000), "console never drained");
+        HOLDING.store(false, Ordering::Release);
+        let (uart, buf, n) = hold(b"console-room: the transmitter held while the ring fills\n");
+        let writer = crate::sched::spawn("ktest-roomwriter", || {
+            let mut short = [b':'; 64];
+            short[63] = b'\n';
+            while QUEUED.load(Ordering::Acquire) + 64 <= super::USER_LIMIT {
+                assert_eq!(write_bytes(&short), 64);
+            }
+            assert_eq!(write_bytes(&[b'~'; 4096]), 4096);
+            assert_eq!(write_bytes(b"\n"), 1);
+        })
+        .expect("spawn");
+        let t0 = Instant::now();
+        let level = loop {
+            if let Some(l) = waiting_level() {
+                break l;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "the writer never waited"
+            );
+            crate::sched::sleep(Duration::from_millis(1));
+        };
+        uart.write_fifo(&buf[..n]);
+        TX_BUSY.store(false, Ordering::Release);
+        writer.join();
+        assert!(drained(5000), "console never drained");
+        assert!(
+            level >= super::USER_LIMIT - super::USER_LIMIT / 4,
+            "4 KiB with no newline waited for the ring to drain to {level} bytes"
+        );
+    }
+);
+
+static STARVE_STOP: AtomicBool = AtomicBool::new(false);
+static STARVE_DONE: AtomicBool = AtomicBool::new(false);
+static STARVE_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Writer A writes 4 KiB of short lines again and again; meanwhile writer B writes `b`. B must
+/// finish while A goes on (no writer starves another), and the waiting writers must not be
+/// woken more than a few times per write whatever A does.
+fn busy_writer_and(b: fn()) {
+    if !ASYNC.load(Ordering::Acquire) {
+        crate::kprint!("  console output is synchronous here, skipped\n");
+        return;
+    }
+    assert!(drained(5000), "console never drained");
+    STARVE_STOP.store(false, Ordering::Release);
+    STARVE_DONE.store(false, Ordering::Release);
+    STARVE_WRITES.store(0, Ordering::Release);
+    let a = crate::sched::spawn("ktest-busywriter", || {
+        let mut chunk = [b'a'; 4096];
+        for l in 0..64 {
+            chunk[l * 64 + 63] = b'\n';
+        }
+        while !STARVE_STOP.load(Ordering::Acquire) {
+            assert_eq!(write_bytes(&chunk), 4096);
+            STARVE_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+    .expect("spawn");
+    // A keeps the ring full from here on.
+    crate::sched::sleep(Duration::from_millis(50));
+    let wakes0 = room_wakes();
+    let writes0 = STARVE_WRITES.load(Ordering::Relaxed);
+    let t0 = Instant::now();
+    let bt = crate::sched::spawn("ktest-otherwriter", move || {
+        b();
+        STARVE_WRITES.fetch_add(1, Ordering::Relaxed);
+        STARVE_DONE.store(true, Ordering::Release);
+    })
+    .expect("spawn");
+    while t0.elapsed() < Duration::from_millis(1500) && !STARVE_DONE.load(Ordering::Acquire) {
+        crate::sched::sleep(Duration::from_millis(2));
+    }
+    let done = STARVE_DONE.load(Ordering::Acquire);
+    let took = t0.elapsed();
+    // A goes on a little after B, as it would.
+    crate::sched::sleep(Duration::from_millis(20));
+    let wakes = room_wakes() - wakes0;
+    let writes = STARVE_WRITES.load(Ordering::Relaxed) - writes0;
+    crate::kprint!(
+        "  the other writer finished after {} ms; {writes} writes, {wakes} wake-ups of waiting writers\n",
+        took.as_millis()
+    );
+    // Before joining: a writer that is never woken would hang the join.
+    assert!(done, "a writer was starved by another for 1.5 s");
+    STARVE_STOP.store(true, Ordering::Release);
+    a.join();
+    bt.join();
+    assert!(drained(10000), "console never drained");
+    assert!(
+        wakes <= 4 * (writes + 1),
+        "{wakes} wake-ups of waiting writers for {writes} writes"
+    );
+}
+
+ktest!(
+    fn a_busy_writer_does_not_starve_a_long_line() {
+        busy_writer_and(|| {
+            let mut l = alloc::vec![b'b'; 8192];
+            l[8191] = b'\n';
+            assert_eq!(write_bytes(&l), l.len());
+        });
+    }
+);
+
+ktest!(
+    fn a_busy_writer_does_not_starve_text_without_newlines() {
+        busy_writer_and(|| {
+            let l = alloc::vec![b'c'; 4096];
+            for _ in 0..4 {
+                assert_eq!(write_bytes(&l), l.len());
+            }
+            assert_eq!(write_bytes(b"\n"), 1);
+        });
     }
 );
 
@@ -928,6 +1057,16 @@ ktest!(
 /// How long a plain flush waits for the transmitter's holder (0: the real wait).
 fn set_holder_wait(ns: u64) {
     super::HOLDER_WAIT_TEST.store(ns, Ordering::Relaxed);
+}
+
+/// The fill level the writer waiting for room waits for, if one does.
+fn waiting_level() -> Option<usize> {
+    super::ROOM_LEVEL.load(Ordering::Acquire).checked_sub(1)
+}
+
+/// Wake-ups of writers waiting for room so far.
+fn room_wakes() -> u64 {
+    super::ROOM_WAKES.load(Ordering::Relaxed)
 }
 
 /// Lets the drain thread run again after a test's flush.

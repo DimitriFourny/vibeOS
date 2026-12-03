@@ -24,7 +24,8 @@
 //!   or this CPU further up the stack. Only thread context with interrupts enabled waits for it,
 //!   giving up the CPU; the panic path, where the other CPUs are stopped, takes it.
 //! * Userspace output ([`write_bytes`]) blocks while the ring is full (back-pressure); it may
-//!   use only [`USER_LIMIT`] bytes of it, the rest is kept for kernel lines.
+//!   use only [`USER_LIMIT`] bytes of it, the rest is kept for kernel lines. Writers that find
+//!   no room are served first come, first served, each woken a bounded number of times.
 //! * Kernel lines never block or sleep. A line in thread context with interrupts enabled wakes
 //!   the drain thread itself if it sleeps; one logged with interrupts masked (under a run-queue
 //!   lock, say) unmasks the UART's transmit interrupt instead, whose handler wakes it (interrupt
@@ -47,7 +48,7 @@ pub mod pl011;
 mod tests;
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::cpu;
 use crate::dtb::Fdt;
@@ -77,6 +78,9 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     drain_awake: true,
     imsc: 0,
     dropped: 0,
+    room_next: 0,
+    room_serving: 0,
+    room_gone: 0,
     stats: Stats {
         queued: 0,
         sent: 0,
@@ -103,8 +107,10 @@ static TX_BUSY: AtomicBool = AtomicBool::new(false);
 static TX_IRQ: AtomicBool = AtomicBool::new(false);
 /// The drain thread waits here (for output, or for the TX interrupt).
 static DRAIN: WaitQueue = WaitQueue::new();
-/// Userspace writers wait here for room in the ring.
+/// The first userspace writer in line waits here for room in the ring ([`ROOM_LEVEL`]).
 static ROOM: WaitQueue = WaitQueue::new();
+/// The other writers in line wait here for their turn ([`ROOM_TURN`]).
+static LINE: WaitQueue = WaitQueue::new();
 /// Set by [`flush`]: the drain thread stops claiming the transmitter, for good.
 static FLUSHING: AtomicBool = AtomicBool::new(false);
 /// A flush could not get the console lock (a CPU died holding it): later ones do not wait again.
@@ -120,17 +126,18 @@ static PANICKING: AtomicBool = AtomicBool::new(false);
 const HOLDER_WAIT_NS: u64 = 30_000_000_000;
 /// Self-tests: replaces [`HOLDER_WAIT_NS`] when not 0.
 #[cfg(feature = "selftest")]
-static HOLDER_WAIT_TEST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static HOLDER_WAIT_TEST: AtomicU64 = AtomicU64::new(0);
 /// In a panic, how long before the transmitter is taken from its holder (stopped with its CPU).
 const PANIC_STEAL_NS: u64 = 2_000_000;
 /// The drain thread gives up the CPU after draining this long without a break (it is
 /// CPU-bound while the ring holds data: every UART register write is a VM exit), so a
 /// flood delays other threads on its CPU by about this much, whatever the scheduling policy.
 const DRAIN_YIELD_NS: u64 = 1_000_000;
-static ROOM_WAITERS: AtomicUsize = AtomicUsize::new(0);
-/// The fill level the waiting writers need (the highest any of them waits for): the drain
-/// thread wakes them only once the ring is down to it.
+/// The fill level the first writer in line waits for, plus one (0: none waits): the drain
+/// thread wakes it once the ring is down to it, and clears it.
 static ROOM_LEVEL: AtomicUsize = AtomicUsize::new(0);
+/// Mirror of [`Console::room_serving`]: whose turn it is.
+static ROOM_TURN: AtomicU64 = AtomicU64::new(0);
 
 /// The UART and the transmit ring (bytes not yet written to the UART).
 struct Console {
@@ -152,6 +159,12 @@ struct Console {
     imsc: u32,
     /// Kernel lines dropped (ring full, interrupts masked) and not reported yet.
     dropped: u64,
+    /// Userspace writers that found no room line up, first come first served: the next
+    /// ticket, the ticket whose turn it is, and tickets after it whose writers left the line
+    /// (bit `i`: ticket `room_serving + i`).
+    room_next: u64,
+    room_serving: u64,
+    room_gone: u64,
     stats: Stats,
 }
 
@@ -360,6 +373,47 @@ impl Console {
         self.inflight = *out;
         self.inflight_n = n;
         Some((uart, n))
+    }
+
+    /// Whether a userspace writer holding `ticket` (or none) may queue output now: nobody is in
+    /// line, or it is its turn.
+    fn my_turn(&self, ticket: Option<u64>) -> bool {
+        self.room_serving == ticket.unwrap_or(self.room_next)
+    }
+
+    fn line_up(&mut self) -> u64 {
+        self.room_next += 1;
+        self.room_next - 1
+    }
+
+    /// Passes the turn on, over writers that left the line; whether someone waits for it.
+    fn next_turn(&mut self) -> bool {
+        loop {
+            self.room_serving += 1;
+            self.room_gone >>= 1;
+            if self.room_serving == self.room_next || self.room_gone & 1 == 0 {
+                break;
+            }
+        }
+        ROOM_TURN.store(self.room_serving, Ordering::SeqCst);
+        self.room_serving != self.room_next
+    }
+
+    /// The writer holding ticket `t` leaves the line (done, or killed): `Some(wake)` if it
+    /// left (`wake`: writers in line wait for the turn it passed on), `None` if its departure
+    /// cannot be recorded yet (more than 64 places from the front: it must wait for its turn).
+    fn leave_line(&mut self, t: u64) -> Option<bool> {
+        if t == self.room_serving {
+            // The level it may have left armed (woken by a kill) is no one else's.
+            ROOM_LEVEL.store(0, Ordering::SeqCst);
+            return Some(self.next_turn());
+        }
+        let place = t - self.room_serving;
+        if place >= 64 {
+            return None;
+        }
+        self.room_gone |= 1 << place;
+        Some(false)
     }
 }
 
@@ -794,8 +848,16 @@ pub fn write_raw(args: fmt::Arguments) {
 /// Writes raw bytes (userspace console output: arbitrary, possibly non-UTF-8 data). Thread
 /// context: blocks while the ring is full; gives up early (and returns how much it queued) if
 /// the calling process is being killed.
+///
+/// Writers that find no room line up, first come first served: while one waits, a writer that
+/// comes later queues nothing before it, whatever room appears (else a writer of short lines
+/// could take every bit of room made for a long one, for as long as it writes). The first in
+/// line waits for the room it needs (see [`room_wanted`]), the drain thread wakes it once
+/// there; the others wait for their turn, woken once each time the turn passes. A writer keeps
+/// its turn until its call returns.
 pub fn write_bytes(b: &[u8]) -> usize {
     let mut done = 0;
+    let mut ticket = None;
     while done < b.len() {
         let mut c = lock();
         if !ASYNC.load(Ordering::Acquire) {
@@ -810,39 +872,79 @@ pub fn write_bytes(b: &[u8]) -> usize {
             }
             continue;
         }
-        let n = c.push(&b[done..], USER_LIMIT);
+        let n = if c.my_turn(ticket) {
+            c.push(&b[done..], USER_LIMIT)
+        } else {
+            0
+        };
         let wake = n > 0 && c.wake_drain();
+        let stop = n == 0 && crate::proc::current_should_stop();
+        if n == 0 && !stop && ticket.is_none() {
+            ticket = Some(c.line_up());
+        }
         drop(c);
         if wake {
             DRAIN.wake_all();
         }
         done += n;
-        if n == 0 {
-            if crate::proc::current_should_stop() {
-                break;
-            }
-            // Room for its first line at least (`push` takes whole lines), a quarter of the
-            // ring when there is that much, so a writer is not woken for every line.
-            let rest = &b[done..];
-            let want = first_line(rest)
-                .max(rest.len().min(USER_LIMIT / 4))
-                .min(USER_LIMIT);
-            let level = USER_LIMIT - want;
-            // Sequentially consistent with the drain thread's fence: it sees this waiter, or
-            // this waiter sees the room it made.
-            ROOM_WAITERS.fetch_add(1, Ordering::SeqCst);
-            ROOM_LEVEL.fetch_max(level, Ordering::SeqCst);
-            ROOM.wait_until(|| {
-                QUEUED.load(Ordering::SeqCst) <= level || crate::proc::current_should_stop()
-            });
-            // The last waiter out resets the level. A writer that registered meanwhile may lose
-            // its level: it is then woken when the ring is empty, later than it could have been.
-            if ROOM_WAITERS.fetch_sub(1, Ordering::SeqCst) == 1 {
-                ROOM_LEVEL.store(0, Ordering::SeqCst);
-            }
+        if stop {
+            break;
         }
+        let Some(t) = ticket.filter(|_| n == 0) else {
+            continue;
+        };
+        if ROOM_TURN.load(Ordering::Acquire) != t {
+            LINE.wait_until(|| {
+                ROOM_TURN.load(Ordering::Acquire) == t || crate::proc::current_should_stop()
+            });
+            continue;
+        }
+        let level = USER_LIMIT - room_wanted(&b[done..]);
+        // Sequentially consistent with the drain thread's fence: it sees the level, or this
+        // writer sees the room it made.
+        ROOM_LEVEL.store(level + 1, Ordering::SeqCst);
+        ROOM.wait_until(|| {
+            QUEUED.load(Ordering::SeqCst) <= level || crate::proc::current_should_stop()
+        });
+    }
+    if let Some(t) = ticket {
+        leave_line(t);
     }
     done
+}
+
+/// How much room the first writer in line waits for, `rest` being what it has left to write:
+/// room for its first line if that is not longer than the user part of the ring ([`push`]
+/// queues whole lines; a longer one, or text with no newline, goes in pieces, as much as there
+/// is room for), and at least a quarter of that part when it has that much, so it is not woken
+/// for every line.
+///
+/// [`push`]: Console::push
+fn room_wanted(rest: &[u8]) -> usize {
+    let batch = rest.len().min(USER_LIMIT / 4);
+    match rest[..rest.len().min(USER_LIMIT)]
+        .iter()
+        .position(|&c| c == b'\n')
+    {
+        Some(i) => (i + 1).max(batch),
+        None => batch,
+    }
+}
+
+/// The writer holding ticket `t` is done with the line ([`write_bytes`]).
+fn leave_line(t: u64) {
+    loop {
+        let left = lock().leave_line(t);
+        match left {
+            Some(wake) => {
+                if wake {
+                    wake_writers(&LINE);
+                }
+                return;
+            }
+            None => LINE.wait_until(|| ROOM_TURN.load(Ordering::Acquire) == t),
+        }
+    }
 }
 
 /// Waits (with the transmitter held) until the FIFO has room: sleeps on the TX interrupt (the
@@ -944,30 +1046,37 @@ fn drain_thread() {
                     continue;
                 }
             }
-            // Pairs with the writers' sequentially consistent registration.
-            core::sync::atomic::fence(Ordering::SeqCst);
-            if ROOM_WAITERS.load(Ordering::Relaxed) != 0
-                && QUEUED.load(Ordering::Relaxed) <= ROOM_LEVEL.load(Ordering::Relaxed)
-            {
-                wake_writers();
-            }
+            room_made();
         }
-        core::sync::atomic::fence(Ordering::SeqCst);
-        if ROOM_WAITERS.load(Ordering::Relaxed) != 0 {
-            wake_writers();
-        }
+        room_made();
         DRAIN.wait_until(|| QUEUED.load(Ordering::Acquire) != 0);
     }
 }
 
-/// Times the drain thread woke the writers waiting for room (self-tests).
-#[cfg(feature = "selftest")]
-static ROOM_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The drain thread made room: wakes the first writer in line once the ring is down to the
+/// level it waits for (once: the level is cleared).
+fn room_made() {
+    // Pairs with the writer's sequentially consistent store of its level.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let armed = ROOM_LEVEL.load(Ordering::Relaxed);
+    if armed != 0
+        && QUEUED.load(Ordering::Relaxed) < armed
+        && ROOM_LEVEL
+            .compare_exchange(armed, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        wake_writers(&ROOM);
+    }
+}
 
-fn wake_writers() {
+/// Writer threads woken so far, for room or for their turn (self-tests).
+#[cfg(feature = "selftest")]
+static ROOM_WAKES: AtomicU64 = AtomicU64::new(0);
+
+fn wake_writers(q: &WaitQueue) {
+    let _n = q.wake_all();
     #[cfg(feature = "selftest")]
-    ROOM_WAKES.fetch_add(1, Ordering::Relaxed);
-    ROOM.wake_all();
+    ROOM_WAKES.fetch_add(_n as u64, Ordering::Relaxed);
 }
 
 /// UART interrupt, transmit side (IRQ context): the FIFO has room again, or a kernel line
