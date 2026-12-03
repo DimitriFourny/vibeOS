@@ -941,8 +941,14 @@ fn tool_validation_and_approvals() {
     assert_eq!(ap.decide(&WRITE, None), Decision::Ask);
     ap.allow_always(&WRITE, None);
     assert_eq!(ap.decide(&WRITE, None), Decision::Allow);
-    assert_eq!(Approvals::new(false, false).decide(&WRITE, None), Decision::Deny);
-    assert_eq!(Approvals::new(true, false).decide(&WRITE, None), Decision::Allow);
+    assert_eq!(
+        Approvals::new(false, false).decide(&WRITE, None),
+        Decision::Deny
+    );
+    assert_eq!(
+        Approvals::new(true, false).decide(&WRITE, None),
+        Decision::Allow
+    );
 }
 
 #[test]
