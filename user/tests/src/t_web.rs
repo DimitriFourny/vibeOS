@@ -367,8 +367,11 @@ fn gzip() {
         let f = "/data/webtest-bomb.txt";
         let (code, out) = sh(&format!("web --allow-private -r {url} > {f}"));
         check_eq!(code, 0, "{out:?}");
-        let len = fs::metadata(f).map(|m| m.size).unwrap_or(0);
-        check_eq!(len, 4 << 20);
+        // The decoded bytes up to the limit, then the note (messages go with the output).
+        let note = "[web: the body was cut at 4096 KiB]\n";
+        let d = fs::read(f).unwrap_or_default();
+        check_eq!(d.len(), (4 << 20) + note.len());
+        check!(d.starts_with(b"bomb text bomb text") && d.ends_with(note.as_bytes()));
         let _ = fs::remove_file(f);
     }
 }

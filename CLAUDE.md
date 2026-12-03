@@ -417,7 +417,8 @@ With OpenSSL 3+ on the host, `openssl s_server` peers (`xtask/src/tlsserve.rs`, 
 a throw-away CA under `target/tls-test/` that the test image trusts (its `/etc/hosts` maps `tls.test`, `x.wild.test`,
 `other.test` to 10.0.2.2). Nothing reaches the Internet or the host's DNS. `/bin/web` and the agent's `fetch` are tested
 against netserve's `/web/...` pages (an article, tag soup, a forged end-of-page marker, redirects to loopback and to
-another host, a page beyond the body limit, windows-1252, gzip); the default must refuse 10.0.2.2 itself. The agent's
+another host, a page beyond the body limit, windows-1252, gzip good, truncated, corrupt, fake and expanding, control
+characters); the default must refuse 10.0.2.2 itself. The agent's
 tests use a scripted fake model server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`) and, for the
 direct path, the same server behind real TLS 1.3 (`xtask/src/tlsfront.rs`, `agenttls=PORT`: one `openssl s_server
 -quiet` per connection as a byte pipe, the guest's `tls.test`); `test` stores fresh fake keys bound to it in the test disk and afterwards checks that
@@ -457,17 +458,27 @@ there). The provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, 
 when unset, from the stored keys or the relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
 
 The agent's **`fetch`** tool (`url`, `offset`, `max`, `raw`) reads a web page as text through the same code as `/bin/web`
-(`user/web/src/lib.rs`: one GET, `Accept-Encoding: identity`, a generic User-Agent, no cookies, credentials or referrer;
-30 s, 10 s to connect, 5 redirects, 4 MiB of body; http and https with the system trust store; never the secret store
-or the direct-HTTPS code). It is `Permission::Network`: every call asks with the full URL; "always" approves that host
-for the session; `--yes` does not cover it (with `-p`, only `--fetch-host HOST` hosts are fetched). Addresses are
-checked where they are connected to, every redirect hop included: loopback, private, CGNAT, link-local, multicast,
-broadcast and reserved addresses are refused unless agent.conf `fetch_private = ADDR[:PORT], ...` (or
-`--fetch-private`) lists them, and the relay's address and port never; a redirect to another host is not followed (the
-model must ask again, so "always" cannot be widened by an open redirect). The result is framed as untrusted data between
-`--- BEGIN/END WEB PAGE <random nonce> ---` lines, lookalike markers in the page neutralised. Not protected: what the
-user approves (a URL can carry data out; the prompt tells the model never to put file contents or secrets in one), a
-page's content steering the model's answers, and `run`, which with `--yes` can reach the network with curl or web.
+(`user/web/src/lib.rs`: one GET, `Accept-Encoding: gzip` decoded as it streams, a generic User-Agent, no cookies,
+credentials or referrer; 30 s in all, DNS included, 10 s to connect, 5 redirects, 4 MiB of body received and 4 MiB
+decoded; a damaged gzip body is an error, never a short page; Ctrl-C stops it between steps; http and https with the
+system trust store; never the secret store or the direct-HTTPS code). It is `Permission::Network`: every call asks with
+the full URL; "always" approves that **origin** (scheme, host, port) for the session; `--yes` does not cover it (with
+`-p`, only `--fetch-origin URL` origins are fetched). A question is answered only by a key pressed after it is shown:
+input typed ahead is dropped, then input must be quiet for 250 ms before the question appears (a paste or a line still
+arriving is dropped with it). Addresses are checked where they are connected to, every redirect hop included: loopback,
+private, CGNAT, link-local, benchmarking, documentation, multicast, broadcast, reserved and the machine's own addresses
+are refused unless agent.conf `fetch_private = ADDR[:PORT], ...` (or `--fetch-private`) lists them, and the relay's
+configured address and port never ("this address is not allowed"); numeric host forms other than dotted quads
+(`2130706433`, `0x7f.1`, `127.1`) are refused. A redirect to another origin is not followed (so "always" cannot be
+widened by an open redirect): the result shows its target inside the frame, as data. The result is framed as untrusted
+data between `--- BEGIN/END WEB PAGE <random nonce> ---` lines: outside them only fixed text, numbers and the URL as
+approved; everything the response decided (final URL, type, charset, title, text, links, notes, redirect target) is
+inside, with lookalike markers neutralised (whitespace and dash runs, fullwidth forms, case, the nonce itself). Not
+protected: what the user approves (a URL can carry data out; the prompt tells the model never to put file contents or
+secrets in one), a page's content steering the model's answers (text hidden by CSS classes reaches the model too), a
+`fetch_private` entry (it allows whatever name resolves to that address), the relay under another address or name than
+the configured endpoint, a weak nonce without an entropy source (then only `http://` is fetched and neutralising is the
+only defence), and `run`, which with `--yes` can reach the network with curl or web.
 
 ## Conventions
 
