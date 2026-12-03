@@ -107,7 +107,7 @@ impl ResponseDecoder {
                 State::ChunkSize | State::ChunkEnd | State::Trailers => {
                     let Some(nl) = data.iter().position(|&b| b == b'\n') else {
                         self.line.extend_from_slice(data);
-                        self.check_line()?;
+                        self.check_line(true)?;
                         return Ok(());
                     };
                     self.line.extend_from_slice(&data[..nl]);
@@ -115,7 +115,7 @@ impl ResponseDecoder {
                     if self.line.last() == Some(&b'\r') {
                         self.line.pop();
                     }
-                    self.check_line()?;
+                    self.check_line(false)?;
                     let line = core::mem::take(&mut self.line);
                     self.end_line(&line)?;
                 }
@@ -136,13 +136,16 @@ impl ResponseDecoder {
         }
     }
 
-    fn check_line(&self) -> Result<(), PushError> {
+    /// `partial`: the line's LF has not come yet, so a CR at its end may be the first half
+    /// of the CRLF (it arrived in an earlier piece than its LF) and does not count.
+    fn check_line(&self, partial: bool) -> Result<(), PushError> {
         let max = match self.state {
             State::ChunkSize => 1024,
-            State::ChunkEnd => 1,
+            State::ChunkEnd => 0,
             _ => MAX_LINE,
         };
-        if self.line.len() > max {
+        let cr = partial && self.line.last() == Some(&b'\r');
+        if self.line.len() - cr as usize > max {
             return Err(match self.state {
                 State::ChunkEnd => PushError::BadResponse("chunk data longer than its size"),
                 _ => PushError::BadResponse("line too long"),

@@ -404,3 +404,85 @@ fn request_header_injection_is_refused() {
     req.method = "GET /x HTTP/1.1\r\n".into();
     assert!(req.encode("ua").is_err());
 }
+
+/// Delivers `data` in the pieces `cuts` makes, one piece per read (never more).
+struct Pieces {
+    data: Vec<u8>,
+    cuts: Vec<usize>,
+    pos: usize,
+}
+
+impl Conn for Pieces {
+    type Error = &'static str;
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, &'static str> {
+        let end = self
+            .cuts
+            .iter()
+            .copied()
+            .find(|&c| c > self.pos)
+            .unwrap_or(self.data.len())
+            .min(self.data.len());
+        let n = buf.len().min(end - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+    fn write_all(&mut self, _: &[u8]) -> Result<(), &'static str> {
+        Ok(())
+    }
+}
+
+struct Once(Option<Pieces>);
+
+impl Connector for Once {
+    type Error = &'static str;
+    type Conn = Pieces;
+    fn connect(&mut self, _: &Url) -> Result<Pieces, &'static str> {
+        self.0.take().ok_or("refused")
+    }
+}
+
+fn pull(wire: &[u8], cuts: Vec<usize>) -> Result<(u16, Vec<u8>), Error<&'static str>> {
+    let mut c = Once(Some(Pieces {
+        data: wire.to_vec(),
+        cuts,
+        pos: 0,
+    }));
+    let req = Request::get(Url::parse("http://a.test/").unwrap());
+    let mut r = http::fetch(&mut c, req, &Options::default(), "test/1", &mut |_| {})?;
+    // Small reads too, so the body is taken across the pieces in every way.
+    let mut body = Vec::new();
+    let mut b = [0u8; 3];
+    loop {
+        let n = r.read(&mut b)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&b[..n]);
+    }
+    Ok((r.head.status, body))
+}
+
+/// The CR and the LF that end a line (after a chunk's data above all) may come in separate
+/// reads: a chunked body split at every byte position, and in 1-byte reads.
+#[test]
+fn chunked_body_split_anywhere() {
+    let ext = "e".repeat(1022 - 1);
+    let wire = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n1\r\nd\r\n2;{ext}\r\nef\r\n0\r\nX-T: 1\r\n\r\n"
+    );
+    let wire = wire.as_bytes();
+    let want = Ok((200, b"abcdef".to_vec()));
+    for i in 0..=wire.len() {
+        assert_eq!(pull(wire, vec![i]), want, "split at {i}");
+    }
+    assert_eq!(pull(wire, (1..wire.len()).collect()), want, "1-byte reads");
+    // Bare LF endings too.
+    let lf = b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n2\nhi\n0\n\n";
+    assert_eq!(pull(lf, (1..lf.len()).collect()), Ok((200, b"hi".to_vec())));
+    // A CR alone is not a line end: data longer than its chunk is still refused.
+    let long = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab\r\n0\r\n\r\n";
+    for i in 0..=long.len() {
+        assert!(pull(long, vec![i]).is_err(), "split at {i}");
+    }
+}

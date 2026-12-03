@@ -344,7 +344,10 @@ impl<C: Conn> Response<C> {
             }
             out.extend_from_slice(&self.buf[self.pos..self.len]);
             self.pos = self.len;
-            if out.len() > max {
+            // A CR at the end may be the first half of the CRLF, its LF in the next read
+            // (`max` 0: the CRLF after a chunk's data).
+            let cr = out.last() == Some(&b'\r');
+            if out.len() - cr as usize > max {
                 return Err(Error::BadResponse("line too long"));
             }
             if self.fill()? == 0 {

@@ -46,6 +46,13 @@ fn chunked_body_with_extensions_and_trailers() {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n1\r\nd\r\n0\r\nX-T: 1\r\n\r\n",
         Ok((200, b"abcd".to_vec())),
     );
+    // A chunk-size line of exactly the longest length, its CR and LF in separate pieces.
+    let ext = "e".repeat(1022);
+    every_split(
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;{ext}\r\nhi\r\n0\r\n\r\n")
+            .as_bytes(),
+        Ok((200, b"hi".to_vec())),
+    );
     // Bare LF line endings are tolerated.
     every_split(
         b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n2\nhi\n0\n\n",
