@@ -161,21 +161,31 @@ impl Write for Hex<'_> {
 fn options(o: &Opts) -> Options {
     Options {
         mode: if o.all { Mode::All } else { Mode::Main },
-        offset: if o.links { 0 } else { o.offset },
-        max: if o.links {
-            usize::MAX
-        } else {
-            o.max.unwrap_or(DEFAULT_MAX)
-        },
+        // `--links` lists the links numbered in the same window: the rendering is bounded
+        // the same way (a page of links would otherwise be kept whole, twice in main mode).
+        offset: o.offset,
+        max: o.max.unwrap_or(DEFAULT_MAX),
         base: None,
     }
 }
 
 fn print_page(out: &mut Out, p: &Page, o: &Opts, again: &str) {
+    let goes_on = |out: &mut Out| {
+        if let Some(n) = p.next {
+            let _ = writeln!(
+                out,
+                "\n[web: the text goes on ({} characters in all): web{} --offset {n}{} {again}]",
+                p.total,
+                if o.links { " --links" } else { "" },
+                o.max.map_or(String::new(), |m| format!(" --max {m}"))
+            );
+        }
+    };
     if o.links {
         for (n, u) in &p.links {
             let _ = writeln!(out, "[{n}] {u}");
         }
+        goes_on(out);
         return;
     }
     if let Some(t) = &p.title
@@ -193,14 +203,7 @@ fn print_page(out: &mut Out, p: &Page, o: &Opts, again: &str) {
             let _ = writeln!(out, "[{n}] {u}");
         }
     }
-    if let Some(n) = p.next {
-        let _ = writeln!(
-            out,
-            "\n[web: the text goes on ({} characters in all): web --offset {n}{} {again}]",
-            p.total,
-            o.max.map_or(String::new(), |m| format!(" --max {m}"))
-        );
-    }
+    goes_on(out);
     for n in &p.notes {
         let _ = writeln!(out, "[web: {n}]");
     }

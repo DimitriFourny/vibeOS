@@ -17,10 +17,14 @@
 //!
 //! **Framing** ([`frame`], [`frame_other`]): a model receives what the server sent between a
 //! `--- BEGIN WEB PAGE <n> ---` and an `--- END WEB PAGE <n> ---` line carrying the same
-//! random number `n` (chosen per fetch by the caller, never shown to the page). A page cannot
-//! close the frame: it does not know the number, and any text inside that reads like a begin
-//! or end marker (any case or width, any whitespace, dashes, `_` or invisible characters
-//! between the words) is replaced by `[forged marker]` ([`neutralize`]). **Outside** the
+//! random number `n` (chosen per fetch by the caller, never shown to the page). The number
+//! is the boundary: a page cannot close the frame because it does not know it. The
+//! neutralizer ([`neutralize`]) is a second line that catches the common lookalikes — text
+//! that reads like a begin or end marker in any case or width, with whitespace, dashes, `_`
+//! or invisible characters between the words, becomes `[forged marker]` — and it is not
+//! complete: other punctuation between the words (`.`, `·`, `/`, `|`, `:`), letters from
+//! other scripts (Cyrillic `Е`), combining accents or mathematical letters pass it, and a
+//! model may still read them as a marker. **Outside** the
 //! frame there is only text the reader wrote from fixed strings and numbers (the status,
 //! sizes, paging) and the URL exactly as requested (the one the user approved). Everything
 //! the response decided is **inside**, neutralized like the page: the final URL after
@@ -125,8 +129,8 @@ pub fn sniff(first: &[u8]) -> Content {
 
 /// A character as the marker matcher sees it: fullwidth ASCII forms (U+FF01..U+FF5E) folded
 /// to ASCII, ASCII letters lower-cased; whitespace (any `White_Space`: NBSP, U+2028...),
-/// dashes, `_` and `+` (a space in a URL) become a separator `' '`; invisible format characters (zero-width, soft
-/// hyphen, bidi controls) become `'\0'`: skipped, as if absent.
+/// dashes, `_` and `+` (a space in a URL) become a separator `' '`; invisible format
+/// characters (zero-width, soft hyphen, bidi controls) become `'\0'`: skipped, as if absent.
 fn fold(c: char) -> char {
     let c = match c as u32 {
         0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),

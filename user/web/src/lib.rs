@@ -385,6 +385,10 @@ impl<N: Net> http::Connector for Guard<'_, N> {
             let by = (now + self.req.limits.connect).min(self.deadline);
             match self.net.connect(url, a, by, self.deadline) {
                 Ok(c) => {
+                    // Stopped while connecting: nothing is sent.
+                    if self.req.cancelled() {
+                        return Err(NetError::Cancelled);
+                    }
                     self.peer = Some(SocketAddr::v4(a, url.port));
                     return Ok(c);
                 }

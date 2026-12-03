@@ -36,6 +36,8 @@ struct Fake {
     resolve_takes: u64,
     /// Set when a host is resolved (the cancel flag, say).
     on_resolve: Option<Arc<AtomicBool>>,
+    /// Set when a connection is made (before anything is sent on it).
+    on_connect: Option<Arc<AtomicBool>>,
     /// Set after the answer to this URL has been read whole.
     on_answer: Option<(String, Arc<AtomicBool>)>,
 }
@@ -98,6 +100,9 @@ impl Net for Fake {
         _deadline: Instant,
     ) -> Result<FakeConn, NetError> {
         self.log.borrow_mut().connected.push((addr, u.port));
+        if let Some(f) = &self.on_connect {
+            f.store(true, Ordering::Relaxed);
+        }
         let key = u.to_string();
         let answer = self
             .answers
@@ -140,6 +145,7 @@ fn fake() -> Fake {
         log: Rc::new(RefCell::new(Log::default())),
         resolve_takes: 0,
         on_resolve: None,
+        on_connect: None,
         on_answer: None,
     }
 }
@@ -313,6 +319,18 @@ fn cancel_stops_before_resolving_connecting_and_at_each_hop() {
     );
     assert_eq!(n.log.borrow().resolved.len(), 1);
     assert!(n.log.borrow().connected.is_empty());
+
+    // Set while connecting: nothing is sent on the connection.
+    let mut n = fake();
+    c.store(false, Ordering::Relaxed);
+    n.answers.insert("http://a.test/".into(), html("<p>a</p>"));
+    n.on_connect = Some(c.clone());
+    assert_eq!(
+        web::fetch_with(&r, &mut n, None).unwrap_err(),
+        Error::Cancelled
+    );
+    assert_eq!(n.log.borrow().connected.len(), 1);
+    assert!(n.log.borrow().requests.is_empty());
 
     // Set while the redirect is read: the next hop is not resolved.
     let mut n = fake();
