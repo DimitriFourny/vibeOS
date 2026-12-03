@@ -128,7 +128,7 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     pending_lf: false,
     inflight: [0; FIFO_DEPTH],
     inflight_n: 0,
-    drain_awake: true,
+    drain_asleep: false,
     imsc: 0,
     dropped: 0,
     holder_end: None,
@@ -213,10 +213,11 @@ struct Console {
     /// before writing it, by a panic on another CPU).
     inflight: [u8; FIFO_DEPTH],
     inflight_n: usize,
-    /// The drain thread will look at the ring again before it sleeps; else whoever queues
-    /// output wakes it ([`Console::kick`], [`Console::wake_drain`]). Set false only by the drain
-    /// thread, under the lock, having seen the transmit interrupt latched.
-    drain_awake: bool,
+    /// The drain thread will not look at the ring again by itself: whoever queues output wakes
+    /// it ([`Console::kick`], [`Console::wake_drain`]). Set only by the drain thread, under the
+    /// lock, having seen the transmit interrupt latched. (False at boot, like every other field:
+    /// one non-zero initial value would put the whole ring in the kernel image instead of .bss.)
+    drain_asleep: bool,
     /// The UART's interrupt mask, as last written.
     imsc: u32,
     /// Kernel lines dropped (ring full, interrupts masked) and not reported yet.
@@ -343,10 +344,10 @@ impl Console {
     /// The drain thread is asleep: wake it through the transmit interrupt (latched: unmasking
     /// it interrupts at once; see [`tx_irq`]). For callers that cannot wake a thread.
     fn kick(&mut self) {
-        if self.drain_awake {
+        if !self.drain_asleep {
             return;
         }
-        self.drain_awake = true;
+        self.drain_asleep = false;
         if let Some(uart) = self.uart {
             self.imsc |= INT_TX;
             uart.set_imsc(self.imsc);
@@ -356,7 +357,7 @@ impl Console {
     /// Whether the drain thread is asleep and the caller must wake it (`DRAIN`, once the lock is
     /// released): it is counted awake from now on.
     fn wake_drain(&mut self) -> bool {
-        !core::mem::replace(&mut self.drain_awake, true)
+        core::mem::replace(&mut self.drain_asleep, false)
     }
 
     /// Takes one FIFO burst off the ring into `out` (LF -> CRLF); returns its length.
@@ -1141,7 +1142,7 @@ enum Next {
 /// enabled, sleeping while it is empty or while the FIFO is busy (until the TX interrupt).
 fn drain_thread() {
     let mut buf = [0; FIFO_DEPTH];
-    // Awake (`drain_awake`) until the ring is found empty: only then may it sleep.
+    // Awake (`drain_asleep` false) until the ring is found empty: only then may it sleep.
     loop {
         let mut since = crate::time::now_ns();
         loop {
@@ -1166,7 +1167,7 @@ fn drain_thread() {
                             Next::Poll
                         }
                         _ => {
-                            c.drain_awake = false;
+                            c.drain_asleep = true;
                             Next::Sleep
                         }
                     },
@@ -1247,9 +1248,9 @@ fn wake_writers(q: &WaitQueue) {
 /// UART interrupt, transmit side (IRQ context): the FIFO has room again, or a kernel line
 /// kicked the drain thread. Masks the interrupt and wakes the thread; it does not clear it.
 ///
-/// Invariant: while `drain_awake` is false (the thread asleep, or past its last look at the
+/// Invariant: while `drain_asleep` is set (the thread asleep, or past its last look at the
 /// ring), the transmit interrupt is latched (RIS.TX), so a kick, which unmasks it, interrupts
-/// at once. The thread sets `drain_awake` false only under the lock, having read RIS.TX set;
+/// at once. The thread sets `drain_asleep` only under the lock, having read RIS.TX set;
 /// the only code that clears RIS.TX is [`wait_for_room`], which the thread runs while awake
 /// (and which leaves it to look at the ring again before it sleeps). Clearing it here broke
 /// that: a kick's interrupt delivered late, after the thread had written the line, slept again

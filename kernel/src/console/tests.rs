@@ -744,9 +744,9 @@ fn no_masked_writes() {
 fn state() -> alloc::string::String {
     let c = super::lock();
     alloc::format!(
-        "queued {} drain_awake {} imsc {:#x} RIS.TX {:?} tx_busy {}",
+        "queued {} drain_asleep {} imsc {:#x} RIS.TX {:?} tx_busy {}",
         c.len,
-        c.drain_awake,
+        c.drain_asleep,
         c.imsc,
         c.uart.map(|u| u.tx_irq_latched()),
         TX_BUSY.load(Ordering::Relaxed)
