@@ -36,9 +36,19 @@
 //!   (interrupt handlers, spinlocks held) it is dropped and counted, and the count is reported
 //!   in the output, in order, as soon as there is room.
 //! * Before the drain thread runs (early boot, or for good if it cannot start), output is
-//!   *synchronous*: whoever queues output takes the transmitter if it is free and writes out the
-//!   whole ring ([`write_out`]); if it is taken, its holder writes the new output too (a holder
-//!   gives the transmitter up only under the lock, on finding the ring empty).
+//!   *synchronous*: whoever queues output takes the transmitter if it is free and writes out
+//!   the ring ([`write_out`]), with interrupts as it has them. A holder with interrupts enabled
+//!   writes until it finds the ring empty (it gives the transmitter up under the lock), so
+//!   output queued meanwhile is left to it. A holder with interrupts masked writes only what was
+//!   queued when it took the transmitter, plus the lines of callers with interrupts masked that
+//!   find it writing; a caller with interrupts enabled that finds it writing waits for it, then
+//!   writes out the rest. No line is left queued with no one to write it. Once the drain thread
+//!   runs, a synchronous holder leaves the rest to it.
+//! * **Kernel lines are dropped in the synchronous phase too**: one logged with interrupts
+//!   masked that finds the ring full while the transmitter is taken cannot wait for room (its
+//!   holder may be a thread its CPU preempted), so it is dropped and counted as above. With
+//!   one CPU, a thread logging under a spinlock against a thread holding the transmitter: 147
+//!   to 150 of 400 lines dropped in the self-test.
 //! * Power off, reset and panics write out what is queued ([`flush`]). Outside a panic a flush
 //!   waits up to [`HOLDER_WAIT_NS`] (30 s) for a holder of the transmitter that makes no
 //!   progress (a host not reading the serial line), so the output keeps its last lines.
@@ -78,6 +88,7 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     drain_awake: true,
     imsc: 0,
     dropped: 0,
+    holder_end: None,
     room_next: 0,
     room_serving: 0,
     room_gone: 0,
@@ -159,6 +170,9 @@ struct Console {
     imsc: u32,
     /// Kernel lines dropped (ring full, interrupts masked) and not reported yet.
     dropped: u64,
+    /// A synchronous holder with interrupts masked stops once [`Stats::sent`] gets here
+    /// ([`write_out`]); `None`: its holder writes until the ring is empty.
+    holder_end: Option<u64>,
     /// Userspace writers that found no room line up, first come first served: the next
     /// ticket, the ticket whose turn it is, and tickets after it whose writers left the line
     /// (bit `i`: ticket `room_serving + i`).
@@ -336,6 +350,7 @@ impl Console {
         {
             *out = self.inflight;
             let n = core::mem::take(&mut self.inflight_n);
+            self.holder_end = None;
             return Claim::Got(uart, n);
         }
         if busy && !steal {
@@ -347,6 +362,7 @@ impl Console {
             return Claim::Idle;
         }
         TX_BUSY.store(true, Ordering::Relaxed);
+        self.holder_end = None;
         match self.next_burst(out) {
             Some((uart, n)) => Claim::Got(uart, n),
             None => Claim::Idle,
@@ -373,6 +389,25 @@ impl Console {
         self.inflight = *out;
         self.inflight_n = n;
         Some((uart, n))
+    }
+
+    /// A synchronous holder ([`write_held`]) stops here, with output still queued, once its
+    /// bound is written or the drain thread runs: it gives the transmitter up and, in the
+    /// second case, wakes the thread (through the transmit interrupt: this works whatever the
+    /// caller's interrupts).
+    fn held_done(&mut self) -> bool {
+        let drain = ASYNC.load(Ordering::Acquire);
+        let bound = self
+            .holder_end
+            .is_some_and(|end| self.stats.sent >= end && !self.pending_lf);
+        if !(drain || bound) || self.idle() || self.uart.is_none() {
+            return false;
+        }
+        TX_BUSY.store(false, Ordering::Release);
+        if drain {
+            self.kick();
+        }
+        true
     }
 
     /// Whether a userspace writer holding `ticket` (or none) may queue output now: nobody is in
@@ -467,26 +502,71 @@ fn transmit_burst() -> bool {
 }
 
 /// Synchronous output (no drain thread): unless the transmitter is taken, takes it and writes
-/// out everything queued, the line just queued included ([`write_held`]). If it is taken, the
-/// output is left to its holder, which writes until it finds the ring empty: this never waits.
-/// Interrupts as the caller has them (early boot: masked or not, as before the drain thread).
-fn write_out(mut c: Held) {
+/// out what is queued, the line just queued included ([`write_held`]), with interrupts as the
+/// caller has them (early boot: masked or not, as before the drain thread). A caller with
+/// interrupts masked writes only what is queued now (its *bound*), plus what other callers
+/// with interrupts masked leave to it meanwhile, so how long its interrupts stay masked does
+/// not depend on how much other CPUs log with theirs enabled.
+///
+/// If the transmitter is taken, by a holder with no bound (it writes until it finds the ring
+/// empty), the output is left to it: this never waits. If its holder has a bound, a caller with
+/// interrupts masked extends that bound to its own output (never waiting either); a caller with
+/// interrupts enabled waits for the holder to finish, giving up the CPU, then writes out the
+/// rest itself. That holder has its interrupts masked, so it runs on another CPU: it is not a
+/// thread this caller preempted, nor one its CPU interrupted, and it finishes its bound.
+/// Every line queued is thus written by its own caller or by a holder that will write it.
+///
+/// `masked`: the caller's interrupts are masked (known before taking the lock, which masks
+/// them).
+fn write_out(mut c: Held, masked: bool) {
     let mut buf = [0; FIFO_DEPTH];
-    if let Claim::Got(uart, n) = c.claim(&mut buf, false) {
-        drop(c);
-        write_held(uart, &mut buf, n);
+    loop {
+        match c.claim(&mut buf, false) {
+            Claim::Got(uart, n) => {
+                c.holder_end = masked.then_some(c.stats.queued);
+                drop(c);
+                write_held(uart, &mut buf, n);
+                return;
+            }
+            Claim::Busy if c.holder_end.is_some() => {
+                if masked {
+                    c.holder_end = Some(c.stats.queued);
+                    return;
+                }
+                drop(c);
+                while TX_BUSY.load(Ordering::Acquire) {
+                    pause();
+                }
+                c = lock();
+            }
+            Claim::Busy | Claim::Idle => return,
+        }
     }
 }
 
+/// Self-tests: a synchronous holder is writing (its writes with interrupts masked are allowed,
+/// also once the drain thread has started: see [`Console::held_done`]).
+#[cfg(feature = "selftest")]
+static SYNC_HOLDER: AtomicBool = AtomicBool::new(false);
+
 /// Writes the claimed burst in `buf`, then the rest of the ring a burst at a time, the lock
 /// taken only to take each, until [`Console::next_burst`] finds it empty and releases the
-/// transmitter.
+/// transmitter, or until [`Console::held_done`] stops it.
 #[inline(never)]
 fn write_held(uart: Pl011, buf: &mut [u8; FIFO_DEPTH], n: usize) {
     let mut next = Some((uart, n));
     while let Some((uart, n)) = next {
+        #[cfg(feature = "selftest")]
+        SYNC_HOLDER.store(true, Ordering::Relaxed);
         send_polled(uart, &buf[..n]);
-        next = lock().next_burst(buf);
+        #[cfg(feature = "selftest")]
+        SYNC_HOLDER.store(false, Ordering::Relaxed);
+        let mut c = lock();
+        next = if c.held_done() {
+            None
+        } else {
+            c.next_burst(buf)
+        };
     }
 }
 
@@ -808,7 +888,7 @@ fn emit(level: Option<Level>, args: fmt::Arguments) {
         let sync = !ASYNC.load(Ordering::Acquire);
         if c.try_line(level, body) {
             if sync {
-                write_out(c);
+                write_out(c, !may_wait);
             } else if !may_wait {
                 c.kick();
             } else if c.wake_drain() {
@@ -819,7 +899,7 @@ fn emit(level: Option<Level>, args: fmt::Arguments) {
         }
         if sync && !TX_BUSY.load(Ordering::Acquire) {
             // Writes the whole ring out: the line fits next time round.
-            write_out(c);
+            write_out(c, !may_wait);
             continue;
         }
         if !may_wait {
@@ -862,7 +942,7 @@ pub fn write_bytes(b: &[u8]) -> usize {
         let mut c = lock();
         if !ASYNC.load(Ordering::Acquire) {
             let n = c.push(&b[done..], TX_RING);
-            write_out(c);
+            write_out(c, false);
             done += n;
             if n == 0 {
                 if crate::proc::current_should_stop() {

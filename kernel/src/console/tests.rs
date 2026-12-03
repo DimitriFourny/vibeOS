@@ -590,7 +590,10 @@ static MASKED_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Called by `Pl011::write_fifo` with what it is about to write.
 pub(super) fn writing(b: &[u8]) {
-    if ASYNC.load(Ordering::Acquire) && !crate::arch::cpu::irqs_enabled() {
+    if ASYNC.load(Ordering::Acquire)
+        && !crate::arch::cpu::irqs_enabled()
+        && !super::SYNC_HOLDER.load(Ordering::Relaxed)
+    {
         MASKED_WRITES.fetch_add(1, Ordering::Relaxed);
     }
     let at = TAP_END.fetch_add(b.len(), Ordering::AcqRel);
@@ -695,6 +698,9 @@ fn synchronously(phase: fn(usize)) {
     let cpu = percpu::online_cpus().next().unwrap().id();
     assert!(drained(5000), "console never drained");
     ASYNC.store(false, Ordering::Release);
+    // The drain thread (asleep: the ring is empty) must not write anything either, as before it
+    // exists: a line left queued with no one to write it would go unnoticed.
+    super::FLUSHING.store(true, Ordering::Release);
     SYNC_PROGRESS.store(0, Ordering::Relaxed);
     let dog = sync_watchdog(cpu);
     phase(cpu);
@@ -702,10 +708,18 @@ fn synchronously(phase: fn(usize)) {
     if let Some(d) = dog {
         d.join();
     }
+    // Before any other line (whose caller would write out what is left): every line queued
+    // had a caller or a holder that wrote it.
+    assert!(
+        drained(2000),
+        "synchronous output left lines queued with no one to write them: {}",
+        state()
+    );
     crate::info!("console-sync: done");
     assert!(drained(5000), "synchronous output left lines queued");
     let unreported = super::stats().unreported;
     ASYNC.store(true, Ordering::Release);
+    end_flush();
     assert_eq!(unreported, 0, "drops not reported");
 }
 
@@ -800,6 +814,141 @@ ktest!(
             .expect("spawn");
             locked.join();
             plain.join();
+        });
+    }
+);
+
+static MASKED_NS: AtomicU64 = AtomicU64::new(0);
+
+ktest!(
+    fn a_masked_synchronous_holder_writes_only_what_was_queued() {
+        // A line logged with interrupts masked that takes the transmitter writes what was
+        // queued then, not what other CPUs queue while it writes: they could keep its
+        // interrupts masked for as long as they log. The flood queues its lines without
+        // writing them (as lines do that find the transmitter taken), a little at a time, so
+        // the masked line finds the transmitter free and little queued, and the flood goes
+        // on while it writes.
+        let cpus: Vec<usize> = percpu::online_cpus().map(|c| c.id()).collect();
+        if !ASYNC.load(Ordering::Acquire) || cpus.len() < 2 {
+            crate::kprint!("  needs asynchronous output and 2 CPUs, skipped\n");
+            return;
+        }
+        synchronously(|cpu| {
+            let other = percpu::online_cpus()
+                .map(|c| c.id())
+                .find(|&c| c != cpu)
+                .unwrap();
+            // The flood ends by its own clock: an unbounded holder keeps its CPU's interrupts
+            // masked for as long as the flood goes on, timer interrupts included.
+            let flooder = crate::sched::spawn_on(other, "ktest-sync-flood", || {
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(200) {
+                    if QUEUED.load(Ordering::Acquire) < 512 {
+                        super::lock().push(
+                            b"console-sync: flood line, queued and left to the transmitter's holder\n",
+                            super::TX_RING,
+                        );
+                        SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    core::hint::spin_loop();
+                }
+                // Writes out what the flood left.
+                crate::info!("console-sync: flood over");
+            })
+            .expect("spawn");
+            crate::sched::sleep(Duration::from_millis(20));
+            let holder = crate::sched::spawn_on(cpu, "ktest-sync-masked", || {
+                let t0 = Instant::now();
+                {
+                    let mut g = SYNC_LOCK.lock();
+                    *g += 1;
+                    crate::info!("console-sync: logged with a spinlock held during a flood");
+                }
+                MASKED_NS.store(t0.elapsed().as_nanos() as u64, Ordering::Release);
+            })
+            .expect("spawn");
+            flooder.join();
+            holder.join();
+        });
+        let ns = MASKED_NS.load(Ordering::Acquire);
+        crate::kprint!("  the masked line took {} us\n", ns / 1000);
+        assert!(
+            ns < 20_000_000,
+            "a line logged with interrupts masked kept them masked {} us",
+            ns / 1000
+        );
+    }
+);
+
+static STRAND_LINE: AtomicUsize = AtomicUsize::new(0);
+
+/// The holder's side of [`lines_queued_during_a_bounded_holder_are_written`]: queues 256
+/// bytes that nobody writes, then logs a line with interrupts masked, which takes the
+/// transmitter with that as its bound. Short enough that its section stays under the
+/// interrupt watchdog's report (1 ms), whose line would write out what it left.
+fn strand_holder() {
+    let filler = [b'.'; 63];
+    for _ in 0..4 {
+        let mut c = super::lock();
+        c.push(&filler, super::TX_RING);
+        c.push(b"\n", super::TX_RING);
+    }
+    let _irq = crate::sync::IrqGuard::new();
+    crate::info!("console-sync: a bounded holder's line");
+    SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The other side: once the bounded holder writes, logs one line, interrupts masked or not
+/// (`STRAND_LINE` 1 or 2).
+fn strand_logger() {
+    let t0 = Instant::now();
+    while !(TX_BUSY.load(Ordering::Acquire) && super::lock().holder_end.is_some()) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "the bounded holder was never seen writing"
+        );
+        core::hint::spin_loop();
+    }
+    if STRAND_LINE.load(Ordering::Relaxed) == 1 {
+        let _irq = crate::sync::IrqGuard::new();
+        crate::info!("console-sync: logged with interrupts masked during a bounded holder");
+    } else {
+        crate::info!("console-sync: logged with interrupts enabled during a bounded holder");
+    }
+    SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+}
+
+ktest!(
+    fn lines_queued_during_a_bounded_holder_are_written() {
+        // A holder with interrupts masked writes only up to its bound; a line queued on another
+        // CPU while it writes must still go out with no later line to carry it: one logged with
+        // interrupts masked extends the bound, one logged with them enabled waits and writes
+        // the rest itself.
+        let cpus: Vec<usize> = percpu::online_cpus().map(|c| c.id()).collect();
+        if !ASYNC.load(Ordering::Acquire) || cpus.len() < 2 {
+            crate::kprint!("  needs asynchronous output and 2 CPUs, skipped\n");
+            return;
+        }
+        synchronously(|cpu| {
+            let other = percpu::online_cpus()
+                .map(|c| c.id())
+                .find(|&c| c != cpu)
+                .unwrap();
+            for round in [1, 2] {
+                STRAND_LINE.store(round, Ordering::Relaxed);
+                let logger = crate::sched::spawn_on(other, "ktest-sync-strand", strand_logger)
+                    .expect("spawn");
+                let holder = crate::sched::spawn_on(cpu, "ktest-sync-bounded", strand_holder)
+                    .expect("spawn");
+                holder.join();
+                logger.join();
+                assert!(
+                    drained(1000),
+                    "a line logged with interrupts {} while a bounded holder wrote was left queued: {}",
+                    if round == 1 { "masked" } else { "enabled" },
+                    state()
+                );
+            }
         });
     }
 );
