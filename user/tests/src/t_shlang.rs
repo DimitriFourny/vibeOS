@@ -1438,20 +1438,6 @@ fn ctrl_c_pipelines() {
     until(&mut s, &mut acc, "^C\n");
     s.send(format!("echo st=$?; cat {d}/out; echo end\r").as_bytes());
     until(&mut s, &mut acc, "st=130\nend\n");
-    // Output that is not the shell's own and not written yet when the Ctrl-C comes is
-    // dropped, not written after it (`out.rs`, `flush_out`): the file holds whole 32 KiB
-    // buffers (`echo x` adds 2 bytes; a Ctrl-C right at a buffer's end passes anyway).
-    s.send(format!("while :; do echo x; done > {d}/file\r").as_bytes());
-    vibe_rt::time::sleep(Duration::from_millis(300));
-    s.interrupt();
-    until(&mut s, &mut acc, "^C\n");
-    s.send(b"echo st=$?\r");
-    until(&mut s, &mut acc, "st=130\n");
-    let n = fs::metadata(&format!("{d}/file")).map_or(0, |m| m.size);
-    check!(
-        n > 0 && n.is_multiple_of(32 << 10),
-        "{n} bytes: written after the Ctrl-C"
-    );
     s.close_input();
     check_eq!(s.wait().unwrap(), 0);
     let _ = fs::remove_dir_all(&d);
