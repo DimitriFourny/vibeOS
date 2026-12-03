@@ -45,7 +45,8 @@ use alloc::vec::Vec;
 pub enum Event {
     /// Still editing.
     Pending,
-    /// Enter: the line (also added to the history).
+    /// Enter: the line (also added to the history, unless [`Editor::set_auto_history`] turned
+    /// that off).
     Line(String),
     /// Ctrl-C: the line was abandoned.
     Interrupt,
@@ -100,6 +101,8 @@ pub struct Editor {
     last_cr: bool,
     last_tab: bool,
     active: bool,
+    /// Enter adds the line to the history.
+    auto_history: bool,
 }
 
 impl Editor {
@@ -123,6 +126,7 @@ impl Editor {
             last_cr: false,
             last_tab: false,
             active: false,
+            auto_history: true,
         }
     }
 
@@ -196,6 +200,13 @@ impl Editor {
         out.extend_from_slice(b"^C\n");
         self.active = false;
         Event::Interrupt
+    }
+
+    /// Whether Enter adds the line to the history (on by default). A caller that joins lines
+    /// into one entry (a shell's multi-line command) turns it off and calls
+    /// [`Editor::add_history`] itself.
+    pub fn set_auto_history(&mut self, on: bool) {
+        self.auto_history = on;
     }
 
     /// Adds a line to the history (skipping blanks and repeats).
@@ -535,7 +546,9 @@ impl Editor {
         out.extend_from_slice(b"\n");
         self.active = false;
         let l = core::mem::take(&mut self.line);
-        self.add_history(&l);
+        if self.auto_history {
+            self.add_history(&l);
+        }
         Event::Line(l)
     }
 
@@ -860,6 +873,12 @@ mod tests {
         ed.start("$ ", &mut out);
         assert_eq!(feed(&mut ed, b"\x04"), Event::Eof);
         assert_eq!(ed.history(), ["echo hi"]);
+        // Without auto history, lines are the caller's to add.
+        ed.set_auto_history(false);
+        ed.start("$ ", &mut out);
+        assert_eq!(feed(&mut ed, b"ls\r"), Event::Line(String::from("ls")));
+        ed.add_history("ls; ls");
+        assert_eq!(ed.history(), ["echo hi", "ls; ls"]);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use sh::syntax::valid_name;
 use vibe_rt::time::DateTime;
-use vibe_rt::{env, sysinfo};
+use vibe_rt::sysinfo;
 
 use crate::Shell;
 
@@ -14,7 +14,9 @@ use crate::Shell;
 pub const NAMES: &[&str] = &[
     "cat", "cd", "clear", "cp", "date", "df", "echo", "exit", "export", "help", "history", "jobs",
     "kill", "ls", "mem", "mkdir", "mv", "poweroff", "ps", "pwd", "reboot", "rm", "rmdir", "run",
-    "shift", "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write",
+    "shift", "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write", ":", ".",
+    "[", "break", "continue", "false", "local", "printf", "read", "return", "set", "source",
+    "test", "true", "wait",
 ];
 
 /// `name` runs inside the shell rather than as `/bin/<name>`.
@@ -169,17 +171,21 @@ impl Shell {
     pub fn shell_builtin(&mut self, cmd: &str, args: &[&str]) -> bool {
         match cmd {
             "export" => self.export(args),
-            "unset" => {
-                for a in args {
-                    env::remove_var(a);
-                    self.locals.retain(|(k, _)| k != a);
+            "unset" => match args.split_first() {
+                Some((&"-f", names)) => {
+                    for a in names {
+                        alloc::rc::Rc::make_mut(&mut self.funcs).remove(*a);
+                    }
                 }
-            }
+                _ => {
+                    for a in args.iter().filter(|a| **a != "-v") {
+                        self.vars.unset(a);
+                    }
+                }
+            },
             "help" => self.help(),
             "shift" => self.shift(args.first().copied()),
-            "clear" => {
-                let _ = self.out.write(b"\x1b[H\x1b[2J\x1b[3J");
-            }
+            "clear" => self.out.push(b"\x1b[H\x1b[2J\x1b[3J"),
             "history" => {
                 let h: Vec<String> = self.term.editor.history().to_vec();
                 for (i, l) in h.iter().enumerate() {
@@ -223,31 +229,26 @@ impl Shell {
     /// `export` lists the exported variables; `export NAME[=value]...` exports them.
     fn export(&mut self, args: &[&str]) {
         if args.is_empty() {
-            for (k, v) in env::vars() {
-                out!(self, "{}={}\n", k, v);
+            let mut s = String::new();
+            for (k, v) in self.vars.iter().filter(|(_, v)| v.exported) {
+                s.push_str(k);
+                s.push('=');
+                s.push_str(&v.value);
+                s.push('\n');
             }
+            self.out.push(s.as_bytes());
             return;
         }
         for a in args {
             let (name, value) = match a.split_once('=') {
-                Some((n, v)) => (n, Some(String::from(v))),
+                Some((n, v)) => (n, Some(v)),
                 None => (*a, None),
             };
             if !valid_name(name) {
                 err!(self, "export: {}: not a valid name\n", name);
                 continue;
             }
-            let local = self.locals.iter().position(|(k, _)| k == name);
-            let value = match (value, local) {
-                (Some(v), _) => Some(v),
-                (None, Some(i)) => Some(self.locals[i].1.clone()),
-                // Unset and no value: nothing to pass on.
-                (None, None) => None,
-            };
-            self.locals.retain(|(k, _)| k != name);
-            if let Some(v) = value
-                && env::set_var(name, &v).is_err()
-            {
+            if self.vars.export(name, value).is_err() {
                 err!(self, "export: {}: invalid value\n", name);
             }
         }

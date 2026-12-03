@@ -52,7 +52,10 @@ extern crate alloc;
 /// Formatted output to the shell's (or the running builtin's) output.
 #[cfg(target_os = "none")]
 macro_rules! out {
-    ($sh:expr, $($arg:tt)*) => {{ let _ = core::fmt::Write::write_fmt(&mut $sh.out, format_args!($($arg)*)); }};
+    ($sh:expr, $($arg:tt)*) => {{
+        let _ = core::fmt::Write::write_fmt(&mut $sh.out, format_args!($($arg)*));
+        $sh.out_check();
+    }};
 }
 
 /// An error message from a builtin: printed like [`out!`], and the builtin's status is 1.
@@ -64,17 +67,25 @@ macro_rules! err {
 #[cfg(target_os = "none")]
 mod builtins;
 #[cfg(target_os = "none")]
+mod compound;
+#[cfg(target_os = "none")]
 mod console;
 #[cfg(target_os = "none")]
 mod exec;
 #[cfg(target_os = "none")]
 mod files;
 #[cfg(target_os = "none")]
+mod input;
+#[cfg(target_os = "none")]
+mod lang;
+#[cfg(target_os = "none")]
 mod out;
 #[cfg(target_os = "none")]
 mod shell;
 #[cfg(target_os = "none")]
 mod term;
+#[cfg(target_os = "none")]
+mod vars;
 
 #[cfg(target_os = "none")]
 use shell::Shell;

@@ -133,6 +133,7 @@ impl Shell {
     }
 
     fn cd(&mut self, p: &str) {
+        self.note_cd();
         match env::set_current_dir(p) {
             Ok(()) => {}
             Err(Error::NOT_DIR) => err!(self, "cd: {}: not a directory\n", p),
@@ -189,7 +190,7 @@ impl Shell {
                 let widths: Vec<usize> = refs.iter().map(|n| visible_width(n)).collect();
                 let mut buf = Vec::new();
                 write_columns(&refs, &widths, self.term.cols(), &mut buf);
-                let _ = self.out.write(&buf);
+                let _ = self.write_out(&buf);
             }
         }
     }
@@ -247,7 +248,7 @@ impl Shell {
                 match f.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Err(e) = self.out.write(&buf[..n]) {
+                        if let Err(e) = self.write_out(&buf[..n]) {
                             // The reader is gone (or the disk is full): stop.
                             self.failed = true;
                             if e != Error::PEER_CLOSED {
@@ -266,43 +267,11 @@ impl Shell {
     }
 
     fn cat_input(&mut self) {
-        let mut input = match self.builtin_in.take() {
-            Some(s) => s,
-            // A script's or a pipeline stage's input is its own (an interactive shell's is
-            // the person typing commands).
-            None if self.mode != crate::shell::Mode::Interactive => {
-                match self.input.handle().duplicate(vibe_rt::abi::rights::SAME) {
-                    Ok(h) => match vibe_rt::io::Stream::new(h) {
-                        Ok(s) => s,
-                        Err(_) => return,
-                    },
-                    Err(_) => return,
-                }
-            }
-            None => return err!(self, "usage: cat <file>... (or input from < or a pipe)\n"),
-        };
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match input.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    // Passed on as it comes (the input may be a person typing).
-                    if self
-                        .out
-                        .write(&buf[..n])
-                        .and_then(|_| self.out.flush())
-                        .is_err()
-                    {
-                        self.failed = true;
-                        break;
-                    }
-                }
-                Err(e) => {
-                    err!(self, "cat: {}\n", msg(e));
-                    break;
-                }
-            }
+        // An interactive shell's own input is the person typing commands.
+        if self.inputs.is_empty() && self.mode == crate::shell::Mode::Interactive {
+            return err!(self, "usage: cat <file>... (or input from < or a pipe)\n");
         }
+        self.copy_input();
     }
 
     /// `echo [-n] [-e] words...`.
@@ -324,7 +293,7 @@ impl Shell {
         if nl {
             text.push('\n');
         }
-        if self.out.write(text.as_bytes()).is_err() {
+        if self.write_out(text.as_bytes()).is_err() {
             self.failed = true;
         }
     }

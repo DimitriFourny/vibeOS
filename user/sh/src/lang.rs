@@ -1,0 +1,301 @@
+//! The language's builtins: `:`, `true`, `false`, `test`/`[`, `read`, `printf`, `set`,
+//! `local`, `return`, `break`, `continue`, `.`/`source`, `wait`, `exit`. They run in the shell
+//! (a loop of them starts no process).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sh::syntax::valid_name;
+use sh::{cond, printf, read};
+use vibe_rt::abi::WaitItem;
+use vibe_rt::abi::signals;
+use vibe_rt::handle::{wait_item, wait_many};
+use vibe_rt::tty::Control;
+use vibe_rt::{env, fs};
+
+use crate::Shell;
+use crate::exec::{Flow, status_of};
+use crate::shell::Mode;
+
+impl Shell {
+    /// Runs `w[0]` if it is one of these; `None` if not.
+    pub fn lang_builtin(&mut self, w: &[&str]) -> Option<Flow> {
+        let args = &w[1..];
+        let mut flow = Flow::Next;
+        let status = match w[0] {
+            ":" | "true" => 0,
+            "false" => 1,
+            "test" => self.test("test", args),
+            "[" => match args.split_last() {
+                Some((&"]", e)) => self.test("[", e),
+                _ => {
+                    out!(self, "[: missing ']'\n");
+                    2
+                }
+            },
+            "read" => match self.read(args) {
+                Some(s) => s,
+                None => return Some(Flow::Abort),
+            },
+            "printf" => self.printf(args),
+            "set" => self.set(args),
+            "local" => {
+                self.local(args);
+                self.failed as i32
+            }
+            "." | "source" => return Some(self.source(args)),
+            "wait" => match self.wait(args) {
+                Some(s) => s,
+                None => return Some(Flow::Abort),
+            },
+            "return" => {
+                if self.returnable == 0 {
+                    out!(self, "return: only in a function or a . file\n");
+                    1
+                } else {
+                    match number(args.first()) {
+                        Some(n) => {
+                            flow = Flow::Return;
+                            n.unwrap_or(self.status)
+                        }
+                        None => {
+                            out!(self, "return: {}: not a number\n", args[0]);
+                            2
+                        }
+                    }
+                }
+            }
+            "break" | "continue" => match number(args.first()) {
+                Some(n) if n.is_none_or(|n| n >= 1) => {
+                    if self.loops == 0 {
+                        out!(self, "{}: only in a loop\n", w[0]);
+                        1
+                    } else {
+                        let n = (n.unwrap_or(1) as u32).min(self.loops);
+                        flow = if w[0] == "break" {
+                            Flow::Break(n)
+                        } else {
+                            Flow::Continue(n)
+                        };
+                        0
+                    }
+                }
+                _ => {
+                    out!(self, "{}: {}: not a positive number\n", w[0], args[0]);
+                    2
+                }
+            },
+            "exit" => {
+                // Interactive `exit` ends with 0 (what the console and the terminal expect);
+                // a script's with the last status.
+                let dflt = if self.mode == Mode::Interactive && self.depth == 0 {
+                    0
+                } else {
+                    self.status
+                };
+                match number(args.first()) {
+                    Some(n) => {
+                        let c = n.unwrap_or(dflt);
+                        self.builtin_status = Some(c);
+                        return Some(Flow::Exit(c));
+                    }
+                    None => {
+                        out!(self, "exit: {}: not a number\n", args[0]);
+                        self.builtin_status = Some(2);
+                        return Some(Flow::Exit(2));
+                    }
+                }
+            }
+            _ => return None,
+        };
+        self.builtin_status = Some(status);
+        Some(flow)
+    }
+
+    fn test(&mut self, name: &str, args: &[&str]) -> i32 {
+        let mut stat = |p: &str| -> Option<(bool, u64)> {
+            if p.is_empty() {
+                return None;
+            }
+            fs::metadata(&env::absolute(p))
+                .ok()
+                .map(|m| (m.is_dir(), m.size))
+        };
+        match cond::test(args, &mut stat) {
+            Ok(v) => !v as i32,
+            Err(m) => {
+                out!(self, "{}: {}\n", name, m);
+                2
+            }
+        }
+    }
+
+    /// `read [-r] [NAME...]`; `None` on Ctrl-C.
+    fn read(&mut self, args: &[&str]) -> Option<i32> {
+        let mut raw = false;
+        let mut names: Vec<&str> = Vec::new();
+        for a in args {
+            match *a {
+                "-r" if names.is_empty() => raw = true,
+                n if valid_name(n) => names.push(n),
+                n => {
+                    out!(self, "read: {}: not a valid name\n", n);
+                    return Some(2);
+                }
+            }
+        }
+        if names.is_empty() {
+            names.push("REPLY");
+        }
+        let (line, end) = self.read_line(raw)?;
+        if end && line.is_empty() {
+            for n in &names {
+                let _ = self.vars.set(n, "");
+            }
+            return Some(1);
+        }
+        let ifs = self.vars.get("IFS").map(String::from);
+        let vals = read::fields(&line, names.len(), raw, ifs.as_deref());
+        for (n, v) in names.iter().zip(vals) {
+            if self.vars.set(n, &v).is_err() {
+                out!(self, "read: {}: invalid value\n", n);
+                return Some(2);
+            }
+        }
+        // A last line without its newline is read, and says the input ended.
+        Some(end as i32)
+    }
+
+    fn printf(&mut self, args: &[&str]) -> i32 {
+        let Some((f, rest)) = args.split_first() else {
+            out!(self, "usage: printf FORMAT [ARGUMENTS...]\n");
+            return 2;
+        };
+        let mut buf = Vec::new();
+        let e = printf::printf(f, rest, &mut buf);
+        let _ = self.write_out(&buf);
+        match e {
+            Some(m) => {
+                out!(self, "{}\n", m);
+                1
+            }
+            None => 0,
+        }
+    }
+
+    /// `set` (lists the variables), `set -e|+e|-x|+x...`, `set -- args`, `set args`.
+    fn set(&mut self, args: &[&str]) -> i32 {
+        if args.is_empty() {
+            let mut s = String::new();
+            for (k, v) in self.vars.iter() {
+                s.push_str(k);
+                s.push_str("='");
+                s.push_str(&v.value.replace('\'', "'\\''"));
+                s.push_str("'\n");
+            }
+            let _ = self.write_out(s.as_bytes());
+            return 0;
+        }
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            if a == "--" {
+                i += 1;
+                break;
+            }
+            let (on, flags) = match a.as_bytes().first() {
+                Some(b'-') if a.len() > 1 => (true, &a[1..]),
+                Some(b'+') if a.len() > 1 => (false, &a[1..]),
+                _ => break,
+            };
+            for c in flags.chars() {
+                match c {
+                    'e' => self.errexit = on,
+                    'x' => self.xtrace = on,
+                    _ => {
+                        out!(self, "set: -{}: not supported (only -e and -x)\n", c);
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if i < args.len() || args.last() == Some(&"--") {
+            let mut p = alloc::vec![self.params[0].clone()];
+            p.extend(args[i..].iter().map(|a| String::from(*a)));
+            self.params = p;
+        }
+        0
+    }
+
+    /// `wait [pid]`: for the background jobs (or that one); `None` on Ctrl-C (the jobs go on
+    /// running).
+    fn wait(&mut self, args: &[&str]) -> Option<i32> {
+        let want = match args.first() {
+            Some(a) => match a.parse::<u64>() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    out!(self, "wait: {}: not a process id\n", a);
+                    return Some(2);
+                }
+            },
+            None => None,
+        };
+        if want.is_some_and(|p| !self.jobs.iter().any(|j| j.pid == p)) {
+            return Some(127);
+        }
+        self.flush_out();
+        let mut status = 0;
+        let mut items: Vec<WaitItem> = Vec::new();
+        loop {
+            // Collect what has finished.
+            let mut i = 0;
+            while i < self.jobs.len() {
+                let j = &self.jobs[i];
+                let done = j
+                    .procs
+                    .iter()
+                    .all(|p| matches!(p.try_wait(), Ok(Some(_)) | Err(_)));
+                if done && want.is_none_or(|p| p == j.pid) {
+                    let j = self.jobs.remove(i);
+                    status = j
+                        .procs
+                        .last()
+                        .and_then(|p| p.try_wait().ok().flatten())
+                        .map_or(0, status_of);
+                } else {
+                    i += 1;
+                }
+            }
+            items.clear();
+            for j in self.jobs.iter().filter(|j| want.is_none_or(|p| p == j.pid)) {
+                for p in &j.procs {
+                    items.push(wait_item(p, signals::TERMINATED));
+                }
+            }
+            if items.is_empty() {
+                return Some(status);
+            }
+            let t = items.len();
+            if let Some(c) = &self.term.ctl {
+                items.push(wait_item(c, Control::SIGNALS));
+            } else if self.mode == Mode::Interactive {
+                items.push(wait_item(&self.input, signals::READABLE));
+            }
+            if wait_many(&mut items, None).is_err() {
+                return Some(status);
+            }
+            if items.len() > t && items[t].observed != 0 && self.check_interrupt() {
+                return None;
+            }
+        }
+    }
+}
+
+/// An optional numeric argument: `Some(None)` if absent, `None` if not a number.
+fn number(a: Option<&&str>) -> Option<Option<i32>> {
+    match a {
+        None => Some(None),
+        Some(a) => a.parse::<i32>().ok().map(Some),
+    }
+}

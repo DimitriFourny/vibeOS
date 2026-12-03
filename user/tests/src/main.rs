@@ -37,6 +37,7 @@ mod t_review;
 mod t_sched;
 mod t_secrets;
 mod t_shell;
+mod t_shlang;
 mod t_soak;
 mod t_ssh;
 mod t_stress;
@@ -224,6 +225,7 @@ static TESTS: &[&[Test]] = &[
     t_desktop::TESTS,
     t_term::TESTS,
     t_shell::TESTS,
+    t_shlang::TESTS,
     t_stress::TESTS,
     t_sched::TESTS,
     bench::TESTS,

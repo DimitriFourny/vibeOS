@@ -1,17 +1,23 @@
 //! The shell's state, its entry point (mode selection) and the process builtins (`ps`,
-//! `threads`, `mem`, `jobs`, `kill`, `poweroff`, `reboot`, `exit`).
+//! `threads`, `mem`, `jobs`, `kill`, `poweroff`, `reboot`).
 
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use sh::syntax::{self, Function};
 use vibe_rt::abi::{obj, state};
 use vibe_rt::io::Stream;
 use vibe_rt::process::{self, Process};
 use vibe_rt::tty::Control;
-use vibe_rt::{Error, Handle, env, fs, sysinfo};
+use vibe_rt::{Error, Handle, fs, sysinfo};
 
 use crate::exec::Flow;
-use crate::{files, out, term};
+use crate::input::In;
+use crate::out::{Out, Sink};
+use crate::vars::{Var, Vars};
+use crate::{files, term};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -25,35 +31,78 @@ pub enum Mode {
 
 /// A background job: the processes of one pipeline.
 pub struct Job {
-    /// The last command's pid (what `kill` and the messages use).
+    /// The last command's pid (what `kill`, `wait` and the messages use).
     pub pid: u64,
     pub name: String,
     pub procs: Vec<Process>,
 }
 
+pub type Funcs = Rc<BTreeMap<String, Rc<Function>>>;
+
+/// Deepest nesting of function calls, command substitutions and `.` (each also needs room
+/// on the stack: see [`STACK_MAX`]).
+pub const NEST_MAX: u32 = 200;
+/// Stack the shell lets nesting use (of the 1 MiB main stack): past it, the same error as
+/// [`NEST_MAX`] (debug builds have large frames).
+pub const STACK_MAX: usize = 640 * 1024;
+/// Largest script file.
+pub const SCRIPT_MAX: usize = syntax::TEXT_MAX;
+
 pub struct Shell {
+    /// The shell's own input, and bytes read from it but not consumed yet.
     pub input: Stream,
-    pub out: out::Out,
+    pub pending: Vec<u8>,
+    /// Redirected inputs of the commands running in the shell, innermost last.
+    pub inputs: Vec<In>,
+    pub out: Out,
+    /// Command substitutions being collected, innermost last.
+    pub sinks: Vec<Sink>,
     pub root: Option<Handle>,
     pub jobs: Vec<Job>,
-    /// Bytes read but not consumed yet.
-    pub pending: Vec<u8>,
+    /// `$!`.
+    pub last_job: Option<u64>,
     pub term: term::Term,
     pub mode: Mode,
-    /// Shell variables that are not exported (exported ones live in `vibe_rt::env`).
-    pub locals: Vec<(String, String)>,
+    pub vars: Vars,
+    pub funcs: Funcs,
     /// `$?`.
     pub status: i32,
     /// `$0` then the positional parameters `$1`...: this shell's own (never inherited).
     pub params: Vec<String>,
-    /// The running builtin printed an error (its status is 1).
+    /// The running builtin printed an error (its status is 1)...
     pub failed: bool,
-    /// Ctrl-C ended the foreground job: the rest of the command line is abandoned.
+    /// ...unless it set its status itself.
+    pub builtin_status: Option<i32>,
+    /// Ctrl-C (or the terminal hanging up): everything running is abandoned up to the prompt
+    /// (a script ends).
     pub interrupted: bool,
     /// The running builtin's output is redirected (no colours).
     pub redirected: bool,
-    /// Input of the running builtin (`< file`).
-    pub builtin_in: Option<Stream>,
+    /// `set -e`, `set -x`.
+    pub errexit: bool,
+    pub xtrace: bool,
+    /// Inside a condition (`if`, `while`, `until`, `!`, the left of `&&`/`||`): `set -e`
+    /// does not apply.
+    pub quiet: u32,
+    /// Loops around the running command (in this function or substitution).
+    pub loops: u32,
+    /// Function calls, substitutions and `.` files being run.
+    pub depth: u32,
+    /// `return` is allowed (in a function or a `.` file).
+    pub returnable: u32,
+    /// Per function call: the variables `local` (and prefix assignments) replaced.
+    pub frames: Vec<Vec<(String, Option<Var>)>>,
+    /// Per command substitution: the working directory before a `cd` in it.
+    pub cwd_saves: Vec<Option<String>>,
+    /// The status of the last command substitution (an assignment-only command's status).
+    pub subst_status: Option<i32>,
+    /// Errors say `<name>: line N:` (a script, multi-line `-c` text, a `.` file).
+    pub name: Option<String>,
+    pub line: u32,
+    /// Counts commands, to look for Ctrl-C every so often.
+    pub tick: u32,
+    /// The stack pointer at start.
+    pub stack_base: usize,
 }
 
 /// Where the shell starts and `cd` without arguments goes.
@@ -65,7 +114,15 @@ pub fn home() -> &'static str {
     }
 }
 
+/// An address on the current stack.
+#[inline(always)]
+pub fn stack_here() -> usize {
+    let x = 0u8;
+    core::hint::black_box(&x) as *const u8 as usize
+}
+
 pub fn main() -> i32 {
+    let stack_base = stack_here();
     let (Some(i), Some(o)) = (
         process::take_startup_handle(0),
         process::take_startup_handle(1),
@@ -93,28 +150,54 @@ pub fn main() -> i32 {
     };
     let mut sh = Shell {
         input,
-        out: out::Out::new(out),
+        pending: Vec::new(),
+        inputs: Vec::new(),
+        out: Out::stream(out),
+        sinks: Vec::new(),
         root,
         jobs: Vec::new(),
-        pending: Vec::new(),
+        last_job: None,
         term: term::Term::new(ctl, mode),
         mode,
-        locals: Vec::new(),
+        vars: Vars::from_env(),
+        funcs: Rc::new(BTreeMap::new()),
         status: 0,
         params: alloc::vec![String::from("sh")],
         failed: false,
+        builtin_status: None,
         interrupted: false,
         redirected: false,
-        builtin_in: None,
+        errexit: false,
+        xtrace: false,
+        quiet: 0,
+        loops: 0,
+        depth: 0,
+        returnable: 0,
+        frames: Vec::new(),
+        cwd_saves: Vec::new(),
+        subst_status: None,
+        name: None,
+        line: 0,
+        tick: 0,
+        stack_base,
     };
-    match (mode, args.as_slice()) {
+    let code = match (mode, args.as_slice()) {
         (Mode::Stage, [_, w @ ..]) if !w.is_empty() => sh.stage(w),
         // POSIX: after the commands, `$0` and then `$1`...
-        (Mode::Script, ["-c", text, rest @ ..]) => sh.script(text, rest),
-        (Mode::Script, [path, ..]) if !path.starts_with('-') => match fs::read_to_string(path) {
-            Ok(text) => sh.script(&text, &args),
-            Err(e) => {
-                out!(sh, "sh: {}: {}\n", path, files::msg(e));
+        (Mode::Script, ["-c", text, rest @ ..]) => {
+            // Text of several lines (a script given as an argument): errors say where.
+            if text.trim_end_matches('\n').contains('\n') {
+                sh.name = Some(String::from(rest.first().copied().unwrap_or("sh")));
+            }
+            sh.script(text, rest)
+        }
+        (Mode::Script, [path, ..]) if !path.starts_with('-') => match read_script(path) {
+            Ok(text) => {
+                sh.name = Some(String::from(*path));
+                sh.script(&text, &args)
+            }
+            Err(m) => {
+                out!(sh, "sh: {}: {}\n", path, m);
                 127
             }
         },
@@ -126,7 +209,32 @@ pub fn main() -> i32 {
             );
             2
         }
+    };
+    sh.flush_out();
+    code
+}
+
+/// A script file's text (or why not).
+pub fn read_script(path: &str) -> Result<String, &'static str> {
+    let f = fs::File::open(path).map_err(files::msg)?;
+    let m = f.metadata().map_err(files::msg)?;
+    if m.is_dir() {
+        return Err("is a directory");
     }
+    if m.size as usize > SCRIPT_MAX {
+        return Err("script larger than 1 MiB");
+    }
+    let mut buf = alloc::vec![0u8; m.size as usize];
+    let mut at = 0;
+    while at < buf.len() {
+        match f.read(&mut buf[at..]) {
+            Ok(0) => break,
+            Ok(n) => at += n,
+            Err(e) => return Err(files::msg(e)),
+        }
+    }
+    buf.truncate(at);
+    String::from_utf8(buf).map_err(|_| "not text (UTF-8)")
 }
 
 impl Shell {
@@ -136,10 +244,10 @@ impl Shell {
         out!(self, "{}vibeOS shell. Type 'help'.\n", nl);
         loop {
             self.reap(true);
-            let Some(line) = self.next_line() else {
+            let Some(text) = self.read_command() else {
                 return 0;
             };
-            if let Flow::Exit(code) = self.run_text(&line) {
+            if let Flow::Exit(code) = self.run_text(&text) {
                 return code;
             }
         }
@@ -152,66 +260,50 @@ impl Shell {
         }
         match self.run_text(text) {
             Flow::Exit(code) => code,
-            Flow::Next => self.status,
+            _ => self.status,
         }
     }
 
     /// `sh --builtin name args...`.
     fn stage(&mut self, w: &[&str]) -> i32 {
-        self.failed = false;
-        if let Some(code) = self.builtin(w) {
-            return code;
-        }
-        let _ = self.out.flush();
-        self.failed as i32
+        let code = match self.builtin(w) {
+            Flow::Exit(c) => c,
+            _ => self.status,
+        };
+        self.flush_out();
+        code
     }
 
-    /// Runs builtin `w[0]` (see [`crate::builtins::is_builtin`]). `Some(code)` from `exit`
-    /// means the shell must exit; otherwise the status is in `self.failed`.
-    pub fn builtin(&mut self, w: &[&str]) -> Option<i32> {
-        if self.file_command(w[0], &w[1..]) || self.shell_builtin(w[0], &w[1..]) {
-            return None;
-        }
-        match w[0] {
+    /// Process and system builtins; `false` if `cmd` is not one.
+    pub fn proc_builtin(&mut self, cmd: &str, args: &[&str]) -> bool {
+        match cmd {
             "ps" => self.ps(),
             "threads" => self.threads(),
             "mem" => self.mem(),
             "jobs" => {
                 self.reap(false);
+                let mut s = String::new();
                 for j in &self.jobs {
-                    out!(self, "{:>5} {}\n", j.pid, j.name);
+                    s.push_str(&alloc::format!("{:>5} {}\n", j.pid, j.name));
+                }
+                self.out.push(s.as_bytes());
+            }
+            "kill" => self.kill(args.first().copied()),
+            "poweroff" | "reboot" => {
+                if self.root.is_none() {
+                    err!(self, "{}: not permitted\n", cmd);
+                    return true;
+                }
+                out!(self, "{}...\n", cmd);
+                // Say it before the machine goes.
+                self.flush_out();
+                if let Some(r) = &self.root {
+                    let _ = sysinfo::poweroff(r, cmd == "reboot");
                 }
             }
-            "kill" => self.kill(w.get(1).copied()),
-            "poweroff" | "reboot" => match &self.root {
-                Some(r) => {
-                    out!(self, "{}...\n", w[0]);
-                    // Say it before the machine goes.
-                    let _ = self.out.flush();
-                    let _ = sysinfo::poweroff(r, w[0] == "reboot");
-                }
-                None => err!(self, "{}: not permitted\n", w[0]),
-            },
-            "exit" => {
-                // Interactive `exit` ends with 0 (what the console and the terminal expect);
-                // a script's with the last status.
-                let dflt = if self.mode == Mode::Interactive {
-                    0
-                } else {
-                    self.status
-                };
-                return match w.get(1).map(|a| a.parse::<i32>()) {
-                    None => Some(dflt),
-                    Some(Ok(c)) => Some(c),
-                    Some(Err(_)) => {
-                        err!(self, "exit: {}: not a number\n", w[1]);
-                        Some(2)
-                    }
-                };
-            }
-            _ => err!(self, "sh: {}: not a builtin\n", w[0]),
+            _ => return false,
         }
-        None
+        true
     }
 
     fn ps(&mut self) {
@@ -343,25 +435,9 @@ impl Shell {
         }
     }
 
-    /// The value of a variable (exported or not).
-    pub fn lookup(&self, name: &str) -> Option<String> {
-        env::var(name).or_else(|| {
-            self.locals
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone())
-        })
-    }
-
-    /// `NAME=value`: an exported variable stays exported.
-    pub fn assign(&mut self, name: &str, value: &str) {
-        if env::var(name).is_some() {
-            let _ = env::set_var(name, value);
-        } else if let Some(e) = self.locals.iter_mut().find(|(k, _)| k == name) {
-            e.1 = String::from(value);
-        } else {
-            self.locals.push((String::from(name), String::from(value)));
-        }
+    /// The nesting of functions, substitutions and `.` files may grow by one.
+    pub fn may_nest(&self) -> bool {
+        self.depth < NEST_MAX && self.stack_base.saturating_sub(stack_here()) < STACK_MAX
     }
 }
 

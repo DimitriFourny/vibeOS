@@ -28,9 +28,11 @@ use vibe_rt::abi::{limits, obj, signals};
 use vibe_rt::env;
 use vibe_rt::fs::{self, path};
 use vibe_rt::handle::{wait_item, wait_many};
-use vibe_rt::lineedit::{Complete, Editor, Event};
+use vibe_rt::lineedit::{Complete, Editor, Event, NoComplete};
 use vibe_rt::session::{Child, Interrupted};
 use vibe_rt::tty::{Control, Notice, WinSize};
+
+use sh::syntax;
 
 use crate::Shell;
 use crate::shell::Mode;
@@ -42,7 +44,7 @@ pub struct Term {
     pub size: WinSize,
     /// Colours (and the window title) on.
     pub color: bool,
-    scratch: Vec<u8>,
+    pub scratch: Vec<u8>,
 }
 
 impl Term {
@@ -120,13 +122,57 @@ impl Complete for Completer {
     }
 }
 
+/// What editing a line gave.
+pub enum Got {
+    Line(String),
+    /// Ctrl-C: the line was abandoned.
+    Cancel,
+    Eof,
+}
+
+/// Look for Ctrl-C every this many commands (a syscall; cheap next to a command).
+const POLL_EVERY: u32 = 32;
+
 impl Shell {
-    /// Reads the next command line (prompt included). `None` at end of input.
-    pub fn next_line(&mut self) -> Option<String> {
+    /// Reads the next command (prompt included): a line, and more lines while the text is an
+    /// unfinished construct (`if` without `fi`, an open quote...), after a `> ` prompt. The
+    /// whole is one history entry. `None` at end of input.
+    pub fn read_command(&mut self) -> Option<String> {
+        self.interrupted = false;
         let mut ed = core::mem::replace(&mut self.term.editor, Editor::new(2));
-        let r = self.edit(&mut ed);
+        ed.set_auto_history(false);
+        let cwd = env::current_dir();
+        let prompt = self.prompt(&cwd);
+        let mut text = match self.edit(&mut ed, &prompt, true) {
+            Got::Line(l) => l,
+            Got::Cancel => String::new(),
+            Got::Eof => {
+                self.term.editor = ed;
+                return None;
+            }
+        };
+        loop {
+            match syntax::parse_script(&text) {
+                Err(e) if e.incomplete => {}
+                _ => break,
+            }
+            match self.edit(&mut ed, "> ", false) {
+                Got::Line(l) => {
+                    text.push('\n');
+                    text.push_str(&l);
+                }
+                // Ctrl-C drops the whole construct.
+                Got::Cancel => {
+                    text.clear();
+                    break;
+                }
+                // The end: run what there is (its error says what is missing).
+                Got::Eof => break,
+            }
+        }
+        ed.add_history(&syntax::history_line(&text));
         self.term.editor = ed;
-        r
+        Some(text)
     }
 
     fn prompt(&self, cwd: &str) -> String {
@@ -137,11 +183,13 @@ impl Shell {
         }
     }
 
-    fn edit(&mut self, ed: &mut Editor) -> Option<String> {
+    /// Edits one line after `prompt`. `main`: the command prompt (window title, the mark
+    /// for unfinished output, completion).
+    pub fn edit(&mut self, ed: &mut Editor, prompt: &str, main: bool) -> Got {
         let mut buf = core::mem::take(&mut self.term.scratch);
         buf.clear();
         let cwd = env::current_dir();
-        if self.term.color {
+        if main && self.term.color {
             // The window title, and zsh's trick for output that did not end its line: a
             // marker, then spaces up to the margin; at column 0 they end exactly there and
             // the prompt overwrites them, otherwise they wrap and the marker stays.
@@ -150,12 +198,13 @@ impl Shell {
             buf.extend_from_slice(b"\x07\x1b[2;7m%\x1b[0m");
             buf.resize(buf.len() + self.term.cols() - 1, b' ');
             buf.extend_from_slice(b"\r\x1b[K");
-        } else if self.out.last != b'\n' {
+        } else if main && self.out.last != b'\n' {
             buf.push(b'\n');
         }
         ed.set_cols(self.term.cols(), &mut buf);
-        ed.start(&self.prompt(&cwd), &mut buf);
+        ed.start(prompt, &mut buf);
         let mut c = Completer { cwd };
+        let mut none = NoComplete;
         let result = loop {
             if !self.pending.is_empty() {
                 // A Ctrl-C that came while a command ran discards the type-ahead read
@@ -166,43 +215,46 @@ impl Shell {
                 {
                     break r;
                 }
-                let (ev, used) = ed.feed_bytes(&self.pending, &mut buf, &mut c);
+                let comp: &mut dyn Complete = if main { &mut c } else { &mut none };
+                let (ev, used) = ed.feed_bytes(&self.pending, &mut buf, comp);
                 self.pending.drain(..used);
                 match ev {
                     Event::Pending => {}
-                    Event::Line(l) => break Some(l),
+                    Event::Line(l) => break Got::Line(l),
                     // The byte 0x03 (no control channel): what follows it was typed after.
-                    Event::Interrupt => break Some(String::new()),
-                    Event::Eof => break None,
+                    Event::Interrupt => break Got::Cancel,
+                    Event::Eof => break Got::Eof,
                 }
             }
-            let _ = self.out.write(&buf);
+            self.out.push(&buf);
             buf.clear();
-            let _ = self.out.flush();
+            self.flush_out();
+            if self.interrupted {
+                // A Ctrl-C while the prompt waited for room in the output.
+                self.interrupted = false;
+                ed.interrupt(&mut buf);
+                break Got::Cancel;
+            }
             let i = self.wait_input();
             if let Some(r) = self.at_prompt(i, ed, &mut buf) {
                 break r;
             }
         };
-        let _ = self.out.write(&buf);
+        self.out.push(&buf);
+        self.flush_out();
         self.term.scratch = buf;
         result
     }
 
     /// Applies `i` to the line being edited; `Some(result)` ends the line.
-    fn at_prompt(
-        &mut self,
-        i: Input,
-        ed: &mut Editor,
-        buf: &mut Vec<u8>,
-    ) -> Option<Option<String>> {
+    fn at_prompt(&mut self, i: Input, ed: &mut Editor, buf: &mut Vec<u8>) -> Option<Got> {
         match i {
             Input::Bytes => None,
-            Input::Eof => Some(None),
+            Input::Eof => Some(Got::Eof),
             Input::Interrupt => {
                 ed.interrupt(buf);
                 self.discard_type_ahead();
-                Some(Some(String::new()))
+                Some(Got::Cancel)
             }
             Input::Resized => {
                 ed.set_cols(self.term.cols(), buf);
@@ -298,15 +350,127 @@ impl Shell {
         }
     }
 
+    /// In plain interactive mode Ctrl-C is the byte 0x03 in the shell's input: reads what is
+    /// there (kept in `pending`, what was typed before the Ctrl-C dropped) and says whether it
+    /// came.
+    fn plain_ctrl_c(&mut self) -> bool {
+        let mut buf = [0u8; 64];
+        match self.input.try_read(&mut buf) {
+            Ok(n) => match buf[..n].iter().position(|&b| b == 0x03) {
+                // In-band, so exact: what was typed before it is dropped, what follows is
+                // kept.
+                Some(i) => {
+                    self.pending.clear();
+                    self.pending.extend_from_slice(&buf[i + 1..n]);
+                    true
+                }
+                None => {
+                    self.pending.extend_from_slice(&buf[..n]);
+                    false
+                }
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Ctrl-C (seen by the shell itself, not by a program it waits for): everything running
+    /// is abandoned, type-ahead with it.
+    pub fn on_interrupt(&mut self) {
+        if self.interrupted {
+            return;
+        }
+        self.interrupted = true;
+        self.status = 130;
+        if self.term.ctl.is_some() {
+            self.discard_type_ahead();
+        }
+        self.out.push(b"^C\n");
+    }
+
+    /// Looks for Ctrl-C now; `true` if everything must stop.
+    pub fn check_interrupt(&mut self) -> bool {
+        if self.term.ctl.is_some() {
+            match self.control() {
+                Some(Input::Interrupt) => self.on_interrupt(),
+                Some(Input::Eof) => {
+                    self.interrupted = true;
+                    self.status = 130;
+                }
+                _ => {}
+            }
+        } else if self.mode == Mode::Interactive && self.plain_ctrl_c() {
+            self.on_interrupt();
+        }
+        self.interrupted
+    }
+
+    /// Called for every command and loop turn: `true` if the shell must stop what it runs
+    /// (Ctrl-C, or its output is gone). Looks for Ctrl-C every [`POLL_EVERY`] calls, so a
+    /// loop of builtins runs flat out and still stops at once.
+    pub fn poll(&mut self) -> bool {
+        if self.interrupted || self.out.broken {
+            return true;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if !self.tick.is_multiple_of(POLL_EVERY) {
+            return false;
+        }
+        self.check_interrupt()
+    }
+
+    /// Waits until handle `raw` shows one of `sig`, draining the substitutions' channels
+    /// meanwhile. `false` if Ctrl-C came first.
+    pub fn block_on(&mut self, raw: u32, sig: u32) -> bool {
+        let mut items: Vec<WaitItem> = Vec::with_capacity(2 + self.sinks.len());
+        loop {
+            items.clear();
+            items.push(WaitItem {
+                handle: raw,
+                signals: sig,
+                ..Default::default()
+            });
+            let plain = self.term.ctl.is_none()
+                && self.mode == Mode::Interactive
+                && raw != self.input.handle().raw();
+            if let Some(c) = &self.term.ctl {
+                items.push(wait_item(c, Control::SIGNALS));
+            } else if plain {
+                items.push(wait_item(&self.input, signals::READABLE));
+            }
+            let extra = items.len();
+            for s in &self.sinks {
+                if let Some((_, r)) = &s.chan {
+                    items.push(wait_item(r.handle(), signals::READABLE));
+                }
+            }
+            if wait_many(&mut items, None).is_err() {
+                return true;
+            }
+            for s in self.sinks.iter_mut() {
+                s.drain();
+            }
+            if extra == 2 && items[1].observed != 0 && self.check_interrupt() {
+                return false;
+            }
+            if items[0].observed & sig != 0 {
+                return true;
+            }
+        }
+    }
+
     /// Waits until every started child has exited, filling `codes`. Ctrl-C is applied to
     /// each running child (delivered if it catches it, otherwise it is terminated); window
-    /// sizes are forwarded; the terminal hanging up terminates them all.
+    /// sizes are forwarded; the terminal hanging up terminates them all. The substitutions'
+    /// channels are drained meanwhile (a substitution's output past its limit ends its
+    /// programs).
     pub fn wait_children(&mut self, kids: &mut [Option<Child>], codes: &mut [Option<i64>]) {
-        let _ = self.out.flush();
+        self.flush_out();
         // In plain interactive mode the programs have no input of their own: the shell
         // reads its input for 0x03. Scripts never read it (their programs do).
         let plain_ctrl_c = self.term.ctl.is_none() && self.mode == Mode::Interactive;
         let mut items: Vec<WaitItem> = Vec::with_capacity(2 * kids.len() + 1);
+        let mut delivered = false;
+        let mut over = false;
         loop {
             items.clear();
             for (k, c) in kids.iter_mut().zip(codes.iter_mut()) {
@@ -335,36 +499,38 @@ impl Shell {
             } else if plain_ctrl_c {
                 items.push(wait_item(&self.input, signals::READABLE));
             }
+            let has_ev = items.len() > t;
+            for s in &self.sinks {
+                if let Some((_, r)) = &s.chan {
+                    items.push(wait_item(r.handle(), signals::READABLE));
+                }
+            }
             if wait_many(&mut items, None).is_err() {
                 vibe_rt::time::sleep(vibe_rt::time::Duration::from_millis(10));
                 continue;
             }
+            for s in self.sinks.iter_mut() {
+                s.drain();
+            }
+            if !over && self.sinks.last().is_some_and(|s| s.over) {
+                // A substitution's output is over its limit: its programs are stopped.
+                over = true;
+                for k in kids.iter_mut().flatten() {
+                    k.kill();
+                }
+            }
             for k in kids.iter_mut().flatten() {
                 k.read_control();
             }
-            if items.len() == t || items[t].observed == 0 {
+            if !has_ev || items[t].observed == 0 {
                 continue;
             }
             let ev = if self.term.ctl.is_some() {
                 self.control()
+            } else if self.plain_ctrl_c() {
+                Some(Input::Interrupt)
             } else {
-                let mut buf = [0u8; 64];
-                match self.input.try_read(&mut buf) {
-                    Ok(n) => match buf[..n].iter().position(|&b| b == 0x03) {
-                        // In-band, so exact: what was typed before it is dropped, what
-                        // follows is kept.
-                        Some(i) => {
-                            self.pending.clear();
-                            self.pending.extend_from_slice(&buf[i + 1..n]);
-                            Some(Input::Interrupt)
-                        }
-                        None => {
-                            self.pending.extend_from_slice(&buf[..n]);
-                            None
-                        }
-                    },
-                    Err(_) => None,
-                }
+                None
             };
             let live = kids
                 .iter_mut()
@@ -373,7 +539,7 @@ impl Shell {
                 .filter_map(|(k, _)| k.as_mut());
             match ev {
                 Some(Input::Interrupt) => {
-                    let (mut killed, mut delivered) = (false, false);
+                    let mut killed = false;
                     for k in live {
                         match k.interrupt() {
                             Interrupted::Killed => killed = true,
@@ -388,8 +554,8 @@ impl Shell {
                     }
                     if killed && !self.interrupted {
                         self.interrupted = true;
-                        out!(self, "^C\n");
-                        let _ = self.out.flush();
+                        self.out.push(b"^C\n");
+                        self.flush_out();
                     }
                 }
                 Some(Input::Resized) => {
@@ -407,7 +573,15 @@ impl Shell {
                 Some(Input::Bytes) | None => {}
             }
         }
-        let _ = self.out.flush();
+        for s in self.sinks.iter_mut() {
+            s.drain();
+        }
+        // A program that caught the Ctrl-C and then ended with 130 (a shell running a
+        // script, most often) was interrupted: so is what this shell runs.
+        if delivered && codes.last().copied().flatten() == Some(130) {
+            self.interrupted = true;
+        }
+        self.flush_out();
     }
 }
 
