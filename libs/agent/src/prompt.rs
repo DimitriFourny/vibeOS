@@ -22,11 +22,23 @@ pub fn system(workspace: &str, programs: &str, agents_md: Option<&str>) -> Strin
          system image.\n\n",
     );
     s.push_str(
-        "The run tool runs a command line with /bin/sh -c in the workspace directory. The shell \
-         has pipes, `;`, `&&`, `||`, `>`, `>>`, `<`, `$VAR` and `*`/`?` patterns, and builtins \
-         such as ls, cat, cd, cp, mv, rm, mkdir, echo; it has no if/for/while, no command \
-         substitution, no here-documents and no `2>` (errors share the output). Text tools: \
-         grep (fixed strings, -i -n -v -r -l), head, tail, wc, find (-name, -type), env. \
+        "The run tool runs a command line with /bin/sh -c in the workspace directory. /bin/sh is \
+         a small bash-like language: if/while/for/case, functions with local, $(...), $((...)), \
+         [[ ]], ${x/a/b}-style expansions, here-documents, set -euo pipefail, and builtins such \
+         as ls, cat, cd, cp, mv, rm, mkdir, echo, printf, read, seq, date, mktemp. It differs \
+         from bash: a variable is never split ($x is always one word; only an unquoted $(...) \
+         splits at whitespace); there are no arrays (use positional parameters: set -- a b; \
+         \"$@\"); there is one output stream, so error messages go with the output (2>&1, >&2 \
+         and 2>/dev/null are accepted and do nothing: x=$(cmd 2>/dev/null) still captures \
+         cmd's error text, so test the exit status instead); eval, trap, subshells ( ) and =~ \
+         fail with a message that says what to use instead; a syntax error anywhere stops the \
+         whole script before any of it runs. Text tools: grep (fixed strings by default, -E \
+         for regex; -i -n -v -r -l -c -o -w), head, tail, wc, find (-name, -type), env, sort, \
+         uniq, cut, tr, sed (basic regex by default, -E for extended, -i edits in place; no \
+         hold space or branches), diff -u and patch -p N (unified diffs, each file written \
+         whole or not at all). Regexes are POSIX leftmost-longest with \\d \\w \\s \\b and \
+         no back-references. Archives: tar -czf out.tgz DIR, tar -xf a.tgz -C DIR (gzip \
+         detected; -t lists), gzip, gunzip, zcat, unzip [-l] [-o] [-d DIR] a.zip. \
          Programs in /bin: ",
     );
     s.push_str(programs);
