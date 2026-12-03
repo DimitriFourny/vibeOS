@@ -168,15 +168,19 @@ impl Console {
         QUEUED.store(self.len, Ordering::Release);
     }
 
-    /// Appends as much of `b` as fits below `limit` bytes queued, up to its last newline if it
-    /// does not all fit and has one there (so a kernel line queued meanwhile does not land
-    /// inside a line); returns how much.
+    /// Appends as much of `b` as fits below `limit` bytes queued, in whole lines if it does not
+    /// all fit (so a kernel line queued meanwhile does not land inside a line): nothing if its
+    /// first line does not fit yet, a piece of a line only if it is longer than `limit`. Returns
+    /// how much.
     fn push(&mut self, b: &[u8], limit: usize) -> usize {
         let mut n = b.len().min(limit.saturating_sub(self.len));
-        if n < b.len()
-            && let Some(nl) = b[..n].iter().rposition(|&c| c == b'\n')
-        {
-            n = nl + 1;
+        if n < b.len() {
+            n = match b[..n].iter().rposition(|&c| c == b'\n') {
+                Some(nl) => nl + 1,
+                // Its first line fits once there is room (scan bounded by `limit`).
+                None if b[n..b.len().min(limit)].contains(&b'\n') => 0,
+                None => n,
+            };
         }
         self.put(0, &b[..n]);
         self.commit(n);
@@ -211,10 +215,16 @@ impl Console {
     }
 
     /// Queues the report of dropped lines, if any and if it fits (before what comes next).
+    #[inline]
     fn report_dropped(&mut self) {
-        if self.dropped == 0 {
-            return;
+        if self.dropped != 0 {
+            self.report_dropped_now();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_dropped_now(&mut self) {
         let dropped = self.dropped;
         if self.try_line(
             Some(Level::Warn),
@@ -338,7 +348,7 @@ fn transmit_burst(may_yield: bool) -> bool {
             // Its holder may be a thread this one preempted.
             while TX_BUSY.load(Ordering::Acquire) {
                 if may_yield {
-                    crate::sched::yield_now();
+                    yield_cpu();
                 }
                 core::hint::spin_loop();
             }
@@ -378,6 +388,13 @@ impl Write for RingWriter<'_> {
     }
 }
 
+/// Length of `b`'s first line, its newline included (all of `b` if it has none).
+fn first_line(b: &[u8]) -> usize {
+    b.iter()
+        .position(|&c| c == b'\n')
+        .map_or(b.len(), |i| i + 1)
+}
+
 /// What follows a kernel line's header.
 #[derive(Clone, Copy)]
 enum Body<'a> {
@@ -411,33 +428,72 @@ impl Write for LineBuf {
     }
 }
 
-/// The console lock. Self-test builds also measure how long each section keeps it, waiting
-/// for it included ([`take_longest_section`]): the console's own share of the time IRQs are
-/// masked, which the tests bound.
-#[cfg(not(feature = "selftest"))]
-#[inline]
-fn lock() -> crate::sync::SpinLockGuard<'static, Console> {
-    CONSOLE.lock()
+/// The console lock. Taking and releasing it are not inlined: a dozen call sites, none hot
+/// enough to pay for copies of the lock's code (a release may reschedule). Self-test builds
+/// also measure how long each section keeps it, waiting for it included
+/// ([`take_longest_section`]): the console's own share of the time IRQs are masked, which the
+/// tests bound.
+#[inline(never)]
+#[cfg_attr(feature = "selftest", track_caller)]
+fn lock() -> Held {
+    let t0 = section::ticks();
+    Held::new(CONSOLE.lock(), t0)
 }
 
-#[cfg(not(feature = "selftest"))]
-#[inline]
-fn try_lock() -> Option<crate::sync::SpinLockGuard<'static, Console>> {
-    CONSOLE.try_lock()
+#[inline(never)]
+#[cfg_attr(feature = "selftest", track_caller)]
+fn try_lock() -> Option<Held> {
+    let t0 = section::ticks();
+    CONSOLE.try_lock().map(|g| Held::new(g, t0))
 }
 
-#[cfg(feature = "selftest")]
-#[track_caller]
-fn lock() -> section::Held {
-    let t0 = crate::time::ticks();
-    section::Held::new(CONSOLE.lock(), t0)
+/// A console lock section.
+struct Held {
+    guard: core::mem::ManuallyDrop<crate::sync::SpinLockGuard<'static, Console>>,
+    #[cfg(feature = "selftest")]
+    t0: u64,
+    #[cfg(feature = "selftest")]
+    t1: u64,
 }
 
-#[cfg(feature = "selftest")]
-#[track_caller]
-fn try_lock() -> Option<section::Held> {
-    let t0 = crate::time::ticks();
-    CONSOLE.try_lock().map(|g| section::Held::new(g, t0))
+impl Held {
+    #[cfg_attr(not(feature = "selftest"), allow(unused_variables))]
+    fn new(guard: crate::sync::SpinLockGuard<'static, Console>, t0: u64) -> Self {
+        Held {
+            guard: core::mem::ManuallyDrop::new(guard),
+            #[cfg(feature = "selftest")]
+            t0,
+            #[cfg(feature = "selftest")]
+            t1: section::ticks(),
+        }
+    }
+}
+
+impl core::ops::Deref for Held {
+    type Target = Console;
+    fn deref(&self) -> &Console {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Console {
+        &mut self.guard
+    }
+}
+
+impl Drop for Held {
+    #[inline(never)]
+    fn drop(&mut self) {
+        #[cfg(feature = "selftest")]
+        {
+            let t = section::ticks();
+            section::LONGEST.fetch_max(t.wrapping_sub(self.t0), Ordering::Relaxed);
+            section::LONGEST_HOLD.fetch_max(t.wrapping_sub(self.t1), Ordering::Relaxed);
+        }
+        // SAFETY: dropped once, here; the field is not used again.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.guard) };
+    }
 }
 
 /// Longest console lock section since the previous call, in ns: from the call that takes the
@@ -449,50 +505,26 @@ pub fn take_longest_section() -> (u64, u64) {
     (ns(&section::LONGEST), ns(&section::LONGEST_HOLD))
 }
 
-#[cfg(feature = "selftest")]
 mod section {
-    use core::ops::{Deref, DerefMut};
-    use core::sync::atomic::{AtomicU64, Ordering};
-
-    use super::Console;
-    use crate::sync::SpinLockGuard;
+    #[cfg(feature = "selftest")]
+    use core::sync::atomic::AtomicU64;
 
     /// In counter ticks.
+    #[cfg(feature = "selftest")]
     pub(super) static LONGEST: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "selftest")]
     pub(super) static LONGEST_HOLD: AtomicU64 = AtomicU64::new(0);
 
-    pub(super) struct Held {
-        guard: SpinLockGuard<'static, Console>,
-        t0: u64,
-        t1: u64,
+    #[cfg(feature = "selftest")]
+    #[inline]
+    pub(super) fn ticks() -> u64 {
+        crate::time::ticks()
     }
 
-    impl Held {
-        pub(super) fn new(guard: SpinLockGuard<'static, Console>, t0: u64) -> Self {
-            let t1 = crate::time::ticks();
-            Held { guard, t0, t1 }
-        }
-    }
-
-    impl Deref for Held {
-        type Target = Console;
-        fn deref(&self) -> &Console {
-            &self.guard
-        }
-    }
-
-    impl DerefMut for Held {
-        fn deref_mut(&mut self) -> &mut Console {
-            &mut self.guard
-        }
-    }
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            let t = crate::time::ticks();
-            LONGEST.fetch_max(t.wrapping_sub(self.t0), Ordering::Relaxed);
-            LONGEST_HOLD.fetch_max(t.wrapping_sub(self.t1), Ordering::Relaxed);
-        }
+    #[cfg(not(feature = "selftest"))]
+    #[inline]
+    pub(super) fn ticks() -> u64 {
+        0
     }
 }
 
@@ -669,7 +701,12 @@ pub fn write_bytes(b: &[u8]) -> usize {
             if crate::proc::current_should_stop() {
                 break;
             }
-            let want = (b.len() - done).min(USER_LIMIT / 4);
+            // Room for its first line at least (`push` takes whole lines), a quarter of the
+            // ring when there is that much, so a writer is not woken for every line.
+            let rest = &b[done..];
+            let want = first_line(rest)
+                .max(rest.len().min(USER_LIMIT / 4))
+                .min(USER_LIMIT);
             ROOM_WAITERS.fetch_add(1, Ordering::AcqRel);
             ROOM.wait_until(|| {
                 QUEUED.load(Ordering::Acquire) + want <= USER_LIMIT
@@ -683,6 +720,8 @@ pub fn write_bytes(b: &[u8]) -> usize {
 
 /// Waits (with the transmitter held) until the FIFO has room: sleeps on the TX interrupt (the
 /// timeout only guards against a UART that never raises it). QEMU's FIFO is never busy.
+#[cold]
+#[inline(never)]
 fn wait_for_room(uart: Pl011) {
     while !uart.tx_empty() {
         {
@@ -702,6 +741,18 @@ fn wait_for_room(uart: Pl011) {
             core::time::Duration::from_millis(20),
         );
     }
+}
+
+// Out of line: the scheduler code they inline is large, and none of their callers is hot.
+#[inline(never)]
+fn yield_cpu() {
+    crate::sched::yield_now();
+}
+
+#[cold]
+#[inline(never)]
+fn poll_pause() {
+    crate::sched::sleep(core::time::Duration::from_millis(20));
 }
 
 /// What the drain thread does next.
@@ -728,7 +779,7 @@ fn drain_thread() {
                 break;
             }
             if crate::time::now_ns().saturating_sub(since) >= DRAIN_YIELD_NS {
-                crate::sched::yield_now();
+                yield_cpu();
                 since = crate::time::now_ns();
             }
             let next = {
@@ -757,10 +808,10 @@ fn drain_thread() {
                     uart.write_fifo(&buf[..n]);
                     TX_BUSY.store(false, Ordering::Release);
                 }
-                Next::Yield => crate::sched::yield_now(),
+                Next::Yield => yield_cpu(),
                 Next::Sleep => break,
                 Next::Poll => {
-                    crate::sched::sleep(core::time::Duration::from_millis(20));
+                    poll_pause();
                     continue;
                 }
             }

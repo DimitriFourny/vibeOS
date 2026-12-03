@@ -152,8 +152,9 @@ fn flood(lines: &[String], p: &mut Vec<String>) {
     }
 }
 
-/// `kernel_lines_dropped_in_irq_context_are_counted_and_reported`: the lines that were not
-/// dropped, in order, and the count of the others reported after them.
+/// `kernel_lines_dropped_in_irq_context_are_counted_and_reported`: per attempt (each ends with
+/// its summary), the lines that were not dropped, in order, and the count of the others reported
+/// after the first of them.
 fn irqflood(lines: &[String], p: &mut Vec<String>) {
     let mut last: Option<usize> = None;
     let mut seen = 0;
@@ -201,6 +202,7 @@ fn irqflood(lines: &[String], p: &mut Vec<String>) {
                     "console irqflood: {dropped} dropped, reported {reported:?}"
                 ));
             }
+            (last, seen, reported) = (None, 0, None);
         } else if l.contains("console-irqflood") {
             p.push(format!("console irqflood: damaged line {l:?}"));
             return;
@@ -275,6 +277,10 @@ mod tests {
         split[5] = split[5].replace(": 3 ", ": 2 ");
         split.insert(2, split[5].replace(": 2 ", ": 1 "));
         assert!(problems(&split).is_empty(), "{:?}", problems(&split));
+        // A second attempt starts again from line 0.
+        let mut twice = v.clone();
+        twice.extend(v.clone());
+        assert!(problems(&twice).is_empty(), "{:?}", problems(&twice));
         v.remove(5);
         assert!(!problems(&v).is_empty());
     }

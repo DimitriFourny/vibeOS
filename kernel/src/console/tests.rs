@@ -142,7 +142,8 @@ const FLOOD_LINES: usize = 120;
 const UFLOOD_LINES: usize = 640;
 /// Longest console lock section allowed during the flood (any CPU, the wait for the lock
 /// included: IRQs are masked meanwhile), unless a like section with no console in it took
-/// longer on that machine meanwhile (the control below). Measured 4-17 us on HVF (1 and 4
+/// half as long or more on that machine meanwhile (the control below; twice it: one holder
+/// waited for, then the section itself). Measured 4-17 us on HVF (1 and 4
 /// CPUs) and 9-36 us on TCG with 1 CPU. With 4 TCG vCPUs every short section stretches,
 /// console or not (the control measured 178-230 us, the console 122-145 us): QEMU's
 /// multi-threaded TCG stops all vCPUs for some operations of any one of them, such as a
@@ -277,7 +278,7 @@ ktest!(
                 ))
             );
             best = best.min((console, control));
-            if console < FLOOD_BOUND_NS.max(control) {
+            if console < FLOOD_BOUND_NS.max(2 * control) {
                 within = true;
                 break;
             }
@@ -294,14 +295,19 @@ ktest!(
 );
 
 static IRQ_FLOOD_DONE: AtomicBool = AtomicBool::new(false);
+static IRQ_FLOOD_NS: AtomicU64 = AtomicU64::new(0);
 const IRQ_FLOOD_LINES: usize = 300;
+/// The watchdog's own bound with one CPU under HVF.
+const IRQ_FLOOD_BOUND_NS: u64 = 10_000_000;
 
 /// Timer callback (IRQ context): more kernel lines than the ring holds, at once.
 fn irq_flood(_: usize) {
+    let t0 = time::ticks();
     for seq in 0..IRQ_FLOOD_LINES {
         let p = payload(77, seq);
         crate::info!("console-irqflood {seq:04} {}", payload_str(&p));
     }
+    IRQ_FLOOD_NS.store(time::ticks_to_ns(time::ticks() - t0), Ordering::Release);
     IRQ_FLOOD_DONE.store(true, Ordering::Release);
 }
 
@@ -313,27 +319,47 @@ ktest!(
             crate::kprint!("  console output is synchronous here, skipped\n");
             return;
         }
-        assert!(drained(5000), "console never drained");
-        let before = super::stats();
-        IRQ_FLOOD_DONE.store(false, Ordering::Release);
-        timer::add(
-            Instant::now() + Duration::from_millis(1),
-            TimerAction::Call(irq_flood, 0),
-        );
-        while !IRQ_FLOOD_DONE.load(Ordering::Acquire) {
-            crate::sched::sleep(Duration::from_millis(1));
+        // The handler's own time is the masked time these lines cost: no UART write in it. The
+        // old design wrote each line out there (27 KiB, 42 ms on HVF, 15 ms on TCG); the
+        // watchdog does not see it (each line's own section was short).
+        let mut best = u64::MAX;
+        for _ in 0..3 {
+            assert!(drained(5000), "console never drained");
+            let before = super::stats();
+            IRQ_FLOOD_DONE.store(false, Ordering::Release);
+            timer::add(
+                Instant::now() + Duration::from_millis(1),
+                TimerAction::Call(irq_flood, 0),
+            );
+            while !IRQ_FLOOD_DONE.load(Ordering::Acquire) {
+                crate::sched::sleep(Duration::from_millis(1));
+            }
+            assert!(drained(5000), "console never drained after the IRQ flood");
+            let after = super::stats();
+            let dropped = after.dropped - before.dropped;
+            let handler = IRQ_FLOOD_NS.load(Ordering::Acquire);
+            crate::kprint!(
+                "console irqflood: {} lines, {} dropped; the handler took {} us\n",
+                IRQ_FLOOD_LINES,
+                dropped,
+                handler / 1000
+            );
+            assert!(dropped > 0, "a 21 KiB burst of lines fit a 16 KiB ring?");
+            assert!(dropped < IRQ_FLOOD_LINES as u64);
+            assert_eq!(after.unreported, 0, "drops not reported");
+            best = best.min(handler);
+            // Measured 0.06-0.09 ms on HVF, 0.7 ms on TCG with 1 CPU, 5-6 ms with 4 (every short
+            // section stretches there: see `FLOOD_BOUND_NS`); retried only past the bound.
+            if best < IRQ_FLOOD_BOUND_NS {
+                break;
+            }
         }
-        assert!(drained(5000), "console never drained after the IRQ flood");
-        let after = super::stats();
-        let dropped = after.dropped - before.dropped;
-        crate::kprint!(
-            "console irqflood: {} lines, {} dropped\n",
+        assert!(
+            best < IRQ_FLOOD_BOUND_NS,
+            "{} lines took {} us in an interrupt handler, at best of 3",
             IRQ_FLOOD_LINES,
-            dropped
+            best / 1000
         );
-        assert!(dropped > 0, "a 21 KiB burst of lines fit a 16 KiB ring?");
-        assert!(dropped < IRQ_FLOOD_LINES as u64);
-        assert_eq!(after.unreported, 0, "drops not reported");
     }
 );
 
