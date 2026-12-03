@@ -3,9 +3,10 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use super::{ASYNC, QUEUED, write_bytes};
+use super::{ASYNC, QUEUED, TX_BUSY, write_bytes};
 use crate::ktest;
 use crate::percpu::{self, MAX_CPUS};
+use crate::sync::irqwatch;
 use crate::time::timer::{self, TimerAction};
 use crate::time::{self, Instant};
 
@@ -109,6 +110,202 @@ ktest!(
             "{} of {} timer interrupts more than 2 ms later than idle",
             late,
             n
+        );
+    }
+);
+
+/// Waits (up to `ms`) until everything queued has been taken off the ring.
+fn drained(ms: u64) -> bool {
+    let t0 = Instant::now();
+    while QUEUED.load(Ordering::Acquire) != 0 || TX_BUSY.load(Ordering::Acquire) {
+        if t0.elapsed() >= Duration::from_millis(ms) {
+            return false;
+        }
+        crate::sched::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// The payload of flood line `seq` from source `t`, as `xtask` recomputes it (it checks that
+/// every line arrived whole, once and in order).
+fn payload(t: usize, seq: usize) -> [u8; 48] {
+    core::array::from_fn(|i| b'a' + ((t * 31 + seq * 7 + i) % 26) as u8)
+}
+
+fn payload_str(p: &[u8; 48]) -> &str {
+    core::str::from_utf8(p).unwrap_or("")
+}
+
+/// Kernel lines per flood thread, and userspace-like lines from the writer.
+const FLOOD_LINES: usize = 120;
+const UFLOOD_LINES: usize = 640;
+/// Longest section with IRQs masked allowed during the flood (any CPU, waits for the lock
+/// included); a host stall can exceed it, so a run fails only if all attempts do. On HVF the
+/// console's sections take a few us; the old design wrote kernel lines to the UART under its
+/// lock (300-700 us per line, more behind other CPUs').
+const FLOOD_BOUND_NS: u64 = 250_000;
+
+/// One flood: a writer queues userspace output in 4 KiB writes (blocking while the ring is
+/// full) and logs a marker after each, while one thread per CPU (three on one CPU) logs
+/// lines. Returns the longest IRQs-masked section meanwhile and where it began.
+fn flood(attempt: usize) -> (u64, Option<&'static core::panic::Location<'static>>, usize) {
+    let cpus: alloc::vec::Vec<usize> = percpu::online_cpus().map(|c| c.id()).collect();
+    let threads = cpus.len().max(3);
+    assert!(drained(5000), "console never drained before the flood");
+    irqwatch::take_worst();
+    let writer = crate::sched::spawn("ktest-uflood", move || {
+        let mut chunk = alloc::vec::Vec::with_capacity(4096);
+        for seq in 0..UFLOOD_LINES {
+            let mut line = [0u8; 96];
+            let head = alloc::format!("console-uflood {attempt} {seq:05} ");
+            line[..head.len()].copy_from_slice(head.as_bytes());
+            line[head.len()..head.len() + 48].copy_from_slice(&payload(99, seq));
+            let n = head.len() + 48;
+            line[n] = b'\n';
+            chunk.extend_from_slice(&line[..n + 1]);
+            if chunk.len() + 96 > 4096 || seq + 1 == UFLOOD_LINES {
+                assert_eq!(write_bytes(&chunk), chunk.len());
+                chunk.clear();
+                // Must come out after the line just written and before the next one.
+                crate::info!("console-mark {attempt} {seq:05}");
+            }
+        }
+    })
+    .expect("spawn");
+    let loggers: alloc::vec::Vec<_> = (0..threads)
+        .map(|t| {
+            let cpu = cpus[t % cpus.len()];
+            crate::sched::spawn_on(cpu, "ktest-kflood", move || {
+                for seq in 0..FLOOD_LINES {
+                    let p = payload(t, seq);
+                    crate::info!("console-flood {attempt} {t} {seq:04} {}", payload_str(&p));
+                }
+            })
+            .expect("spawn")
+        })
+        .collect();
+    writer.join();
+    for l in loggers {
+        l.join();
+    }
+    assert!(drained(5000), "console never drained after the flood");
+    let (worst, at) = irqwatch::take_worst();
+    (worst, at, threads)
+}
+
+ktest!(
+    fn kernel_lines_from_every_cpu_during_a_full_ring() {
+        // Kernel lines from several CPUs while userspace output keeps the ring full: they must
+        // all come out, whole and in order (`xtask` checks the serial output against the
+        // summary line below), none dropped (these callers may wait), and no console section
+        // may keep interrupts masked for more than a few register accesses.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        let before = super::stats();
+        let mut best = u64::MAX;
+        for attempt in 0..3 {
+            let (worst, at, threads) = flood(attempt);
+            crate::kprint!(
+                "console flood {}: {} threads x {} kernel lines, {} user lines; IRQs masked at most {} us{}\n",
+                attempt,
+                threads,
+                FLOOD_LINES,
+                UFLOOD_LINES,
+                worst / 1000,
+                at.map_or(alloc::string::String::new(), |l| alloc::format!(
+                    " ({}:{})",
+                    l.file(),
+                    l.line()
+                ))
+            );
+            best = best.min(worst);
+            if best < FLOOD_BOUND_NS {
+                break;
+            }
+        }
+        let after = super::stats();
+        assert_eq!(after.dropped, before.dropped, "kernel lines dropped");
+        assert!(
+            best < FLOOD_BOUND_NS,
+            "IRQs masked for {} us during a console flood, at best of 3",
+            best / 1000
+        );
+    }
+);
+
+static IRQ_FLOOD_DONE: AtomicBool = AtomicBool::new(false);
+const IRQ_FLOOD_LINES: usize = 300;
+
+/// Timer callback (IRQ context): more kernel lines than the ring holds, at once.
+fn irq_flood(_: usize) {
+    for seq in 0..IRQ_FLOOD_LINES {
+        let p = payload(77, seq);
+        crate::info!("console-irqflood {seq:04} {}", payload_str(&p));
+    }
+    IRQ_FLOOD_DONE.store(true, Ordering::Release);
+}
+
+ktest!(
+    fn kernel_lines_dropped_in_irq_context_are_counted_and_reported() {
+        // With interrupts masked a line cannot wait for room: when the ring is full it is
+        // dropped, counted, and the count is reported in the output, before the next line.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        assert!(drained(5000), "console never drained");
+        let before = super::stats();
+        IRQ_FLOOD_DONE.store(false, Ordering::Release);
+        timer::add(
+            Instant::now() + Duration::from_millis(1),
+            TimerAction::Call(irq_flood, 0),
+        );
+        while !IRQ_FLOOD_DONE.load(Ordering::Acquire) {
+            crate::sched::sleep(Duration::from_millis(1));
+        }
+        assert!(drained(5000), "console never drained after the IRQ flood");
+        let after = super::stats();
+        let dropped = after.dropped - before.dropped;
+        crate::kprint!(
+            "console irqflood: {} lines, {} dropped\n",
+            IRQ_FLOOD_LINES,
+            dropped
+        );
+        assert!(dropped > 0, "a 21 KiB burst of lines fit a 16 KiB ring?");
+        assert!(dropped < IRQ_FLOOD_LINES as u64);
+        assert_eq!(after.unreported, 0, "drops not reported");
+    }
+);
+
+ktest!(
+    fn a_kernel_line_wakes_the_idle_drain_thread() {
+        // A kernel line never wakes a thread itself: it unmasks the UART's transmit interrupt,
+        // latched since the last byte written, whose handler wakes the drain thread. If it was
+        // not latched (not QEMU's PL011), the drain thread would have to look every 20 ms.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        for i in 0..10 {
+            assert!(drained(5000), "console never drained");
+            // Let the drain thread go to sleep.
+            crate::sched::sleep(Duration::from_millis(2));
+            let t0 = Instant::now();
+            crate::info!("console-kick {i}");
+            assert!(drained(100), "a kernel line stayed queued for 100 ms");
+            let took = t0.elapsed();
+            assert!(
+                took < Duration::from_millis(15),
+                "a kernel line took {} us to go out",
+                took.as_micros()
+            );
+        }
+        assert_eq!(
+            super::stats().polls,
+            0,
+            "the transmit interrupt was not latched"
         );
     }
 );
