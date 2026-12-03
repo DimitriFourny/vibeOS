@@ -213,8 +213,6 @@ impl crate::Shell {
             },
             Target::Null => true,
             Target::Stream(_) if self.out.broken => false,
-            // After a Ctrl-C, output that is not the shell's own is abandoned.
-            Target::Stream(_) if self.interrupted && !self.out.own => false,
             Target::Stream(s) if !self.out.chan => match s.write(&buf) {
                 Ok(()) => true,
                 Err(_) => {
@@ -263,12 +261,10 @@ impl crate::Shell {
                                 ..Default::default()
                             }];
                             let _ = vibe_rt::handle::wait_many(&mut w, Some(d));
-                        } else if !self.block_on(raw, sig) {
-                            // Ctrl-C while waiting: this output is abandoned unless it is
-                            // the shell's own (then the loop tries again, for a while).
-                            if !self.out.own {
-                                return false;
-                            }
+                        } else {
+                            // A Ctrl-C while waiting: the next turn abandons this output
+                            // unless it is the shell's own (then it tries again, for a while).
+                            self.block_on(raw, sig);
                         }
                     }
                     // Unread bytes this process has in channels are over its budget (other

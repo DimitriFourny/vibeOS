@@ -1424,8 +1424,10 @@ fn ctrl_c_pipelines() {
         s.send(b"echo st=$?\r");
         until(&mut s, &mut acc, "st=130\n");
         println!("  ctrl-c of {:?}: {} us", line, t.elapsed().as_micros());
+        // Output into a pipe is abandoned at once (`out.rs`, `write_chan`), without the 2 s
+        // the shell's own output gets (a few ms under TCG).
         check!(
-            t.elapsed() < Duration::from_secs(5),
+            t.elapsed() < Duration::from_secs(1),
             "{:?} took {:?} to stop",
             line,
             t.elapsed()

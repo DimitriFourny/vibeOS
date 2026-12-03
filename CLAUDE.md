@@ -347,7 +347,7 @@ userspace).
   stage, or `&` on one, is an error; `exit` in the in-shell stage ends that stage only (its status). Ctrl-C
   stops everything at once, loops of builtins included: the shell looks at its terminal control channel
   every 32 commands or loop turns (no system call per command) and in every wait (`read`, `sleep`, a full
-  output, programs); after it, output to a pipe or file that is being abandoned is dropped, never waited
+  output, programs); after it, output to a pipe that is being abandoned is dropped, never waited
   for (the shell's own output gets 2 s), the status is 130 and `^C` goes to the terminal once its output is
   the shell's own again. Errors: syntax errors name what was expected; they are found when the text is
   parsed, so nothing of a script runs, even when the error (a brace limit too) is in a branch never taken;
