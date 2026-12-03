@@ -113,6 +113,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gunzip"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-rt",
+]
+
+[[package]]
+name = "gzip"
+version = "0.1.0"
+dependencies = [
+ "vibe-flate",
+ "vibe-rt",
+]
+
+[[package]]
 name = "head"
 version = "0.1.0"
 dependencies = [
@@ -409,4 +425,12 @@ dependencies = [
  "vibe-json",
  "vibe-ssh",
  "vibe-tls",
+]
+
+[[package]]
+name = "zcat"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-rt",
 ]
