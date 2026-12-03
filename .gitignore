@@ -5,3 +5,4 @@
 .DS_Store
 /.wt
 *.merge-conflict
+!/docs/screenshots/*.png
