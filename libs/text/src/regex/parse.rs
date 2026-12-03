@@ -366,7 +366,8 @@ impl Parser<'_> {
         }
         self.groups += 1;
         let g = self.groups;
-        let open = self.i;
+        // Errors point at the opening `(` / `\(`, which the caller has consumed.
+        let open = self.i - if self.basic { 2 } else { 1 };
         let inner = self.alt(depth + 1)?;
         if !self.at_close() {
             return Err(Error {

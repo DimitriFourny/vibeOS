@@ -227,8 +227,13 @@ fn errors() {
             icase: false,
         },
     );
-    assert_eq!(r.err().map(|e| e.kind), Some(ErrorKind::UnmatchedOpen));
-    // Errors print.
+    assert_eq!(
+        r.err().map(|e| (e.kind, e.offset)),
+        Some((ErrorKind::UnmatchedOpen, 0))
+    );
+    // Errors print, pointing at the culprit.
+    let e = Regex::new("a(b|(c)").err().unwrap();
+    assert_eq!(format!("{e}"), "unmatched ( or \\( at offset 1");
     let e = Regex::new("[a").err().unwrap();
     assert_eq!(format!("{e}"), "unterminated [ at offset 0");
 }
