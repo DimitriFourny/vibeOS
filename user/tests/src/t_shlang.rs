@@ -93,6 +93,10 @@ pub static TESTS: &[Test] = &[
         f: bash_corpus,
     },
     Test {
+        name: "shlang::error_corpus",
+        f: error_corpus,
+    },
+    Test {
         name: "shlang::bench",
         f: bench,
     },
@@ -1380,6 +1384,102 @@ fn bash_corpus() {
     check!(bad == 0, "{} of {} corpus cases differ", bad, CASES.len());
 }
 
+/// The review's bash 3.2 cases for the two streams: output, error stream and status, each
+/// apart (`loose`: the error stream compared by its number of lines, its wording being
+/// bash's own).
+fn error_corpus() {
+    static CASES: &[(&str, &str, &str, i32, bool)] = include!("t_shlang_errcorpus.in");
+    let t = Instant::now();
+    let mut bad = 0;
+    for (i, (script, out, err, code, loose)) in CASES.iter().enumerate() {
+        let d = format!("/data/shlang-errcorpus/{i}");
+        fs::create_dir_all(&d).unwrap();
+        let (o, e, c) = two_streams(
+            Command::new(SH)
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .current_dir(&d),
+        );
+        let lines = |b: &[u8]| b.iter().filter(|&&c| c == b'\n').count();
+        let err_ok = if *loose {
+            lines(&e) == lines(err.as_bytes())
+        } else {
+            e == err.as_bytes()
+        };
+        if o != out.as_bytes() || !err_ok || c != *code as i64 {
+            println!(
+                "shlang error corpus mismatch: {:?}: got {:?} / {:?} (exit {}), want {:?} / {:?} (exit {})",
+                script,
+                String::from_utf8_lossy(&o),
+                String::from_utf8_lossy(&e),
+                c,
+                out,
+                err,
+                code
+            );
+            bad += 1;
+        }
+    }
+    let _ = fs::remove_dir_all("/data/shlang-errcorpus");
+    println!(
+        "  error corpus: {} cases in {} ms",
+        CASES.len(),
+        t.elapsed().as_millis()
+    );
+    check!(
+        bad == 0,
+        "{} of {} error corpus cases differ",
+        bad,
+        CASES.len()
+    );
+}
+
+/// Runs `cmd` with its input at its end and its output and error stream apart, both read
+/// to their end (10 s at most, then killed): (output, errors, exit code).
+fn two_streams(cmd: Command) -> (Vec<u8>, Vec<u8>, i64) {
+    use vibe_rt::channel::Channel;
+    use vibe_rt::handle::{wait_item, wait_many};
+    let (in_w, in_r) = Channel::create().unwrap();
+    drop(in_w);
+    let (out_r, out_w) = Channel::create().unwrap();
+    let (err_r, err_w) = Channel::create().unwrap();
+    let p = cmd
+        .handle(in_r.into_handle())
+        .handle(out_w.into_handle())
+        .stderr(err_w.into_handle())
+        .spawn()
+        .unwrap();
+    let end = deadline(10);
+    let (mut got, mut open) = ([Vec::new(), Vec::new()], [true, true]);
+    let mut buf = Vec::new();
+    while open[0] || open[1] {
+        for (k, ch) in [&out_r, &err_r].into_iter().enumerate() {
+            while open[k] {
+                match ch.read(&mut buf, &mut Vec::new()) {
+                    Ok(()) => got[k].extend_from_slice(&buf),
+                    Err(vibe_rt::Error::SHOULD_WAIT) => break,
+                    Err(_) => open[k] = false,
+                }
+            }
+        }
+        let sig = signals::READABLE | signals::PEER_CLOSED;
+        let mut items: Vec<_> = [&out_r, &err_r]
+            .into_iter()
+            .zip(open)
+            .filter(|(_, o)| *o)
+            .map(|(ch, _)| wait_item(ch, sig))
+            .collect();
+        if !items.is_empty() && wait_many(&mut items, end).is_err() {
+            let _ = p.kill();
+            break;
+        }
+    }
+    let code = p.wait_deadline(deadline(5)).unwrap_or(-1);
+    let [o, e] = got;
+    (o, e, code)
+}
+
 /// Inputs whose trees grow with their length: long arithmetic chains (5000 and 50000 terms),
 /// through a script file and `.`.
 fn long_inputs() {
@@ -1504,6 +1604,21 @@ fn error_stream() {
         ("tests child:say o e 3 2>&1 | uniq -c | grep -cE .", "6\n", 0),
         // Background jobs.
         (&format!("{say} 2>/dev/null & wait; echo done"), "o\ndone\n", 0),
+        // A redirection that fails: its message goes where those before it sent errors.
+        ("echo hi 2>/dev/null >/nonexistent/x; echo $?", "1\n", 0),
+        ("cd / 2>/dev/null >/nonexistent/y; echo $?", "1\n", 0),
+        ("f() { echo in; }; f 2>/dev/null >/nonexistent/x; echo $?", "1\n", 0),
+        ("{ echo hi; } 2>/dev/null >/nonexistent/x; echo $?", "1\n", 0),
+        ("nosuch 2>/dev/null >/nonexistent/x; echo $?", "1\n", 0),
+        ("sh -c 'echo hi' 2>/dev/null </nonexistent/x; echo $?", "1\n", 0),
+        ("echo hi >/nonexistent/x 2>/dev/null; echo $?", "sh: /nonexistent/x: no such file or directory\n1\n", 0),
+        ("echo hi 2>e3.txt >/nonexistent/x; cat e3.txt", "sh: /nonexistent/x: no such file or directory\n", 0),
+        ("x=$(echo hi 2>&1 >/nonexistent/x); echo \"[$x]\"", "[sh: /nonexistent/x: no such file or directory]\n", 0),
+        // A fatal error inside `$(...)` ends the substitution only; its text is kept.
+        ("echo \"[$(echo hi; ${u:?boom}; echo no)]\"; echo after", "sh: u: boom\n[hi]\nafter\n", 0),
+        ("x=$(echo hi; ${u:?boom}); echo \"[$x] $?\"", "sh: u: boom\n[hi] 1\n", 0),
+        // Too long for a program, in any position: said so.
+        ("a=$(printf '%05000d' 0); /bin/true $a; echo $?; /bin/true $a | cat; /bin/true $a 2>/dev/null; echo $?", "/bin/true: argument list too long (arguments and exported variables: at most 4081 bytes)\n126\n/bin/true: argument list too long (arguments and exported variables: at most 4081 bytes)\n126\n", 0),
     ]
     .iter()
     .map(|(l, w, c)| (cd(l), *w, *c))
@@ -1532,6 +1647,76 @@ fn error_stream() {
     let c = run(Command::new("/bin/head").arg("-x"));
     check_eq!(text(&c), "usage: head [-n N | -N] [FILE...]\n");
     check_eq!(c.code, 2);
+    // Two streams apart, on one channel (two handles): the channel shows the order of the
+    // writes, which is the order the script produced them; a message is one write, a
+    // `set -x` loop one write per line.
+    for (script, want) in [
+        (
+            "cd /x; echo a; cd /y; echo b",
+            "cd: /x: no such file or directory\na\ncd: /y: no such file or directory\nb\n",
+        ),
+        ("set -x; echo a; echo b", "+ echo a\na\n+ echo b\nb\n"),
+        (
+            "for i in 1 2; do echo o$i; echo e$i >&2; done",
+            "o1\ne1\no2\ne2\n",
+        ),
+        ("echo a; head /no/such; echo b", "a\nhead: "),
+    ] {
+        let (t, _) = one_channel(script);
+        check!(t.starts_with(want), "{:?}: {:?}", script, t);
+    }
+    let (t, _) = one_channel("echo a; head /no/such; echo b");
+    check!(t.ends_with("\nb\n") && t.lines().count() == 3, "{:?}", t);
+    let (t, writes) = one_channel("set -x; for i in 1 2 3 4 5 6 7 8; do echo $i; done");
+    check!(
+        t.lines().count() == 16 && writes <= 17,
+        "{} writes: {:?}",
+        writes,
+        t
+    );
+    // Output only: batched as before (the shell also flushes when it looks for a Ctrl-C).
+    let (t, writes) = one_channel("for i in $(seq 1 2000); do echo $i; done");
+    check!(
+        t.lines().count() == 2000 && writes <= 250,
+        "{} writes",
+        writes
+    );
+    // The declaration cannot be forged by arguments, variables or the working directory.
+    for c in [
+        Command::new("/bin/tests").args(["child:streams", "\x1d", "stderr=1"]),
+        Command::new("/bin/tests")
+            .arg("child:streams")
+            .env("A", "\x1d")
+            .env("stderr", "1"),
+        Command::new("/bin/tests")
+            .arg("child:streams")
+            .current_dir("/")
+            .env("stderr", "0"),
+    ] {
+        let c = capture(c, b"", 4096, deadline(10)).unwrap();
+        check_eq!(text(&c), "one\n");
+    }
+    // The room an error stream's declaration needs is kept always: a command fits in every
+    // position or in none.
+    let fits = |n: usize, err: bool| {
+        let mut c = Command::new("/bin/true")
+            .env_clear()
+            .current_dir("/")
+            .arg(&"x".repeat(n));
+        if err {
+            c = c.stderr(vibe_rt::channel::Channel::create().unwrap().0.into_handle());
+        }
+        match c.spawn() {
+            Ok(p) => p.wait().is_ok(),
+            Err(e) => {
+                check_eq!(e, vibe_rt::Error::TOO_BIG);
+                false
+            }
+        }
+    };
+    let room = vibe_rt::process::ARGS_ROOM;
+    let max = (room - 64..room).rev().find(|&n| fits(n, false));
+    check!(max.is_some_and(|n| fits(n, true) && !fits(n + 1, true) && !fits(n + 1, false)));
     // Syntax: only 0, 1 and 2, and only 2>&1 and >&2.
     expect_start("echo a 3>f", "sh: syntax error: 3> is not supported", 2);
     expect_start("echo a 2>&3", "sh: syntax error: of N>&M", 2);
@@ -1570,6 +1755,44 @@ fn error_stream() {
     s.close_input();
     check_eq!(s.wait().unwrap(), 0);
     let _ = fs::remove_dir_all(&d);
+}
+
+/// `sh -c script` with its output and error stream apart but on one channel (two handles):
+/// what came out, in the order it was written, and the number of writes.
+fn one_channel(script: &str) -> (String, usize) {
+    use vibe_rt::channel::Channel;
+    let (r, w) = Channel::create().unwrap();
+    let e = w.as_handle().duplicate(vibe_rt::abi::rights::SAME).unwrap();
+    let (in_w, in_r) = Channel::create().unwrap();
+    drop(in_w);
+    let p = Command::new(SH)
+        .arg("-c")
+        .arg(script)
+        .handle(in_r.into_handle())
+        .handle(w.into_handle())
+        .stderr(e)
+        .spawn()
+        .unwrap();
+    let mut all = Vec::new();
+    let mut writes = 0;
+    let mut buf = Vec::new();
+    loop {
+        match r.read(&mut buf, &mut Vec::new()) {
+            Ok(()) => {
+                all.extend_from_slice(&buf);
+                writes += 1;
+            }
+            Err(vibe_rt::Error::SHOULD_WAIT) => {
+                let sig = signals::READABLE | signals::PEER_CLOSED;
+                if r.as_handle().wait(sig, deadline(20)).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = p.wait_deadline(deadline(5));
+    (String::from_utf8_lossy(&all).into_owned(), writes)
 }
 
 /// Mean time of `sh -c line` over `n` runs, in microseconds.
