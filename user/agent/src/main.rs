@@ -106,13 +106,13 @@ fn stored_keys(k: &SecretKeeper, ui: &mut Ui) -> StoredKeys {
 fn key_command(words: &[&str], keeper: Option<SecretKeeper>) -> i32 {
     let (mut input, mut out) = term::open();
     let Some(k) = keeper else {
-        out.str(&format!("agent: {}\n", key::NO_ACCESS));
+        out.message(&format!("agent: {}\n", key::NO_ACCESS));
         out.flush();
         return 1;
     };
     let code = match key::parse(words) {
         Err(e) => {
-            out.str(&format!("agent: {e}\n"));
+            out.message(&format!("agent: {e}\n"));
             2
         }
         Ok((cmd, yes)) => match key::run(&k, cmd, yes, &mut input, &mut out) {
@@ -121,7 +121,7 @@ fn key_command(words: &[&str], keeper: Option<SecretKeeper>) -> i32 {
                 0
             }
             Err(e) => {
-                out.str(&format!("agent: {e}\n"));
+                out.message(&format!("agent: {e}\n"));
                 1
             }
         },
@@ -239,10 +239,12 @@ fn main() -> i32 {
         Ok(a) => a,
         Err(e) => {
             let mut o = out;
-            if !e.is_empty() {
-                o.str(&format!("agent: {e}\n"));
+            // `-h`: the usage is what was asked for.
+            if e.is_empty() {
+                o.str(USAGE);
+            } else {
+                o.message(&format!("agent: {e}\n{USAGE}"));
             }
-            o.str(USAGE);
             o.flush();
             return 2;
         }

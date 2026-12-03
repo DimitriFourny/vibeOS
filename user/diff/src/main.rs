@@ -78,21 +78,21 @@ fn main() -> i32 {
                     match v.and_then(|v| v.parse().ok()) {
                         Some(n) => o.context = n,
                         None => {
-                            let _ = io.out.write_str(USAGE);
+                            let _ = io.err().write_str(USAGE);
                             return 2;
                         }
                     }
                     break;
                 }
                 _ => {
-                    let _ = write!(io.out, "diff: unknown option -{c}\n{USAGE}");
+                    let _ = write!(io.err(), "diff: unknown option -{c}\n{USAGE}");
                     return 2;
                 }
             }
         }
     }
     let [a, b] = ops[..] else {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 2;
     };
     let mut st = St::default();
@@ -166,9 +166,9 @@ fn files(a: &str, b: &str, o: &Opts, io: &mut Io, st: &mut St, header: bool) {
         Ok(v) => Some(v),
         Err(t) => {
             let _ = match t {
-                Trouble::TooBig => writeln!(io.out, "diff: {n}: larger than 32 MiB: refused"),
-                Trouble::NoMemory => writeln!(io.out, "diff: {n}: out of memory"),
-                Trouble::Io(e) => writeln!(io.out, "diff: {n}: {e}"),
+                Trouble::TooBig => writeln!(io.err(), "diff: {n}: larger than 32 MiB: refused"),
+                Trouble::NoMemory => writeln!(io.err(), "diff: {n}: out of memory"),
+                Trouble::Io(e) => writeln!(io.err(), "diff: {n}: {e}"),
             };
             st.trouble = true;
             None
@@ -205,7 +205,7 @@ fn files(a: &str, b: &str, o: &Opts, io: &mut Io, st: &mut St, header: bool) {
     ) {
         Ok(_) => io.out.write_bytes(&out),
         Err(_) => {
-            let _ = writeln!(io.out, "diff: out of memory comparing {a} and {b}");
+            let _ = writeln!(io.err(), "diff: out of memory comparing {a} and {b}");
             st.trouble = true;
         }
     }
@@ -225,7 +225,7 @@ fn names(d: &str, io: &mut Io, st: &mut St) -> Vec<(String, bool)> {
             v
         }
         Err(e) => {
-            let _ = writeln!(io.out, "diff: {d}: {e}");
+            let _ = writeln!(io.err(), "diff: {d}: {e}");
             st.trouble = true;
             Vec::new()
         }

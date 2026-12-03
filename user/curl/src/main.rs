@@ -202,19 +202,19 @@ fn main() -> i32 {
     let o = match parse(&args) {
         Ok(o) => o,
         Err(e) => {
-            let _ = writeln!(io.out, "curl: {e}\n{USAGE}");
+            let _ = writeln!(io.err(), "curl: {e}\n{USAGE}");
             return 2;
         }
     };
     let Some(url_s) = o.url.clone() else {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 2;
     };
     macro_rules! fail {
         ($code:expr, $($m:tt)*) => {{
             if !o.silent {
                 io.out.flush();
-                let _ = writeln!(io.out, "curl: ({}) {}", $code, alloc::format!($($m)*));
+                let _ = writeln!(io.err(), "curl: ({}) {}", $code, alloc::format!($($m)*));
             }
             return $code;
         }};
@@ -310,8 +310,12 @@ fn main() -> i32 {
             ),
         );
     }
-    for l in &log {
-        let _ = writeln!(io.out, "{l}");
+    // The trace is a message (one), as curl's on its error stream.
+    if !log.is_empty() {
+        let mut e = io.err();
+        for l in &log {
+            let _ = writeln!(e, "{l}");
+        }
     }
     let mut resp = match result {
         Ok(r) => r,

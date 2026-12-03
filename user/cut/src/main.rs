@@ -75,14 +75,14 @@ fn main() -> i32 {
                 } else {
                     Some(rest)
                 }) else {
-                    let _ = io.out.write_str(USAGE);
+                    let _ = io.err().write_str(USAGE);
                     return 1;
                 };
                 match c {
                     b'd' => delim = Some(v),
                     _ => {
                         if mode.is_some() {
-                            let _ = writeln!(io.out, "cut: only one of -b, -c, -f");
+                            let _ = writeln!(io.err(), "cut: only one of -b, -c, -f");
                             return 1;
                         }
                         mode = Some(match c {
@@ -96,19 +96,19 @@ fn main() -> i32 {
             }
             b's' | b'n' if rest.is_empty() => only |= c == b's',
             _ => {
-                let _ = write!(io.out, "cut: unknown option {a}\n{USAGE}");
+                let _ = write!(io.err(), "cut: unknown option {a}\n{USAGE}");
                 return 1;
             }
         }
     }
     let Some(mode) = mode else {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 1;
     };
     let mut list = match List::parse(list_text) {
         Ok(l) => l,
         Err(e) => {
-            let _ = writeln!(io.out, "cut: {list_text}: {e}");
+            let _ = writeln!(io.err(), "cut: {list_text}: {e}");
             return 1;
         }
     };
@@ -118,11 +118,11 @@ fn main() -> i32 {
         Some(d) => d,
     };
     if delim.chars().count() != 1 {
-        let _ = writeln!(io.out, "cut: the delimiter must be one character");
+        let _ = writeln!(io.err(), "cut: the delimiter must be one character");
         return 1;
     }
     if mode != Mode::Fields && (only || delim != "\t") {
-        let _ = writeln!(io.out, "cut: -d and -s only go with -f");
+        let _ = writeln!(io.err(), "cut: -d and -s only go with -f");
         return 1;
     }
     let o = Opts {
@@ -145,7 +145,7 @@ fn main() -> i32 {
             File::open(f).and_then(|mut file| cut(&mut file, &o, &mut io.out))
         };
         if let Err(e) = r {
-            let _ = writeln!(io.out, "cut: {f}: {e}");
+            let _ = writeln!(io.err(), "cut: {f}: {e}");
             status = 1;
         }
     }

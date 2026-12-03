@@ -93,21 +93,21 @@ fn main() -> i32 {
                     } else {
                         Some(rest)
                     }) else {
-                        let _ = write!(io.out, "sort: option -{c} needs a value\n{USAGE}");
+                        let _ = write!(io.err(), "sort: option -{c} needs a value\n{USAGE}");
                         return 2;
                     };
                     if c == 'k' {
                         match Key::parse(v) {
                             Ok(k) => spec.keys.push(k),
                             Err(e) => {
-                                let _ = writeln!(io.out, "sort: {v}: {e}");
+                                let _ = writeln!(io.err(), "sort: {v}: {e}");
                                 return 2;
                             }
                         }
                     } else {
                         let sep = if v == "\\t" { "\t" } else { v };
                         if sep.chars().count() != 1 {
-                            let _ = writeln!(io.out, "sort: the separator must be one character");
+                            let _ = writeln!(io.err(), "sort: the separator must be one character");
                             return 2;
                         }
                         spec.sep = Some(Vec::from(sep.as_bytes()));
@@ -115,7 +115,7 @@ fn main() -> i32 {
                     break;
                 }
                 _ => {
-                    let _ = write!(io.out, "sort: unknown option -{c}\n{USAGE}");
+                    let _ = write!(io.err(), "sort: unknown option -{c}\n{USAGE}");
                     return 2;
                 }
             }
@@ -139,15 +139,15 @@ fn main() -> i32 {
         };
         if let Err(t) = r {
             let _ = match t {
-                Trouble::TooBig => writeln!(io.out, "sort: input larger than 64 MiB: refused"),
-                Trouble::NoMemory => writeln!(io.out, "sort: out of memory reading {f}"),
-                Trouble::Io(e) => writeln!(io.out, "sort: {f}: {e}"),
+                Trouble::TooBig => writeln!(io.err(), "sort: input larger than 64 MiB: refused"),
+                Trouble::NoMemory => writeln!(io.err(), "sort: out of memory reading {f}"),
+                Trouble::Io(e) => writeln!(io.err(), "sort: {f}: {e}"),
             };
             return 2;
         }
         if data.last().is_some_and(|&b| b != b'\n') {
             if data.try_reserve(1).is_err() {
-                let _ = writeln!(io.out, "sort: out of memory");
+                let _ = writeln!(io.err(), "sort: out of memory");
                 return 2;
             }
             data.push(b'\n');
@@ -160,7 +160,7 @@ fn main() -> i32 {
     if starts.try_reserve_exact(count + 1).is_err()
         || Vec::<u32>::new().try_reserve_exact(count).is_err()
     {
-        let _ = writeln!(io.out, "sort: out of memory ({count} lines)");
+        let _ = writeln!(io.err(), "sort: out of memory ({count} lines)");
         return 2;
     }
     starts.push(0);
@@ -175,7 +175,7 @@ fn main() -> i32 {
     };
     let mut order: Vec<u32> = Vec::new();
     if order.try_reserve_exact(count).is_err() {
-        let _ = writeln!(io.out, "sort: out of memory ({count} lines)");
+        let _ = writeln!(io.err(), "sort: out of memory ({count} lines)");
         return 2;
     }
     order.extend(0..count as u32);

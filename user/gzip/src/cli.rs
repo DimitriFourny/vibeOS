@@ -77,8 +77,7 @@ fn run(mode: Mode, compress: Option<Compress>) -> i32 {
             return 0;
         }
         Err(ArgError::Bad(m)) => {
-            ui.msg(format_args!("{m}"));
-            ui.print(args::usage(mode));
+            ui.msg_then(format_args!("{m}"), args::usage(mode));
             return 1;
         }
     };

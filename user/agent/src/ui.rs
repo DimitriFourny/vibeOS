@@ -195,14 +195,18 @@ impl Ui {
         self.end_reasoning();
         self.out.line_break();
         let s = format!("agent: {msg}\n");
-        self.paint(YELLOW, &s);
+        if !self.out.err_msg(&s) {
+            self.paint(YELLOW, &s);
+        }
     }
 
     pub fn error(&mut self, msg: &str) {
         self.end_reasoning();
         self.out.line_break();
         let s = format!("agent: error: {msg}\n");
-        self.paint(RED, &s);
+        if !self.out.err_msg(&s) {
+            self.paint(RED, &s);
+        }
     }
 
     pub fn note(&mut self, msg: &str) {

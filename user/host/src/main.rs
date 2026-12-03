@@ -21,7 +21,7 @@ fn main() -> i32 {
     let mut io = Io::take();
     let args: Vec<&str> = process::args().skip(1).collect();
     let Some(&name) = args.first().filter(|a| !a.starts_with('-')) else {
-        let _ = io.out.write_str("usage: host NAME [SERVER[:PORT]]\n");
+        let _ = io.err().write_str("usage: host NAME [SERVER[:PORT]]\n");
         return 2;
     };
     let resolver = match args.get(1) {
@@ -31,7 +31,7 @@ fn main() -> i32 {
                 None => (*s, Some(53)),
             };
             let (Some(ip), Some(port)) = (Ipv4Addr::parse(h), p) else {
-                let _ = writeln!(io.out, "host: bad server address {s}");
+                let _ = writeln!(io.err(), "host: bad server address {s}");
                 return 2;
             };
             let _ = writeln!(io.out, "Using domain server:\nAddress: {ip}#{port}\n");
@@ -56,7 +56,7 @@ fn main() -> i32 {
             1
         }
         Err(e) => {
-            let _ = writeln!(io.out, "host: {name}: {}", net::error_text(e));
+            let _ = writeln!(io.err(), "host: {name}: {}", net::error_text(e));
             1
         }
     }

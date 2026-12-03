@@ -100,14 +100,14 @@ fn main() -> i32 {
                         } {
                             Some(p) => pats.push(p),
                             None => {
-                                let _ = io.out.write_str(USAGE);
+                                let _ = io.err().write_str(USAGE);
                                 return 2;
                             }
                         }
                         break;
                     }
                     _ => {
-                        let _ = write!(io.out, "grep: unknown option -{c}\n{USAGE}");
+                        let _ = write!(io.err(), "grep: unknown option -{c}\n{USAGE}");
                         return 2;
                     }
                 }
@@ -118,7 +118,7 @@ fn main() -> i32 {
     }
     if pats.is_empty() {
         if ops.is_empty() {
-            let _ = io.out.write_str(USAGE);
+            let _ = io.err().write_str(USAGE);
             return 2;
         }
         pats.push(ops.remove(0));
@@ -126,7 +126,7 @@ fn main() -> i32 {
     let m = match matcher(&pats, syntax, &o) {
         Ok(m) => m,
         Err(e) => {
-            let _ = writeln!(io.out, "grep: {e}");
+            let _ = writeln!(io.err(), "grep: {e}");
             return 2;
         }
     };
@@ -160,7 +160,7 @@ fn main() -> i32 {
         match fs::metadata(&f) {
             Ok(m) if m.is_dir() => {
                 if !o.recursive {
-                    let _ = writeln!(io.out, "grep: {f}: is a directory");
+                    let _ = writeln!(io.err(), "grep: {f}: is a directory");
                     st.error = true;
                     continue;
                 }
@@ -177,7 +177,7 @@ fn main() -> i32 {
                         }
                     }
                     Err(e) => {
-                        let _ = writeln!(io.out, "grep: {f}: {e}");
+                        let _ = writeln!(io.err(), "grep: {f}: {e}");
                         st.error = true;
                     }
                 }
@@ -185,12 +185,12 @@ fn main() -> i32 {
             Ok(_) => match File::open(&f) {
                 Ok(mut file) => s.search(&mut file, &f, &mut io.out, &mut st),
                 Err(e) => {
-                    let _ = writeln!(io.out, "grep: {f}: {e}");
+                    let _ = writeln!(io.err(), "grep: {f}: {e}");
                     st.error = true;
                 }
             },
             Err(e) => {
-                let _ = writeln!(io.out, "grep: {f}: {e}");
+                let _ = writeln!(io.err(), "grep: {f}: {e}");
                 st.error = true;
             }
         }
@@ -356,7 +356,7 @@ impl Searcher<'_> {
                 Ok(Some((l, _))) => l,
                 Ok(None) => break,
                 Err(e) => {
-                    let _ = writeln!(out, "grep: {name}: {e}");
+                    let _ = writeln!(out.err(), "grep: {name}: {e}");
                     st.error = true;
                     return;
                 }

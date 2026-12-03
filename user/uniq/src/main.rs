@@ -43,7 +43,7 @@ fn main() -> i32 {
                     'u' => o.singles = true,
                     'i' => o.icase = true,
                     _ => {
-                        let _ = write!(io.out, "uniq: unknown option -{c}\n{USAGE}");
+                        let _ = write!(io.err(), "uniq: unknown option -{c}\n{USAGE}");
                         return 1;
                     }
                 }
@@ -53,7 +53,7 @@ fn main() -> i32 {
         }
     }
     if files.len() > 1 {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 1;
     }
     let r = match files.first() {
@@ -69,7 +69,11 @@ fn main() -> i32 {
     match r {
         Ok(()) => 0,
         Err(e) => {
-            let _ = writeln!(io.out, "uniq: {}: {e}", files.first().unwrap_or(&"(input)"));
+            let _ = writeln!(
+                io.err(),
+                "uniq: {}: {e}",
+                files.first().unwrap_or(&"(input)")
+            );
             1
         }
     }

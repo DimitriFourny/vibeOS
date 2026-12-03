@@ -84,14 +84,14 @@ fn main() -> i32 {
             "-R" | "--reverse" => o.reverse = true,
             "-p" | "-i" => {
                 let Some(v) = args.next() else {
-                    let _ = io.out.write_str(USAGE);
+                    let _ = io.err().write_str(USAGE);
                     return 2;
                 };
                 if a == "-i" {
                     patch_file = Some(v);
                 } else {
                     let Ok(n) = v.parse() else {
-                        let _ = io.out.write_str(USAGE);
+                        let _ = io.err().write_str(USAGE);
                         return 2;
                     };
                     o.strip = Some(n);
@@ -99,21 +99,21 @@ fn main() -> i32 {
             }
             _ if a.starts_with("-p") => {
                 let Ok(n) = a[2..].parse() else {
-                    let _ = io.out.write_str(USAGE);
+                    let _ = io.err().write_str(USAGE);
                     return 2;
                 };
                 o.strip = Some(n);
             }
             _ if a.starts_with("-i") && a.len() > 2 => patch_file = Some(&a[2..]),
             _ if a.starts_with('-') && a.len() > 1 => {
-                let _ = write!(io.out, "patch: unknown option {a}\n{USAGE}");
+                let _ = write!(io.err(), "patch: unknown option {a}\n{USAGE}");
                 return 2;
             }
             _ => ops.push(a),
         }
     }
     if ops.len() > 1 {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 2;
     }
     let text = match patch_file {
@@ -128,19 +128,19 @@ fn main() -> i32 {
     let text = match text {
         Ok(t) => t,
         Err(e) => {
-            let _ = writeln!(io.out, "patch: reading the patch: {e}");
+            let _ = writeln!(io.err(), "patch: reading the patch: {e}");
             return 2;
         }
     };
     let patches = match patch::parse(&text) {
         Ok(p) => p,
         Err(e) => {
-            let _ = writeln!(io.out, "patch: malformed patch at {e}");
+            let _ = writeln!(io.err(), "patch: malformed patch at {e}");
             return 2;
         }
     };
     if patches.is_empty() {
-        let _ = writeln!(io.out, "patch: no unified diff found in the input");
+        let _ = writeln!(io.err(), "patch: no unified diff found in the input");
         return 2;
     }
     drop(text);
@@ -184,7 +184,7 @@ fn one_file(
                 match patch::target_path(n, o.strip) {
                     Ok(p) => cands.push(p),
                     Err(e) => {
-                        let _ = writeln!(io.out, "patch: refusing {}: {e}", name_of(n));
+                        let _ = writeln!(io.err(), "patch: refusing {}: {e}", name_of(n));
                         return false;
                     }
                 }
@@ -212,7 +212,7 @@ fn one_file(
                 Some(p) => p,
                 None => {
                     let _ = writeln!(
-                        io.out,
+                        io.err(),
                         "patch: no file name in the header at line {}",
                         fp.line
                     );
@@ -227,11 +227,11 @@ fn one_file(
         Some(s) => s.1.clone(),
         None => match fs::metadata(&target) {
             Ok(m) if m.is_dir() => {
-                let _ = writeln!(io.out, "patch: {target} is a directory: not patched");
+                let _ = writeln!(io.err(), "patch: {target} is a directory: not patched");
                 return false;
             }
             Ok(m) if m.len() as usize > MAX_SIZE => {
-                let _ = writeln!(io.out, "patch: {target}: larger than 32 MiB: refused");
+                let _ = writeln!(io.err(), "patch: {target}: larger than 32 MiB: refused");
                 return false;
             }
             Ok(_) => match File::open(&target)
@@ -240,7 +240,7 @@ fn one_file(
             {
                 Ok(d) => Some(d),
                 Err(e) => {
-                    let _ = writeln!(io.out, "patch: {target}: {e}");
+                    let _ = writeln!(io.err(), "patch: {target}: {e}");
                     return false;
                 }
             },
@@ -250,7 +250,7 @@ fn one_file(
     let content = match (&current, creates) {
         (Some(c), true) if !c.is_empty() => {
             let _ = writeln!(
-                io.out,
+                io.err(),
                 "patch: {target} already exists but the patch creates it: not patched"
             );
             return false;
@@ -258,14 +258,14 @@ fn one_file(
         (Some(c), _) => &c[..],
         (None, true) => &[][..],
         (None, false) => {
-            let _ = writeln!(io.out, "patch: {target}: no such file to patch");
+            let _ = writeln!(io.err(), "patch: {target}: no such file to patch");
             return false;
         }
     };
     let (result, placed) = match patch::apply(content, &fp.hunks, o.reverse) {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(io.out, "patch: {target}: {e}; file not changed");
+            let _ = writeln!(io.err(), "patch: {target}: {e}; file not changed");
             return false;
         }
     };
@@ -286,7 +286,7 @@ fn one_file(
     let remove = deletes && result.is_empty();
     if deletes && !result.is_empty() {
         let _ = writeln!(
-            io.out,
+            io.err(),
             "patch: {target}: not deleted: content remains after patching"
         );
     }
@@ -298,7 +298,7 @@ fn one_file(
         return match fs::remove_file(&target) {
             Ok(()) => true,
             Err(e) => {
-                let _ = writeln!(io.out, "patch: removing {target}: {e}");
+                let _ = writeln!(io.err(), "patch: removing {target}: {e}");
                 false
             }
         };
@@ -306,7 +306,7 @@ fn one_file(
     match write_atomic(&target, &result) {
         Ok(()) => true,
         Err(e) => {
-            let _ = writeln!(io.out, "patch: writing {target}: {e}; file not changed");
+            let _ = writeln!(io.err(), "patch: writing {target}: {e}; file not changed");
             false
         }
     }

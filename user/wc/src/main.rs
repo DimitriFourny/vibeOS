@@ -36,7 +36,7 @@ fn main() -> i32 {
                     'w' => w = true,
                     'c' => c = true,
                     _ => {
-                        let _ = io.out.write_str("usage: wc [-l] [-w] [-c] [FILE...]\n");
+                        let _ = io.err().write_str("usage: wc [-l] [-w] [-c] [FILE...]\n");
                         return 2;
                     }
                 }
@@ -73,7 +73,7 @@ fn main() -> i32 {
                 0
             }
             Err(e) => {
-                let _ = writeln!(io.out, "wc: {e}");
+                let _ = writeln!(io.err(), "wc: {e}");
                 1
             }
         };
@@ -89,7 +89,7 @@ fn main() -> i32 {
                 show(&mut io.out, k, f);
             }
             Err(e) => {
-                let _ = writeln!(io.out, "wc: {f}: {e}");
+                let _ = writeln!(io.err(), "wc: {f}: {e}");
                 status = 1;
             }
         }

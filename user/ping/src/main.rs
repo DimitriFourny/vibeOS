@@ -70,7 +70,10 @@ fn main() -> i32 {
                 .map(|v| size = v)
                 .is_some(),
             "-W" => val().and_then(parse_secs).map(|v| wait = v).is_some(),
-            "-h" | "--help" => false,
+            "-h" | "--help" => {
+                let _ = io.out.write_str(USAGE);
+                return 2;
+            }
             a if !a.starts_with('-') && host.is_none() => {
                 host = Some(a);
                 true
@@ -78,26 +81,26 @@ fn main() -> i32 {
             _ => false,
         };
         if !ok {
-            let _ = io.out.write_str(USAGE);
+            let _ = io.err().write_str(USAGE);
             return 2;
         }
         i += 1;
     }
     let Some(host) = host else {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 2;
     };
     let dst: Ipv4Addr = match net::resolve(host) {
         Ok(a) if !a.is_empty() => a[0],
         Ok(_) | Err(_) => {
-            let _ = writeln!(io.out, "ping: {host}: Name or service not known");
+            let _ = writeln!(io.err(), "ping: {host}: Name or service not known");
             return 2;
         }
     };
     let sock = match PingSocket::new() {
         Ok(s) => s,
         Err(e) => {
-            let _ = writeln!(io.out, "ping: socket: {}", net::error_text(e));
+            let _ = writeln!(io.err(), "ping: socket: {}", net::error_text(e));
             return 2;
         }
     };
@@ -119,7 +122,7 @@ fn main() -> i32 {
                 Ok(()) => {}
                 Err(e) => {
                     errors += 1;
-                    let _ = writeln!(io.out, "ping: sendto: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "ping: sendto: {}", net::error_text(e));
                     if e == Error::NET_DOWN || e == Error::UNREACHABLE && sent == 0 {
                         return 2;
                     }

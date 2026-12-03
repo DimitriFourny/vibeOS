@@ -44,7 +44,7 @@ fn main() -> i32 {
     let mut io = Io::take();
     let files: Vec<&str> = process::args().skip(1).collect();
     if files.is_empty() {
-        let _ = io.out.write_str("usage: cksum FILE...\n");
+        let _ = io.err().write_str("usage: cksum FILE...\n");
         return 2;
     }
     let t = table();
@@ -55,7 +55,7 @@ fn main() -> i32 {
         let f = match File::open(&path) {
             Ok(f) => f,
             Err(e) => {
-                let _ = writeln!(io.out, "cksum: {name}: {e}");
+                let _ = writeln!(io.err(), "cksum: {name}: {e}");
                 status = 1;
                 continue;
             }
@@ -67,7 +67,7 @@ fn main() -> i32 {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) => {
-                    let _ = writeln!(io.out, "cksum: {name}: {e}");
+                    let _ = writeln!(io.err(), "cksum: {name}: {e}");
                     status = 1;
                     break;
                 }

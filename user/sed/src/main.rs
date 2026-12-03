@@ -185,7 +185,7 @@ fn main() -> i32 {
                     } else {
                         Some(rest)
                     }) else {
-                        let _ = write!(io.out, "sed: option -{c} needs a value\n{USAGE}");
+                        let _ = write!(io.err(), "sed: option -{c} needs a value\n{USAGE}");
                         return 1;
                     };
                     if c == 'e' {
@@ -199,7 +199,7 @@ fn main() -> i32 {
                                 add(&mut script, &t);
                             }
                             Err(e) => {
-                                let _ = writeln!(io.out, "sed: {v}: {e}");
+                                let _ = writeln!(io.err(), "sed: {v}: {e}");
                                 return 1;
                             }
                         }
@@ -207,7 +207,7 @@ fn main() -> i32 {
                     break;
                 }
                 _ => {
-                    let _ = write!(io.out, "sed: unknown option -{c}\n{USAGE}");
+                    let _ = write!(io.err(), "sed: unknown option -{c}\n{USAGE}");
                     return 1;
                 }
             }
@@ -217,7 +217,7 @@ fn main() -> i32 {
         Some(s) => s,
         None => {
             if operands.is_empty() {
-                let _ = io.out.write_str(USAGE);
+                let _ = io.err().write_str(USAGE);
                 return 1;
             }
             Vec::from(operands.remove(0).as_bytes())
@@ -226,13 +226,13 @@ fn main() -> i32 {
     let script = match Script::parse(&script, extended) {
         Ok(s) => s,
         Err(e) => {
-            let _ = writeln!(io.out, "sed: -e expression, {e}");
+            let _ = writeln!(io.err(), "sed: -e expression, {e}");
             return 1;
         }
     };
     if let Some(suffix) = in_place {
         if operands.is_empty() {
-            let _ = writeln!(io.out, "sed: -i needs files to edit");
+            let _ = writeln!(io.err(), "sed: -i needs files to edit");
             return 1;
         }
         return edit_in_place(&script, quiet, suffix, &operands, &mut io);
@@ -252,12 +252,12 @@ fn main() -> i32 {
         }
         match File::open(f) {
             Ok(file) if file.metadata().is_ok_and(|m| m.is_dir()) => {
-                let _ = writeln!(io.out, "sed: couldn't edit {f}: not a regular file");
+                let _ = writeln!(io.err(), "sed: couldn't edit {f}: not a regular file");
                 status = 2;
             }
             Ok(file) => srcs.push((String::from(f), Src::File(file))),
             Err(e) => {
-                let _ = writeln!(io.out, "sed: can't read {f}: {e}");
+                let _ = writeln!(io.err(), "sed: can't read {f}: {e}");
                 status = 2;
             }
         }
@@ -267,7 +267,7 @@ fn main() -> i32 {
     let out = &mut io.out;
     let st = ex.run(&mut lines, &mut |b: &[u8]| out.write_bytes(b));
     for e in &lines.errors {
-        let _ = writeln!(io.out, "{e}");
+        let _ = writeln!(io.err(), "{e}");
         status = 2;
     }
     match st {
@@ -281,19 +281,22 @@ fn edit_in_place(script: &Script, quiet: bool, suffix: &str, files: &[&str], io:
     for f in files {
         let file = match File::open(f) {
             Ok(file) if file.metadata().is_ok_and(|m| m.is_dir()) => {
-                let _ = writeln!(io.out, "sed: couldn't edit {f}: not a regular file");
+                let _ = writeln!(io.err(), "sed: couldn't edit {f}: not a regular file");
                 status = 4;
                 continue;
             }
             Ok(file) => file,
             Err(e) => {
-                let _ = writeln!(io.out, "sed: can't read {f}: {e}");
+                let _ = writeln!(io.err(), "sed: can't read {f}: {e}");
                 status = 2;
                 continue;
             }
         };
         let Some((tmp, out)) = temp_beside(f) else {
-            let _ = writeln!(io.out, "sed: {f}: cannot create a temporary file beside it");
+            let _ = writeln!(
+                io.err(),
+                "sed: {f}: cannot create a temporary file beside it"
+            );
             status = 4;
             continue;
         };
@@ -308,7 +311,7 @@ fn edit_in_place(script: &Script, quiet: bool, suffix: &str, files: &[&str], io:
         w.flush();
         let read_failed = !lines.errors.is_empty();
         for e in &lines.errors {
-            let _ = writeln!(io.out, "{e}");
+            let _ = writeln!(io.err(), "{e}");
         }
         let synced = w.err.is_none() && w.f.sync_all().is_ok();
         drop(lines);
@@ -319,7 +322,7 @@ fn edit_in_place(script: &Script, quiet: bool, suffix: &str, files: &[&str], io:
             let _ = fs::remove_file(&tmp);
             if !read_failed {
                 let _ = writeln!(
-                    io.out,
+                    io.err(),
                     "sed: {f}: writing failed: {}",
                     err.unwrap_or(vibe_rt::Error::IO)
                 );
@@ -330,14 +333,14 @@ fn edit_in_place(script: &Script, quiet: bool, suffix: &str, files: &[&str], io:
         if !suffix.is_empty() {
             let backup = format!("{f}{suffix}");
             if let Err(e) = fs::copy(f, &backup) {
-                let _ = writeln!(io.out, "sed: {backup}: {e}");
+                let _ = writeln!(io.err(), "sed: {backup}: {e}");
                 let _ = fs::remove_file(&tmp);
                 status = 4;
                 continue;
             }
         }
         if let Err(e) = fs::rename(&tmp, f) {
-            let _ = writeln!(io.out, "sed: {f}: {e}");
+            let _ = writeln!(io.err(), "sed: {f}: {e}");
             let _ = fs::remove_file(&tmp);
             status = 4;
             continue;

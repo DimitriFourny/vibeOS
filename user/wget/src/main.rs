@@ -129,26 +129,26 @@ fn main() -> i32 {
                     .and_then(|s| s.parse::<u64>().ok())
                     .map(Duration::from_secs);
                 if timeout.is_none() {
-                    let _ = io.out.write_str(USAGE);
+                    let _ = io.err().write_str(USAGE);
                     return 2;
                 }
             }
             a if !a.starts_with('-') && url_s.is_none() => url_s = Some(a),
             _ => {
-                let _ = io.out.write_str(USAGE);
+                let _ = io.err().write_str(USAGE);
                 return 2;
             }
         }
         i += 1;
     }
     let Some(url_s) = url_s else {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 2;
     };
     macro_rules! fail {
         ($code:expr, $($m:tt)*) => {{
             io.out.flush();
-            let _ = writeln!(io.out, "wget: {}", alloc::format!($($m)*));
+            let _ = writeln!(io.err(), "wget: {}", alloc::format!($($m)*));
             return $code;
         }};
     }
@@ -182,7 +182,7 @@ fn main() -> i32 {
     );
     if !quiet {
         for r in &redirects {
-            let _ = writeln!(io.out, "Location: {r} [following]");
+            let _ = writeln!(io.err(), "Location: {r} [following]");
         }
     }
     let mut resp = match resp {
@@ -194,9 +194,10 @@ fn main() -> i32 {
     };
     if !quiet {
         let _ = writeln!(
-            io.out,
+            io.err(),
             "HTTP request sent, awaiting response... {} {}",
-            resp.head.status, resp.head.reason
+            resp.head.status,
+            resp.head.reason
         );
     }
     if resp.head.status >= 400 {
@@ -230,13 +231,13 @@ fn main() -> i32 {
     if !quiet && !to_stdout {
         match total {
             Some(t) => {
-                let _ = writeln!(io.out, "Length: {t} ({})", Size(t));
+                let _ = writeln!(io.err(), "Length: {t} ({})", Size(t));
             }
             None => {
-                let _ = writeln!(io.out, "Length: unspecified");
+                let _ = writeln!(io.err(), "Length: unspecified");
             }
         }
-        let _ = writeln!(io.out, "Saving to: '{path}'");
+        let _ = writeln!(io.err(), "Saving to: '{path}'");
     }
     let start = Instant::now();
     let mut last_draw = start;
@@ -249,7 +250,7 @@ fn main() -> i32 {
             Err(e) => {
                 let (code, msg) = describe(&e, &url.host);
                 if progress {
-                    let _ = io.out.write_str("\n");
+                    let _ = io.err().write_str("\n");
                 }
                 fail!(code, "{msg}");
             }
@@ -273,12 +274,12 @@ fn main() -> i32 {
     }
     if progress {
         draw(&mut io, got, total, start);
-        let _ = io.out.write_str("\n");
+        let _ = io.err().write_str("\n");
     }
     if !quiet && !to_stdout {
         let ms = start.elapsed().as_millis().max(1) as u64;
         let _ = writeln!(
-            io.out,
+            io.err(),
             "'{path}' saved [{got}{}] in {}.{:03}s ({}/s)",
             total.map(|t| alloc::format!("/{t}")).unwrap_or_default(),
             ms / 1000,
@@ -309,13 +310,13 @@ fn draw(io: &mut Io, got: u64, total: Option<u64>, start: Instant) {
                 });
             }
             write!(
-                io.out,
+                io.err(),
                 "\r{pct:3}% [{bar}] {:>7} {rate}/s   ",
                 alloc::format!("{}", Size(got))
             )
         }
         _ => write!(
-            io.out,
+            io.err(),
             "\r{:>7} {rate}/s   ",
             alloc::format!("{}", Size(got))
         ),

@@ -42,7 +42,7 @@ fn main() -> i32 {
                 i += 1;
             }
             (a, _) if a.starts_with('-') => {
-                let _ = io.out.write_str(USAGE);
+                let _ = io.err().write_str(USAGE);
                 return 2;
             }
             (a, _) => roots.push(String::from(a)),
@@ -62,7 +62,7 @@ fn main() -> i32 {
             None => match fs::metadata(&p) {
                 Ok(m) => m.is_dir(),
                 Err(e) => {
-                    let _ = writeln!(io.out, "find: {p}: {e}");
+                    let _ = writeln!(io.err(), "find: {p}: {e}");
                     status = 1;
                     continue;
                 }
@@ -86,7 +86,7 @@ fn main() -> i32 {
                 }
             }
             Err(e) => {
-                let _ = writeln!(io.out, "find: {p}: {e}");
+                let _ = writeln!(io.err(), "find: {p}: {e}");
                 status = 1;
             }
         }

@@ -41,8 +41,7 @@ pub fn main() -> i32 {
             return 0;
         }
         Err(ArgError::Bad(m)) => {
-            ui.msg(format_args!("{m}"));
-            ui.print(args::USAGE);
+            ui.msg_then(format_args!("{m}"), args::USAGE);
             return 2;
         }
     };

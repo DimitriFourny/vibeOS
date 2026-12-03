@@ -93,13 +93,13 @@ fn main() -> i32 {
                     .and_then(|v| v.parse().ok())
                     .map(Duration::from_secs);
                 if wait.is_none() {
-                    let _ = io.out.write_str(USAGE);
+                    let _ = io.err().write_str(USAGE);
                     return 2;
                 }
             }
             a if !a.starts_with('-') => pos.push(a),
             _ => {
-                let _ = io.out.write_str(USAGE);
+                let _ = io.err().write_str(USAGE);
                 return 2;
             }
         }
@@ -112,7 +112,7 @@ fn main() -> i32 {
             .and_then(|p| p.parse::<u16>().ok())
             .filter(|_| pos.len() == 1)
         else {
-            let _ = io.out.write_str(USAGE);
+            let _ = io.err().write_str(USAGE);
             return 2;
         };
         let any = SocketAddr::v4(Ipv4Addr::UNSPECIFIED, port);
@@ -120,12 +120,12 @@ fn main() -> i32 {
             match UdpSocket::bind(any) {
                 Ok(s) => {
                     if verbose {
-                        let _ = writeln!(io.out, "listening on udp port {port}");
+                        let _ = writeln!(io.err(), "listening on udp port {port}");
                     }
                     Sock::Udp(s, None)
                 }
                 Err(e) => {
-                    let _ = writeln!(io.out, "nc: bind: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "nc: bind: {}", net::error_text(e));
                     return 1;
                 }
             }
@@ -133,22 +133,22 @@ fn main() -> i32 {
             let l = match TcpListener::bind(any) {
                 Ok(l) => l,
                 Err(e) => {
-                    let _ = writeln!(io.out, "nc: bind: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "nc: bind: {}", net::error_text(e));
                     return 1;
                 }
             };
             if verbose {
-                let _ = writeln!(io.out, "listening on port {port}");
+                let _ = writeln!(io.err(), "listening on port {port}");
             }
             match l.accept_deadline(deadline) {
                 Ok((s, peer)) => {
                     if verbose {
-                        let _ = writeln!(io.out, "connection from {peer}");
+                        let _ = writeln!(io.err(), "connection from {peer}");
                     }
                     Sock::Tcp(s)
                 }
                 Err(e) => {
-                    let _ = writeln!(io.out, "nc: accept: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "nc: accept: {}", net::error_text(e));
                     return 1;
                 }
             }
@@ -157,13 +157,13 @@ fn main() -> i32 {
         let (Some(host), Some(port)) =
             (pos.first(), pos.get(1).and_then(|p| p.parse::<u16>().ok()))
         else {
-            let _ = io.out.write_str(USAGE);
+            let _ = io.err().write_str(USAGE);
             return 2;
         };
         let addrs = match net::resolve(host) {
             Ok(a) => a,
             Err(e) => {
-                let _ = writeln!(io.out, "nc: {host}: {}", net::error_text(e));
+                let _ = writeln!(io.err(), "nc: {host}: {}", net::error_text(e));
                 return 1;
             }
         };
@@ -174,7 +174,7 @@ fn main() -> i32 {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = writeln!(io.out, "nc: {to}: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "nc: {to}: {}", net::error_text(e));
                     return 1;
                 }
             };
@@ -183,12 +183,12 @@ fn main() -> i32 {
             match TcpStream::connect_deadline(to, deadline) {
                 Ok(s) => {
                     if verbose {
-                        let _ = writeln!(io.out, "connected to {to}");
+                        let _ = writeln!(io.err(), "connected to {to}");
                     }
                     Sock::Tcp(s)
                 }
                 Err(e) => {
-                    let _ = writeln!(io.out, "nc: connect to {to}: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "nc: connect to {to}: {}", net::error_text(e));
                     return 1;
                 }
             }
@@ -249,7 +249,7 @@ fn run(io: &mut Io, mut sock: Sock) -> i32 {
                 Err(Error::SHOULD_WAIT) => {}
                 Err(e) => {
                     io.out.flush();
-                    let _ = writeln!(io.out, "nc: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "nc: {}", net::error_text(e));
                     return 1;
                 }
             }
@@ -280,7 +280,7 @@ fn run(io: &mut Io, mut sock: Sock) -> i32 {
                 };
                 pending.clear();
                 if let Err(e) = r {
-                    let _ = writeln!(io.out, "nc: {}", net::error_text(e));
+                    let _ = writeln!(io.err(), "nc: {}", net::error_text(e));
                     return 1;
                 }
             }

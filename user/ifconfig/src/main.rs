@@ -49,7 +49,7 @@ fn show(io: &mut Io) -> i32 {
     let i = match net::interface() {
         Ok(i) => i,
         Err(e) => {
-            let _ = writeln!(io.out, "ifconfig: {}", net::error_text(e));
+            let _ = writeln!(io.err(), "ifconfig: {}", net::error_text(e));
             return 1;
         }
     };
@@ -155,7 +155,7 @@ fn show(io: &mut Io) -> i32 {
 fn configure(io: &mut Io, args: &[&str]) -> i32 {
     let Some(res) = process::take_startup_handle_of_type(obj::RESOURCE) else {
         let _ = writeln!(
-            io.out,
+            io.err(),
             "ifconfig: changing the configuration needs the root resource, which is not \
              passed to shell programs (configure with ip=ADDR/PREFIX,GATEWAY[,DNS] on the \
              kernel command line)"
@@ -168,11 +168,11 @@ fn configure(io: &mut Io, args: &[&str]) -> i32 {
         ["down"] => net::set_link(&res, false),
         [cidr, rest @ ..] => {
             let Some((a, p)) = cidr.split_once('/') else {
-                let _ = writeln!(io.out, "ifconfig: expected ADDR/PREFIX");
+                let _ = writeln!(io.err(), "ifconfig: expected ADDR/PREFIX");
                 return 2;
             };
             let (Some(a), Ok(p)) = (Ipv4Addr::parse(a), p.parse::<u8>()) else {
-                let _ = writeln!(io.out, "ifconfig: bad address {cidr}");
+                let _ = writeln!(io.err(), "ifconfig: bad address {cidr}");
                 return 2;
             };
             let gw = rest.first().and_then(|g| Ipv4Addr::parse(g));
@@ -188,7 +188,7 @@ fn configure(io: &mut Io, args: &[&str]) -> i32 {
     match r {
         Ok(()) => 0,
         Err(e) => {
-            let _ = writeln!(io.out, "ifconfig: {}", net::error_text(e));
+            let _ = writeln!(io.err(), "ifconfig: {}", net::error_text(e));
             1
         }
     }
@@ -201,7 +201,7 @@ fn main() -> i32 {
         [] | ["-a"] | ["eth0"] => show(&mut io),
         ["eth0", rest @ ..] => configure(&mut io, rest),
         _ => {
-            let _ = io.out.write_str(
+            let _ = io.err().write_str(
                 "usage: ifconfig [eth0 [ADDR/PREFIX [GATEWAY [DNS]] | dhcp | up | down]]\n",
             );
             2

@@ -1,8 +1,10 @@
 //! What `gzip`, `tar` and `unzip` share on vibeOS: the streams and messages, Ctrl-C, files
 //! written under a temporary name and renamed into place, error text.
 //!
-//! **Output**: one stream (the command-line convention): data (`gzip -c`) and messages go to
-//! startup handle 1, in order; text is buffered and flushed before data and at exit.
+//! **Output**: data (`gzip -c`) and text go to startup handle 1, in order; text is buffered
+//! and flushed before data and at exit. Messages ([`Ui::msg`]) go to the error stream when
+//! the parent declared one (`vibe_rt::process::take_stderr`, each written whole at once),
+//! else with the output, in order (`vibe_rt::cli`'s rule).
 //!
 //! **Ctrl-C**: [`Ui::catch_interrupts`] asks the terminal to deliver it instead of killing the
 //! program, which then checks [`Ui::interrupted`] between chunks and removes its temporary
@@ -82,6 +84,8 @@ pub fn describe(e: Error) -> &'static str {
 pub struct Ui {
     prog: &'static str,
     out: Option<Stream>,
+    /// The declared error stream, if any.
+    err: Option<Stream>,
     text: Vec<u8>,
     ctl: Option<Control>,
     catching: bool,
@@ -90,13 +94,15 @@ pub struct Ui {
 }
 
 impl Ui {
-    /// Takes startup handles 0 (input) and 1 (output) and the terminal control channel.
+    /// Takes startup handles 0 (input) and 1 (output), the terminal control channel and the
+    /// error stream.
     pub fn take(prog: &'static str) -> (Ui, Option<Stream>) {
         let input = vibe_rt::process::take_startup_handle(0).and_then(|h| Stream::new(h).ok());
         let out = vibe_rt::process::take_startup_handle(1).and_then(|h| Stream::new(h).ok());
         let ui = Ui {
             prog,
             out,
+            err: vibe_rt::process::take_stderr().and_then(|h| Stream::new(h).ok()),
             text: Vec::new(),
             ctl: Control::from_startup(),
             catching: false,
@@ -119,10 +125,22 @@ impl Ui {
 
     /// `prog: message`, flushed at once.
     pub fn msg(&mut self, args: fmt::Arguments) {
+        self.msg_then(args, "");
+    }
+
+    /// `prog: message` then `tail` (a usage text), one message.
+    pub fn msg_then(&mut self, args: fmt::Arguments, tail: &str) {
+        if let Some(e) = &mut self.err {
+            let m = format!("{}: {args}\n{tail}", self.prog);
+            // A closed error stream drops the message.
+            let _ = e.write(m.as_bytes());
+            return;
+        }
         self.print(self.prog);
         self.print(": ");
         self.printf(args);
         self.print("\n");
+        self.print(tail);
         self.flush();
     }
 

@@ -239,7 +239,7 @@ fn local(io: &mut Io, o: &Opts, target: &str) -> i32 {
     let (data, cut) = match read {
         Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(io.out, "web: (26) {target}: {e}");
+            let _ = writeln!(io.err(), "web: (26) {target}: {e}");
             return 26;
         }
     };
@@ -271,7 +271,7 @@ fn local(io: &mut Io, o: &Opts, target: &str) -> i32 {
     };
     if content == Content::Refused {
         let _ = writeln!(
-            io.out,
+            io.err(),
             "web: (4) {target}: not text ({}): not shown",
             size(data.len() as u64)
         );
@@ -282,7 +282,7 @@ fn local(io: &mut Io, o: &Opts, target: &str) -> i32 {
         match hurl::request(b) {
             Ok(u) => opts.base = Some(u),
             Err(e) => {
-                let _ = writeln!(io.out, "web: (3) --base: {e}");
+                let _ = writeln!(io.err(), "web: (3) --base: {e}");
                 return 3;
             }
         }
@@ -307,15 +307,17 @@ pub fn main() -> i32 {
     let o = match parse(&args) {
         Ok(o) => o,
         Err(e) => {
-            if !e.is_empty() {
-                let _ = writeln!(io.out, "web: {e}");
+            // `-h`: the usage is what was asked for.
+            if e.is_empty() {
+                let _ = io.out.write_str(USAGE);
+            } else {
+                let _ = write!(io.err(), "web: {e}\n{USAGE}");
             }
-            let _ = io.out.write_str(USAGE);
             return 2;
         }
     };
     let Some(target) = o.target.clone() else {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 2;
     };
     if target == "-" || (!target.contains("://") && vibe_rt::fs::exists(&target)) {
@@ -324,7 +326,7 @@ pub fn main() -> i32 {
     macro_rules! fail {
         ($code:expr, $msg:expr) => {{
             io.out.flush();
-            let _ = writeln!(io.out, "web: ({}) {}", $code, $msg);
+            let _ = writeln!(io.err(), "web: ({}) {}", $code, $msg);
             io.out.flush();
             return $code;
         }};
@@ -407,7 +409,7 @@ pub fn main() -> i32 {
     }
     io.out.flush();
     if f.status >= 400 {
-        let _ = writeln!(io.out, "web: (22) the server answered {}", f.status);
+        let _ = writeln!(io.err(), "web: (22) the server answered {}", f.status);
         io.out.flush();
         return 22;
     }

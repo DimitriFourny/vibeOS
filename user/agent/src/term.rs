@@ -27,9 +27,32 @@ pub struct Out {
     buf: Vec<u8>,
     /// The last byte written was a line break (or nothing was written yet).
     pub at_line_start: bool,
+    /// The error stream the parent declared, if any (warnings and errors go there).
+    err: Option<Stream>,
 }
 
 impl Out {
+    /// Writes a whole message to the error stream; `false` (nothing written) if there is
+    /// none. The output is flushed first, so the two stay in order where they meet.
+    pub fn err_msg(&mut self, s: &str) -> bool {
+        if self.err.is_none() {
+            return false;
+        }
+        self.flush();
+        if let Some(e) = &mut self.err {
+            // A closed error stream drops the message.
+            let _ = e.write(s.as_bytes());
+        }
+        true
+    }
+
+    /// A message: to the error stream if there is one, else with the output.
+    pub fn message(&mut self, s: &str) {
+        if !self.err_msg(s) {
+            self.str(s);
+        }
+    }
+
     pub fn str(&mut self, s: &str) {
         if let Some(&b) = s.as_bytes().last() {
             self.at_line_start = b == b'\n';
@@ -148,6 +171,7 @@ pub fn open() -> (In, Out) {
             s: out,
             buf: Vec::new(),
             at_line_start: true,
+            err: process::take_stderr().and_then(|h| Stream::new(h).ok()),
         },
     )
 }

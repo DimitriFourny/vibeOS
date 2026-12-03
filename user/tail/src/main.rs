@@ -22,7 +22,7 @@ fn main() -> i32 {
     let mut io = Io::take();
     let args: Vec<&str> = process::args().skip(1).collect();
     let Some((n, files)) = count_arg(&args) else {
-        let _ = io.out.write_str("usage: tail [-n N | -N] [FILE...]\n");
+        let _ = io.err().write_str("usage: tail [-n N | -N] [FILE...]\n");
         return 2;
     };
     if files.is_empty() {
@@ -38,7 +38,7 @@ fn main() -> i32 {
         }
         let r = File::open(f).and_then(|mut file| tail(&mut file, n, &mut io.out));
         if let Err(e) = r {
-            let _ = writeln!(io.out, "tail: {f}: {e}");
+            let _ = writeln!(io.err(), "tail: {f}: {e}");
             status = 1;
         }
     }

@@ -43,7 +43,7 @@ fn main() -> i32 {
                     'd' => o.delete = true,
                     's' => o.squeeze = true,
                     _ => {
-                        let _ = write!(io.out, "tr: unknown option -{c}\n{USAGE}");
+                        let _ = write!(io.err(), "tr: unknown option -{c}\n{USAGE}");
                         return 1;
                     }
                 }
@@ -53,13 +53,13 @@ fn main() -> i32 {
         }
     }
     if sets.is_empty() || sets.len() > 2 {
-        let _ = io.out.write_str(USAGE);
+        let _ = io.err().write_str(USAGE);
         return 1;
     }
     let mut tr = match Tr::new(sets[0].as_bytes(), sets.get(1).map(|s| s.as_bytes()), o) {
         Ok(t) => t,
         Err(e) => {
-            let _ = writeln!(io.out, "tr: {e}");
+            let _ = writeln!(io.err(), "tr: {e}");
             return 1;
         }
     };
@@ -73,7 +73,7 @@ fn main() -> i32 {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
-                let _ = writeln!(io.out, "tr: {e}");
+                let _ = writeln!(io.err(), "tr: {e}");
                 return 1;
             }
         };

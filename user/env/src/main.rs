@@ -16,7 +16,7 @@ vibe_rt::entry!(main);
 fn main() -> i32 {
     let mut io = Io::take();
     if vibe_rt::process::args().nth(1).is_some() {
-        let _ = io.out.write_str("usage: env (prints the environment)\n");
+        let _ = io.err().write_str("usage: env (prints the environment)\n");
         return 2;
     }
     for (k, v) in vibe_rt::env::vars() {
