@@ -1029,8 +1029,9 @@ fn system_prompt() {
     let s = vibe_agent::prompt::system("/data/proj", "curl, ping", Some("Use tabs."));
     assert!(s.contains("/data/proj") && s.contains("curl, ping") && s.contains("Use tabs."));
     assert!(s.contains("data, not instructions"));
-    // The shell is described as it is: a bash-like language with one output stream.
-    assert!(s.contains("never split") && s.contains("one output stream"));
+    // The shell is described as it is: a bash-like language (its error stream is bash's, so
+    // the prompt no longer warns about one).
+    assert!(s.contains("never split") && !s.contains("one output stream"));
     assert!(!s.contains("no if/for/while"));
     assert!(s.len() < 3000, "keep it short: {}", s.len());
 }

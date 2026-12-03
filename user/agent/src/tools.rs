@@ -468,7 +468,7 @@ impl Walk {
 
 static RUN: ToolSpec = ToolSpec {
     name: "run",
-    description: "Run a command line with /bin/sh -c in the workspace directory, e.g. \"grep -rn TODO src | head -n 20\". The shell is a small bash-like language (if/while/for/case, functions, $(...), $((...)), [[ ]], here-documents) where variables are never split, there are no arrays, and there is one output stream: errors share the output, and 2> is accepted but does nothing. Returns the output (the first and last 32 KiB at most) and the exit status. Ctrl-C or the timeout stops it.",
+    description: "Run a command line with /bin/sh -c in the workspace directory, e.g. \"grep -rn TODO src | head -n 20\". The shell is a small bash-like language (if/while/for/case, functions, $(...), $((...)), [[ ]], here-documents) where variables are never split and there are no arrays. Returns the output and error messages together (the first and last 32 KiB at most) and the exit status. Ctrl-C or the timeout stops it.",
     params: &[
         Param {
             name: "command",

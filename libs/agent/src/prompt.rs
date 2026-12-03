@@ -28,9 +28,7 @@ pub fn system(workspace: &str, programs: &str, agents_md: Option<&str>) -> Strin
          as ls, cat, cd, cp, mv, rm, mkdir, echo, printf, read, seq, date, mktemp. It differs \
          from bash: a variable is never split ($x is always one word; only an unquoted $(...) \
          splits at whitespace); there are no arrays (use positional parameters: set -- a b; \
-         \"$@\"); there is one output stream, so error messages go with the output (2>&1, >&2 \
-         and 2>/dev/null are accepted and do nothing: x=$(cmd 2>/dev/null) still captures \
-         cmd's error text, so test the exit status instead); eval, trap, subshells ( ) and =~ \
+         \"$@\"); eval, trap, subshells ( ) and =~ \
          fail with a message that says what to use instead; a syntax error anywhere stops the \
          whole script before any of it runs. Text tools: grep (fixed strings by default, -E \
          for regex; -i -n -v -r -l -c -o -w), head, tail, wc, find (-name, -type), env, sort, \

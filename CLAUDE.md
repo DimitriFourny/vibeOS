@@ -248,8 +248,16 @@ userspace).
 
 - **Streams**: a command-line program gets startup handles 0 = input and 1 = output (byte streams: a
   channel, the console or a file) and, in a terminal, a `vibe_rt::tty` control channel (window size,
-  Ctrl-C). There is **one output stream**: messages go with the output. Ctrl-C rule: a parent delivers
-  INTERRUPT to a child that declared CATCH_INTERRUPT and terminates any other child. Type-ahead (a tty's
+  Ctrl-C). The **error stream** is optional and declared, never guessed: `Command::stderr(h)` appends `h`
+  last and records its index in the startup blob after the environment (`"\x1d"`, `stderr=N`; never
+  inherited), where `process::take_stderr` finds it (the control channel and init's lookups skip it).
+  Without one, messages go with the output, in order (one buffer: what every program started the old way
+  sees, `session::capture`, the terminals and sshd with a pty included); `cli::Out::err()` writes one
+  message either way (with a stream: whole, when the writer drops; a closed one drops it). Every tool sends
+  usage errors, "cannot open" and warnings there; what was asked for (`--help`, diff's report) stays on
+  the output. A shell gives a program one only when its errors go elsewhere than its output. Ctrl-C
+  rule: a parent delivers INTERRUPT to a child that declared CATCH_INTERRUPT and terminates any other
+  child. Type-ahead (a tty's
   INTR; the GUI terminal, the serial console and sshd alike): a typed Ctrl-C is never held back; the
   terminal side drops the input it still holds (`Session::discard_pending_input`), bytes the program's
   queue already took stay ahead of it. The shell drops those: at the prompt the Ctrl-C discards the line
@@ -292,9 +300,14 @@ userspace).
   and functions included (as a whole); `<(...)`/`>(...)` are refused with what to use instead; `/dev/null`
   is provided by the shell in redirections only (empty input; output dropped — for a background program its
   writes fail).
-  There is **one output stream**: `2>FILE`, `2>>FILE` (the file is not touched), `2>&1`, `>&2`, `1>&2` are
-  accepted for compatibility and do nothing; `&>FILE` is `>FILE`, `1>`/`0<` are `>`/`<`; any other stream
-  number or `N>&M` is a syntax error naming it.
+  **Errors** have a stream of their own, as in bash: `2>FILE`, `2>>FILE`, `2>&1`, `>&2`/`1>&2`, `&>FILE`,
+  `&>>FILE`, `a |& b` (`2>&1 |`), applied in order (`>f 2>&1` both to f; `2>&1 >f` errors where the output
+  was); `1>`/`0<` are `>`/`<`, `1>&1`/`2>&2` nothing; any other stream number or `N>&M` is a syntax error
+  naming it. Unless redirected apart, the error stream is the output (a shell started without one, as
+  terminals start it, writes both in one buffer, in order); a pipeline stage's errors go to the shell's error
+  destination, not into the pipe; `$(...)` captures the output only (`$(cmd 2>&1)` both). The shell's own
+  messages (syntax errors, not found — where the command's errors go, so `2>/dev/null` hides it —, builtin
+  errors, `${N:?}`, `set -x`, `time`, job notices, `read -p`'s prompt) are on it; the `> ` prompt is not.
   **Expansion**: first, when parsed, brace expansion (`a{b,c}d`, nested; `{1..10}`, `{05..1..2}`, `{a..e}`;
   not in quotes, `{x}`/`{}` literal; any `i64` ends; at most 65536 words per word and 8 MiB of words per
   script, counted before anything is made) and `~`/`~/x` (`$HOME`; at a word's start, in `${N:-~}` and its

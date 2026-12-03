@@ -425,7 +425,8 @@ pub struct Capture {
 
 /// Runs `cmd` to completion, non-interactively: its input is `input` then end of stream,
 /// its output is collected up to `max_output` bytes, it has no control channel (it is not
-/// in a terminal). At `deadline` it is killed. Returns when the program has exited, with
+/// in a terminal) and no error stream (its messages are in the output, in order). At
+/// `deadline` it is killed. Returns when the program has exited, with
 /// what it wrote until then (output still held by a background process it started is not
 /// waited for). `cmd` must not carry handles of its own. Errors: those of spawning.
 pub fn capture(
