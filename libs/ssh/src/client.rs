@@ -45,6 +45,8 @@ pub enum ClientEvent {
     Success(u32),
     Failure(u32),
     Data(u32, Vec<u8>),
+    /// Extended data (channel, type code: 1 = stderr, bytes).
+    ExtData(u32, u32, Vec<u8>),
     Eof(u32),
     Close(u32),
     ExitStatus(u32, u32),
@@ -272,6 +274,12 @@ impl<R: CryptoRng> Client<R> {
                 let ch = r.u32()?;
                 let d = r.string()?.to_vec();
                 self.events.push(ClientEvent::Data(ch, d));
+            }
+            CHANNEL_EXTENDED_DATA => {
+                let ch = r.u32()?;
+                let code = r.u32()?;
+                let d = r.string()?.to_vec();
+                self.events.push(ClientEvent::ExtData(ch, code, d));
             }
             CHANNEL_EOF => self.events.push(ClientEvent::Eof(r.u32()?)),
             CHANNEL_CLOSE => self.events.push(ClientEvent::Close(r.u32()?)),

@@ -1,8 +1,9 @@
 //! `/bin/sshd` on loopback, driven by `vibe_ssh`'s test client (feature `client`, only in
 //! this test binary): a real key exchange (the client checks the host key signature and
 //! that the key is the one on disk), a refused stranger, then an authorized key running a
-//! command (output, exit status) and a pty session with Ctrl-C. Without an entropy source
-//! (`norng`), sshd must refuse to start.
+//! command (output, exit status), one whose messages come as extended data (stderr), and a
+//! pty session with Ctrl-C (one stream). Without an entropy source (`norng`), sshd must
+//! refuse to start.
 //!
 //! `ssh::session_residue`: a whole session between the server and the test client in this
 //! process (`vibe_ssh::testing`), its dead stack checked after each phase on the target's own
@@ -199,21 +200,25 @@ impl Conn {
         ids.expect("session opened")
     }
 
-    /// Output of channel `local` and its exit status, until the server closes it.
-    fn collect(&mut self, local: u32) -> (String, Option<u32>) {
+    /// Output of channel `local`, its error stream (extended data) and its exit status,
+    /// until the server closes it.
+    fn collect(&mut self, local: u32) -> (String, String, Option<u32>) {
         check!(self.drive(|e| e.contains(&ClientEvent::Close(local))));
-        let mut text = String::new();
+        let (mut text, mut err) = (String::new(), String::new());
         let mut status = None;
         for e in self.take() {
             match e {
                 ClientEvent::Data(l, d) if l == local => {
                     text.push_str(&String::from_utf8_lossy(&d))
                 }
+                ClientEvent::ExtData(l, 1, d) if l == local => {
+                    err.push_str(&String::from_utf8_lossy(&d))
+                }
                 ClientEvent::ExitStatus(l, s) if l == local => status = Some(s),
                 _ => {}
             }
         }
-        (text, status)
+        (text, err, status)
     }
 }
 
@@ -253,10 +258,24 @@ fn sshd_loopback() {
     let (l, r) = c.session();
     c.c.exec(r, "echo guest-$TERM; echo two | wc -l; exit 3")
         .unwrap();
-    let (text, status) = c.collect(l);
+    let (text, err, status) = c.collect(l);
     check!(text.starts_with("guest-dumb\n"), "{:?}", text);
     check!(text.trim_end().ends_with('1'), "{:?}", text);
-    check_eq!(status, Some(3));
+    check_eq!((err.as_str(), status), ("", Some(3)));
+    c.c.close(r).unwrap();
+
+    // Without a pty, messages are the client's stderr (extended data), the output its stdout.
+    let (l, r) = c.session();
+    c.c.exec(r, "echo out; echo e1 >&2; head /no/such; echo end")
+        .unwrap();
+    let (text, err, status) = c.collect(l);
+    check_eq!(text, "out\nend\n");
+    check!(
+        err.starts_with("e1\nhead: ") && err.contains("/no/such"),
+        "{:?}",
+        err
+    );
+    check_eq!(status, Some(0));
     c.c.close(r).unwrap();
 
     // A pty shell on the same connection: a typed command, then Ctrl-C on a running grep
@@ -291,9 +310,11 @@ fn sshd_loopback() {
         "{:?}",
         text_of(&c.events)
     );
-    c.c.data(r, b"exit\r").unwrap();
-    let (_, status) = c.collect(l);
-    check_eq!(status, Some(0));
+    // In a pty, one stream (as on a terminal): a message comes as output.
+    c.c.data(r, b"echo pty-err >&2; exit\r").unwrap();
+    let (text, err, status) = c.collect(l);
+    check!(text.contains("pty-err\r\n"), "{:?}", text);
+    check_eq!((err.as_str(), status), ("", Some(0)));
 
     let _ = p.kill();
     let _ = p.wait();

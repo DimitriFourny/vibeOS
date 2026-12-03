@@ -414,8 +414,9 @@ userspace).
   keys from `/data/etc/ssh/authorized_keys` (re-read per connection; lines with options are refused); any
   user name. Host key `/data/etc/ssh/host_ed25519_key` (+ `.pub`), made on first start; no entropy
   source, no sshd. `ssh host` gets `/bin/sh` in a pty (Ctrl-C byte -> the Ctrl-C rule, window changes),
-  `ssh host CMD` runs `sh -c CMD` on plain streams (`TERM=dumb`) with its exit status; `env` passes `LANG`,
-  `LC_*` and (without a pty) `TERM`. In a pty, Ctrl-C follows the type-ahead rule above
+  `ssh host CMD` runs `sh -c CMD` on plain streams (`TERM=dumb`; its error stream is the client's stderr,
+  SSH extended data; a pty has one stream) with its exit status; `env` passes `LANG`, `LC_*` and (without a
+  pty) `TERM`. In a pty, Ctrl-C follows the type-ahead rule above
   (`vibe_ssh::typed`). Refused: forwarding of any kind, agent/X11, subsystems (no sftp/scp). The shell
   gets no root resource (no `poweroff`); ending a session kills `sh`, not what it started. Limits: 6
   connections, 3 authenticating (when full, a newcomer pushes out a random connection of the lowest class

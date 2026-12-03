@@ -405,7 +405,19 @@ impl<R: CryptoRng> Server<R> {
         if let Some(e) = self.error {
             return Err(e);
         }
-        let r = self.send_inner(channel, data);
+        let r = self.send_inner(channel, data, false);
+        self.latch(r)
+    }
+
+    /// Sends the program's error messages on `channel` as extended data of type 1
+    /// (`SSH_EXTENDED_DATA_STDERR`, RFC 4254 section 5.2: the client's stderr); same window,
+    /// same room as [`Server::channel_send`].
+    /// An error is final and also reported by the next [`Server::poll`].
+    pub fn channel_send_stderr(&mut self, channel: u32, data: &[u8]) -> Result<usize> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let r = self.send_inner(channel, data, true);
         self.latch(r)
     }
 
@@ -464,9 +476,9 @@ impl<R: CryptoRng> Server<R> {
         (c.remote_window as usize).min(out)
     }
 
-    /// Sends program output on `channel`; returns how much was taken (at most
-    /// [`Server::channel_room`]).
-    fn send_inner(&mut self, channel: u32, data: &[u8]) -> Result<usize> {
+    /// Sends program output (`stderr`: as extended data of type 1) on `channel`; returns how
+    /// much was taken (at most [`Server::channel_room`]).
+    fn send_inner(&mut self, channel: u32, data: &[u8], stderr: bool) -> Result<usize> {
         let room = self.channel_room(channel);
         let n = data.len().min(room);
         if n == 0 {
@@ -476,11 +488,18 @@ impl<R: CryptoRng> Server<R> {
         let (remote, max) = (c.remote_id, c.remote_max_packet as usize);
         c.remote_window -= n as u32;
         for chunk in data[..n].chunks(max) {
-            let mut h = [0u8; 9];
-            h[0] = CHANNEL_DATA;
+            let mut h = [0u8; 13];
             h[1..5].copy_from_slice(&remote.to_be_bytes());
-            h[5..].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
-            self.send_packet(&[&h, chunk])?;
+            let at = if stderr {
+                h[0] = CHANNEL_EXTENDED_DATA;
+                h[5..9].copy_from_slice(&1u32.to_be_bytes());
+                9
+            } else {
+                h[0] = CHANNEL_DATA;
+                5
+            };
+            h[at..at + 4].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
+            self.send_packet(&[&h[..at + 4], chunk])?;
         }
         Ok(n)
     }

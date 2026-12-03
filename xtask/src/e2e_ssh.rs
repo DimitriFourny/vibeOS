@@ -2,7 +2,8 @@
 //! Two headless boots (no display: `--gpu none`) on a scratch disk with a throw-away key
 //! authorized from the host, the guest's port 22 forwarded from 127.0.0.1 only:
 //!
-//! 1. `exec`: output and exit status (`echo`, a pipeline, a failing command, `exit 7`), a
+//! 1. `exec`: output and exit status (`echo`, a pipeline, a failing command, `exit 7`),
+//!    messages on ssh's stderr (extended data) apart from the output, a
 //!    1 MiB upload through stdin and the same bytes downloaded back (windows both ways),
 //!    an interactive pty session (`ssh -tt`) typing a command, Ctrl-C ending a running
 //!    `grep` by the Ctrl-C rule (status 130 at the prompt), a stranger's key refused,
@@ -918,9 +919,38 @@ fn first_boot(
     let o = h.ssh("id", &[], Some("exit 7"), None)?;
     r.check(o.status == 7, || format!("exit 7: status {}", o.status));
     let o = h.ssh("id", &[], Some("no-such-command"), None)?;
-    r.check(o.status == 127, || {
-        format!("unknown command: status {}", o.status)
-    });
+    r.check(
+        o.status == 127 && o.text().is_empty() && o.stderr.contains("no-such-command"),
+        || {
+            format!(
+                "unknown command: status {}, out {:?}, err {}",
+                o.status,
+                o.text(),
+                o.stderr
+            )
+        },
+    );
+    // Without a pty, messages are ssh's stderr (extended data), apart from the output.
+    let o = h.ssh(
+        "id",
+        &[],
+        Some("echo out; echo e1 >&2; head /no/such; echo end"),
+        None,
+    )?;
+    r.check(
+        o.status == 0
+            && o.text() == "out\nend\n"
+            && o.stderr.starts_with("e1\nhead: ")
+            && o.stderr.contains("/no/such"),
+        || {
+            format!(
+                "error stream: status {}, out {:?}, err {:?}",
+                o.status,
+                o.text(),
+                o.stderr
+            )
+        },
+    );
     // The secret store: no handle reaches it and no path does (probe on every handle
     // number); the agent there has no access to it either.
     ssh_says(
@@ -932,8 +962,8 @@ fn first_boot(
     )?;
     let o = h.ssh("id", &[], Some("agent key status"), None)?;
     r.check(
-        o.status == 1 && o.text().contains("no access to the key store"),
-        || format!("agent key status over ssh: {} {:?}", o.status, o.text()),
+        o.status == 1 && o.stderr.contains("no access to the key store"),
+        || format!("agent key status over ssh: {} {:?}", o.status, o.stderr),
     );
     eprintln!("e2e ssh: exec checks done ({} ms)", t.elapsed().as_millis());
 

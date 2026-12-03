@@ -53,6 +53,34 @@ fn full_session_exec_output_exit() {
 }
 
 #[test]
+fn stderr_is_extended_data_in_the_same_window() {
+    let mut p = Pair::new(limits());
+    p.login();
+    let local = p.c.open_session(600, 256).unwrap();
+    assert!(p.pump());
+    p.c.take_events();
+    p.c.exec(0, "x").unwrap();
+    assert!(p.pump());
+    p.c.take_events();
+    p.take();
+    // Output and messages share the client's window (600) and are cut at its packet size
+    // (256).
+    assert_eq!(p.s.channel_send(0, &[b'o'; 100]).unwrap(), 100);
+    assert_eq!(p.s.channel_send_stderr(0, &[b'e'; 600]).unwrap(), 500);
+    assert_eq!(p.s.channel_room(0), 0);
+    assert_eq!(p.s.channel_send_stderr(0, b"more").unwrap(), 0);
+    assert!(p.pump());
+    assert_eq!(
+        p.c.take_events(),
+        [
+            ClientEvent::Data(local, vec![b'o'; 100]),
+            ClientEvent::ExtData(local, 1, vec![b'e'; 256]),
+            ClientEvent::ExtData(local, 1, vec![b'e'; 244]),
+        ]
+    );
+}
+
+#[test]
 fn session_id_is_the_first_exchange_hash_and_stays() {
     let mut p = Pair::new(limits());
     p.login();

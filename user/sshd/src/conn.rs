@@ -12,13 +12,16 @@
 //!   never held back;
 //! * program → client: output is read from the program only when the client's window and our
 //!   output buffer have room (`read_output` with that budget); the program blocks in its
-//!   `write` otherwise.
+//!   `write` otherwise. A command without a pty also gets an error stream of its own
+//!   (`Command::stderr`), sent as extended data (the client's stderr) under the same rule;
+//!   with a pty there is one stream, as on a terminal.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::log::Log;
 use vibe_rt::abi::{WaitItem, signals};
+use vibe_rt::channel::Channel;
 use vibe_rt::handle::wait_item;
 use vibe_rt::net::{SocketAddr, TcpStream};
 use vibe_rt::process::Command;
@@ -45,9 +48,48 @@ struct Chan {
     stage: Vec<u8>,
     /// Client bytes handed to the program, not yet acknowledged to the client.
     unacked: usize,
+    /// The program's error stream (no pty).
+    err: Option<ErrStream>,
     exit: Option<i64>,
     /// exit-status, EOF and close were sent: waiting for the client's close.
     done: bool,
+}
+
+/// Our end of a program's error stream.
+struct ErrStream {
+    ch: Channel,
+    /// One message not yet taken by the server.
+    stage: Vec<u8>,
+    closed: bool,
+}
+
+impl ErrStream {
+    /// Sends what is staged, then reads one more message if the window has room; returns
+    /// whether anything moved. `drained`: closed, or nothing queued once the program exited.
+    fn pump(&mut self, srv: &mut Server<OsRng>, ch: u32, exited: bool) -> (bool, bool) {
+        let mut moved = false;
+        if !self.stage.is_empty() {
+            let n = srv.channel_send_stderr(ch, &self.stage).unwrap_or(0);
+            self.stage.drain(..n);
+            moved |= n > 0;
+        }
+        let mut drained = self.closed;
+        if self.stage.is_empty() && !self.closed && srv.channel_room(ch) > 0 {
+            match self.ch.read(&mut self.stage, &mut Vec::new()) {
+                Ok(()) => {
+                    moved = true;
+                    let n = srv.channel_send_stderr(ch, &self.stage).unwrap_or(0);
+                    self.stage.drain(..n);
+                }
+                Err(Error::SHOULD_WAIT) => drained = exited,
+                Err(_) => {
+                    self.closed = true;
+                    drained = true;
+                }
+            }
+        }
+        (moved, drained && self.stage.is_empty())
+    }
 }
 
 pub struct Conn {
@@ -346,15 +388,23 @@ impl Conn {
                 c.stage.drain(..n);
             }
         }
+        let mut err_drained = true;
+        if let Some(e) = c.err.as_mut() {
+            let (moved, d) = e.pump(&mut self.srv, ch, c.exit.is_some());
+            progress |= moved;
+            err_drained = d;
+        }
         if let Some(code) = c.exit
             && c.stage.is_empty()
             && drained
+            && err_drained
         {
             let _ = self.srv.channel_exit_status(ch, exit_status(code));
             let _ = self.srv.channel_eof(ch);
             let _ = self.srv.channel_close(ch);
             c.done = true;
             c.stage = Vec::new();
+            c.err = None;
             progress = true;
         }
         progress
@@ -389,6 +439,13 @@ impl Conn {
                     c.sess.output(),
                     signals::READABLE | signals::PEER_CLOSED,
                 ));
+            }
+            if let Some(e) = &c.err
+                && e.stage.is_empty()
+                && !e.closed
+                && self.srv.channel_room(ch as u32) > 0
+            {
+                items.push(wait_item(&e.ch, signals::READABLE | signals::PEER_CLOSED));
             }
             if let Some(ctl) = c.sess.control()
                 && !c.sess.control_closed()
@@ -521,6 +578,19 @@ fn start(id: u32, srv: &mut Server<OsRng>, chans: &mut [Option<Chan>], ch: u32) 
         cmd = cmd.env("TERM", term);
     }
     let size = pty.as_ref().map(|p| winsize(p.size));
+    // Without a pty, messages go to the client's stderr (if the channel cannot be made, with
+    // the output: what a program started without an error stream does).
+    let mut err = None;
+    if pty.is_none()
+        && let Ok((ours, theirs)) = Channel::create()
+    {
+        cmd = cmd.stderr(theirs.into_handle());
+        err = Some(ErrStream {
+            ch: ours,
+            stage: Vec::new(),
+            closed: false,
+        });
+    }
     // A second guard (the server grants one start per channel): never replace a running
     // session, which would leave its program unsupervised.
     if chans.get(ch as usize).is_none_or(|c| c.is_some()) {
@@ -540,6 +610,7 @@ fn start(id: u32, srv: &mut Server<OsRng>, chans: &mut [Option<Chan>], ch: u32) 
                     typed: TypedInput::default(),
                     stage: Vec::new(),
                     unacked: 0,
+                    err,
                     exit: None,
                     done: false,
                 });
