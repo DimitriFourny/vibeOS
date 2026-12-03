@@ -212,7 +212,7 @@ fn c_basics() {
     let c = sh("echo 'open");
     check!(c.code == 2 && text(&c).contains("unterminated quote"));
     let c = sh("tests child:exit 0 3>/data/x");
-    check!(c.code == 2 && text(&c).contains("one output stream"));
+    check!(c.code == 2 && text(&c).contains("the streams are 0 (input), 1 (output) and 2"));
 }
 
 fn c_status() {

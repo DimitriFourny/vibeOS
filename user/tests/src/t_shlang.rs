@@ -85,6 +85,10 @@ pub static TESTS: &[Test] = &[
         f: ctrl_c_pipelines,
     },
     Test {
+        name: "shlang::error_stream",
+        f: error_stream,
+    },
+    Test {
         name: "shlang::bash_corpus",
         f: bash_corpus,
     },
@@ -1023,7 +1027,7 @@ fn bash_habits() {
         ("echo $LINENO", "1\n"),
         (
             "local -r x=1 2>/dev/null; f() { local -r y=2; echo $y; }; f",
-            "local: only in a function\n2\n",
+            "2\n",
         ),
     ];
     let mut bad = 0;
@@ -1064,7 +1068,10 @@ fn bash_habits() {
             "tests child:exit 0 3>x",
             "syntax error: 3> is not supported",
         ),
-        ("echo x >&3", "syntax error: N>&M and <&N are not supported"),
+        (
+            "echo x >&3",
+            "syntax error: of N>&M and <&N, only 2>&1 and >&2",
+        ),
         ("set -o posix", "set: -o posix: not supported"),
         ("let i=1", "let: not supported"),
         ("alias ll='ls -l'", "alias: not supported"),
@@ -1338,12 +1345,15 @@ fn bash_corpus() {
     for (i, (script, want, code)) in CASES.iter().enumerate() {
         let d = format!("/data/shlang-corpus/{i}");
         fs::create_dir_all(&d).unwrap();
+        // Bash's output is its standard output: messages go to an error stream (dropped).
+        let (w, _) = vibe_rt::channel::Channel::create().unwrap();
         let c = capture(
             Command::new(SH)
                 .arg("-c")
                 .arg(script)
                 .arg("sh")
-                .current_dir(&d),
+                .current_dir(&d)
+                .stderr(w.into_handle()),
             b"",
             1 << 20,
             deadline(10),
@@ -1440,6 +1450,123 @@ fn ctrl_c_pipelines() {
     until(&mut s, &mut acc, "^C\n");
     s.send(format!("echo st=$?; cat {d}/out; echo end\r").as_bytes());
     until(&mut s, &mut acc, "st=130\nend\n");
+    s.close_input();
+    check_eq!(s.wait().unwrap(), 0);
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The error stream: bash's habits with their exact results (the test's own `sh -c` has none,
+/// so what reaches it is merged in order: messages that went apart show where they landed).
+fn error_stream() {
+    let d = scratch("stderr");
+    let cd = |l: &str| format!("cd {d}; {l}");
+    let say = "tests child:say o e";
+    let cases: Vec<(String, &str, i64)> = [
+        // Discarded, not captured; captured only with 2>&1.
+        ("x=$(cat /missing 2>/dev/null); [ -z \"$x\" ] && echo empty", "empty\n", 0),
+        ("x=$(grep a /missing 2>/dev/null); echo \"[$x] $?\"", "[] 2\n", 0),
+        (&format!("x=$({say}); echo \"[$x]\""), "e\n[o]\n", 0),
+        (&format!("x=$({say} 2>&1); echo \"[$x]\""), "[o\ne]\n", 0),
+        (&format!("{say} 2>err.txt; echo ---; cat err.txt"), "o\n---\ne\n", 0),
+        (&format!("{say} 2>>err2.txt; {say} 2>>err2.txt >/dev/null; cat err2.txt"), "o\ne\ne\n", 0),
+        // A pipeline: errors go to the shell's error stream, not into the pipe.
+        (&format!("{say} 2>&1 | grep -cE ."), "2\n", 0),
+        (&format!("{say} | sort"), "e\no\n", 0),
+        (&format!("{say} |& sort -r"), "o\ne\n", 0),
+        ("x=$(echo e >&2 | grep -cE .); echo \"[$x]\"", "e\n[0]\n", 0),
+        ("x=$(echo e 1>&2); echo \"[$x]\"", "e\n[]\n", 0),
+        // Compound commands, functions, `.` files: the redirection covers all of it.
+        (&format!("{{ echo a; {say}; echo b >&2; }} 2>f; echo ---; cat f"), "a\no\n---\ne\nb\n", 0),
+        ("f() { echo out; echo err >&2; }; x=$(f 2>&1); echo \"[$x]\"; x=$(f); echo \"[$x]\"", "[out\nerr]\nerr\n[out]\n", 0),
+        ("f() { echo out; echo err >&2; } 2>/dev/null; f; f 2>&1 | sort -r", "out\nout\n", 0),
+        ("printf 'echo out; echo err >&2\\n' > s.sh; x=$(. ./s.sh); echo \"[$x]\"; . ./s.sh 2>/dev/null", "err\n[out]\nout\n", 0),
+        ("if true; then echo a; echo b >&2; fi 2>&1 >f; echo ---; cat f", "b\n---\na\n", 0),
+        // Order: `>f 2>&1` sends both to f, `2>&1 >f` errors to where the output was.
+        (&format!("{say} >f1 2>&1; {say} 2>&1 >f2; echo ---; cat f1; echo ---; cat f2"), "e\n---\no\ne\n---\no\n", 0),
+        (&format!("{say} &>f; {say} &>>f; cat f"), "o\ne\no\ne\n", 0),
+        // The shell's own messages: not found, builtins, expansions, `time`, traces.
+        ("nosuch 2>/dev/null; echo $?", "127\n", 0),
+        ("x=$(nosuch); echo \"[$x] $?\"", "nosuch: command not found\n[] 127\n", 0),
+        ("cd /missing 2>/dev/null; echo $?; x=$(cd /missing); echo \"[$x]\"", "1\ncd: /missing: no such file or directory\n[]\n", 0),
+        ("sh -c 'echo ${u:?gone}' 2>/dev/null; echo $?", "1\n", 0),
+        ("x=$( { time true; } 2>&1 ); echo \"$x\" | grep -c real; { time true; } 2>/dev/null; x=$( { time true; } 2>/dev/null ); echo \"[$x]\"", "1\n[]\n", 0),
+        ("{ set -x; echo hi; set +x; } 2>t; echo ---; cat t", "hi\n---\n+ echo hi\n+ set +x\n", 0),
+        ("x=$(set -x; echo hi); echo \"[$x]\"", "+ echo hi\n[hi]\n", 0),
+        ("read -p 'name? ' v 2>/dev/null <<< joe; echo $v", "joe\n", 0),
+        // A plain command keeps one stream; one that needs another gets it, declared.
+        ("tests child:streams; tests child:streams 2>/dev/null; tests child:streams | cat", "one\nerr\nerr\n", 0),
+        ("tests child:streams 2>&1 | cat; x=$(tests child:streams); echo $x", "one\nerr\n", 0),
+        // A builtin as a pipeline stage (`sh --builtin`) gets it too.
+        ("cd /missing | cat; ls /missing 2>/dev/null | cat; echo ${PIPESTATUS:-ok}", "cd: /missing: no such file or directory\nok\n", 0),
+        // A lot of messages into /dev/null, and back to one stream.
+        ("tests child:say o e 20000 2>/dev/null | grep -c o", "20000\n", 0),
+        ("for i in $(seq 1 3000); do echo e$i >&2; done 2>/dev/null; echo done", "done\n", 0),
+        ("tests child:say o e 3 2>&1 | uniq -c | grep -cE .", "6\n", 0),
+        // Background jobs.
+        (&format!("{say} 2>/dev/null & wait; echo done"), "o\ndone\n", 0),
+    ]
+    .iter()
+    .map(|(l, w, c)| (cd(l), *w, *c))
+    .collect();
+    let refs: Vec<(&str, &str, i64)> = cases.iter().map(|(l, w, c)| (l.as_str(), *w, *c)).collect();
+    table(&refs);
+    // A program started without an error stream: its messages with its output, in order,
+    // byte for byte (two tools).
+    fs::write(&format!("{d}/f"), "line\n").unwrap();
+    let run = |cmd: Command| capture(cmd.current_dir(&d), b"", 1 << 16, deadline(20)).unwrap();
+    let c = run(Command::new("/bin/grep").arg("-Q"));
+    check_eq!(
+        text(&c),
+        "grep: unknown option -Q\nusage: grep [-EFGinvrlcqowx] [-e PATTERN]... [PATTERN] [FILE...]\n"
+    );
+    check_eq!(c.code, 2);
+    let c = run(Command::new("/bin/grep").args(["line", "f", "/missing", "f"]));
+    let t = text(&c);
+    check!(
+        t.starts_with("f:line\ngrep: /missing: ")
+            && t.ends_with("\nf:line\n")
+            && t.lines().count() == 3,
+        "grep's message out of order: {:?}",
+        t
+    );
+    let c = run(Command::new("/bin/head").arg("-x"));
+    check_eq!(text(&c), "usage: head [-n N | -N] [FILE...]\n");
+    check_eq!(c.code, 2);
+    // Syntax: only 0, 1 and 2, and only 2>&1 and >&2.
+    expect_start("echo a 3>f", "sh: syntax error: 3> is not supported", 2);
+    expect_start("echo a 2>&3", "sh: syntax error: of N>&M", 2);
+    // Ctrl-C while a stage writes to an error stream nobody reads.
+    let mut s = Session::spawn(Command::new(SH).env("TERM", "dumb"), Some(WS)).unwrap();
+    let mut acc = Vec::new();
+    until(&mut s, &mut acc, "$ ");
+    for line in [
+        "sh -c 'while :; do echo eeeeeeeeeeeeeeee >&2; done' 2>&1 >/dev/null | sleep 100",
+        "{ while :; do echo eeeeeeee >&2; done; } 2>&1 >/dev/null | sleep 100",
+        "tests child:say o eeeeeeeeeeeeeeee 100000000 2>&1 >/dev/null | sleep 100",
+    ] {
+        s.send(format!("{line}; echo never\r").as_bytes());
+        vibe_rt::time::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        s.interrupt();
+        until(&mut s, &mut acc, "^C\n");
+        // The job is over at the prompt (input sent before it is type-ahead, dropped).
+        until(&mut s, &mut acc, "$ ");
+        let took = t.elapsed();
+        s.send(b"echo st=$?\r");
+        until(&mut s, &mut acc, "st=130\n");
+        println!(
+            "  ctrl-c, unread error stream: {:?}: {} us",
+            line,
+            took.as_micros()
+        );
+        // A child shell's declared error stream is its own: at most its 2 s.
+        check!(
+            took < Duration::from_secs(3),
+            "{:?} took {:?} to stop",
+            line,
+            took
+        );
+    }
     s.close_input();
     check_eq!(s.wait().unwrap(), 0);
     let _ = fs::remove_dir_all(&d);

@@ -20,6 +20,30 @@ pub fn run(mode: &str, args: &[&str]) -> i32 {
         "wm_flood" => crate::t_desktop::flood_child(),
         "fakesshd" => crate::t_initctl::fake_sshd(args),
         "exit" => args.first().and_then(|a| a.parse().ok()).unwrap_or(0),
+        // `say OUT ERR [N [CODE]]`: N times a line to the output then one to the error
+        // writer (`cli`), then exits with CODE.
+        "say" => {
+            use core::fmt::Write;
+            let mut io = vibe_rt::cli::Io::take();
+            let n: u64 = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(1);
+            for _ in 0..n {
+                let _ = writeln!(io.out, "{}", args.first().unwrap_or(&""));
+                let _ = writeln!(io.err(), "{}", args.get(1).unwrap_or(&""));
+            }
+            args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0)
+        }
+        // `streams`: whether an error stream was declared (`err` or `one`).
+        "streams" => {
+            use core::fmt::Write;
+            let mut io = vibe_rt::cli::Io::take();
+            let e = if io.out.has_err_stream() {
+                "err"
+            } else {
+                "one"
+            };
+            let _ = writeln!(io.out, "{e}");
+            0
+        }
         m if m.starts_with("polish.") => crate::t_polish::child(&m[7..], args),
         m if m.starts_with("shell.") => crate::t_shell::child(&m[6..], args),
         "fswriter" => match (args.first(), args.get(1)) {
