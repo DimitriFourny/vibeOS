@@ -1,6 +1,7 @@
 //! vibeOS build tool: `cargo xtask <build|run|test> [options]`.
 
 mod agentkey;
+mod consolecheck;
 mod disk;
 mod e2e;
 mod e2e_agent;
@@ -864,6 +865,13 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
     if !key_problems.is_empty() {
         for p in &key_problems {
             eprintln!("xtask: KEY CHECK FAILED: {p}");
+        }
+        verdict = Some(false);
+    }
+    let console_problems = consolecheck::problems(&lines);
+    if !console_problems.is_empty() {
+        for p in &console_problems {
+            eprintln!("xtask: CONSOLE CHECK FAILED: {p}");
         }
         verdict = Some(false);
     }

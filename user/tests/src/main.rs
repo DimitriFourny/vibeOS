@@ -21,6 +21,7 @@ mod t_agent_direct;
 mod t_archive;
 mod t_basic;
 mod t_chan;
+mod t_console;
 mod t_crypto;
 mod t_data;
 mod t_desktop;
@@ -245,6 +246,8 @@ static TESTS: &[&[Test]] = &[
     t_archive::TESTS,
     t_text::TESTS,
     t_web::TESTS,
+    // Last: it leaves the console's ring full for the power off.
+    t_console::TESTS,
 ];
 
 fn main() -> i32 {
