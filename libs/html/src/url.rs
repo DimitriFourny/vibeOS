@@ -225,7 +225,7 @@ fn bad_label_char(c: char) -> bool {
         || (0xFF00..=0xFF20).contains(&u)
         || (0xFF3B..=0xFF40).contains(&u)
         || (0xFF5B..=0xFF65).contains(&u)
-        || u >= 0xFFF0 && u <= 0xFFFF
+        || (0xFFF0..=0xFFFF).contains(&u)
 }
 
 /// The ASCII form of a host name: lower case, international labels in Punycode. Dotted IPv4

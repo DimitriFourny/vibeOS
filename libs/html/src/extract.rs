@@ -1016,10 +1016,10 @@ impl Tree {
                 }
             }
             K::A => self.close_named(&["a"], BOUNDARY, &[]),
-            _ if name == "option" || name == "optgroup" => {
-                if self.stack.last().is_some_and(|e| e.hash == fnv("option")) {
-                    self.pop();
-                }
+            _ if (name == "option" || name == "optgroup")
+                && self.stack.last().is_some_and(|e| e.hash == fnv("option")) =>
+            {
+                self.pop();
             }
             _ => {}
         }

@@ -3,8 +3,10 @@
 //! Same conventions as the other `.conf` files: one `key = value` per line, `#` starts a
 //! comment, blank lines ignored. Keys: `provider` (`anthropic` | `deepseek`), `endpoint`
 //! (default `http://10.0.2.2:8787`, the relay on the host), `model`, `max_tokens`, `effort`,
-//! `fallbacks` (`on` | `off`, default off: Anthropic's beta server-side refusal fallback). Unknown keys and bad values are reported
-//! with their line number and otherwise ignored.
+//! `fallbacks` (`on` | `off`, default off: Anthropic's beta server-side refusal fallback),
+//! `fetch_private` (`ADDR[:PORT], ...`: local or private IPv4 addresses the `fetch` tool may
+//! connect to; none by default, and never the relay's address and port). Unknown keys and bad
+//! values are reported with their line number and otherwise ignored.
 //!
 //! Provider choice ([`choose_provider`]): the command line, else the file, else the model's
 //! name (`claude-*`, `deepseek-*`), else what the relay says it can serve (`GET /status`),
@@ -38,6 +40,26 @@ pub struct Config {
     pub max_tokens: Option<u32>,
     pub effort: Option<String>,
     pub fallbacks: Option<bool>,
+    /// Private addresses `fetch` may reach (`fetch_private`; the command line adds to it).
+    pub fetch_private: Vec<([u8; 4], Option<u16>)>,
+}
+
+/// `A.B.C.D` or `A.B.C.D:PORT`.
+pub fn parse_addr_port(s: &str) -> Option<([u8; 4], Option<u16>)> {
+    let (a, p) = match s.split_once(':') {
+        Some((a, p)) => (a, Some(p.parse::<u16>().ok().filter(|&p| p > 0)?)),
+        None => (s, None),
+    };
+    let mut out = [0u8; 4];
+    let mut parts = a.split('.');
+    for o in &mut out {
+        let x = parts.next()?;
+        if x.is_empty() || x.len() > 3 || !x.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *o = x.parse().ok()?;
+    }
+    parts.next().is_none().then_some((out, p))
 }
 
 impl Config {
@@ -87,6 +109,14 @@ impl Config {
                     "off" => c.fallbacks = Some(false),
                     _ => bad(&mut errs, "want default or off"),
                 },
+                "fetch_private" => {
+                    for item in v.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                        match parse_addr_port(item) {
+                            Some(a) => c.fetch_private.push(a),
+                            None => bad(&mut errs, "want IPv4 addresses, ADDR or ADDR:PORT, separated by commas"),
+                        }
+                    }
+                }
                 _ => errs.push(format!("line {}: unknown key '{k}'", n + 1)),
             }
         }
@@ -113,6 +143,7 @@ impl Config {
         if other.fallbacks.is_some() {
             self.fallbacks = other.fallbacks;
         }
+        self.fetch_private.extend_from_slice(&other.fetch_private);
     }
 
     pub fn endpoint(&self) -> &str {
@@ -256,5 +287,25 @@ pub fn choose_provider(c: &Config, status: Option<RelayStatus>) -> Result<Provid
         Some(_) => Err(String::from(
             "the relay has no API key: on the host, set ANTHROPIC_API_KEY or DEEPSEEK_API_KEY in the environment of `cargo xtask relay` and restart it",
         )),
+    }
+}
+
+#[cfg(test)]
+mod fetch_private_tests {
+    use super::*;
+
+    #[test]
+    fn parsed_and_overlaid() {
+        let (c, errs) = Config::parse("fetch_private = 10.0.2.2:8080, 192.168.1.20\nfetch_private = 1.2.3\n");
+        assert_eq!(c.fetch_private, alloc::vec![([10, 0, 2, 2], Some(8080)), ([192, 168, 1, 20], None)]);
+        assert_eq!(errs.len(), 1);
+        let mut f = c.clone();
+        let mut cli = Config::default();
+        cli.fetch_private.push(([127, 0, 0, 1], Some(1)));
+        f.overlay(&cli);
+        assert_eq!(f.fetch_private.len(), 3);
+        assert_eq!(parse_addr_port("1.2.3.4:0"), None);
+        assert_eq!(parse_addr_port("1.2.3.4.5"), None);
+        assert_eq!(parse_addr_port("256.1.1.1"), None);
     }
 }

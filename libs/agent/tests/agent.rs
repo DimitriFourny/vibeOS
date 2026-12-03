@@ -189,9 +189,9 @@ impl Rig {
                         }
                         let out = match self.tools.check(&call) {
                             Err(e) => e,
-                            Ok(t) => match self.approvals.decide(t.spec()) {
+                            Ok(t) => match self.approvals.decide(t.spec(), None) {
                                 Decision::Allow => t.run(&call.input, &mut self.fs),
-                                _ => vibe_agent::tool::refused(t.spec(), false),
+                                _ => vibe_agent::tool::refused(t.spec(), false, None),
                             },
                         };
                         self.agent.tool_done(&call.id, out, &mut sink);
@@ -937,12 +937,12 @@ fn tool_validation_and_approvals() {
         assert!(e.contains(why), "{bad}: {e}");
     }
     let mut ap = Approvals::new(false, true);
-    assert_eq!(ap.decide(&READ), Decision::Allow);
-    assert_eq!(ap.decide(&WRITE), Decision::Ask);
-    ap.allow_always("write");
-    assert_eq!(ap.decide(&WRITE), Decision::Allow);
-    assert_eq!(Approvals::new(false, false).decide(&WRITE), Decision::Deny);
-    assert_eq!(Approvals::new(true, false).decide(&WRITE), Decision::Allow);
+    assert_eq!(ap.decide(&READ, None), Decision::Allow);
+    assert_eq!(ap.decide(&WRITE, None), Decision::Ask);
+    ap.allow_always(&WRITE, None);
+    assert_eq!(ap.decide(&WRITE, None), Decision::Allow);
+    assert_eq!(Approvals::new(false, false).decide(&WRITE, None), Decision::Deny);
+    assert_eq!(Approvals::new(true, false).decide(&WRITE, None), Decision::Allow);
 }
 
 #[test]

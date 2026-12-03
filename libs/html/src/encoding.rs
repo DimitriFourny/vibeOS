@@ -143,10 +143,7 @@ pub fn prescan(b: &[u8]) -> Option<String> {
         }
         let rest = &b[i..];
         if rest.starts_with(b"<!--") {
-            match find(&b[i + 4..], b"-->") {
-                Some(j) => i += 4 + j + 3,
-                None => return None,
-            }
+            i += 4 + find(&b[i + 4..], b"-->")? + 3;
             continue;
         }
         let is_meta = rest.len() > 5
@@ -167,10 +164,7 @@ pub fn prescan(b: &[u8]) -> Option<String> {
             continue;
         }
         if rest.len() > 1 && matches!(rest[1], b'!' | b'?') {
-            match b[i..].iter().position(|&c| c == b'>') {
-                Some(j) => i += j + 1,
-                None => return None,
-            }
+            i += b[i..].iter().position(|&c| c == b'>')? + 1;
             continue;
         }
         i += 1;
