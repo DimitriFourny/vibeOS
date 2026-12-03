@@ -389,6 +389,13 @@ name = "vibe-gfx"
 version = "0.1.0"
 
 [[package]]
+name = "vibe-html"
+version = "0.1.0"
+dependencies = [
+ "vibe-http",
+]
+
+[[package]]
 name = "vibe-http"
 version = "0.1.0"
 

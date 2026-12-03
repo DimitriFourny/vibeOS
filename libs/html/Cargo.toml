@@ -1,0 +1,7 @@
+[package]
+name = "vibe-html"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vibe-http = { workspace = true }
