@@ -272,7 +272,34 @@ pub fn host_ascii(h: &str) -> Result<String, Refusal> {
                 && l.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         });
-    if ok { Ok(out) } else { Err(Refusal::BadHost) }
+    if !ok || (numeric_end(&out) && !dotted_quad(&out)) {
+        return Err(Refusal::BadHost);
+    }
+    Ok(out)
+}
+
+/// A host whose last label is a number is an IPv4 address to browsers, which read
+/// `2130706433`, `0177.0.0.1`, `0x7f.1` and `127.1` as 127.0.0.1. Such a host is refused
+/// unless it is a plain dotted quad, so a host is either an obvious address or a name.
+fn numeric_end(h: &str) -> bool {
+    let l = h.rsplit('.').next().unwrap_or("");
+    let hex = l
+        .strip_prefix("0x")
+        .is_some_and(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+    hex || (!l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Four decimal numbers 0..=255 without leading zeros.
+fn dotted_quad(h: &str) -> bool {
+    let parts: Vec<&str> = h.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+                && p.parse::<u16>().is_ok_and(|n| n <= 255)
+        })
 }
 
 /// RFC 3492 Punycode encoding of one label (without the `xn--` prefix).
@@ -457,6 +484,42 @@ mod tests {
             show("http://10.0.2.2:8787/v1"),
             Ok("http://10.0.2.2:8787/v1".into())
         );
+    }
+
+    /// Numeric forms a browser reads as an address are refused (the review's list).
+    #[test]
+    fn numeric_hosts() {
+        for h in [
+            "2130706433",
+            "0177.0.0.1",
+            "0x7f.1",
+            "127.1",
+            "0x7f000001",
+            "1.2.3.4.5",
+            "10.0.2.02",
+            "256.0.0.1",
+            "a.b.0x10",
+            "x.123",
+        ] {
+            assert_eq!(
+                request(&format!("http://{h}/")),
+                Err(Refusal::BadHost),
+                "{h}"
+            );
+        }
+        for h in [
+            "127.0.0.1",
+            "10.0.2.2",
+            "0.0.0.0",
+            "1x2.test",
+            "123.test",
+            "0x.test",
+            "a.b",
+        ] {
+            assert!(request(&format!("http://{h}/")).is_ok(), "{h}");
+        }
+        // A trailing dot is dropped (the same address).
+        assert_eq!(request("http://127.0.0.1./").unwrap().host, "127.0.0.1");
     }
 
     #[test]

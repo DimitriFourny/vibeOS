@@ -24,7 +24,8 @@
 //! `` ``` `` and kept verbatim, inline `code`/`kbd`/`samp`/`tt` in backticks, lists (`- `, or
 //! `1. ` honouring `start`, nested lists indented two spaces a level, at most
 //! [`MAX_INDENT`] levels), definition lists, `blockquote` as `> ` (at most [`MAX_QUOTE`]
-//! levels), table rows one per line with cells separated by ` | `, `hr` as `---`, `br`,
+//! levels; quote marks, indentation and marker together at most [`MAX_PREFIX`] characters,
+//! so the rendering stays within a few times the input), table rows one per line with cells separated by ` | `, `hr` as `---`, `br`,
 //! images as their `alt` text. Links: `text [n]`, numbered in order of appearance (one number
 //! per distinct URL), their absolute URLs listed apart ([`Page::links`]) — inline URLs would
 //! double the size of a link-heavy page and bury the text; numbers keep both readable and let
@@ -59,6 +60,8 @@ pub const MAX_LINK_BYTES: usize = 256 * 1024;
 pub const MAX_TITLE: usize = 512;
 pub const MAX_INDENT: usize = 8;
 pub const MAX_QUOTE: u8 = 4;
+/// The longest line prefix (quote marks, indentation, list marker), in characters.
+pub const MAX_PREFIX: usize = 12;
 pub const MIN_MAIN: usize = 200;
 /// Nested tables whose cell counts are tracked.
 const MAX_TABLES: usize = 16;
@@ -513,18 +516,25 @@ impl Render {
         }
     }
 
+    /// Quote marks, indentation and the list marker, together at most [`MAX_PREFIX`]
+    /// characters (indentation goes first, then quote marks): a line's prefix never costs
+    /// more than a few times the bytes that asked for it.
     fn prefix(&mut self) {
-        for _ in 0..self.quote {
+        let marker = self.marker.take();
+        let m = marker.as_ref().map_or(0, |m| m.len().min(MAX_PREFIX));
+        let quotes = (self.quote as usize).min((MAX_PREFIX - m) / 2);
+        let levels = (self.lists.len() + self.lists_over as usize + self.dd as usize)
+            .saturating_sub(marker.is_some() as usize)
+            .min(MAX_INDENT)
+            .min((MAX_PREFIX - m) / 2 - quotes);
+        for _ in 0..quotes {
             self.w.push_str("> ");
         }
-        let levels = (self.lists.len() + self.lists_over as usize + self.dd as usize)
-            .saturating_sub(self.marker.is_some() as usize)
-            .min(MAX_INDENT);
         for _ in 0..levels {
             self.w.push_str("  ");
         }
-        if let Some(m) = self.marker.take() {
-            self.w.push_str(&m);
+        if let Some(mk) = marker {
+            self.w.push_str(&mk[..m]);
         }
         if self.heading > 0 {
             for _ in 0..self.heading {
@@ -632,7 +642,7 @@ impl Render {
                     .value("start")
                     .and_then(|s| s.trim().parse::<i64>().ok())
                     .unwrap_or(1)
-                    .clamp(-1_000_000, 1_000_000_000);
+                    .clamp(-999, 99_999);
                 if self.lists.len() < MAX_INDENT * 4 {
                     self.lists.push((ordered, (start - 1) as u32));
                 } else {

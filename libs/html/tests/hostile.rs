@@ -358,6 +358,28 @@ fn pathological_pages_stay_linear_and_bounded() {
     }
 }
 
+/// The review's amplifiers: deep quotes and lists around `<pre>` lines (each 2-byte line got
+/// a 26-character prefix: 13x), and lists numbered from a huge negative `start`.
+#[test]
+fn rendering_stays_within_a_few_times_the_input() {
+    let mut doc = String::from("<main>");
+    doc.push_str(&"<blockquote>".repeat(4));
+    doc.push_str(&"<ul><li>".repeat(9));
+    doc.push_str("<pre>");
+    doc.push_str(&"\nx".repeat(1 << 20));
+    let p = run(doc.as_bytes(), 4096, opts(usize::MAX));
+    let r = p.total as f64 / doc.len() as f64;
+    assert!(r <= 8.0, "pre: {r:.1}x");
+    let mut doc = String::from("<main>");
+    doc.push_str(&"<blockquote>".repeat(4));
+    doc.push_str(&"<ol start=-999999>".repeat(8));
+    doc.push_str(&"<li>x".repeat(1 << 19));
+    let p = run(doc.as_bytes(), 4096, opts(usize::MAX));
+    let r = p.total as f64 / doc.len() as f64;
+    assert!(r <= 4.0, "ol: {r:.1}x");
+    assert!(p.text.starts_with("> > > -999. x\n"), "{:?}", &p.text[..40]);
+}
+
 #[test]
 fn every_limit() {
     use vibe_html::extract::{MAX_DEPTH, MAX_LINKS, MAX_TITLE};
