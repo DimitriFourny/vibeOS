@@ -14,9 +14,18 @@ use crate::sched::CpuSched;
 use crate::time::timer::CpuTimers;
 
 pub const MAX_CPUS: usize = 8;
+/// The largest cache line (Apple's cores: 128 bytes; Cortex-A cores: 64).
+pub const CACHE_LINE: usize = 128;
 const OVERFLOW_STACK_SIZE: usize = 16 * 1024;
 
-#[repr(C)]
+/// One CPU's block. Aligned and padded to [`CACHE_LINE`] bytes, so no line holds two CPUs'
+/// data, nor this block and whatever static the linker puts after [`CPUS`]: each CPU writes
+/// its block constantly (heap caches, run queue), and the kernel's atomics are exclusive
+/// load/store pairs (no LSE), whose reservation another CPU's write to the same line breaks.
+/// With 728-byte blocks, CPU 7's heap counters shared a line with the console lock's ticket
+/// words: taking that free lock took up to 2.3 ms on CPU 0 (IRQs masked) while CPU 7 used
+/// the heap, and both sides ran at half speed.
+#[repr(C, align(128))]
 pub struct PerCpu {
     /// Must stay the first field: read by the exception entry assembly on stack overflow.
     overflow_stack_top: AtomicUsize,
@@ -40,6 +49,8 @@ static OVERFLOW_STACKS: [OverflowStack; MAX_CPUS] =
 
 /// All per-CPU blocks. `CPUS[0]` is installed in TPIDR_EL1 by the boot assembly.
 pub static CPUS: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
+// A type's size is a multiple of its alignment: blocks end on a line boundary too.
+const _: () = assert!(core::mem::align_of::<PerCpu>() == CACHE_LINE);
 
 static ONLINE: AtomicUsize = AtomicUsize::new(0);
 
