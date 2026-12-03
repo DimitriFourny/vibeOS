@@ -141,6 +141,7 @@ impl Shell {
     /// whole is one history entry. `None` at end of input.
     pub fn read_command(&mut self) -> Option<String> {
         self.interrupted = false;
+        self.caret = false;
         let mut ed = core::mem::replace(&mut self.term.editor, Editor::new(2));
         ed.set_auto_history(false);
         let cwd = env::current_dir();
@@ -386,7 +387,29 @@ impl Shell {
         if self.term.ctl.is_some() {
             self.discard_type_ahead();
         }
-        self.out.push(b"^C\n");
+        self.say_interrupted();
+    }
+
+    /// `^C` on the shell's own output: now if that is where output goes, else when it goes
+    /// there again (never into a pipe or a file).
+    pub fn say_interrupted(&mut self) {
+        if self.out.own {
+            self.out.push(b"^C\n");
+            self.flush_out();
+        } else {
+            self.caret = true;
+        }
+    }
+
+    /// Puts back an output the shell had replaced (a redirection's, a pipe's, a
+    /// substitution's), saying a pending `^C` if it is the shell's own.
+    pub fn restore_out(&mut self, prev: crate::out::Out) {
+        self.out = prev;
+        if self.caret && self.out.own {
+            self.caret = false;
+            self.out.push(b"^C\n");
+            self.flush_out();
+        }
     }
 
     /// Looks for Ctrl-C now; `true` if everything must stop.
@@ -599,8 +622,7 @@ impl Shell {
                     }
                     if killed && !self.interrupted {
                         self.interrupted = true;
-                        self.out.push(b"^C\n");
-                        self.flush_out();
+                        self.say_interrupted();
                     }
                 }
                 Some(Input::Resized) => {

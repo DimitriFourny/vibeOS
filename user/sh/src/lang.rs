@@ -53,7 +53,7 @@ impl Shell {
                     out!(self, "return: only in a function or a . file\n");
                     1
                 } else {
-                    match number(args.first()) {
+                    match status_arg(args.first()) {
                         Some(n) => {
                             flow = Flow::Return;
                             n.unwrap_or(self.status)
@@ -93,7 +93,7 @@ impl Shell {
                 } else {
                     self.status
                 };
-                match number(args.first()) {
+                match status_arg(args.first()) {
                     Some(n) => {
                         let c = n.unwrap_or(dflt);
                         self.builtin_status = Some(c);
@@ -375,6 +375,18 @@ pub fn stat(p: &str) -> Option<(bool, u64)> {
 fn number(a: Option<&&str>) -> Option<Option<i32>> {
     match a {
         None => Some(None),
-        Some(a) => a.parse::<i32>().ok().map(Some),
+        Some(a) => a.trim().parse::<i32>().ok().map(Some),
+    }
+}
+
+/// `exit N`, `return N`: a status is 0..=255 (`exit -1` is 255, `exit 256` 0, as in sh).
+fn status_arg(a: Option<&&str>) -> Option<Option<i32>> {
+    match a {
+        None => Some(None),
+        Some(a) => a
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map(|n| Some((n & 0xff) as i32)),
     }
 }

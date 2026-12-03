@@ -8,17 +8,24 @@
 //! * Overflow wraps (two's complement), like C on every machine the shell runs on:
 //!   `9223372036854775807 + 1` is `-9223372036854775808`. Shift counts are taken modulo 64.
 //! * Division or remainder by zero, and a negative exponent, are errors.
-//! * A name is a variable: unset or empty is 0, otherwise its value must be an integer
-//!   constant (blanks around it and a sign allowed), else it is an error. The same holds for a
-//!   `$...` expansion inside the expression. Values are not themselves evaluated as
-//!   expressions (`x='1+2'` is an error, not 3).
-//! * Constants: decimal, `0x` hexadecimal, a leading `0` octal (`010` is 8).
+//! * Constants: decimal, `0x` hexadecimal, a leading `0` octal (`010` is 8), `BASE#DIGITS`
+//!   for bases 2 to 64 (`16#ff`, `2#1010`, `10#08`; digits `0-9 a-z A-Z @ _`, letters of
+//!   either case the same up to base 36), also `10#$n`.
+//! * A name is a variable: unset or empty is 0 (an error under `set -u`), a number is that
+//!   number, and anything else is evaluated as an expression of its own (`x=2+3; $((x*2))` is
+//!   10), at most [`VALUE_DEPTH`] levels deep. A `$...` expansion's text is taken the same
+//!   way (bash pastes it into the expression's text instead: `$x*2` would be 8 there).
 //! * `&&`, `||` and `?:` evaluate only the side they need (assignments in the other do not
 //!   happen).
+//! * The tree stays shallow whatever the length of the expression: a run of operators of one
+//!   precedence level (`1+1+...+1`, `a,b,c...`) is one node with a list, evaluated in a loop
+//!   (and dropped without recursion); only parentheses, `**`, `?:`, assignments and unary
+//!   operators nest, and the parser bounds them.
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::expand::{Env, ExpError, expand_word};
 use crate::syntax::Word;
@@ -28,12 +35,18 @@ pub enum Arith {
     Num(i64),
     /// A variable by name.
     Var(String),
-    /// `$x`, `${x}`, `$(...)`...: its text must be a number.
+    /// `$x`, `${x}`, `$(...)`...: its text is a number or an expression.
     Word(Word),
+    /// `BASE#` followed by an expansion (`10#$n`): its text holds the digits.
+    Based(u32, Word),
     Unary(UnOp, Box<Arith>),
-    Binary(BinOp, Box<Arith>, Box<Arith>),
-    And(Box<Arith>, Box<Arith>),
-    Or(Box<Arith>, Box<Arith>),
+    /// `a op b op c ...`, operators of one precedence level, from the left.
+    Chain(Box<Arith>, Vec<(BinOp, Arith)>),
+    /// `a ** b` (to the right: `b` may be another one).
+    Pow(Box<Arith>, Box<Arith>),
+    /// `a && b && ...`, `a || b || ...`.
+    And(Vec<Arith>),
+    Or(Vec<Arith>),
     Cond(Box<Arith>, Box<Arith>, Box<Arith>),
     /// `name = e`, `name op= e`.
     Assign(String, Option<BinOp>, Box<Arith>),
@@ -43,8 +56,12 @@ pub enum Arith {
         delta: i64,
         post: bool,
     },
-    Comma(Box<Arith>, Box<Arith>),
+    /// `a, b, c`.
+    Comma(Vec<Arith>),
 }
+
+/// Deepest evaluation of variables whose values are expressions (`a=b`, `b=c`...).
+pub const VALUE_DEPTH: u32 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnOp {
@@ -138,9 +155,12 @@ impl BinOp {
     }
 }
 
-/// An integer constant: decimal, `0x`/`0X` hexadecimal, or octal with a leading `0`.
-/// `None` if it is not one or does not fit in 64 bits.
+/// An integer constant: decimal, `0x`/`0X` hexadecimal, octal with a leading `0`, or
+/// `BASE#DIGITS`. `None` if it is not one or does not fit in 64 bits.
 pub fn parse_number(t: &str) -> Option<i64> {
+    if let Some((base, digits)) = t.split_once('#') {
+        return based(base.parse().ok()?, digits);
+    }
     let (digits, radix) = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         (h, 16)
     } else if t.len() > 1 && t.starts_with('0') {
@@ -158,8 +178,33 @@ pub fn parse_number(t: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
+/// `digits` in `base` (2..=64; bash's digits: `0-9`, `a-z`, `A-Z`, `@`, `_`, letters of
+/// either case being the same up to base 36). Wraps past 64 bits, like bash.
+pub fn based(base: u32, digits: &str) -> Option<i64> {
+    if !(2..=64).contains(&base) || digits.is_empty() {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for c in digits.bytes() {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'z' => c - b'a' + 10,
+            b'A'..=b'Z' if base <= 36 => c - b'A' + 10,
+            b'A'..=b'Z' => c - b'A' + 36,
+            b'@' => 62,
+            b'_' => 63,
+            _ => return None,
+        } as u32;
+        if d >= base {
+            return None;
+        }
+        v = v.wrapping_mul(base as i64).wrapping_add(d as i64);
+    }
+    Some(v)
+}
+
 /// The number a variable's or an expansion's text holds: blanks around it, an optional
-/// sign; empty is 0.
+/// sign; empty is 0. `None` when it is not a number (it may still be an expression).
 pub fn value_number(text: &str) -> Option<i64> {
     let t = text.trim_matches([' ', '\t', '\n']);
     if t.is_empty() {
@@ -174,23 +219,68 @@ pub fn value_number(text: &str) -> Option<i64> {
     Some(if neg { n.wrapping_neg() } else { n })
 }
 
-fn var(env: &mut dyn Env, name: &str) -> Result<i64, ExpError> {
-    let v = env.var(name).unwrap_or("");
-    value_number(v).ok_or_else(|| ExpError::Msg(format!("{name}: not a number: '{v}'")))
+/// A value that is not a plain number, evaluated as an expression.
+fn value_expr(env: &mut dyn Env, text: &str, depth: u32, what: &str) -> Result<i64, ExpError> {
+    let bad = || ExpError::Msg(format!("{what}: not a number: '{text}'"));
+    if depth >= VALUE_DEPTH {
+        return Err(ExpError::Msg(format!(
+            "{what}: expression nested too deeply (at most {VALUE_DEPTH} levels)"
+        )));
+    }
+    match crate::syntax::parse_arith(text) {
+        Ok(e) => e.ev(env, depth + 1),
+        Err(_) => Err(bad()),
+    }
+}
+
+/// `text` (an expanded word: `[[ A -eq B ]]`'s operands) as a number, else evaluated as an
+/// expression (`what` names it in errors).
+pub fn eval_text(env: &mut dyn Env, text: &str, what: &str) -> Result<i64, ExpError> {
+    match value_number(text) {
+        Some(n) => Ok(n),
+        None => value_expr(env, text, 0, what),
+    }
+}
+
+fn var(env: &mut dyn Env, name: &str, depth: u32) -> Result<i64, ExpError> {
+    let strict = env.nounset();
+    let Some(v) = env.var(name) else {
+        if strict {
+            return Err(ExpError::Msg(format!("{name}: unbound variable")));
+        }
+        return Ok(0);
+    };
+    if let Some(n) = value_number(v) {
+        return Ok(n);
+    }
+    let v = String::from(v);
+    value_expr(env, &v, depth, name)
 }
 
 impl Arith {
     pub fn eval(&self, env: &mut dyn Env) -> Result<i64, ExpError> {
+        self.ev(env, 0)
+    }
+
+    fn ev(&self, env: &mut dyn Env, depth: u32) -> Result<i64, ExpError> {
         Ok(match self {
             Arith::Num(n) => *n,
-            Arith::Var(name) => var(env, name)?,
+            Arith::Var(name) => var(env, name, depth)?,
             Arith::Word(w) => {
                 let t = expand_word(w, env)?.text;
-                value_number(&t)
-                    .ok_or_else(|| ExpError::Msg(format!("arithmetic: not a number: '{t}'")))?
+                match value_number(&t) {
+                    Some(n) => n,
+                    None => value_expr(env, &t, depth, "arithmetic")?,
+                }
+            }
+            Arith::Based(base, w) => {
+                let t = expand_word(w, env)?.text;
+                based(*base, t.trim()).ok_or_else(|| {
+                    ExpError::Msg(format!("arithmetic: not a base-{base} number: '{t}'"))
+                })?
             }
             Arith::Unary(op, e) => {
-                let v = e.eval(env)?;
+                let v = e.ev(env, depth)?;
                 match op {
                     UnOp::Neg => v.wrapping_neg(),
                     UnOp::Plus => v,
@@ -198,38 +288,63 @@ impl Arith {
                     UnOp::BitNot => !v,
                 }
             }
-            Arith::Binary(op, a, b) => {
-                let a = a.eval(env)?;
-                let b = b.eval(env)?;
-                op.apply(a, b)?
+            Arith::Chain(first, rest) => {
+                let mut v = first.ev(env, depth)?;
+                for (op, e) in rest {
+                    let r = e.ev(env, depth)?;
+                    v = op.apply(v, r)?;
+                }
+                v
             }
-            Arith::And(a, b) => (a.eval(env)? != 0 && b.eval(env)? != 0) as i64,
-            Arith::Or(a, b) => (a.eval(env)? != 0 || b.eval(env)? != 0) as i64,
+            Arith::Pow(a, b) => {
+                let a = a.ev(env, depth)?;
+                let b = b.ev(env, depth)?;
+                BinOp::Pow.apply(a, b)?
+            }
+            Arith::And(es) => {
+                for e in es {
+                    if e.ev(env, depth)? == 0 {
+                        return Ok(0);
+                    }
+                }
+                1
+            }
+            Arith::Or(es) => {
+                for e in es {
+                    if e.ev(env, depth)? != 0 {
+                        return Ok(1);
+                    }
+                }
+                0
+            }
             Arith::Cond(c, t, f) => {
-                if c.eval(env)? != 0 {
-                    t.eval(env)?
+                if c.ev(env, depth)? != 0 {
+                    t.ev(env, depth)?
                 } else {
-                    f.eval(env)?
+                    f.ev(env, depth)?
                 }
             }
             Arith::Assign(name, op, e) => {
-                let r = e.eval(env)?;
+                let r = e.ev(env, depth)?;
                 let v = match op {
-                    Some(op) => op.apply(var(env, name)?, r)?,
+                    Some(op) => op.apply(var(env, name, depth)?, r)?,
                     None => r,
                 };
                 set(env, name, v)?;
                 v
             }
             Arith::Step { name, delta, post } => {
-                let old = var(env, name)?;
+                let old = var(env, name, depth)?;
                 let new = old.wrapping_add(*delta);
                 set(env, name, new)?;
                 if *post { old } else { new }
             }
-            Arith::Comma(a, b) => {
-                a.eval(env)?;
-                b.eval(env)?
+            Arith::Comma(es) => {
+                let mut v = 0;
+                for e in es {
+                    v = e.ev(env, depth)?;
+                }
+                v
             }
         })
     }

@@ -242,14 +242,18 @@ impl Shell {
     }
 
     /// `mktemp [-d] [TEMPLATE]`: creates a new file (or directory) with a random name in
-    /// `/data/tmp` (a template's trailing `X`s are replaced) and prints its path.
+    /// `$TMPDIR` (default `/data/tmp`, made when first read; a template's trailing `X`s are replaced) and prints its path.
     fn mktemp(&mut self, args: &[&str]) {
         let dir = args.contains(&"-d");
-        let template = args
-            .iter()
-            .find(|a| !a.starts_with('-'))
-            .copied()
-            .unwrap_or("/data/tmp/tmp.XXXXXXXX");
+        let default;
+        let template = match args.iter().find(|a| !a.starts_with('-')) {
+            Some(t) => *t,
+            None => {
+                let dir = sh::expand::Env::var(self, "TMPDIR").unwrap_or(crate::shell::TMPDIR);
+                default = alloc::format!("{}/tmp.XXXXXXXX", dir.trim_end_matches('/'));
+                &default
+            }
+        };
         let path = env::absolute(template);
         let xs = path.len() - path.trim_end_matches('X').len();
         if xs < 3 {
@@ -258,9 +262,6 @@ impl Shell {
                 "mktemp: {}: the template needs at least 3 trailing X\n",
                 template
             );
-        }
-        if template == "/data/tmp/tmp.XXXXXXXX" {
-            let _ = fs::create_dir_all("/data/tmp");
         }
         const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         for _ in 0..16 {

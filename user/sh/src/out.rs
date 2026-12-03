@@ -35,6 +35,10 @@ pub struct Out {
     pub broken: bool,
     /// A channel (writes may have to wait for room).
     pub chan: bool,
+    /// The shell's own output (its terminal, usually), not a redirection or a pipe: after a
+    /// Ctrl-C only this one is still written to (`^C`); what is left for the others is
+    /// dropped, never waited for (their reader may be a stage that does not read).
+    pub own: bool,
 }
 
 impl Out {
@@ -46,6 +50,7 @@ impl Out {
             last: b'\n',
             broken: false,
             chan,
+            own: false,
         }
     }
 
@@ -65,6 +70,7 @@ impl Out {
             last: b'\n',
             broken: false,
             chan: false,
+            own: false,
         }
     }
 
@@ -207,6 +213,8 @@ impl crate::Shell {
             },
             Target::Null => true,
             Target::Stream(_) if self.out.broken => false,
+            // After a Ctrl-C, output that is not the shell's own is abandoned.
+            Target::Stream(_) if self.interrupted && !self.out.own => false,
             Target::Stream(s) if !self.out.chan => match s.write(&buf) {
                 Ok(()) => true,
                 Err(_) => {
@@ -229,36 +237,47 @@ impl crate::Shell {
     }
 
     fn write_chan(&mut self, raw: u32, data: &[u8]) -> bool {
+        use vibe_rt::time::{Duration, Instant};
+        // After a Ctrl-C (`^C` to the shell's own output) the reader gets a moment, not
+        // forever: it may be gone or stuck.
+        let mut deadline = None;
         // Half-size messages: a full queue (64 of them) then stays within the process's
         // budget of unread bytes (4 MiB), so the writer waits for room rather than failing.
         for chunk in data.chunks(vibe_rt::abi::limits::MSG_BYTES_MAX / 2) {
             loop {
+                if self.interrupted {
+                    let d = *deadline.get_or_insert_with(|| Instant::after(Duration::from_secs(2)));
+                    if !self.out.own || Instant::now() >= d {
+                        return false;
+                    }
+                }
                 match vibe_rt::sys::channel_write(raw, chunk, &[]) {
                     Ok(_) => break,
                     Err(Error::SHOULD_WAIT) => {
                         let sig =
                             vibe_rt::abi::signals::WRITABLE | vibe_rt::abi::signals::PEER_CLOSED;
-                        if self.interrupted {
-                            // What is left to say after a Ctrl-C (`^C`): wait for the reader.
+                        if let Some(d) = deadline {
                             let mut w = [vibe_rt::abi::WaitItem {
                                 handle: raw,
                                 signals: sig,
                                 ..Default::default()
                             }];
-                            if vibe_rt::handle::wait_many(&mut w, None).is_err() {
+                            let _ = vibe_rt::handle::wait_many(&mut w, Some(d));
+                        } else if !self.block_on(raw, sig) {
+                            // Ctrl-C while waiting: this output is abandoned unless it is
+                            // the shell's own (then the loop tries again, for a while).
+                            if !self.out.own {
                                 return false;
                             }
-                        } else if !self.block_on(raw, sig) {
-                            return false;
                         }
                     }
                     // Unread bytes this process has in channels are over its budget (other
                     // queues hold some): wait for the reader a moment.
                     Err(Error::LIMIT) => {
                         if !self.interrupted && self.check_interrupt() {
-                            return false;
+                            continue;
                         }
-                        vibe_rt::time::sleep(vibe_rt::time::Duration::from_millis(1));
+                        vibe_rt::time::sleep(Duration::from_millis(1));
                     }
                     Err(_) => {
                         self.out.broken = true;

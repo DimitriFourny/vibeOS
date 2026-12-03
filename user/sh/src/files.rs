@@ -94,7 +94,7 @@ impl Shell {
         match cmd {
             "ls" => self.ls(args),
             "cat" => self.cat_cmd(args),
-            "cd" => self.cd(args.first().copied().unwrap_or(crate::shell::home())),
+            "cd" => self.cd(args.first().copied()),
             "pwd" => out!(self, "{}\n", env::current_dir()),
             "mkdir" => self.mkdir(args),
             "rm" => self.rm(args),
@@ -132,12 +132,32 @@ impl Shell {
         true
     }
 
-    fn cd(&mut self, p: &str) {
+    /// `cd [DIR]`: no argument goes to `$HOME`, `-` to `$OLDPWD` (and prints it). Sets
+    /// `OLDPWD`, and `PWD` when it is a variable (else `$PWD` reads the directory).
+    fn cd(&mut self, p: Option<&str>) {
+        let target = match p {
+            None => String::from(sh::expand::Env::var(self, "HOME").unwrap_or("/")),
+            Some("-") => match self.vars.get("OLDPWD") {
+                Some(o) => String::from(o),
+                None => return err!(self, "cd: OLDPWD not set\n"),
+            },
+            Some(p) => String::from(p),
+        };
+        let old = env::current_dir();
         self.note_cd();
-        match env::set_current_dir(p) {
-            Ok(()) => {}
-            Err(Error::NOT_DIR) => err!(self, "cd: {}: not a directory\n", p),
-            Err(e) => err!(self, "cd: {}: {}\n", p, msg(e)),
+        match env::set_current_dir(&target) {
+            Ok(()) => {
+                let now = env::current_dir();
+                let _ = self.vars.set("OLDPWD", &old);
+                if self.vars.get("PWD").is_some() {
+                    let _ = self.vars.set("PWD", &now);
+                }
+                if p == Some("-") {
+                    out!(self, "{}\n", now);
+                }
+            }
+            Err(Error::NOT_DIR) => err!(self, "cd: {}: not a directory\n", target),
+            Err(e) => err!(self, "cd: {}: {}\n", target, msg(e)),
         }
     }
 
@@ -286,14 +306,17 @@ impl Shell {
             esc |= f.contains('e');
             words = &words[1..];
         }
-        let mut text = words.join(" ");
+        let mut text = words.join(" ").into_bytes();
         if esc {
-            text = crate::builtins::unescape(&text);
+            let mut v = Vec::with_capacity(text.len());
+            // `\c`: nothing more, not even the newline.
+            nl &= !sh::printf::escapes(&text, &mut v);
+            text = v;
         }
         if nl {
-            text.push('\n');
+            text.push(b'\n');
         }
-        if self.write_out(text.as_bytes()).is_err() {
+        if self.write_out(&text).is_err() {
             self.failed = true;
         }
     }

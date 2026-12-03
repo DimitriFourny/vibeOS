@@ -150,46 +150,6 @@ const NOTES: &[(&str, &str)] = &[
     ("", "Ctrl-L clears the screen"),
 ];
 
-pub fn unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('a') => out.push('\x07'),
-            Some('e') => out.push('\x1b'),
-            Some('x') => {
-                let h: String = it
-                    .clone()
-                    .take(2)
-                    .take_while(|c| c.is_ascii_hexdigit())
-                    .collect();
-                match u8::from_str_radix(&h, 16) {
-                    Ok(v) => {
-                        out.push(v as char);
-                        for _ in 0..h.len() {
-                            it.next();
-                        }
-                    }
-                    Err(_) => out.push_str("\\x"),
-                }
-            }
-            Some(o) => {
-                out.push('\\');
-                out.push(o);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
-}
-
 impl Shell {
     /// SGR `code` in a terminal, nothing elsewhere (the serial log stays plain text).
     pub fn sgr<'a>(&self, code: &'a str) -> &'a str {
@@ -211,8 +171,14 @@ impl Shell {
                     }
                 }
                 _ => {
+                    // Without `-v`, a name that is no variable but a function is the function.
+                    let only_vars = args.first() == Some(&"-v");
                     for a in args.iter().filter(|a| **a != "-v") {
-                        self.vars.unset(a);
+                        if !only_vars && self.vars.get(a).is_none() && self.funcs.contains_key(*a) {
+                            alloc::rc::Rc::make_mut(&mut self.funcs).remove(*a);
+                        } else {
+                            self.vars.unset(a);
+                        }
                     }
                 }
             },
@@ -273,15 +239,31 @@ impl Shell {
             return;
         }
         for a in args {
-            let (name, value) = match a.split_once('=') {
-                Some((n, v)) => (n, Some(v)),
+            let (name, mut value) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(String::from(v))),
                 None => (*a, None),
+            };
+            let name = match name.strip_suffix('+') {
+                Some(n) if value.is_some() => {
+                    if let Some(v) = &mut value {
+                        v.insert_str(0, self.vars.get(n).unwrap_or(""));
+                    }
+                    n
+                }
+                _ => name,
             };
             if !valid_name(name) {
                 err!(self, "export: {}: not a valid name\n", name);
                 continue;
             }
-            if self.vars.export(name, value).is_err() {
+            // `export HOME` (and the other defaults) exports the value `$HOME` reads.
+            if value.is_none()
+                && self.vars.get(name).is_none()
+                && matches!(name, "HOME" | "PWD" | "SHELL" | "USER" | "TMPDIR")
+            {
+                value = sh::expand::Env::var(self, name).map(String::from);
+            }
+            if self.vars.export(name, value.as_deref()).is_err() {
                 err!(self, "export: {}: invalid value\n", name);
             }
         }

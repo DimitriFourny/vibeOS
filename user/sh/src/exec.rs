@@ -108,6 +108,7 @@ impl Shell {
     /// Parses and runs `text` (a line, a `-c` argument or a script).
     pub fn run_text(&mut self, text: &str) -> Flow {
         self.interrupted = false;
+        self.caret = false;
         let list = match syntax::parse_script(text) {
             Ok(l) => l,
             Err(e) => {
@@ -294,6 +295,7 @@ impl Shell {
                 Ok(e) => e.text,
                 Err(e) => return self.exp_fail(e),
             };
+            let (k, v) = self.appended(k, v);
             if self.vars.set(k, &v).is_err() {
                 self.err_prefix(true);
                 out!(self, "{}: invalid value\n", k);
@@ -301,7 +303,7 @@ impl Shell {
                 return Flow::Next;
             }
             if self.xtrace {
-                set.push((k.clone(), v));
+                set.push((String::from(k), v));
             }
         }
         if self.xtrace && !set.is_empty() {
@@ -318,9 +320,24 @@ impl Shell {
     fn expand_assigns(&mut self, c: &Command) -> Result<Vec<(String, String)>, ExpError> {
         let mut out = Vec::with_capacity(c.assigns.len());
         for (k, w) in &c.assigns {
-            out.push((k.clone(), expand_word(w, self)?.text));
+            let v = expand_word(w, self)?.text;
+            let (k, v) = self.appended(k, v);
+            out.push((String::from(k), v));
         }
         Ok(out)
+    }
+
+    /// `NAME+=value` (the name as the parser keeps it, with its `+`): the name, and the
+    /// value appended to the variable's.
+    pub fn appended<'k>(&mut self, k: &'k str, v: String) -> (&'k str, String) {
+        match k.strip_suffix('+') {
+            Some(n) => {
+                let mut old = String::from(self.vars.get(n).unwrap_or(""));
+                old.push_str(&v);
+                (n, old)
+            }
+            None => (k, v),
+        }
     }
 
     /// `set -x`: the command as it runs.
@@ -467,7 +484,7 @@ impl Shell {
             self.status = status_of(*c);
         }
         if self.interrupted {
-            self.status = self.status.max(1);
+            self.status = 130;
             return Flow::Abort;
         }
         Flow::Next
@@ -532,22 +549,28 @@ impl Shell {
         let applied = self.apply(ends);
         let mut flow = self.command(&p.commands[i]);
         let broke = i + 1 < n && self.out.broken;
-        self.unapply(applied);
-        // The reader after it went away: that ends this stage only.
-        if broke && !self.interrupted && flow == Flow::Abort {
-            flow = Flow::Next;
-        }
-        let st = self.status;
+        // Ctrl-C: the other stages first (one may be the reader this stage's output waits
+        // for), then the output is let go of, without waiting for that reader.
         if self.interrupted {
             for k in kids.iter_mut().flatten() {
                 let _ = k.interrupt();
             }
         }
+        self.unapply(applied);
+        // The reader after it went away: that ends this stage only.
+        if broke && !self.interrupted && flow == Flow::Abort {
+            flow = Flow::Next;
+        }
+        // `exit` in a stage ends that stage, with its status (it would be a subshell in sh:
+        // `... | while read l; do ... exit 1; done`).
+        if let Flow::Exit(c) = flow {
+            self.status = c;
+            flow = Flow::Next;
+        }
+        let st = self.status;
+        codes[i] = Some(st as i64);
         let f = self.finish(&mut kids, &mut codes, (i + 1 == n).then_some(st));
         self.sinks.truncate(mark);
-        if self.pipefail && self.status == 0 && st != 0 {
-            self.status = st;
-        }
         if f == Flow::Next { flow } else { f }
     }
 
@@ -711,6 +734,26 @@ impl Shell {
                 Ok(e) => e,
                 Err(e) => return Err(self.exp_fail(e)),
             };
+            if r.kind == RedirKind::HereString {
+                let mut text = e.text;
+                text.push('\n');
+                if text.len() > HEREDOC_MAX {
+                    self.err_prefix(true);
+                    out!(self, "<<<: text longer than {} KiB\n", HEREDOC_MAX / 1024);
+                    self.status = 1;
+                    return Err(Flow::Next);
+                }
+                match heredoc(text.as_bytes()) {
+                    Ok(h) => o.input = Some(h),
+                    Err(e) => {
+                        self.err_prefix(true);
+                        out!(self, "<<<: {}\n", msg(e));
+                        self.status = 1;
+                        return Err(Flow::Next);
+                    }
+                }
+                continue;
+            }
             let names = match &e.pattern {
                 Some(p) => {
                     let m = self.glob(p);
@@ -805,7 +848,7 @@ impl Shell {
     pub fn unapply(&mut self, a: Applied) {
         if let Some((prev, r)) = a.out {
             self.flush_out();
-            self.out = prev;
+            self.restore_out(prev);
             self.redirected = r;
         }
         if a.input {

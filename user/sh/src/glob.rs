@@ -9,8 +9,8 @@
 //!
 //! Pure: the directory listing is a callback, so it is tested on the host. Matching is linear
 //! in practice ([`matches_name`]: one backtrack point) or `O(text × pattern)` at worst
-//! ([`prefix`], [`suffix`]: a set of pattern positions advanced one character at a time), never
-//! exponential.
+//! ([`prefix`], [`suffix`], [`Pattern::find`]: a set of pattern positions advanced one character
+//! at a time), never exponential.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -295,6 +295,70 @@ pub fn suffix(pat: &str, s: &str, longest: bool) -> Option<usize> {
             s.char_indices().rev().nth(k - 1).map_or(0, |(i, _)| i)
         }
     })
+}
+
+/// A pattern compiled once for repeated searches (`${NAME//pattern/text}`).
+pub struct Pattern(Vec<Tok>);
+
+impl Pattern {
+    pub fn new(pat: &str) -> Pattern {
+        Pattern(compile(pat))
+    }
+
+    /// The leftmost non-empty match in `s` at or after byte `from`, the longest there: its
+    /// byte range. One pass over `s` with a set of pattern positions, each holding the
+    /// earliest start that reaches it (two threads meeting there have the same future, so
+    /// the earlier one wins): `O(text × pattern)`, never backtracking.
+    pub fn find(&self, s: &str, from: usize) -> Option<(usize, usize)> {
+        const NONE: usize = usize::MAX;
+        let p = &self.0;
+        let m = p.len();
+        let mut set = alloc::vec![NONE; m + 1];
+        let mut next = alloc::vec![NONE; m + 1];
+        let mut best: Option<(usize, usize)> = None;
+        let mut chars = s[from..].char_indices();
+        let mut pos = from;
+        loop {
+            if best.is_none() {
+                set[0] = set[0].min(pos);
+            }
+            for i in 0..m {
+                if set[i] != NONE && matches!(p[i], Tok::Star) {
+                    set[i + 1] = set[i + 1].min(set[i]);
+                }
+            }
+            let start = set[m];
+            if start < pos && best.is_none_or(|(a, b)| start < a || start == a && pos > b) {
+                best = Some((start, pos));
+            }
+            if let Some((a, _)) = best {
+                // Only a start as far left can still win.
+                set.iter_mut().filter(|x| **x > a).for_each(|x| *x = NONE);
+            }
+            let Some((_, c)) = chars.next() else { break };
+            next.iter_mut().for_each(|x| *x = NONE);
+            let mut any = false;
+            for i in 0..m {
+                let st = set[i];
+                if st == NONE {
+                    continue;
+                }
+                let to = match &p[i] {
+                    Tok::Star => i,
+                    t if t.takes(c) => i + 1,
+                    _ => continue,
+                };
+                next[to] = next[to].min(st);
+                any = true;
+            }
+            core::mem::swap(&mut set, &mut next);
+            pos += c.len_utf8();
+            if !any && best.is_some() {
+                break;
+            }
+        }
+        best
+    }
 }
 
 /// The pattern has wildcards: an unescaped `*` or `?`, or a `[` that opens a class.

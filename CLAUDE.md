@@ -282,48 +282,71 @@ userspace).
   **Language**: `;`, `&`, newlines, `#` comments, `&&`, `||`, `!`, `a | b` (at most 16 stages), `{ ...; }`,
   `if/elif/else/fi`, `while`/`until ...; do ...; done`, `for NAME [in WORDS]; do`, `for ((i=0; i<n; i++))`,
   `case WORD in PAT|PAT) ...;; esac` (`*`, `?`, `[a-z]`/`[!x]` classes), `((expr))` (status 0 if not zero),
-  `[[ expr ]]` (`test`'s operators plus `&&` `||` `!` `( )`, `==`/`!=` with a pattern on the right, no
-  splitting, no `=~`), `name() { ...; }` / `function name { ...; }` (`local`, `local -r` accepted, `return
-  [n]`), `break [n]`, `continue [n]`, `. FILE`/`source FILE [args]`. Redirections `> >> < <<WORD <<'WORD'
-  <<-WORD` on any command, compound commands and functions included (as a whole); `/dev/null` is provided by
-  the shell in redirections only (empty input; output dropped — for a background program its writes fail).
+  `[[ expr ]]` (`test`'s operators plus `&&` `||` `!` `( )`, `==`/`!=` with a pattern on the right,
+  `-eq`... comparing arithmetic expressions (empty is 0, a name is a variable; `[`/`test` stay strict); words
+  are expanded only when needed (`&&`/`||` skip the rest); no splitting, no `=~`), `name() { ...; }` /
+  `function name { ...; }` (`local`, `local -r` accepted, `return [n]`), `break [n]`, `continue [n]` (they
+  do not reach a loop outside the function), `. FILE`/`source FILE [args]`; `NAME+=value` appends (also in
+  `local`/`export`). Redirections `> >> < <<WORD <<'WORD' <<-WORD <<<WORD` on any command, compound commands
+  and functions included (as a whole); `<(...)`/`>(...)` are refused with what to use instead; `/dev/null`
+  is provided by the shell in redirections only (empty input; output dropped — for a background program its
+  writes fail).
   There is **one output stream**: `2>FILE`, `2>>FILE` (the file is not touched), `2>&1`, `>&2`, `1>&2` are
   accepted for compatibility and do nothing; `&>FILE` is `>FILE`, `1>`/`0<` are `>`/`<`; any other stream
   number or `N>&M` is a syntax error naming it.
-  **Expansion**: `$NAME`, `${NAME}`, `$?`, `$$`, `$!`, `$RANDOM`, `$LINENO`; `${N:-w}`, `${N:=w}`, `${N:+w}`,
-  `${N:?msg}`, `${#N}`, `${N#p}` `##` `%` `%%`, `${N/p/r}` `//` `/#` `/%`, `${N^^}` `${N,,}` `^` `,`,
-  `${N:off[:len]}`; `$(...)` and backquotes (nested; run inside the shell like a subshell — variables, `cd`,
-  functions and options changed there stay there; output at most 1 MiB, NULs and trailing newlines removed;
-  `$(< FILE)` reads the file); `$((...))` (64-bit, wraps on overflow; division by zero is an error);
-  `'...'`, `"..."`, `\`, `$'\n\t\xHH'`; `*`/`?`/`[...]` filename patterns. **The splitting rule**
-  (deliberately not POSIX): a variable or parameter is never split nor a pattern (`$x` is one word; unquoted
-  and empty, it vanishes); an unquoted `$(...)` is split at spaces, tabs and newlines, `"$(...)"` is one
-  word; `$@`/`"$@"` give one word per argument; substituted text is never a pattern (in `case`, `[[ == ]]`
-  and `${x#p}` too). `IFS` is used by `read` only.
-  **Builtins** (run in the shell): `echo [-n] [-e]`, `printf [-v NAME]`, `read [-r] [-p PROMPT] [NAME...]`
+  **Expansion**: first, when parsed, brace expansion (`a{b,c}d`, nested; `{1..10}`, `{05..1..2}`, `{a..e}`;
+  not in quotes, `{x}`/`{}` literal; at most 65536 words) and `~`/`~/x` (`$HOME`; at a word's start, and
+  after `=`/`:` in an assignment). `$NAME`, `${NAME}`, `$?` (also right after a `$(...)` in the same
+  command), `$$`, `$!`, `$RANDOM`, `$LINENO`; unless set or inherited, `$HOME` (`/data`, else `/`), `$PWD`
+  (the working directory), `$SHELL` (`/bin/sh`), `$USER` (`vibe`), `$TMPDIR` (`/data/tmp`, made when first
+  read) read as defaults (not exported: `export HOME` exports it); `cd` sets `OLDPWD` (and `PWD` once set),
+  `cd -` goes back. `${N:-w}`, `${N:=w}`, `${N:+w}`, `${N:?msg}` and the same without the colon (unset only),
+  `${#N}`, `${N#p}` `##` `%` `%%`, `${N/p/r}` `//` `/#` `/%` (one pass, linear: `O(value × pattern)`),
+  `${N^^}` `${N,,}` `^` `,`, `${N:off[:len]}`; on `@`/`*` too (`${@:2}`, `${@:2:1}`, `${@:-w}`); `$'...'`
+  inside `"${N/p/r}"` is ANSI-C quoting (bash's extquote). `$(...)` and backquotes (nested; run inside the
+  shell like a subshell — variables, `cd`, functions and options changed there stay there, `set -e`
+  included: it applies inside; output at most 1 MiB, NULs and trailing newlines removed; `$(< FILE)` reads
+  the file); `$((...))` (64-bit, wraps on overflow; division by zero is an error; `16#ff`, `2#1010`,
+  `10#$n`, bases 2..64; a variable whose value is not a number is evaluated as an expression, at most 32
+  levels deep; long operator chains are flat, never deep); `'...'`, `"..."`, `\`, `$'\n\t\xHH'`;
+  `*`/`?`/`[...]` filename patterns. **The splitting rule** (deliberately not POSIX): a variable or
+  parameter is never split nor a pattern (`$x` is one word; unquoted and empty, it vanishes); an unquoted
+  `$(...)` is split at spaces, tabs and newlines, `"$(...)"` is one word; `$@`/`"$@"` give one word per
+  argument (`$@`: an empty one vanishes); substituted text is never a pattern (in `case`, `[[ == ]]` and
+  `${x#p}` too). `IFS` is used by `read` only.
+  **Builtins** (run in the shell): `echo [-n] [-e]` (`-e`: `printf %b`'s escapes, `\c` ends the output),
+  `printf [-v NAME]` (also `%f %e %g` with C's rounding, `%q`, `%ld`-style length modifiers ignored),
+  `read [-r] [-p PROMPT] [NAME...]`
   (last name takes the rest; status 1 at the end of input), `test`/`[`, `true`, `false`, `:`, `set [-eux]
-  [-o errexit|nounset|pipefail|xtrace] [-- args]`, `export`, `unset [-f|-v]`, `local`, `shift`, `exit`,
-  `return`, `break`, `continue`, `.`/`source`, `wait [pid]`, `command -v`, `type`, `which`, `sleep N[smh]`,
-  `seq`, `basename`, `dirname`, `mktemp [-d]` (in `/data/tmp`), `tee [-a]`, `date [-u] [+FORMAT]`, the file
+  [-o errexit|nounset|pipefail|xtrace] [-- args]`, `export`, `unset [-f|-v]` (a name that is no variable but
+  a function removes the function), `local`, `shift`, `exit`, `return` (statuses modulo 256), `break`,
+  `continue`, `.`/`source`, `wait [pid]`, `command -v`, `type`, `which`, `sleep N[smh]`, `seq`, `basename`,
+  `dirname`, `mktemp [-d]` (in `$TMPDIR`), `tee [-a]`, `date [-u] [+FORMAT]`, the file
   commands (`ls cat cd pwd mkdir rm rmdir mv cp touch write df stat sync`), `jobs kill ps threads mem uptime
   uname history clear help poweroff reboot`. `declare`, `typeset`, `readonly`, `trap`, `eval`, `alias`,
   `shopt`, `let`, `exec`, `getopts`, `mapfile`, `pushd`/`popd`... are refused with what to use instead
-  (status 2), as are arrays, `${!N}`, `=~`, subshells `( ... )` (use `{ ...; }` or `sh -c`).
+  (status 2), as are arrays, `${!N}`, `=~`, subshells `( ... )` (use `{ ...; }` or `sh -c`), process
+  substitution.
   **Options**: `set -e`: a failing simple command, `((...))`, `[[ ]]` or pipeline ends the shell with its
-  status, except in an `if`/`while`/`until` condition, left of `&&`/`||` and after `!` (a compound command
-  fails through the command inside it; an assignment fails with its `$(...)`). `set -u`: an unset variable
-  is an error (not in `${N:-w}` and its kind). `set -x`: `+ command` before each simple command. `set -o
-  pipefail`: a pipeline's status is its last failing stage's.
+  status, except in an `if`/`while`/`until` condition, left of `&&`/`||` and after `!` — a function called
+  there included, its whole body (a compound command fails through the command inside it; an assignment
+  fails with its `$(...)`). `set -u`: an unset variable is an error (not in `${N:-w}` and its kind; in
+  arithmetic too). `set -x`: `+ command` before each simple command. `set -o pipefail`: a pipeline's status
+  is its last (rightmost) failing stage's, the in-shell stage included.
   **Running**: builtins, compound commands and functions run in the shell; in a pipeline at most one stage
   does (the compound command or function, else a last builtin — so `cmd | while read l; do ...; done` and
   `cmd | read x` keep their variables), the others are processes (builtins as `sh --builtin`); a second such
-  stage, or `&` on one, is an error. Ctrl-C stops everything at once, loops of builtins included: the shell
-  looks at its terminal control channel every 32 commands or loop turns (no system call per command) and in
-  every wait (`read`, `sleep`, a full output, programs). Errors: syntax errors name what was expected
+  stage, or `&` on one, is an error; `exit` in the in-shell stage ends that stage only (its status). Ctrl-C
+  stops everything at once, loops of builtins included: the shell looks at its terminal control channel
+  every 32 commands or loop turns (no system call per command) and in every wait (`read`, `sleep`, a full
+  output, programs); after it, output to a pipe or file that is being abandoned is dropped, never waited
+  for (the shell's own output gets 2 s), the status is 130 and `^C` goes to the terminal once its output is
+  the shell's own again. Errors: syntax errors name what was expected
   (nothing runs); in a script, multi-line `-c` text or a `. FILE`, messages start `NAME: line N:`;
   expansion errors (`${N:?}`, arithmetic, `set -u`, a substitution too large) end a script with status 1.
   Limits, each a clear error: 64 levels of syntactic nesting, 200 of function calls + substitutions + `.`
-  files (and a stack guard), 1 MiB of script, of `-c` text, of substitution output and of here-document.
+  files (and a stack guard), 1 MiB of script (126), of `-c` text, of substitution output and of
+  here-document.
   Interactive: an unfinished construct continues on a `> ` prompt (Ctrl-C drops it) and the history keeps it
   as one line. Status: 127 not found, 126 cannot execute, 130 Ctrl-C, 128+n killed/crashed, 2 syntax or
   usage. On the serial console the shell runs a second shell in a session, so Ctrl-C (byte 0x03) follows the

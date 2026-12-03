@@ -76,6 +76,10 @@ pub struct Shell {
     /// Ctrl-C (or the terminal hanging up): everything running is abandoned up to the prompt
     /// (a script ends).
     pub interrupted: bool,
+    /// A `^C` waits for the shell's own output to be the output again.
+    pub caret: bool,
+    /// `$TMPDIR`'s default directory was created (on its first read).
+    pub tmp_made: bool,
     /// The running builtin's output is redirected (no colours).
     pub redirected: bool,
     /// `set -e`, `set -x`, `set -u`, `set -o pipefail`.
@@ -111,7 +115,10 @@ pub struct Shell {
     pub stack_base: usize,
 }
 
-/// Where the shell starts and `cd` without arguments goes.
+/// `$TMPDIR` unless set; also `mktemp`'s directory.
+pub const TMPDIR: &str = "/data/tmp";
+
+/// `$HOME` unless set: where the shell starts and `cd` without arguments goes.
 pub fn home() -> &'static str {
     if fs::metadata("/data").is_ok_and(|m| m.is_dir()) {
         "/data"
@@ -158,7 +165,11 @@ pub fn main() -> i32 {
         input,
         pending: Vec::new(),
         inputs: Vec::new(),
-        out: Out::stream(out),
+        out: {
+            let mut o = Out::stream(out);
+            o.own = true;
+            o
+        },
         sinks: Vec::new(),
         root,
         jobs: Vec::new(),
@@ -172,6 +183,8 @@ pub fn main() -> i32 {
         failed: false,
         builtin_status: None,
         interrupted: false,
+        caret: false,
+        tmp_made: false,
         redirected: false,
         errexit: false,
         xtrace: false,
@@ -206,9 +219,9 @@ pub fn main() -> i32 {
                 sh.name = Some(String::from(*path));
                 sh.script(&text, &args)
             }
-            Err(m) => {
+            Err((code, m)) => {
                 out!(sh, "sh: {}: {}\n", path, m);
-                127
+                code
             }
         },
         (Mode::Interactive, _) => sh.interactive(),
@@ -224,15 +237,26 @@ pub fn main() -> i32 {
     code
 }
 
-/// A script file's text (or why not).
-pub fn read_script(path: &str) -> Result<String, &'static str> {
-    let f = fs::File::open(path).map_err(files::msg)?;
-    let m = f.metadata().map_err(files::msg)?;
+/// A script file's text, or why not with the status it means: 127 not found, else 126 (cannot
+/// execute: a directory, too large, unreadable, not text).
+pub fn read_script(path: &str) -> Result<String, (i32, &'static str)> {
+    let cannot = |e: vibe_rt::Error| {
+        (
+            if e == vibe_rt::Error::NOT_FOUND {
+                127
+            } else {
+                126
+            },
+            files::msg(e),
+        )
+    };
+    let f = fs::File::open(path).map_err(cannot)?;
+    let m = f.metadata().map_err(cannot)?;
     if m.is_dir() {
-        return Err("is a directory");
+        return Err((126, "is a directory"));
     }
     if m.size as usize > SCRIPT_MAX {
-        return Err("script larger than 1 MiB");
+        return Err((126, "script larger than 1 MiB"));
     }
     let mut buf = alloc::vec![0u8; m.size as usize];
     let mut at = 0;
@@ -240,11 +264,11 @@ pub fn read_script(path: &str) -> Result<String, &'static str> {
         match f.read(&mut buf[at..]) {
             Ok(0) => break,
             Ok(n) => at += n,
-            Err(e) => return Err(files::msg(e)),
+            Err(e) => return Err(cannot(e)),
         }
     }
     buf.truncate(at);
-    String::from_utf8(buf).map_err(|_| "not text (UTF-8)")
+    String::from_utf8(buf).map_err(|_| (126, "not text (UTF-8)"))
 }
 
 impl Shell {

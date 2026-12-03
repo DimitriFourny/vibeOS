@@ -69,6 +69,22 @@ pub static TESTS: &[Test] = &[
         f: bash_habits,
     },
     Test {
+        name: "shlang::review_fixes",
+        f: review_fixes,
+    },
+    Test {
+        name: "shlang::long_inputs",
+        f: long_inputs,
+    },
+    Test {
+        name: "shlang::ctrl_c_pipelines",
+        f: ctrl_c_pipelines,
+    },
+    Test {
+        name: "shlang::bash_corpus",
+        f: bash_corpus,
+    },
+    Test {
         name: "shlang::bench",
         f: bench,
     },
@@ -389,7 +405,9 @@ fn expansions() {
         "sh: arithmetic: division by zero\n",
         1,
     );
-    expect_start("x=abc; echo $((x+1))", "sh: x: not a number: 'abc'\n", 1);
+    // A value that is not a number is an expression (bash): `abc` is the unset variable `abc`.
+    expect_start("x=abc; echo $((x+1))", "1\n", 0);
+    expect_start("x='1 +'; echo $((x+1))", "sh: x: not a number: '1 +'\n", 1);
     let c = sh("tests child:exit 0 & echo $!");
     check!(text(&c).trim().parse::<u64>().is_ok(), "{:?}", text(&c));
 }
@@ -672,7 +690,7 @@ fn errors_and_limits() {
     fs::write(&format!("{d}/huge.sh"), "#".repeat(1100 * 1024)).unwrap();
     let c = sh(&format!("sh {d}/huge.sh"));
     check!(
-        text(&c).contains("script larger than 1 MiB") && c.code == 127,
+        text(&c).contains("script larger than 1 MiB") && c.code == 126,
         "{:?}",
         text(&c)
     );
@@ -1016,6 +1034,314 @@ fn bash_habits() {
     );
     let _ = fs::remove_dir_all(&d);
     check!(bad == 0, "{} bash habits differ", bad);
+}
+
+/// What a review against bash found (expected outputs are bash's unless said otherwise).
+fn review_fixes() {
+    table(&[
+        // An empty `case` arm, an `if` with no branch taken, loops that never run: status 0.
+        ("false; case x in x) ;; esac; echo st=$?", "st=0\n", 0),
+        (
+            "f() { case $1 in a) ;; esac; }; false; f a; echo st=$?",
+            "st=0\n",
+            0,
+        ),
+        (
+            "false; if false; then :; fi; echo $?; false; while false; do :; done; echo $?",
+            "0\n0\n",
+            0,
+        ),
+        (
+            "set --; false; for i in \"$@\"; do :; done; echo $?",
+            "0\n",
+            0,
+        ),
+        // Brace expansion (bash 4+), before the other expansions, not in quotes.
+        (
+            "echo {a,b,c}x p{1..3} {a..e} {1..10..3} {05..1..2} {x} {} a{b,{c,d}}e '{a,b}' \"{1..2}\"",
+            "ax bx cx p1 p2 p3 a b c d e 1 4 7 10 05 03 01 {x} {} abe ace ade {a,b} {1..2}\n",
+            0,
+        ),
+        (
+            "x=1; echo {$x,b} {3..1} {e..a..2} {-1..1}",
+            "1 b 3 2 1 e c a -1 0 1\n",
+            0,
+        ),
+        // Variables a script expects (here: defaults unless inherited), `~`, `cd -`.
+        (
+            "echo $HOME $SHELL $USER $TMPDIR; [ -d $TMPDIR ] && echo tmp",
+            "/data /bin/sh vibe /data/tmp\ntmp\n",
+            0,
+        ),
+        (
+            "cd /bin; echo $PWD; cd /data; echo $PWD $OLDPWD; cd -; echo $PWD; cd; pwd",
+            "/bin\n/data /bin\n/bin\n/bin\n/data\n",
+            0,
+        ),
+        (
+            "echo ~ ~/x a~ \"~\" '~'; x=~/y:~/z; echo $x; HOME=/bin; echo ~; cd; pwd",
+            "/data /data/x a~ ~ ~\n/data/y:/data/z\n/bin\n/bin\n",
+            0,
+        ),
+        ("cd -", "cd: OLDPWD not set\n", 1),
+        // `+=`.
+        (
+            "x=A; x+=B; x+=\"C D\"; echo \"$x\"; f() { local y=1; local y+=2; local z+=3; echo $y$z; }; f; export e=1; export e+=2; echo $e",
+            "ABC D\n123\n12\n",
+            0,
+        ),
+        // `${x-d}` and the other forms without a colon; `$@` and `$*` with the forms.
+        (
+            "e=; echo \"[${u-d}][${e-d}][${e:-d}][${u+p}][${e+p}][${e:+p}]\"; echo ${v=set} $v",
+            "[d][][d][][p][]\nset set\n",
+            0,
+        ),
+        (
+            "set -- a b c d; printf '<%s>' \"${@:2}\" \"${@:2:1}\" \"${*:3}\" ${@:-x} \"${@: -2}\"; echo; set --; printf '<%s>' ${@:-none} \"${*-dflt}\" \"${*:-e}\"; echo",
+            "<b><c><d><b><c d><a><b><c><d><c><d>\n<none><dflt><e>\n",
+            0,
+        ),
+        // Bases; a variable's value is an expression.
+        (
+            "n=08; echo $((16#ff)) $((2#1010)) $((10#$n + 1)) $((36#z)) $((64#_)); x=2+3; echo $((x*2)) $((x))",
+            "255 10 9 35 63\n10 5\n",
+            0,
+        ),
+        (
+            "echo $((10-3-2)) $((2**3**2)) $((100/10/5)) $((7-2+1)) $((2-3-4*2))",
+            "5 512 2 6 -9\n",
+            0,
+        ),
+        (
+            "a=a; echo $((a))",
+            "sh: a: expression nested too deeply (at most 32 levels)\n",
+            1,
+        ),
+        // `exit`/`return` modulo 256.
+        (
+            "f() { return 300; }; f; echo $?; sh -c 'exit 256'; echo $?; sh -c 'exit -1'; echo $?",
+            "44\n0\n255\n",
+            0,
+        ),
+        // Here-strings.
+        (
+            "read -r a b <<< \"x y z\"; echo \"[$a][$b]\"; cat <<< hs; v=q; tr q Q <<<$v",
+            "[x][y z]\nhs\nQ\n",
+            0,
+        ),
+        // printf: floating point, `%q`, length modifiers.
+        (
+            "printf '%.2f|%5.1f|%e|%g|%q|%ld\\n' 3.14159 2.25 1234.5 0.0001 'a b' 7",
+            "3.14|  2.2|1.234500e+03|0.0001|a\\ b|7\n",
+            0,
+        ),
+        // `[[ ]]`: arithmetic comparisons, `&&`/`||` expand only what they need.
+        (
+            "x=3; [[ x -eq 3 ]] && echo name; [[ $x+1 -eq 4 ]] && echo expr; [[ $u -eq 0 ]] && echo empty; x=1; [[ $x == 2 && ${y:=assigned} ]]; echo \"[${y:-unset}]\"",
+            "name\nexpr\nempty\n[unset]\n",
+            0,
+        ),
+        (
+            "set -u; echo $((u + 1)); echo no",
+            "sh: u: unbound variable\n",
+            1,
+        ),
+        // `$?` right after a substitution.
+        (
+            "echo $(exit 3) $?; false; echo \"$(exit 3)\" \"$?\"; x=$(exit 4); echo $?",
+            "3\n 3\n4\n",
+            0,
+        ),
+        (
+            "echo -e 'x\\c'; echo y; echo -e 'a\\0101\\\\b'",
+            "xy\naA\\b\n",
+            0,
+        ),
+        // A NUL ends `$'...'`; an empty argument in unquoted `$@` vanishes.
+        (
+            "x=$'a\\0b'; echo ${#x}; f() { echo $#; }; set -- '' a; f $@; f \"$@\"",
+            "1\n1\n2\n",
+            0,
+        ),
+        // bash 5 (3.2 refuses `! !`).
+        ("! ! true; echo $?; ! ! false; echo $?", "0\n1\n", 0),
+        ("v=abc; echo \"${v/b/$'\\t'}\" | tr '\\t' T", "aTc\n", 0),
+        (
+            "f() { echo f; }; unset f; f; echo $?",
+            "f: command not found\n127\n",
+            0,
+        ),
+        // pipefail: the rightmost failure, an in-shell stage's too; `exit` ends only its stage.
+        (
+            "f() { return 3; }; set -o pipefail; sh -c 'exit 2' | f | true; echo $?",
+            "3\n",
+            0,
+        ),
+        (
+            "f() { exit 3; }; echo a | f; echo \"after st=$?\"",
+            "after st=3\n",
+            0,
+        ),
+        // `set -e` does not apply inside a function run as an `||` condition.
+        (
+            "set -e; f() { false; echo in; }; f || echo or; echo after",
+            "in\nafter\n",
+            0,
+        ),
+    ]);
+    expect_start(
+        "echo {1..70000}",
+        "sh: brace expansion makes more than 65536 words",
+        2,
+    );
+    expect_start(
+        "cat <(echo x)",
+        "sh: process substitution <(...) and >(...) is not supported",
+        2,
+    );
+    expect_start("echo ${u?gone}; echo no", "sh: u: gone\n", 1);
+
+    // `${x//pattern/text}` is linear: 128 Ki characters, a pattern that starts everywhere.
+    let t = Instant::now();
+    let c = sh(
+        "x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do x=$x$x; done; y=${x//a*b/r}; z=${y//a/b}; echo ${#y} ${z%%b*}.",
+    );
+    check_eq!(text(&c), "131072 .\n");
+    println!(
+        "  ${{x//a*b/r}} over 128 KiB: {} ms",
+        t.elapsed().as_millis()
+    );
+    check!(
+        t.elapsed() < Duration::from_secs(5),
+        "replace took {:?}",
+        t.elapsed()
+    );
+
+    // A script over 1 MiB cannot be run (126), and says why.
+    let d = scratch("review");
+    let big = format!("{d}/big.sh");
+    fs::write(&big, alloc::vec![b'#'; (1 << 20) + 1]).unwrap();
+    let c = sh(&format!("{big}; echo st=$?; sh {big}; echo st=$?"));
+    check!(
+        text(&c).matches("larger than 1 MiB").count() == 2 && text(&c).ends_with("st=126\n"),
+        "big script: {:?}",
+        text(&c)
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The review's bash corpus, the cases this shell matches (`t_shlang_corpus.in`: script, bash
+/// 3.2's output and status), each in an empty directory: what a script written for bash gets.
+fn bash_corpus() {
+    static CASES: &[(&str, &str, i64)] = &include!("t_shlang_corpus.in");
+    let t = Instant::now();
+    let mut bad = 0;
+    for (i, (script, want, code)) in CASES.iter().enumerate() {
+        let d = format!("/data/shlang-corpus/{i}");
+        fs::create_dir_all(&d).unwrap();
+        let c = capture(
+            Command::new(SH)
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .current_dir(&d),
+            b"",
+            1 << 20,
+            deadline(10),
+        )
+        .unwrap();
+        if text(&c) != *want || c.code != *code {
+            println!(
+                "shlang corpus mismatch: {:?}: got {:?} (exit {}), want {:?} (exit {})",
+                script,
+                text(&c),
+                c.code,
+                want,
+                code
+            );
+            bad += 1;
+        }
+    }
+    let _ = fs::remove_dir_all("/data/shlang-corpus");
+    println!(
+        "  bash corpus: {} cases in {} ms",
+        CASES.len(),
+        t.elapsed().as_millis()
+    );
+    check!(bad == 0, "{} of {} corpus cases differ", bad, CASES.len());
+}
+
+/// Inputs whose trees grow with their length: long arithmetic chains (5000 and 50000 terms),
+/// through a script file and `.`.
+fn long_inputs() {
+    let d = scratch("long");
+    for (name, body, want) in [
+        ("plus", "1+".repeat(5000), "5001"),
+        ("mul", "1*".repeat(50_000), "1"),
+        ("comma", "1,".repeat(50_000), "1"),
+        ("minus", "1-".repeat(50_000), "-49999"),
+        ("or", "0||".repeat(50_000), "1"),
+    ] {
+        let f = format!("{d}/{name}.sh");
+        fs::write(&f, format!("echo $(({body}1)); echo after\n").as_bytes()).unwrap();
+        let want = format!("{want}\nafter\n");
+        let c = sh(&f);
+        check_eq!(text(&c), want.as_str(), "{name}");
+        let c = sh(&format!(". {f}; echo st=$?"));
+        let want = format!("{want}st=0\n");
+        check_eq!(text(&c), want.as_str(), "{name} through .");
+    }
+    let f = format!("{d}/andand.sh");
+    fs::write(
+        &f,
+        format!("true{}; echo st=$?\n", " && true".repeat(50_000)).as_bytes(),
+    )
+    .unwrap();
+    let c = sh(&f);
+    check_eq!(text(&c), "st=0\n");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Ctrl-C stops a pipeline whose in-shell stage writes to a stage that does not read (a loop,
+/// a function, `{ }`, inside `$(...)`): the shell gives up the output it was blocked on, the
+/// status is 130 and `^C` goes to the terminal, not into the pipe.
+fn ctrl_c_pipelines() {
+    let d = scratch("ctrlc");
+    let mut s = Session::spawn(Command::new(SH).env("TERM", "dumb"), Some(WS)).unwrap();
+    let mut acc = Vec::new();
+    until(&mut s, &mut acc, "$ ");
+    for line in [
+        "while :; do echo yyyyyyyyyyyyyyyy; done | sleep 100",
+        "f() { while :; do echo yyyy; done; }; f | sleep 100",
+        "{ while :; do echo yyyy; done; } | sleep 100",
+        "x=$(while :; do echo yyyy; done | sleep 100); echo never",
+        "f() { while :; do :; done; }; f | cat",
+    ] {
+        s.send(format!("{line}; echo never\r").as_bytes());
+        vibe_rt::time::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        s.interrupt();
+        until(&mut s, &mut acc, "^C\n");
+        s.send(b"echo st=$?\r");
+        until(&mut s, &mut acc, "st=130\n");
+        println!("  ctrl-c of {:?}: {} us", line, t.elapsed().as_micros());
+        check!(
+            t.elapsed() < Duration::from_secs(5),
+            "{:?} took {:?} to stop",
+            line,
+            t.elapsed()
+        );
+    }
+    // The `^C` is not written into the pipe.
+    s.send(format!("f() {{ while :; do :; done; }}; f | cat > {d}/out\r").as_bytes());
+    vibe_rt::time::sleep(Duration::from_millis(300));
+    s.interrupt();
+    until(&mut s, &mut acc, "^C\n");
+    s.send(format!("echo st=$?; cat {d}/out; echo end\r").as_bytes());
+    until(&mut s, &mut acc, "st=130\nend\n");
+    s.close_input();
+    check_eq!(s.wait().unwrap(), 0);
+    let _ = fs::remove_dir_all(&d);
 }
 
 /// Mean time of `sh -c line` over `n` runs, in microseconds.

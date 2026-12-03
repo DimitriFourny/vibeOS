@@ -83,14 +83,17 @@ pub enum Part {
     Arg { n: usize, quoted: bool },
     /// `$#`.
     ArgCount,
-    /// `$@`: one word per argument.
-    Args,
+    /// `$@`: one word per argument (unquoted, an empty one vanishes).
+    Args { quoted: bool },
     /// `$*`: the arguments joined by spaces.
     ArgsJoined { quoted: bool },
     /// `$$`: the shell's process id.
     Pid,
     /// `$!`: the last background job's process id.
     LastJob,
+    /// `~` at the start of a word (or after `=` and `:` in an assignment): `$HOME`, never
+    /// split nor a pattern.
+    Home,
     /// `${NAME op word}`, `${#NAME}`.
     Param(Box<Param>),
     /// `$(...)`, `` `...` ``.
@@ -104,19 +107,22 @@ pub enum Part {
 pub enum ParamName {
     Var(String),
     Arg(usize),
+    /// `${@...}` (`false`), `${*...}` (`true`: joined into one word).
+    All(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamOp {
     /// `${#NAME}`: the length in characters.
     Length,
-    /// `${NAME:-word}`: the word if unset or empty.
+    /// `${NAME:-word}`: the word if unset or empty (`${NAME-word}`: if unset).
     Default,
-    /// `${NAME:=word}`: the same, and assigns it.
+    /// `${NAME:=word}`, `${NAME=word}`: the same, and assigns it.
     Assign,
-    /// `${NAME:+word}`: the word if set and not empty, else nothing.
+    /// `${NAME:+word}`: the word if set and not empty, else nothing (`${NAME+word}`: if set).
     Alternate,
-    /// `${NAME:?word}`: an error (the word, or a standard message) if unset or empty.
+    /// `${NAME:?word}`, `${NAME?word}`: an error (the word, or a standard message) if unset
+    /// or empty (if unset).
     Error,
     /// `${NAME#pat}`, `${NAME##pat}`: without the shortest / longest matching prefix.
     Prefix { longest: bool },
@@ -150,6 +156,8 @@ pub struct Param {
     pub rep: Word,
     /// `:offset:length`.
     pub slice: Option<Box<(Arith, Option<Arith>)>>,
+    /// The `:` forms of `-`, `=`, `+`, `?`: an empty value counts as unset.
+    pub null: bool,
     /// Inside double quotes.
     pub quoted: bool,
 }
@@ -220,6 +228,8 @@ pub enum RedirKind {
     In,
     /// `<<WORD`: a here-document (the body is in [`Redir::here`]).
     Here,
+    /// `<<< word`: the word and a newline as the input.
+    HereString,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,7 +245,8 @@ pub struct Redir {
 /// A command: a simple one (`assigns`, `words`) or a compound one, with its redirections.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Command {
-    /// `NAME=value` words before the command name.
+    /// `NAME=value` words before the command name (`NAME+=value`: the name ends with `+`,
+    /// the value is appended).
     pub assigns: Vec<(String, Word)>,
     pub words: Vec<Word>,
     pub redirs: Vec<Redir>,
@@ -409,6 +420,8 @@ impl fmt::Display for Error {
 
 pub const NO_ARRAYS: &str = "arrays (NAME=(...), ${NAME[i]}) are not supported: use a \
      list in one string and `for x in $(...)`, or positional parameters (set -- a b c; \"$@\")";
+pub const NO_PROCESS_SUBST: &str = "process substitution <(...) and >(...) is not supported: \
+     use a pipe (cmd | ...) or a temporary file (t=$(mktemp); cmd > $t; ...; rm $t)";
 pub const NO_INDIRECT: &str = "${!NAME} (indirection) is not supported";
 pub const NO_REGEX: &str = "[[ ... =~ ... ]] (regular expressions) is not supported: use \
      == with a pattern (*, ?, [...]), case, or grep";
@@ -460,6 +473,20 @@ pub fn parse_at(text: &str, line: u32) -> Result<(List, Edits), ParseError> {
             line: p.peeked.as_ref().map_or(p.line, |t| t.line),
             incomplete: p.incomplete,
         }),
+    }
+}
+
+/// An arithmetic expression on its own (a variable's value used in `$((...))`).
+pub fn parse_arith(text: &str) -> Result<Arith, Error> {
+    let mut p = P::new(text, 1, 0);
+    let e = if matches!(p.a_peek()?, A::Bad) && p.pos >= p.b.len() {
+        Arith::Num(0)
+    } else {
+        p.a_comma()?
+    };
+    match p.a_next()? {
+        A::Bad if p.pos >= p.b.len() => Ok(e),
+        _ => Err(Error::Arith("unexpected token")),
     }
 }
 
@@ -576,7 +603,11 @@ enum Op {
     Out,
     Append,
     In,
-    Here { strip: bool },
+    Here {
+        strip: bool,
+    },
+    /// `<<<`.
+    HereString,
     LParen,
     RParen,
 }
@@ -595,6 +626,7 @@ impl Op {
             Op::In => "<",
             Op::Here { strip: false } => "<<",
             Op::Here { strip: true } => "<<-",
+            Op::HereString => "<<<",
             Op::LParen => "(",
             Op::RParen => ")",
         }
@@ -612,6 +644,7 @@ impl Op {
             Op::Append => "'>>'",
             Op::In => "'<'",
             Op::Here { .. } => "'<<'",
+            Op::HereString => "'<<<'",
             Op::LParen => "'('",
             Op::RParen => "')'",
         }
@@ -669,6 +702,8 @@ enum A {
     Num(i64),
     Name(String),
     Word(Word),
+    /// `BASE#$expansion`.
+    Based(u32, Word),
     Op(&'static str),
     /// Anything that cannot be in an expression (end of text, `;`, `}`...).
     Bad,
@@ -803,6 +838,7 @@ impl<'a> P<'a> {
             (b'&', Some(b'>')) if self.byte_at(2) == Some(b'>') => (Op::Append, 3),
             (b'&', Some(b'>')) => (Op::Out, 2),
             (b'&', _) => (Op::Amp, 1),
+            (b'>' | b'<', Some(b'(')) => return Err(Error::Unsupported(NO_PROCESS_SUBST)),
             (b'>' | b'<', Some(b'&')) => {
                 self.pos += 2;
                 return self.duplicate(c == b'>');
@@ -811,6 +847,7 @@ impl<'a> P<'a> {
             (b';', _) => (Op::Semi, 1),
             (b'>', Some(b'>')) => (Op::Append, 2),
             (b'>', _) => (Op::Out, 1),
+            (b'<', Some(b'<')) if self.byte_at(2) == Some(b'<') => (Op::HereString, 3),
             (b'<', Some(b'<')) if self.byte_at(2) == Some(b'-') => (Op::Here { strip: true }, 3),
             (b'<', Some(b'<')) => (Op::Here { strip: false }, 2),
             (b'<', _) => (Op::In, 1),
@@ -991,8 +1028,14 @@ impl<'a> P<'a> {
                     self.pos += 1;
                     // `"$@"` alone in its quotes: with no arguments it makes no word, so the
                     // empty quoted text that marks the quotes goes.
-                    if let [Part::Lit { text, .. }, Part::Args] = &w.parts[start..]
+                    // So does `"${@:2}"`, `"${@#x}"`...
+                    if let [Part::Lit { text, .. }, last] = &w.parts[start..]
                         && text.is_empty()
+                        && match last {
+                            Part::Args { .. } => true,
+                            Part::Param(p) => p.name == ParamName::All(false),
+                            _ => false,
+                        }
                     {
                         w.parts.remove(start);
                     }
@@ -1050,7 +1093,7 @@ impl<'a> P<'a> {
         let special = match c {
             b'?' => Some(Part::Status),
             b'#' => Some(Part::ArgCount),
-            b'@' => Some(Part::Args),
+            b'@' => Some(Part::Args { quoted }),
             b'*' => Some(Part::ArgsJoined { quoted }),
             b'$' => Some(Part::Pid),
             b'!' => Some(Part::LastJob),
@@ -1118,15 +1161,15 @@ impl<'a> P<'a> {
 
     /// After `${`.
     fn param(&mut self, w: &mut Word, quoted: bool) -> Result<(), Error> {
-        let bad = |p: &mut Self| {
+        fn bad(p: &mut P) -> Error {
             if p.pos >= p.b.len() {
                 p.incomplete = true;
             }
             Error::BadSubstitution
-        };
+        }
         // `${@}`, `${#}`...
         let special = match (self.byte(), self.byte_at(1)) {
-            (Some(b'@'), Some(b'}')) => Some(Part::Args),
+            (Some(b'@'), Some(b'}')) => Some(Part::Args { quoted }),
             (Some(b'*'), Some(b'}')) => Some(Part::ArgsJoined { quoted }),
             (Some(b'#'), Some(b'}')) => Some(Part::ArgCount),
             (Some(b'?'), Some(b'}')) => Some(Part::Status),
@@ -1140,13 +1183,25 @@ impl<'a> P<'a> {
             w.parts.push(part);
             return Ok(());
         }
-        // `${#NAME}`.
+        // `${#NAME}`, `${#@}`.
         let length = self.byte() == Some(b'#')
             && self
                 .byte_at(1)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'*'));
         if length {
             self.pos += 1;
+        }
+        if let Some(c @ (b'@' | b'*')) = self.byte() {
+            self.pos += 1;
+            if length {
+                if self.byte() != Some(b'}') {
+                    return Err(bad(self));
+                }
+                self.pos += 1;
+                w.parts.push(Part::ArgCount);
+                return Ok(());
+            }
+            return self.param_op(w, quoted, ParamName::All(c == b'*'), bad);
         }
         let start = self.pos;
         while self
@@ -1168,69 +1223,81 @@ impl<'a> P<'a> {
         } else {
             return Err(bad(self));
         };
-        let op = match (self.byte(), self.byte_at(1)) {
-            (Some(b'}'), _) => {
-                self.pos += 1;
-                let part = match (length, name) {
-                    (true, name) => Part::Param(Box::new(Param {
-                        name,
-                        op: ParamOp::Length,
-                        word: Word::default(),
-                        rep: Word::default(),
-                        slice: None,
-                        quoted,
-                    })),
-                    (false, ParamName::Var(name)) => Part::Var { name, quoted },
-                    (false, ParamName::Arg(n)) => Part::Arg { n, quoted },
-                };
-                w.parts.push(part);
-                return Ok(());
-            }
-            _ if length => return Err(bad(self)),
-            (Some(b':'), Some(b'-')) => ParamOp::Default,
-            (Some(b':'), Some(b'=')) => ParamOp::Assign,
-            (Some(b':'), Some(b'+')) => ParamOp::Alternate,
-            (Some(b':'), Some(b'?')) => ParamOp::Error,
-            (Some(b'#'), Some(b'#')) => ParamOp::Prefix { longest: true },
-            (Some(b'%'), Some(b'%')) => ParamOp::Suffix { longest: true },
-            (Some(b'#'), _) => ParamOp::Prefix { longest: false },
-            (Some(b'%'), _) => ParamOp::Suffix { longest: false },
-            (Some(b'/'), c) => ParamOp::Replace {
-                all: c == Some(b'/'),
-                anchor: match c {
+        if self.byte() == Some(b'}') {
+            self.pos += 1;
+            let part = match (length, name) {
+                (true, name) => Part::Param(Box::new(Param {
+                    name,
+                    op: ParamOp::Length,
+                    word: Word::default(),
+                    rep: Word::default(),
+                    slice: None,
+                    null: false,
+                    quoted,
+                })),
+                (false, ParamName::Var(name)) => Part::Var { name, quoted },
+                (false, ParamName::Arg(n)) => Part::Arg { n, quoted },
+                (false, ParamName::All(_)) => return Err(bad(self)),
+            };
+            w.parts.push(part);
+            return Ok(());
+        }
+        if length {
+            return Err(bad(self));
+        }
+        self.param_op(w, quoted, name, bad)
+    }
+
+    /// `${NAME` taken: the operator, its word(s) and the `}`.
+    fn param_op(
+        &mut self,
+        w: &mut Word,
+        quoted: bool,
+        name: ParamName,
+        bad: fn(&mut Self) -> Error,
+    ) -> Result<(), Error> {
+        let (op, n, null) = match (self.byte(), self.byte_at(1)) {
+            (Some(b':'), Some(b'-')) => (ParamOp::Default, 2, true),
+            (Some(b':'), Some(b'=')) => (ParamOp::Assign, 2, true),
+            (Some(b':'), Some(b'+')) => (ParamOp::Alternate, 2, true),
+            (Some(b':'), Some(b'?')) => (ParamOp::Error, 2, true),
+            (Some(b'-'), _) => (ParamOp::Default, 1, false),
+            (Some(b'='), _) => (ParamOp::Assign, 1, false),
+            (Some(b'+'), _) => (ParamOp::Alternate, 1, false),
+            (Some(b'?'), _) => (ParamOp::Error, 1, false),
+            (Some(b'#'), Some(b'#')) => (ParamOp::Prefix { longest: true }, 2, false),
+            (Some(b'%'), Some(b'%')) => (ParamOp::Suffix { longest: true }, 2, false),
+            (Some(b'#'), _) => (ParamOp::Prefix { longest: false }, 1, false),
+            (Some(b'%'), _) => (ParamOp::Suffix { longest: false }, 1, false),
+            (Some(b'/'), c) => {
+                let anchor = match c {
                     Some(b'#') => Anchor::Start,
                     Some(b'%') => Anchor::End,
                     _ => Anchor::Any,
-                },
-            },
-            (Some(b'^'), c) => ParamOp::Case {
-                upper: true,
-                all: c == Some(b'^'),
-            },
-            (Some(b','), c) => ParamOp::Case {
-                upper: false,
-                all: c == Some(b','),
-            },
-            (Some(b':'), _) => ParamOp::Slice,
+                };
+                let all = c == Some(b'/');
+                let n = if all || anchor != Anchor::Any { 2 } else { 1 };
+                (ParamOp::Replace { all, anchor }, n, false)
+            }
+            (Some(b'^'), c) => {
+                let all = c == Some(b'^');
+                (ParamOp::Case { upper: true, all }, 1 + all as usize, false)
+            }
+            (Some(b','), c) => {
+                let all = c == Some(b',');
+                (ParamOp::Case { upper: false, all }, 1 + all as usize, false)
+            }
+            (Some(b':'), _) => (ParamOp::Slice, 1, false),
             _ => return Err(bad(self)),
         };
-        self.pos += match op {
-            ParamOp::Prefix { longest: false }
-            | ParamOp::Suffix { longest: false }
-            | ParamOp::Slice
-            | ParamOp::Replace {
-                all: false,
-                anchor: Anchor::Any,
-            }
-            | ParamOp::Case { all: false, .. } => 1,
-            _ => 2,
-        };
+        self.pos += n;
         let mut param = Param {
             name,
             op,
             word: Word::default(),
             rep: Word::default(),
             slice: None,
+            null,
             quoted,
         };
         match op {
@@ -1369,6 +1436,10 @@ impl<'a> P<'a> {
                 }
             }
         }
+        // A NUL ends the string (a shell string holds none; bash does the same).
+        if let Some(i) = text.find('\0') {
+            text.truncate(i);
+        }
         w.push_str(&text, true);
         Ok(())
     }
@@ -1426,6 +1497,12 @@ impl<'a> P<'a> {
                         }
                         Some(_) => w.push_char('\\', true),
                     }
+                }
+                // `$'...'` is ANSI-C quoting here even inside double quotes (bash's extquote:
+                // `"${x//$'\t'/ }"`).
+                b'$' if quoted && self.byte_at(1) == Some(b'\'') => {
+                    self.pos += 2;
+                    self.ansi_c(&mut w)?;
                 }
                 b'$' => {
                     self.pos += 1;
@@ -1628,7 +1705,9 @@ impl<'a> P<'a> {
         let t = self.peek()?;
         Ok(match &t.kind {
             K::Word(w) => !w.plain().is_some_and(closing),
-            K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::LParen) => true,
+            K::Op(
+                Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::HereString | Op::LParen,
+            ) => true,
             _ => false,
         })
     }
@@ -1744,6 +1823,10 @@ impl<'a> P<'a> {
         let mut p = Pipeline::default();
         if self.keyword("!")? {
             p.bang = true;
+            // `! ! cmd`: each `!` negates again.
+            while self.keyword("!")? {
+                p.bang = !p.bang;
+            }
             if !self.starts_command()? {
                 return Err(self.expected("a command after '!'"));
             }
@@ -1846,6 +1929,8 @@ impl<'a> P<'a> {
                     Some("]]") => break,
                     Some("=~") => return Err(Error::Unsupported(NO_REGEX)),
                     _ => {
+                        let mut w = w;
+                        tilde(&mut w, false);
                         words.push(w);
                         continue;
                     }
@@ -1925,7 +2010,7 @@ impl<'a> P<'a> {
         };
         while matches!(
             self.peek()?.kind,
-            K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. })
+            K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::HereString)
         ) {
             self.redir(&mut c.redirs)?;
         }
@@ -1975,7 +2060,7 @@ impl<'a> P<'a> {
                 loop {
                     let t = self.next()?;
                     match t.kind {
-                        K::Word(w) => ws.push(w),
+                        K::Word(w) => self.push_word(&mut ws, w)?,
                         K::Op(Op::Semi) => break,
                         K::Newline => {
                             self.mark_separator(t.start);
@@ -1996,9 +2081,10 @@ impl<'a> P<'a> {
 
     fn case_clause(&mut self) -> Result<Kind, Error> {
         let t = self.next()?;
-        let K::Word(word) = t.kind else {
+        let K::Word(mut word) = t.kind else {
             return Err(self.expected_tok("a word after 'case'", &t));
         };
+        tilde(&mut word, false);
         self.linebreak()?;
         self.expect_keyword("in", "'in'")?;
         let mut arms = Vec::new();
@@ -2050,7 +2136,8 @@ impl<'a> P<'a> {
                     };
                     if c.words.is_empty() {
                         match assignment(w) {
-                            Ok(a) => {
+                            Ok(mut a) => {
+                                tilde(&mut a.1, true);
                                 c.assigns.push(a);
                                 continue;
                             }
@@ -2071,14 +2158,14 @@ impl<'a> P<'a> {
                                         return self.function_body(name, line, start);
                                     }
                                 }
-                                c.words.push(w);
+                                self.push_word(&mut c.words, w)?;
                             }
                         }
                     } else {
-                        c.words.push(w);
+                        self.push_word(&mut c.words, w)?;
                     }
                 }
-                K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. }) => {
+                K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::HereString) => {
                     self.redir(&mut c.redirs)?
                 }
                 K::Op(Op::LParen) => {
@@ -2092,6 +2179,12 @@ impl<'a> P<'a> {
             }
         }
         Ok(c)
+    }
+
+    /// A command's word: `~` and brace expansion done.
+    fn push_word(&mut self, words: &mut Vec<Word>, mut w: Word) -> Result<(), Error> {
+        tilde(&mut w, false);
+        braces(w, words)
     }
 
     /// `name ( ) compound`, after the name.
@@ -2135,13 +2228,15 @@ impl<'a> P<'a> {
             unreachable!("peeked an operator")
         };
         let t = self.next()?;
-        let K::Word(target) = t.kind else {
+        let K::Word(mut target) = t.kind else {
             return Err(Error::NoTarget(op.text()));
         };
+        tilde(&mut target, false);
         let kind = match op {
             Op::Out => RedirKind::Out,
             Op::Append => RedirKind::Append,
             Op::In => RedirKind::In,
+            Op::HereString => RedirKind::HereString,
             Op::Here { strip } => {
                 let raw = &self.s[t.start..t.end];
                 let quoted = raw.contains(['\'', '"', '\\']);
@@ -2203,6 +2298,26 @@ impl<'a> P<'a> {
             let start = self.pos;
             while self.byte().is_some_and(|c| c.is_ascii_alphanumeric()) {
                 self.pos += 1;
+            }
+            // `BASE#DIGITS`, `BASE#$n`.
+            if self.byte() == Some(b'#') {
+                let base: u32 = self.s[start..self.pos].parse().unwrap_or(0);
+                if !(2..=64).contains(&base) {
+                    return Err(Error::Arith("invalid base (2 to 64)"));
+                }
+                self.pos += 1;
+                if self.byte() == Some(b'$') {
+                    self.pos += 1;
+                    let mut w = Word::default();
+                    self.dollar(&mut w, true)?;
+                    return Ok(A::Based(base, w));
+                }
+                while self
+                    .byte()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'@' || c == b'_')
+                {
+                    self.pos += 1;
+                }
             }
             return match crate::arith::parse_number(&self.s[start..self.pos]) {
                 Some(n) => Ok(A::Num(n)),
@@ -2271,18 +2386,25 @@ impl<'a> P<'a> {
             }
             A::Op(")") if self.byte().is_none() => Err(self.eof(Error::Arith("missing '))'"))),
             _ if self.incomplete => Err(Error::Arith("missing '))'")),
-            A::Op(_) | A::Num(_) | A::Name(_) | A::Word(_) => Err(Error::Arith("unexpected token")),
+            A::Op(_) | A::Num(_) | A::Name(_) | A::Word(_) | A::Based(..) => {
+                Err(Error::Arith("unexpected token"))
+            }
             A::Bad => Err(Error::Arith("missing '))'")),
         }
     }
 
     fn a_comma(&mut self) -> Result<Arith, Error> {
-        let mut e = self.a_assign()?;
-        while self.a_op(&[","])?.is_some() {
-            let r = self.a_assign()?;
-            e = Arith::Comma(Box::new(e), Box::new(r));
+        let e = self.a_assign()?;
+        if self.a_op(&[","])?.is_none() {
+            return Ok(e);
         }
-        Ok(e)
+        let mut es = alloc::vec![e];
+        loop {
+            es.push(self.a_assign()?);
+            if self.a_op(&[","])?.is_none() {
+                return Ok(Arith::Comma(es));
+            }
+        }
     }
 
     fn a_assign(&mut self) -> Result<Arith, Error> {
@@ -2322,7 +2444,8 @@ impl<'a> P<'a> {
         Ok(Arith::Cond(Box::new(c), Box::new(t), Box::new(f)))
     }
 
-    /// Binary operators by precedence level (lowest first), left-associative.
+    /// Binary operators by precedence level (lowest first), left-associative: a run of one
+    /// level's operators is one flat node (no depth for long chains).
     fn a_binary(&mut self, level: usize) -> Result<Arith, Error> {
         const LEVELS: &[&[&str]] = &[
             &["||"],
@@ -2339,20 +2462,32 @@ impl<'a> P<'a> {
         if level == LEVELS.len() {
             return self.a_power();
         }
-        let mut e = self.a_binary(level + 1)?;
-        while let Some(op) = self.a_op(LEVELS[level])? {
-            let r = self.a_binary(level + 1)?;
-            e = match op {
-                "||" => Arith::Or(Box::new(e), Box::new(r)),
-                "&&" => Arith::And(Box::new(e), Box::new(r)),
-                o => Arith::Binary(
-                    BinOp::parse(o).ok_or(Error::Arith("bad operator"))?,
-                    Box::new(e),
-                    Box::new(r),
-                ),
-            };
+        let first = self.a_binary(level + 1)?;
+        let Some(mut op) = self.a_op(LEVELS[level])? else {
+            return Ok(first);
+        };
+        if level < 2 {
+            let mut es = alloc::vec![first];
+            loop {
+                es.push(self.a_binary(level + 1)?);
+                if self.a_op(LEVELS[level])?.is_none() {
+                    return Ok(if level == 0 {
+                        Arith::Or(es)
+                    } else {
+                        Arith::And(es)
+                    });
+                }
+            }
         }
-        Ok(e)
+        let mut rest = Vec::new();
+        loop {
+            let b = BinOp::parse(op).ok_or(Error::Arith("bad operator"))?;
+            rest.push((b, self.a_binary(level + 1)?));
+            match self.a_op(LEVELS[level])? {
+                Some(o) => op = o,
+                None => return Ok(Arith::Chain(Box::new(first), rest)),
+            }
+        }
     }
 
     /// `**` binds tighter than `*`, to the right; unary operators bind tighter still.
@@ -2364,7 +2499,7 @@ impl<'a> P<'a> {
         self.enter()?;
         let exp = self.a_power()?;
         self.leave();
-        Ok(Arith::Binary(BinOp::Pow, Box::new(base), Box::new(exp)))
+        Ok(Arith::Pow(Box::new(base), Box::new(exp)))
     }
 
     fn a_unary(&mut self) -> Result<Arith, Error> {
@@ -2396,6 +2531,7 @@ impl<'a> P<'a> {
         match self.a_next()? {
             A::Num(n) => Ok(Arith::Num(n)),
             A::Word(w) => Ok(Arith::Word(w)),
+            A::Based(b, w) => Ok(Arith::Based(b, w)),
             A::Name(n) => {
                 if let Some(op) = self.a_op(&["++", "--"])? {
                     return Ok(Arith::Step {
@@ -2421,7 +2557,8 @@ impl<'a> P<'a> {
     }
 }
 
-/// Splits `NAME=value` off a word: the first part must be unquoted text with a valid name
+/// Splits `NAME=value` (or `NAME+=value`: then the name keeps its `+`, see
+/// [`Command::assigns`]) off a word: the first part must be unquoted text with a valid name
 /// before its first `=`. Gives the word back when it is not an assignment.
 fn assignment(w: Word) -> Result<(String, Word), Word> {
     let Some(Part::Lit {
@@ -2434,7 +2571,7 @@ fn assignment(w: Word) -> Result<(String, Word), Word> {
     let Some((name, rest)) = text.split_once('=') else {
         return Err(w);
     };
-    if !valid_name(name) {
+    if !valid_name(name.strip_suffix('+').unwrap_or(name)) {
         return Err(w);
     }
     let name = String::from(name);
@@ -2448,4 +2585,315 @@ fn assignment(w: Word) -> Result<(String, Word), Word> {
     }
     value.parts.extend(w.parts.into_iter().skip(1));
     Ok((name, value))
+}
+
+// ---- brace expansion and `~` ---------------------------------------------------------------
+
+/// Most words one word's brace expansion makes.
+pub const BRACE_MAX: usize = 1 << 16;
+
+pub const BRACE_TOO_MANY: &str = "brace expansion makes more than 65536 words";
+const BRACE_TOO_DEEP: &str = "brace expansion nested more than 64 levels deep";
+
+/// One piece of a word for brace expansion: a character written unquoted, or a part that
+/// is not (quoted text, an expansion), which braces never look into.
+#[derive(Clone)]
+enum It {
+    C(char),
+    P(Part),
+}
+
+/// Brace expansion (bash's, done once at parse time, before every other expansion): `{a,b}`
+/// (alternatives, nested, with what comes before and after: `x{a,b{1,2}}y`) and `{N..M}`,
+/// `{N..M..STEP}`, `{a..e}` (sequences: numbers keep the width of a zero-padded end). Only
+/// unquoted braces count; `{}`, `{x}` and a brace without its pair stay as they are. Pushes
+/// the words `w` makes to `out`.
+fn braces(w: Word, out: &mut Vec<Word>) -> Result<(), Error> {
+    let lit = |c: char| {
+        w.parts
+            .iter()
+            .any(|p| matches!(p, Part::Lit { text, quoted: false } if text.contains(c)))
+    };
+    if !lit('{') || !lit('}') {
+        out.push(w);
+        return Ok(());
+    }
+    let mut it = Vec::new();
+    for p in w.parts {
+        match p {
+            Part::Lit {
+                text,
+                quoted: false,
+            } => it.extend(text.chars().map(It::C)),
+            p => it.push(It::P(p)),
+        }
+    }
+    // Each `{`'s matching `}` and its commas, in one pass.
+    let mut close = alloc::vec![usize::MAX; it.len()];
+    let mut commas: Vec<(usize, usize)> = Vec::new();
+    let mut stack = Vec::new();
+    for (i, x) in it.iter().enumerate() {
+        match x {
+            It::C('{') => stack.push(i),
+            It::C(',') => {
+                if let Some(&o) = stack.last() {
+                    commas.push((o, i));
+                }
+            }
+            It::C('}') => {
+                if let Some(o) = stack.pop() {
+                    close[o] = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    let b = Braces {
+        it: &it,
+        close,
+        commas,
+    };
+    let mut made = 0;
+    for r in b.expand(0, it.len(), 0, &mut made)? {
+        let mut w = Word::default();
+        for x in r {
+            match x {
+                It::C(c) => w.push_char(c, false),
+                It::P(p) => w.parts.push(p),
+            }
+        }
+        out.push(w);
+    }
+    Ok(())
+}
+
+struct Braces<'a> {
+    it: &'a [It],
+    close: Vec<usize>,
+    /// (the `{`, a comma directly inside it), in order.
+    commas: Vec<(usize, usize)>,
+}
+
+impl Braces<'_> {
+    /// The words `it[a..b]` makes.
+    fn expand(
+        &self,
+        a: usize,
+        b: usize,
+        depth: usize,
+        made: &mut usize,
+    ) -> Result<Vec<Vec<It>>, Error> {
+        if depth > DEPTH_MAX {
+            return Err(Error::Unsupported(BRACE_TOO_DEEP));
+        }
+        let mut res: Vec<Vec<It>> = alloc::vec![Vec::new()];
+        let mut i = a;
+        while i < b {
+            let end = self.close[i];
+            if matches!(self.it[i], It::C('{')) && end < b {
+                let alts = self.alternatives(i, end, depth, made)?;
+                if let Some(alts) = alts {
+                    let n = res.len().saturating_mul(alts.len());
+                    if n > BRACE_MAX {
+                        return Err(Error::Unsupported(BRACE_TOO_MANY));
+                    }
+                    let mut next = Vec::with_capacity(n);
+                    for r in &res {
+                        for alt in &alts {
+                            let mut x = r.clone();
+                            x.extend(alt.iter().cloned());
+                            next.push(x);
+                        }
+                    }
+                    *made = made.saturating_add(n);
+                    if *made > 4 * BRACE_MAX {
+                        return Err(Error::Unsupported(BRACE_TOO_MANY));
+                    }
+                    res = next;
+                    i = end + 1;
+                    continue;
+                }
+            }
+            for r in res.iter_mut() {
+                r.push(self.it[i].clone());
+            }
+            i += 1;
+        }
+        Ok(res)
+    }
+
+    /// What the braces at `o..=c` stand for: their alternatives (expanded) or their sequence;
+    /// `None` when they are literal.
+    fn alternatives(
+        &self,
+        o: usize,
+        c: usize,
+        depth: usize,
+        made: &mut usize,
+    ) -> Result<Option<Vec<Vec<It>>>, Error> {
+        let first = self.commas.partition_point(|&(x, _)| x < o);
+        let cs: Vec<usize> = self.commas[first..]
+            .iter()
+            .take_while(|&&(x, _)| x == o)
+            .map(|&(_, k)| k)
+            .collect();
+        if cs.is_empty() {
+            let mut text = String::new();
+            for x in &self.it[o + 1..c] {
+                match x {
+                    It::C(ch) => text.push(*ch),
+                    It::P(_) => return Ok(None),
+                }
+            }
+            return Ok(sequence(&text)?.map(|v| {
+                v.into_iter()
+                    .map(|s| s.chars().map(It::C).collect())
+                    .collect()
+            }));
+        }
+        let mut alts = Vec::new();
+        let mut from = o + 1;
+        for k in cs.into_iter().chain(core::iter::once(c)) {
+            alts.extend(self.expand(from, k, depth + 1, made)?);
+            if alts.len() > BRACE_MAX {
+                return Err(Error::Unsupported(BRACE_TOO_MANY));
+            }
+            from = k + 1;
+        }
+        Ok(Some(alts))
+    }
+}
+
+/// `N..M[..STEP]` or `a..e[..STEP]`: the words; `None` when it is not a sequence.
+fn sequence(t: &str) -> Result<Option<Vec<String>>, Error> {
+    let f: Vec<&str> = t.split("..").collect();
+    if !(2..=3).contains(&f.len()) {
+        return Ok(None);
+    }
+    let int = |x: &str| -> Option<i64> {
+        let d = x.strip_prefix(['-', '+']).unwrap_or(x);
+        if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        x.parse().ok()
+    };
+    let step = match f.get(2) {
+        Some(x) => match int(x) {
+            Some(s) => s.unsigned_abs().max(1),
+            None => return Ok(None),
+        },
+        None => 1,
+    };
+    let chr = |x: &str| {
+        let mut c = x.chars();
+        match (c.next(), c.next()) {
+            (Some(a), None) if a.is_ascii_alphabetic() => Some(a as i64),
+            _ => None,
+        }
+    };
+    let (a, b, letters) = match (int(f[0]), int(f[1]), chr(f[0]), chr(f[1])) {
+        (Some(a), Some(b), _, _) => (a, b, false),
+        (_, _, Some(a), Some(b)) => (a, b, true),
+        _ => return Ok(None),
+    };
+    let n = a.abs_diff(b) / step + 1;
+    if n > BRACE_MAX as u64 {
+        return Err(Error::Unsupported(BRACE_TOO_MANY));
+    }
+    // `{01..10}`: as wide as the wider end written with a leading zero.
+    let padded = |x: &str| {
+        let d = x.strip_prefix('-').unwrap_or(x);
+        d.len() > 1 && d.starts_with('0')
+    };
+    let width = if !letters && (padded(f[0]) || padded(f[1])) {
+        f[0].len().max(f[1].len())
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(n as usize);
+    let mut v = a;
+    for _ in 0..n {
+        let mut s = String::new();
+        if letters {
+            s.push(v as u8 as char);
+        } else {
+            let mut d = String::new();
+            crate::expand::push_i64(&mut d, v.unsigned_abs() as i64);
+            if v < 0 {
+                s.push('-');
+            }
+            let w = width.saturating_sub(s.len() + d.len());
+            s.extend(core::iter::repeat_n('0', w));
+            s.push_str(&d);
+        }
+        out.push(s);
+        v = if a <= b {
+            v + step as i64
+        } else {
+            v - step as i64
+        };
+    }
+    Ok(Some(out))
+}
+
+/// Tilde expansion: a `~` at the start of the word, alone or before a `/`, is `$HOME`; in an
+/// assignment's value (`assign`) also after each unquoted `:` (`PATH=~/bin:~/x`). `~user`
+/// is left as it is (there are no users).
+fn tilde(w: &mut Word, assign: bool) {
+    let n = w.parts.len();
+    let mut out: Vec<Part> = Vec::with_capacity(n + 1);
+    for (k, p) in core::mem::take(&mut w.parts).into_iter().enumerate() {
+        let Part::Lit {
+            text,
+            quoted: false,
+        } = &p
+        else {
+            out.push(p);
+            continue;
+        };
+        if !text.contains('~') || (k > 0 && !assign) {
+            out.push(p);
+            continue;
+        }
+        let last = k + 1 == n;
+        let b = text.as_bytes();
+        let mut from = 0;
+        let mut i = 0;
+        while i < b.len() {
+            let at_start = if i == 0 {
+                k == 0
+                    || (assign
+                        && matches!(out.last(), Some(Part::Lit { text, quoted: false }) if text.ends_with(':')))
+            } else {
+                assign && b[i - 1] == b':'
+            };
+            let ends = match b.get(i + 1) {
+                None => last,
+                Some(c) => *c == b'/' || (assign && *c == b':'),
+            };
+            if b[i] == b'~' && at_start && ends {
+                if from < i {
+                    out.push(Part::Lit {
+                        text: String::from(&text[from..i]),
+                        quoted: false,
+                    });
+                }
+                out.push(Part::Home);
+                from = i + 1;
+            }
+            if !assign {
+                break;
+            }
+            i += 1;
+        }
+        if from == 0 {
+            out.push(p);
+        } else if from < text.len() {
+            out.push(Part::Lit {
+                text: String::from(&text[from..]),
+                quoted: false,
+            });
+        }
+    }
+    w.parts = out;
 }

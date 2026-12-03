@@ -733,9 +733,69 @@ fn printf_formats() {
         ("%*d|%-*s|", &["4", "1", "3", "a"], "   1|a  |"),
         ("no args %s %d.", &[], "no args  0."),
         ("plain", &["extra"], "plain"),
+        // Floating point (expected: bash's printf, i.e. the C library's).
+        (
+            "%.1f %.0f %.0f %.2f|%e|%g|%g|%g|%G|%10.3e|%-8.2f|%+f|%08.2f|%#g|%g",
+            &[
+                "0.25",
+                "0.5",
+                "1.5",
+                "2.675",
+                "1234.5",
+                "0.0001",
+                "123456789",
+                "100",
+                "1e-5",
+                "-3.14159",
+                "2.5",
+                "1",
+                "-3.5",
+                "1",
+                "inf",
+            ],
+            "0.2 0 2 2.67|1.234500e+03|0.0001|1.23457e+08|100|1E-05|-3.142e+00|2.50    |+1.000000|-0003.50|1.00000|inf",
+        ),
+        (
+            "%5.1f|%-7e|%.3g|%g|%g|%.0e|%#.0f|%g|%f",
+            &[
+                "9.96",
+                "1",
+                "0.00012345",
+                "1e100",
+                "0",
+                "9.5",
+                "3",
+                "-0",
+                "3",
+            ],
+            " 10.0|1.000000e+00|0.000123|1e+100|0|1e+01|3.|-0|3.000000",
+        ),
+        (
+            "%.20f|%.17g|%f|%g|%.3f",
+            &["0.1", "0.1", "1e400", "4.9e-324", "'A"],
+            "0.10000000000000000555|0.10000000000000001|inf|4.94066e-324|65.000",
+        ),
+        (
+            "%ld %lld %hd %Lf %zu",
+            &["1", "2", "3", "4", "5"],
+            "1 2 3 4.000000 5",
+        ),
+        (
+            "[%q][%q][%q][%q][%q][%q]",
+            &["a b", "it's", "", "a=b,c", "#a", "a\tb\u{1}"],
+            "[a\\ b][it\\'s][''][a=b\\,c][\\#a][$'a\\tb\\001']",
+        ),
+        ("%q", &["a\tb"], "$'a\\tb'"),
     ] {
         assert_eq!(p(f, a), (String::from(want), None), "{f:?} {a:?}");
     }
+    assert_eq!(
+        p("%f|", &["1.5x"]),
+        (
+            String::from("1.500000|"),
+            Some(String::from("printf: 1.5x: not a number"))
+        )
+    );
     assert_eq!(
         p("%d|", &["12abc", "x"]),
         (
@@ -744,7 +804,7 @@ fn printf_formats() {
         )
     );
     assert!(p("%d", &["99999999999999999999"]).1.is_some());
-    assert!(p("%q", &[]).1.is_some());
+    assert!(p("%y", &[]).1.is_some());
 }
 
 #[test]
@@ -889,7 +949,7 @@ fn bash_parameter_forms() {
         ),
         (
             "echo ${@} ${#} ${?}",
-            &["echo", "one", "two words", "", "3", "7"],
+            &["echo", "one", "two words", "3", "7"],
         ),
     ] {
         assert_eq!(args(t), s(want), "{t:?}");
@@ -928,6 +988,71 @@ fn bash_parameter_forms() {
         crate::expand::replace("abc", "", "x", true, Anchor::Any),
         "abc"
     );
+}
+
+/// `${x//pattern/text}` against the obvious definition (the longest match at the leftmost
+/// position that has one), and its cost on long values.
+#[test]
+fn replace_matches_the_definition_in_linear_time() {
+    use crate::syntax::Anchor;
+    fn reference(v: &str, pat: &str, rep: &str, all: bool) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        let mut done = false;
+        while i < v.len() {
+            if !done && let Some(n) = glob::prefix(pat, &v[i..], true).filter(|&n| n > 0) {
+                out.push_str(rep);
+                i += n;
+                done = !all;
+                continue;
+            }
+            let c = v[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+        out
+    }
+    let pats = [
+        "a*", "*a", "a*b", "*", "?", "a?", "[ab]*c", "b*a*", "*b*", "ab", "a[!a]", "é*", "??*b",
+    ];
+    // Every string over {a, b, c, é} up to length 6.
+    let alphabet = ['a', 'b', 'c', 'é'];
+    let mut texts = alloc::vec![String::new()];
+    for len in 1..=6 {
+        let mut n = 1;
+        for _ in 0..len {
+            n *= alphabet.len();
+        }
+        for mut k in 0..n {
+            let mut t = String::new();
+            for _ in 0..len {
+                t.push(alphabet[k % alphabet.len()]);
+                k /= alphabet.len();
+            }
+            texts.push(t);
+        }
+    }
+    for p in pats {
+        for t in &texts {
+            for all in [false, true] {
+                assert_eq!(
+                    crate::expand::replace(t, p, "<>", all, Anchor::Any),
+                    reference(t, p, "<>", all),
+                    "{t:?} {p:?} {all}"
+                );
+            }
+        }
+    }
+    // Quadratic before: a long value where every position starts a match attempt that runs on.
+    let long = "a".repeat(200_000);
+    let t = std::time::Instant::now();
+    assert_eq!(
+        crate::expand::replace(&long, "a*b", "x", true, Anchor::Any),
+        long
+    );
+    let r = crate::expand::replace(&"ab".repeat(100_000), "a?", "x", true, Anchor::Any);
+    assert_eq!(r, "x".repeat(100_000));
+    assert!(t.elapsed().as_millis() < 2000, "{:?}", t.elapsed());
 }
 
 #[test]
@@ -1027,87 +1152,73 @@ fn bash_commands_parse() {
     assert_eq!(parse("x=$((1)); ((x))").map(|l| l.len()), Ok(2));
 }
 
+/// `[[ ]]`'s words for the tests: an operator is written as itself, any other word as `'text'`
+/// (expanded to `text`, logged); `n` is 7 in arithmetic, `bad` fails to expand.
+struct Dbl {
+    words: Vec<&'static str>,
+    expanded: Vec<usize>,
+}
+
+impl cond::Double for Dbl {
+    fn word(&mut self, k: usize, pattern: bool) -> Option<(String, Option<String>)> {
+        self.expanded.push(k);
+        let t = self.words[k].trim_matches('\'');
+        if t == "bad" {
+            return None;
+        }
+        Some((String::from(t), pattern.then(|| String::from(t))))
+    }
+
+    fn stat(&mut self, p: &str) -> Option<(bool, u64)> {
+        match p {
+            "/d" => Some((true, 0)),
+            "/f" => Some((false, 3)),
+            _ => None,
+        }
+    }
+
+    fn number(&mut self, t: &str) -> Result<i64, Option<String>> {
+        match t {
+            "" => Ok(0),
+            "n" => Ok(7),
+            t => t.parse().map_err(|_| Some(format!("{t}: bad"))),
+        }
+    }
+}
+
+fn dbl(words: &str) -> (Result<bool, Option<String>>, Vec<usize>) {
+    let words: Vec<&'static str> = String::from(words).leak().split(' ').collect();
+    let ops: Vec<Option<&str>> = words
+        .iter()
+        .map(|w| (!w.starts_with('\'')).then_some(*w))
+        .collect();
+    let mut d = Dbl {
+        words: words.clone(),
+        expanded: Vec::new(),
+    };
+    let r = cond::double(&ops, &mut d);
+    (r, d.expanded)
+}
+
 #[test]
 fn double_bracket_tests() {
-    let it = |t: &str, op: bool, pat: bool| cond::Item {
-        text: String::from(t),
-        op,
-        pattern: pat.then(|| String::from(t)),
-    };
-    let mut stat = |p: &str| match p {
-        "/d" => Some((true, 0)),
-        "/f" => Some((false, 3)),
-        _ => None,
-    };
-    let mut run = |items: &[cond::Item]| cond::double(items, &mut stat);
-    assert_eq!(
-        run(&[
-            it("abc", false, false),
-            it("==", true, false),
-            it("a*", false, true)
-        ]),
-        Ok(true)
-    );
-    assert_eq!(
-        run(&[
-            it("abc", false, false),
-            it("!=", true, false),
-            it("a?c", false, true)
-        ]),
-        Ok(false)
-    );
-    assert_eq!(
-        run(&[
-            it("a*", false, false),
-            it("==", true, false),
-            it("a\\*", false, true)
-        ]),
-        Ok(true)
-    );
-    assert_eq!(
-        run(&[
-            it("-f", true, false),
-            it("/f", false, false),
-            it("&&", true, false),
-            it("!", true, false),
-            it("-d", true, false),
-            it("/f", false, false)
-        ]),
-        Ok(true)
-    );
-    assert_eq!(
-        run(&[
-            it("(", true, false),
-            it("", false, false),
-            it("||", true, false),
-            it("-z", true, false),
-            it("", false, false),
-            it(")", true, false),
-            it("&&", true, false),
-            it("10", false, false),
-            it("-gt", true, false),
-            it("9", false, false)
-        ]),
-        Ok(true)
-    );
-    assert_eq!(
-        run(&[
-            it("b", false, false),
-            it("<", true, false),
-            it("a", false, false)
-        ]),
-        Ok(false)
-    );
-    assert_eq!(run(&[it("-n", true, false)]), Ok(true));
-    assert!(
-        run(&[
-            it("x", false, false),
-            it("-eq", true, false),
-            it("1", false, false)
-        ])
-        .is_err()
-    );
-    assert!(run(&[it("a", false, false), it("b", false, false)]).is_err());
+    let run = |w: &str| dbl(w).0;
+    assert_eq!(run("'abc' == 'a*'"), Ok(true));
+    assert_eq!(run("'abc' != 'a?c'"), Ok(false));
+    assert_eq!(run("-f '/f' && ! -d '/f'"), Ok(true));
+    assert_eq!(run("( '' || -z '' ) && '10' -gt '9'"), Ok(true));
+    assert_eq!(run("'b' < 'a'"), Ok(false));
+    assert_eq!(run("-n"), Ok(true));
+    // Arithmetic operands: empty is 0, names are variables.
+    assert_eq!(run("'' -eq '0'"), Ok(true));
+    assert_eq!(run("'n' -eq '7'"), Ok(true));
+    assert!(run("'x' -eq '1'").is_err());
+    assert!(run("'a' 'b'").is_err());
+    // `&&` and `||` expand only what they need.
+    assert_eq!(dbl("'' && 'bad'"), (Ok(false), alloc::vec![0]));
+    assert_eq!(dbl("'x' || 'bad' == 'y'"), (Ok(true), alloc::vec![0]));
+    assert_eq!(dbl("'' || 'bad'"), (Err(None), alloc::vec![0, 2]));
+    assert_eq!(dbl("-f 'a' && ( 'bad' || 'c' )").1, alloc::vec![1]);
     assert!(cond::is_double_op("-f") && cond::is_double_op("&&") && !cond::is_double_op("-a"));
 }
 
@@ -1134,4 +1245,61 @@ fn small_tool_helpers() {
     for bad in ["", "x", "-1", "1.2.3", "s", "1e3"] {
         assert_eq!(duration(bad), None, "{bad:?}");
     }
+}
+
+#[test]
+fn brace_and_tilde_expansion() {
+    for (t, want) in [
+        (
+            "echo {a,b,c}x p{1..3} {a..e} {1..10..3} {05..1..2}",
+            &[
+                "echo", "ax", "bx", "cx", "p1", "p2", "p3", "a", "b", "c", "d", "e", "1", "4", "7",
+                "10", "05", "03", "01",
+            ][..],
+        ),
+        (
+            "echo {x} {} a{b,{c,d}}e '{a,b}' \"{1..2}\" {a,}",
+            &[
+                "echo", "{x}", "{}", "abe", "ace", "ade", "{a,b}", "{1..2}", "a",
+            ],
+        ),
+        (
+            "echo {$X,b} {$SP,c}d {3..1} {e..a..2} {-1..1} {1..2}{a,b}",
+            &[
+                "echo", "x", "b", "a bd", "cd", "3", "2", "1", "e", "c", "a", "-1", "0", "1", "1a",
+                "1b", "2a", "2b",
+            ],
+        ),
+        (
+            "echo {a,b {1..x} {a..} x,y}",
+            &["echo", "{a,b", "{1..x}", "{a..}", "x,y}"],
+        ),
+        (
+            "echo ~ ~/x a~ \"~\" '~' ~x",
+            &["echo", "/h", "/h/x", "a~", "~", "~", "~x"],
+        ),
+    ] {
+        let mut env = Fake::new();
+        env.vars.push((String::from("HOME"), String::from("/h")));
+        assert_eq!(args_in(t, &mut env), s(want), "{t:?}");
+    }
+    // In an assignment, after `=` and each `:`.
+    let c = one_cmd("P=~/a:~/b:c~ cmd");
+    let mut env = Fake::new();
+    env.vars.push((String::from("HOME"), String::from("/h")));
+    assert_eq!(
+        expand_word(&c.assigns[0].1, &mut env).unwrap().text,
+        "/h/a:/h/b:c~"
+    );
+    // Bounded, with a clear error.
+    assert!(matches!(
+        parse("echo {1..70000}"),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        parse(
+            "echo {a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"
+        ),
+        Err(Error::Unsupported(_))
+    ));
 }

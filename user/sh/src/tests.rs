@@ -84,7 +84,7 @@ fn variables() {
     assert_eq!(parse("echo ${X"), Err(Error::BadSubstitution));
     assert_eq!(parse("echo ${1X}"), Err(Error::BadSubstitution));
     assert_eq!(parse("echo ${}"), Err(Error::BadSubstitution));
-    assert_eq!(parse("echo ${X-y}"), Err(Error::BadSubstitution));
+    assert_eq!(parse("echo ${X~y}"), Err(Error::BadSubstitution));
 }
 
 #[test]
@@ -113,17 +113,18 @@ fn positional_parameters() {
     assert_eq!(f[1].pattern, None);
     assert_eq!(f[2].pattern.as_deref(), Some("\\**"));
     assert_eq!(f[3].pattern, None);
-    // `$@`: one word per argument, as given (empty ones too), quoted or not.
+    // `$@`: one word per argument, as given (quoted, empty ones too; unquoted, an empty one
+    // vanishes like an empty variable).
     let q = ["sh", "a", "b c", "", "*"];
     assert_eq!(argv("x \"$@\" y", &q), ["x", "a", "b c", "", "*", "y"]);
-    assert_eq!(argv("x $@ y", &q), ["x", "a", "b c", "", "*", "y"]);
+    assert_eq!(argv("x $@ y", &q), ["x", "a", "b c", "*", "y"]);
     // Text around it joins the first and the last word.
     assert_eq!(argv("x \"<$@>\"", &q), ["x", "<a", "b c", "", "*>"]);
     assert_eq!(argv("x pre$@", &["sh", "a"]), ["x", "prea"]);
     // Its values are never patterns, even next to an unquoted `*`.
     let f = fields("x $@*", &q);
     assert_eq!(f[1].pattern, None);
-    assert_eq!(f[4].pattern.as_deref(), Some("\\**"));
+    assert_eq!(f[3].pattern.as_deref(), Some("\\**"));
     // `$*`: joined by spaces, one word.
     assert_eq!(
         argv("x $* \"$*\" [$*]", &q),
@@ -153,7 +154,8 @@ fn positional_parameters() {
     // `$#` is not a comment; `${#}` and `${@}` are `$#` and `$@`; `${1a}` is not a
     // substitution.
     assert_eq!(argv("echo $# ${#}", &p), ["echo", "10", "10"]);
-    assert_eq!(argv("echo ${@}", &p).len(), 11);
+    assert_eq!(argv("echo \"${@}\"", &p).len(), 11);
+    assert_eq!(argv("echo ${@}", &p).len(), 10);
     for bad in ["echo ${1a}", "echo ${-1}"] {
         assert_eq!(parse(bad), Err(Error::BadSubstitution), "{bad}");
     }

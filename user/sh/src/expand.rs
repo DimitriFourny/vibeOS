@@ -247,22 +247,27 @@ fn parts(
                 None => b.value("", *quoted),
             },
             Part::ArgCount => b.number(env.params().len().saturating_sub(1) as i64),
-            Part::Args if mode == Mode::Fields => {
+            Part::Args { quoted } if mode == Mode::Fields => {
                 let params = env.params();
                 let args = params.get(1..).unwrap_or_default();
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         out.push(core::mem::take(b).finish(mode));
                     }
-                    // Present even when empty: "exactly as given".
-                    b.value(a, true);
+                    // Quoted, present even when empty: "exactly as given"; unquoted, an
+                    // empty one vanishes like an empty variable.
+                    b.value(a, *quoted);
                 }
             }
-            Part::Args => b.joined(env.params().get(1..).unwrap_or_default(), false),
+            Part::Args { .. } => b.joined(env.params().get(1..).unwrap_or_default(), false),
             Part::ArgsJoined { quoted } => {
                 b.joined(env.params().get(1..).unwrap_or_default(), *quoted)
             }
             Part::Pid => b.number(env.pid() as i64),
+            Part::Home => {
+                let h = env.var("HOME").map(String::from).unwrap_or_default();
+                b.value(&h, true);
+            }
             Part::LastJob => match env.last_job() {
                 Some(p) => b.number(p as i64),
                 None => b.value("", false),
@@ -311,11 +316,23 @@ fn param(
     mode: Mode,
     out: &mut Vec<Expanded>,
 ) -> Result<(), ExpError> {
+    let name = match &p.name {
+        ParamName::Var(n) => n.clone(),
+        ParamName::Arg(n) => format!("{n}"),
+        ParamName::All(j) => String::from(if *j { "*" } else { "@" }),
+    };
+    if let ParamName::All(joined) = p.name {
+        return all_param(b, p, joined, &name, env, mode, out);
+    }
     let val: Option<String> = match &p.name {
         ParamName::Var(n) => env.var(n).map(String::from),
         ParamName::Arg(n) => env.params().get(*n).cloned(),
+        ParamName::All(_) => None,
     };
-    let set = val.as_deref().is_some_and(|v| !v.is_empty());
+    let set = match &val {
+        Some(v) => !p.null || !v.is_empty(),
+        None => false,
+    };
     if val.is_none()
         && env.nounset()
         && !matches!(
@@ -323,10 +340,12 @@ fn param(
             ParamOp::Default | ParamOp::Assign | ParamOp::Alternate | ParamOp::Error
         )
     {
-        return Err(unbound(&match &p.name {
-            ParamName::Var(n) => n.clone(),
-            ParamName::Arg(n) => format!("${n}"),
-        }));
+        let n = if let ParamName::Arg(_) = p.name {
+            format!("${name}")
+        } else {
+            name
+        };
+        return Err(unbound(&n));
     }
     let v = val.as_deref().unwrap_or("");
     match p.op {
@@ -347,9 +366,7 @@ fn param(
                 let w = expand_word(&p.word, env)?.text;
                 match &p.name {
                     ParamName::Var(n) => env.set_var(n, &w)?,
-                    ParamName::Arg(n) => {
-                        return Err(ExpError::Msg(format!("${n}: cannot assign this way")));
-                    }
+                    _ => return Err(ExpError::Msg(format!("${name}: cannot assign this way"))),
                 }
                 b.value(&w, p.quoted);
             }
@@ -358,33 +375,50 @@ fn param(
             if set {
                 b.value(v, p.quoted);
             } else {
-                let m = expand_word(&p.word, env)?.text;
-                let name = match &p.name {
-                    ParamName::Var(n) => n.clone(),
-                    ParamName::Arg(n) => format!("{n}"),
-                };
-                let m = if m.is_empty() {
-                    String::from("parameter is empty or not set")
-                } else {
-                    m
-                };
-                return Err(ExpError::Msg(format!("{name}: {m}")));
+                return Err(param_error(p, &name, env));
             }
         }
+        _ => {
+            let t = transform(v, p, env)?;
+            b.value(&t, p.quoted);
+        }
+    }
+    Ok(())
+}
+
+/// `${NAME?word}`'s error.
+fn param_error(p: &Param, name: &str, env: &mut dyn Env) -> ExpError {
+    let m = match expand_word(&p.word, env) {
+        Ok(e) => e.text,
+        Err(e) => return e,
+    };
+    let m = if !m.is_empty() {
+        m
+    } else if p.null {
+        String::from("parameter is empty or not set")
+    } else {
+        String::from("parameter not set")
+    };
+    ExpError::Msg(format!("{name}: {m}"))
+}
+
+/// The operators that change a value: `#`, `%`, `/`, `^`, `,`, `:off:len`.
+fn transform(v: &str, p: &Param, env: &mut dyn Env) -> Result<String, ExpError> {
+    Ok(match p.op {
         ParamOp::Prefix { longest } => {
             let pat = expand_pattern(&p.word, env)?;
             let cut = glob::prefix(&pat, v, longest).unwrap_or(0);
-            b.value(&v[cut..], p.quoted);
+            String::from(&v[cut..])
         }
         ParamOp::Suffix { longest } => {
             let pat = expand_pattern(&p.word, env)?;
             let cut = glob::suffix(&pat, v, longest).unwrap_or(v.len());
-            b.value(&v[..cut], p.quoted);
+            String::from(&v[..cut])
         }
         ParamOp::Replace { all, anchor } => {
             let pat = expand_pattern(&p.word, env)?;
             let rep = expand_word(&p.rep, env)?.text;
-            b.value(&replace(v, &pat, &rep, all, anchor), p.quoted);
+            replace(v, &pat, &rep, all, anchor)
         }
         ParamOp::Case { upper, all } => {
             let mut t = String::with_capacity(v.len());
@@ -395,19 +429,101 @@ fn param(
                     _ => t.push(c),
                 }
             }
-            b.value(&t, p.quoted);
+            t
         }
         ParamOp::Slice => {
-            let Some(sl) = &p.slice else {
-                return Err(ExpError::msg("bad ${...} substitution"));
-            };
-            let off = sl.0.eval(env)?;
-            let len = match &sl.1 {
-                Some(l) => Some(l.eval(env)?),
-                None => None,
-            };
-            b.value(slice(v, off, len), p.quoted);
+            let (off, len) = slice_bounds(p, env)?;
+            String::from(slice(v, off, len))
         }
+        _ => String::from(v),
+    })
+}
+
+fn slice_bounds(p: &Param, env: &mut dyn Env) -> Result<(i64, Option<i64>), ExpError> {
+    let Some(sl) = &p.slice else {
+        return Err(ExpError::msg("bad ${...} substitution"));
+    };
+    let off = sl.0.eval(env)?;
+    let len = match &sl.1 {
+        Some(l) => Some(l.eval(env)?),
+        None => None,
+    };
+    Ok((off, len))
+}
+
+/// `${@...}`, `${*...}`: the operator applies to the arguments as a list (`-`, `+`, `?`,
+/// `:off:len`: `${@:2}` is the arguments from the second, `${@:0}` starts with `$0`) or to
+/// each of them (`#`, `%`, `/`, `^`, `,`). `@` keeps them separate words where words are
+/// made, `*` joins them.
+fn all_param(
+    b: &mut B,
+    p: &Param,
+    joined: bool,
+    name: &str,
+    env: &mut dyn Env,
+    mode: Mode,
+    out: &mut Vec<Expanded>,
+) -> Result<(), ExpError> {
+    let params = env.params();
+    let args: Vec<String> = params.get(1..).unwrap_or_default().to_vec();
+    let set = if p.null {
+        args.iter().any(|a| !a.is_empty())
+    } else {
+        !args.is_empty()
+    };
+    let list = match p.op {
+        ParamOp::Length => {
+            b.number(args.len() as i64);
+            return Ok(());
+        }
+        ParamOp::Default | ParamOp::Alternate => {
+            if (p.op == ParamOp::Default) != set {
+                b.quoted |= p.quoted;
+                return parts(b, &p.word.parts, env, mode, out);
+            }
+            if p.op == ParamOp::Alternate {
+                return Ok(());
+            }
+            args
+        }
+        ParamOp::Assign => return Err(ExpError::Msg(format!("${name}: cannot assign this way"))),
+        ParamOp::Error if !set => return Err(param_error(p, name, env)),
+        ParamOp::Error => args,
+        ParamOp::Slice => {
+            let all: Vec<String> = env.params().to_vec();
+            let (off, len) = slice_bounds(p, env)?;
+            let n = args.len() as i64;
+            let start = if off < 0 { n + 1 + off } else { off };
+            if start < 0 || start > n {
+                Vec::new()
+            } else {
+                let end = match len {
+                    None => n + 1,
+                    Some(l) if l < 0 => {
+                        return Err(ExpError::Msg(format!("${name}: length {l} < 0")));
+                    }
+                    Some(l) => start.saturating_add(l).min(n + 1),
+                };
+                all[start as usize..end as usize].to_vec()
+            }
+        }
+        _ => {
+            let mut l = Vec::with_capacity(args.len());
+            for a in &args {
+                l.push(transform(a, p, env)?);
+            }
+            l
+        }
+    };
+    if mode == Mode::Fields && !joined {
+        for (i, a) in list.iter().enumerate() {
+            if i > 0 {
+                out.push(core::mem::take(b).finish(mode));
+            }
+            b.value(a, true);
+        }
+    } else {
+        b.joined(&list, p.quoted);
     }
     Ok(())
 }
@@ -455,20 +571,18 @@ pub fn replace(v: &str, pat: &str, rep: &str, all: bool, anchor: Anchor) -> Stri
             }
         }
         Anchor::Any => {
+            let p = glob::Pattern::new(pat);
             let mut out = String::with_capacity(v.len());
             let mut i = 0;
-            let mut done = false;
-            while i < v.len() {
-                if !done && let Some(n) = glob::prefix(pat, &v[i..], true).filter(|&n| n > 0) {
-                    out.push_str(rep);
-                    i += n;
-                    done = !all;
-                    continue;
+            while let Some((a, b)) = p.find(v, i) {
+                out.push_str(&v[i..a]);
+                out.push_str(rep);
+                i = b;
+                if !all {
+                    break;
                 }
-                let c = v[i..].chars().next().unwrap_or(' ');
-                out.push(c);
-                i += c.len_utf8();
             }
+            out.push_str(&v[i..]);
             out
         }
     }

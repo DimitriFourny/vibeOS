@@ -113,6 +113,12 @@ impl Shell {
                             Err(e) => return self.exp_fail(e),
                         };
                         if glob::matches_name(&pat, &w) {
+                            // An empty arm runs nothing: status 0, as a case that matches
+                            // nothing (`$?` in a command of the arm still sees the status
+                            // from before the case).
+                            if arm.body.is_empty() {
+                                self.status = 0;
+                            }
                             return self.list(&arm.body);
                         }
                     }
@@ -185,40 +191,24 @@ impl Shell {
 
     /// `[[ ... ]]`: the right side of `==`, `=`, `!=` is a pattern; nothing is split.
     fn double_test(&mut self, words: &[Word]) -> Flow {
-        let mut items: Vec<cond::Item> = Vec::with_capacity(words.len());
+        let mut ops: Vec<Option<&str>> = Vec::with_capacity(words.len());
         for w in words {
-            let pat = items
-                .last()
-                .is_some_and(|i| i.op && matches!(i.text.as_str(), "==" | "=" | "!="));
-            let item = match w.plain() {
-                Some(t) if cond::is_double_op(t) && !pat => cond::Item {
-                    text: String::from(t),
-                    op: true,
-                    pattern: None,
-                },
-                _ if pat => match expand_pattern(w, self) {
-                    Ok(p) => cond::Item {
-                        text: glob::unescape(&p),
-                        op: false,
-                        pattern: Some(p),
-                    },
-                    Err(e) => return self.exp_fail(e),
-                },
-                _ => match expand_word(w, self) {
-                    Ok(e) => cond::Item {
-                        text: e.text,
-                        op: false,
-                        pattern: None,
-                    },
-                    Err(e) => return self.exp_fail(e),
-                },
-            };
-            items.push(item);
+            let pat = matches!(ops.last(), Some(Some("==" | "=" | "!=")));
+            ops.push(w.plain().filter(|t| cond::is_double_op(t) && !pat));
         }
-        match cond::double(&items, &mut crate::lang::stat) {
+        let mut t = DoubleEnv {
+            sh: self,
+            words,
+            failed: None,
+        };
+        let r = cond::double(&ops, &mut t);
+        if let Some(e) = t.failed {
+            return self.exp_fail(e);
+        }
+        match r {
             Ok(v) => self.status = !v as i32,
             Err(m) => {
-                err!(self, "[[: {}\n", m);
+                err!(self, "[[: {}\n", m.unwrap_or_default());
                 self.status = 2;
             }
         }
@@ -370,17 +360,25 @@ impl Shell {
                 Some((n, v)) => (n, Some(v)),
                 None => (*a, None),
             };
+            // `local x+=v`: appends to a local already made here; a new one starts empty.
+            let (n, append) = match n.strip_suffix('+') {
+                Some(n) if v.is_some() => (n, true),
+                _ => (n, false),
+            };
             if !syntax::valid_name(n) {
                 err!(self, "local: {}: not a valid name\n", n);
                 continue;
             }
+            let mut value = v.map(String::from);
             if !self.frames[top].iter().any(|(k, _)| k == n) {
                 let old = self.vars.var(n).cloned();
                 self.frames[top].push((String::from(n), old));
+            } else if append && let Some(v) = &mut value {
+                v.insert_str(0, self.vars.get(n).unwrap_or(""));
             }
-            match v {
+            match value {
                 Some(v) => {
-                    if self.vars.set(n, v).is_err() {
+                    if self.vars.set(n, &v).is_err() {
                         err!(self, "local: {}: invalid value\n", n);
                     }
                 }
@@ -400,7 +398,7 @@ impl Shell {
         }
         let text = match read_script(&env::absolute(path)) {
             Ok(t) => t,
-            Err(m) => {
+            Err((_, m)) => {
                 err!(self, ".: {}: {}\n", path, m);
                 return Flow::Next;
             }
@@ -556,7 +554,7 @@ impl Shell {
         self.flush_out();
         let mut sink = self.sinks.pop().unwrap_or_else(|| Sink::new(0));
         sink.drain();
-        self.out = out;
+        self.restore_out(out);
         self.redirected = redirected;
         let st = match flow {
             Flow::Exit(c) => c,
@@ -580,6 +578,8 @@ impl Shell {
             return Err(ExpError::Abort);
         }
         self.subst_status = Some(st);
+        // `$?` right after it in the same command (`echo $(exit 3) $?` prints 3).
+        self.status = st;
         let mut data = sink.data;
         // A shell string holds no NUL.
         data.retain(|&b| b != 0);
@@ -590,18 +590,32 @@ impl Shell {
 
 impl Env for Shell {
     fn var(&mut self, name: &str) -> Option<&str> {
-        // Special variables, unless set.
-        if matches!(name, "RANDOM" | "LINENO") && self.vars.get(name).is_none() {
-            let n = if name == "RANDOM" {
-                self.random() as i64
-            } else {
-                self.line as i64
-            };
-            self.special.clear();
-            sh::expand::push_i64(&mut self.special, n);
-            return Some(&self.special);
+        if self.vars.get(name).is_some() {
+            return self.vars.get(name);
         }
-        self.vars.get(name)
+        // Special variables and defaults, unless set (computed when read: nothing at start-up,
+        // and never exported, so children see only what was set or inherited).
+        self.special.clear();
+        match name {
+            "RANDOM" => {
+                let n = self.random() as i64;
+                sh::expand::push_i64(&mut self.special, n);
+            }
+            "LINENO" => sh::expand::push_i64(&mut self.special, self.line as i64),
+            "PWD" => self.special.push_str(&vibe_rt::env::current_dir()),
+            "HOME" => self.special.push_str(crate::shell::home()),
+            "SHELL" => self.special.push_str("/bin/sh"),
+            "USER" => self.special.push_str("vibe"),
+            "TMPDIR" => {
+                self.special.push_str(crate::shell::TMPDIR);
+                if !self.tmp_made {
+                    self.tmp_made = true;
+                    let _ = vibe_rt::fs::create_dir_all(crate::shell::TMPDIR);
+                }
+            }
+            _ => return None,
+        }
+        Some(&self.special)
     }
 
     fn nounset(&self) -> bool {
@@ -632,5 +646,35 @@ impl Env for Shell {
 
     fn subst(&mut self, body: &List) -> Result<String, ExpError> {
         self.substitute(body)
+    }
+}
+
+/// `[[ ... ]]`'s words, expanded when the evaluation needs them.
+struct DoubleEnv<'a> {
+    sh: &'a mut Shell,
+    words: &'a [Word],
+    /// The first expansion that failed (the test then fails with it).
+    failed: Option<ExpError>,
+}
+
+impl cond::Double for DoubleEnv<'_> {
+    fn word(&mut self, k: usize, pattern: bool) -> Option<(String, Option<String>)> {
+        let w = &self.words[k];
+        let r = if pattern {
+            expand_pattern(w, self.sh).map(|p| (glob::unescape(&p), Some(p)))
+        } else {
+            expand_word(w, self.sh).map(|e| (e.text, None))
+        };
+        r.map_err(|e| self.failed = Some(e)).ok()
+    }
+
+    fn stat(&mut self, path: &str) -> Option<(bool, u64)> {
+        crate::lang::stat(path)
+    }
+
+    fn number(&mut self, text: &str) -> Result<i64, Option<String>> {
+        sh::arith::eval_text(self.sh, text, "[[")
+            .map_err(|e| self.failed = Some(e))
+            .map_err(|_| None)
     }
 }
