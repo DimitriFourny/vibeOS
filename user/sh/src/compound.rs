@@ -588,6 +588,9 @@ impl Shell {
         self.redirected = redirected;
         let st = match flow {
             Flow::Exit(c) => c,
+            // A fatal error inside (an expansion error, too deep; its message is shown)
+            // ends the substitution only, as `exit` would: what it printed is kept (bash).
+            Flow::Abort => self.status.max(1),
             _ => self.status,
         };
         self.restore_scope(scope);
@@ -600,10 +603,6 @@ impl Shell {
                 "$(...): output longer than {} KiB",
                 SUBST_MAX / 1024
             )));
-        }
-        if flow == Flow::Abort {
-            // A fatal error inside (its message is on the error stream): the text is lost.
-            return Err(ExpError::Abort);
         }
         self.subst_status = Some(st);
         // `$?` right after it in the same command (`echo $(exit 3) $?` prints 3).

@@ -163,7 +163,7 @@ impl Shell {
         if let Some(p) = prompt
             && self.typed_input()
         {
-            self.eout().push(p.as_bytes());
+            self.emsg(p.as_bytes());
             self.flush_out();
         }
         let (line, end) = self.read_line(raw)?;

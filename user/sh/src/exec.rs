@@ -153,6 +153,8 @@ struct Proc {
 impl Shell {
     /// Writes the start of an error message: `<name>: line N: ` in a script, else `sh: `.
     pub fn err_prefix(&mut self, sh_too: bool) {
+        // The output buffered before the message goes first (`eout`'s order rule).
+        self.eout();
         let o = match &mut self.err {
             Some(e) => e,
             None => &mut self.out,
@@ -446,7 +448,7 @@ impl Shell {
             quote(&mut s, a);
         }
         s.push('\n');
-        self.eout().push(s.as_bytes());
+        self.emsg(s.as_bytes());
     }
 
     /// A builtin in the shell, with its redirections and its `NAME=value` prefixes for its
@@ -802,22 +804,13 @@ impl Shell {
                     None => String::new(),
                 };
                 if text.len() > HEREDOC_MAX {
-                    self.err_prefix(true);
-                    eout!(
-                        self,
-                        "here-document longer than {} KiB\n",
-                        HEREDOC_MAX / 1024
-                    );
-                    self.status = 1;
-                    return Err(Flow::Next);
+                    let m = format!("here-document longer than {} KiB", HEREDOC_MAX / 1024);
+                    return Err(self.redir_fail(&o, &m));
                 }
                 match heredoc(text.as_bytes()) {
                     Ok(h) => o.input = Some(h),
                     Err(e) => {
-                        self.err_prefix(true);
-                        eout!(self, "here-document: {}\n", msg(e));
-                        self.status = 1;
-                        return Err(Flow::Next);
+                        return Err(self.redir_fail(&o, &format!("here-document: {}", msg(e))));
                     }
                 }
                 continue;
@@ -830,19 +823,12 @@ impl Shell {
                 let mut text = e.text;
                 text.push('\n');
                 if text.len() > HEREDOC_MAX {
-                    self.err_prefix(true);
-                    eout!(self, "<<<: text longer than {} KiB\n", HEREDOC_MAX / 1024);
-                    self.status = 1;
-                    return Err(Flow::Next);
+                    let m = format!("<<<: text longer than {} KiB", HEREDOC_MAX / 1024);
+                    return Err(self.redir_fail(&o, &m));
                 }
                 match heredoc(text.as_bytes()) {
                     Ok(h) => o.input = Some(h),
-                    Err(e) => {
-                        self.err_prefix(true);
-                        eout!(self, "<<<: {}\n", msg(e));
-                        self.status = 1;
-                        return Err(Flow::Next);
-                    }
+                    Err(e) => return Err(self.redir_fail(&o, &format!("<<<: {}", msg(e)))),
                 }
                 continue;
             }
@@ -855,10 +841,7 @@ impl Shell {
                 None => alloc::vec![e.text],
             };
             let [name] = names.as_slice() else {
-                self.err_prefix(true);
-                eout!(self, "ambiguous redirection\n");
-                self.status = 1;
-                return Err(Flow::Next);
+                return Err(self.redir_fail(&o, "ambiguous redirection"));
             };
             if name == DEV_NULL {
                 if r.kind == RedirKind::In {
@@ -866,10 +849,7 @@ impl Shell {
                     match Channel::create() {
                         Ok((_, rd)) => o.input = Some(rd.into_handle()),
                         Err(e) => {
-                            self.err_prefix(true);
-                            eout!(self, "{}: {}\n", name, msg(e));
-                            self.status = 1;
-                            return Err(Flow::Next);
+                            return Err(self.redir_fail(&o, &format!("{}: {}", name, msg(e))));
                         }
                     }
                 } else {
@@ -885,22 +865,19 @@ impl Shell {
                 }
                 _ => oo.write(true).create(true).truncate(true),
             };
-            let fail = |sh: &mut Shell, e: Error| {
-                sh.err_prefix(true);
-                eout!(sh, "{}: {}\n", name, msg(e));
-                sh.status = 1;
-                Flow::Next
+            let fail = |sh: &mut Shell, o: &Opened, e: Error| {
+                sh.redir_fail(o, &format!("{}: {}", name, msg(e)))
             };
             let f = match oo.open(name) {
                 Ok(f) => f,
-                Err(e) => return Err(fail(self, e)),
+                Err(e) => return Err(fail(self, &o, e)),
             };
             if r.kind == RedirKind::In && f.metadata().is_ok_and(|m| m.is_dir()) {
-                return Err(fail(self, Error::IS_DIR));
+                return Err(fail(self, &o, Error::IS_DIR));
             }
             let h = match f.as_handle().duplicate(rights::SAME) {
                 Ok(h) => h,
-                Err(e) => return Err(fail(self, e)),
+                Err(e) => return Err(fail(self, &o, e)),
             };
             if r.kind == RedirKind::In {
                 o.input = Some(h);
@@ -909,6 +886,41 @@ impl Shell {
             }
         }
         Ok(o)
+    }
+
+    /// A redirection could not be made: `$?` = 1, the command does not run, and the message
+    /// goes where the redirections before it sent the error stream (`2>/dev/null >/bad` says
+    /// nothing, `>/bad 2>/dev/null` does: as bash, which applies them one by one).
+    fn redir_fail(&mut self, o: &Opened, m: &str) -> Flow {
+        self.status = 1;
+        let joined = self.err.is_none();
+        match o.err {
+            To::File(k) => {
+                if let Some(Some(h)) = o.files.get(k)
+                    && let Ok(d) = h.duplicate(rights::SAME)
+                    && let Ok(mut s) = Stream::new(d)
+                {
+                    let _ = s.write(format!("{}{}\n", self.msg_prefix(), m).as_bytes());
+                }
+            }
+            To::Out if !joined => {
+                let p = self.msg_prefix();
+                out!(self, "{}{}\n", p, m);
+            }
+            _ => {
+                self.err_prefix(true);
+                eout!(self, "{}\n", m);
+            }
+        }
+        Flow::Next
+    }
+
+    /// [`Shell::err_prefix`] as text.
+    fn msg_prefix(&self) -> String {
+        match &self.name {
+            Some(n) => format!("{}: line {}: ", n, self.line),
+            None => String::from("sh: "),
+        }
     }
 
     /// Redirections for what runs in the shell: the outputs moved (each [`Out`] is one
@@ -1140,6 +1152,14 @@ impl Shell {
                             m += &format!("{name}: command not found\n");
                             127
                         }
+                        Fail::Spawn(Error::TOO_BIG) => {
+                            m += &format!(
+                                "{}: argument list too long (arguments and exported variables: at most {} bytes)\n",
+                                name,
+                                vibe_rt::process::ARGS_ROOM
+                            );
+                            126
+                        }
                         Fail::Spawn(e) => {
                             m += &format!("{}: {}\n", name, msg(e));
                             126
@@ -1156,9 +1176,7 @@ impl Shell {
                     // Where the command's own messages would have gone (`2>/dev/null` hides
                     // "not found", as in bash).
                     match t2 {
-                        Tgt::Err | Tgt::Out if joined || t2 == Tgt::Err => {
-                            self.eout().push(m.as_bytes())
-                        }
+                        Tgt::Err | Tgt::Out if joined || t2 == Tgt::Err => self.emsg(m.as_bytes()),
                         Tgt::Out => self.out.push(m.as_bytes()),
                         _ => {
                             if let Ok(h) =

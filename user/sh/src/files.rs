@@ -50,6 +50,8 @@ pub fn msg(e: Error) -> &'static str {
         Error::BAD_ELF => "not an executable",
         Error::NO_MEMORY => "out of memory",
         Error::UNSUPPORTED => "not supported",
+        // Only spawning says it (`vibe_rt::process::ARGS_ROOM`).
+        Error::TOO_BIG => "argument list too long",
         e => e.name(),
     }
 }

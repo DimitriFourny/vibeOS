@@ -14,6 +14,12 @@
 //! one stream. A redirection of the output alone moves the old one into the error slot, so
 //! messages still go where they went. An error stream that is gone (or abandoned after a
 //! Ctrl-C) drops what is written to it: it never stops the shell.
+//!
+//! **Order.** When the two are apart, the shell writes them in the order it produced them:
+//! a message first sends the output buffered before it ([`crate::Shell::eout`]), then goes
+//! out itself at once ([`crate::Shell::out_check`]), so the error buffer is empty between
+//! messages. Messages are rare: a loop that only prints still writes in batches; a `set -x`
+//! loop writes once per line. (Order across programs, or over SSH, is not the shell's.)
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -188,8 +194,13 @@ enum Chan {
 }
 
 impl crate::Shell {
-    /// Where messages go: the error stream, else the output.
+    /// Where messages go: the error stream, else the output. When they are apart, the
+    /// output buffered so far goes first (see the module docs: order); the caller ends the
+    /// message with [`Shell::out_check`], which sends it.
     pub fn eout(&mut self) -> &mut Out {
+        if self.err.is_some() && !self.out.buf.is_empty() {
+            self.flush_slot(false);
+        }
         match &mut self.err {
             Some(e) => e,
             None => &mut self.out,
@@ -209,13 +220,21 @@ impl crate::Shell {
         Ok(())
     }
 
-    /// After formatted output ([`out!`], [`eout!`]): flushes when a buffer is large.
+    /// After formatted output ([`out!`], [`eout!`]): sends a message written to a separate
+    /// error stream; flushes the output when its buffer is large.
     pub fn out_check(&mut self) {
-        if self.out.buf.len() >= FLUSH_AT
-            || self.err.as_ref().is_some_and(|e| e.buf.len() >= FLUSH_AT)
-        {
+        if self.err.as_ref().is_some_and(|e| !e.buf.is_empty()) {
+            self.flush_slot(true);
+        }
+        if self.out.buf.len() >= FLUSH_AT {
             self.flush_out();
         }
+    }
+
+    /// A whole message, written where messages go ([`eout!`] without formatting).
+    pub fn emsg(&mut self, m: &[u8]) {
+        self.eout().push(m);
+        self.out_check();
     }
 
     /// Sends the buffered output (and messages) on. To a channel, it writes without blocking
