@@ -8,8 +8,8 @@
 //!
 //! Options: `--yes` (approve write/edit/run without asking; not fetch), `--continue` (resume
 //! the latest session), `--workspace DIR` (default: the working directory), `--provider
-//! anthropic|deepseek`, `--model M`, `--endpoint URL`, `--max-tokens N`, `--fetch-host HOST`
-//! (fetch from HOST without asking; repeatable), `--fetch-private ADDR[:PORT]` (a local or
+//! anthropic|deepseek`, `--model M`, `--endpoint URL`, `--max-tokens N`, `--fetch-origin URL`
+//! (fetch from that origin — scheme, host, port — without asking; repeatable), `--fetch-private ADDR[:PORT]` (a local or
 //! private address fetch may reach; repeatable, adds to agent.conf's `fetch_private`).
 //!
 //! The model is reached in one of two ways (`vibe_agent::config::choose_route`):
@@ -26,9 +26,10 @@
 //! `/data/agent/sessions/*.jsonl` (`vibe_agent::session`).
 //! Tools: read, list, search run freely; write, edit, run ask first (yes / no / always);
 //! with `-p` and without `--yes` they are refused. fetch (a web page as text, through the
-//! code of `/bin/web`) asks for each call with the full URL; "always" approves that host for
-//! the session; `--yes` does not cover it, so with `-p` only `--fetch-host` hosts are
-//! fetched. Local and private addresses are refused unless `fetch_private` lists them, and
+//! code of `/bin/web`) asks for each call with the full URL; "always" approves that origin
+//! for the session; `--yes` does not cover it, so with `-p` only `--fetch-origin` origins are
+//! fetched. A question is answered only by a key pressed after it is shown (what was typed
+//! ahead is dropped: `term::In::discard_typeahead`). Local and private addresses are refused unless `fetch_private` lists them, and
 //! the relay's address and port always are. Ctrl-C cancels the current request or tool and
 //! keeps the conversation; Ctrl-D (or `/exit`) quits.
 
@@ -72,7 +73,7 @@ use ui::Ui;
 
 vibe_rt::entry!(main);
 
-const USAGE: &str = "usage: agent [-p PROMPT] [--yes] [--continue] [--workspace DIR] [--provider anthropic|deepseek] [--model M] [--endpoint URL] [--max-tokens N] [--fetch-host HOST]... [--fetch-private ADDR[:PORT]]...\n       agent key status | key set anthropic|deepseek [https://host[:port]] [--yes] | key remove anthropic|deepseek [--yes]\n";
+const USAGE: &str = "usage: agent [-p PROMPT] [--yes] [--continue] [--workspace DIR] [--provider anthropic|deepseek] [--model M] [--endpoint URL] [--max-tokens N] [--fetch-origin URL]... [--fetch-private ADDR[:PORT]]...\n       agent key status | key set anthropic|deepseek [https://host[:port]] [--yes] | key remove anthropic|deepseek [--yes]\n";
 
 /// How requests travel.
 enum Via {
@@ -133,8 +134,8 @@ struct Args {
     cont: bool,
     workspace: Option<String>,
     cli: Config,
-    /// `--fetch-host`: hosts fetched without asking.
-    fetch_hosts: Vec<String>,
+    /// `--fetch-origin`: origins fetched without asking.
+    fetch_origins: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -144,7 +145,7 @@ fn parse_args() -> Result<Args, String> {
         cont: false,
         workspace: None,
         cli: Config::default(),
-        fetch_hosts: Vec::new(),
+        fetch_origins: Vec::new(),
     };
     let argv: Vec<&str> = process::args().skip(1).collect();
     let mut it = argv.iter();
@@ -169,14 +170,17 @@ fn parse_args() -> Result<Args, String> {
             "--max-tokens" => {
                 a.cli.max_tokens = Some(val()?.parse().map_err(|_| "bad --max-tokens")?)
             }
-            "--fetch-host" => {
+            "--fetch-origin" => {
                 let v = val()?;
-                // The host exactly as fetch will name it (lower case, punycode).
-                let u = web::vibe_html::url::request(&format!("http://{v}/"))
+                // The origin exactly as fetch will name it (lower case, punycode, the port
+                // only when it is not the default one).
+                let u = web::vibe_html::url::request(&v)
                     .ok()
-                    .filter(|u| u.port == 80 && !v.contains(['/', ':']))
-                    .ok_or_else(|| format!("--fetch-host wants a host name, not '{v}'"))?;
-                a.fetch_hosts.push(u.host);
+                    .filter(|u| u.path == "/")
+                    .ok_or_else(|| {
+                        format!("--fetch-origin wants http[s]://host[:port], not '{v}'")
+                    })?;
+                a.fetch_origins.push(web::vibe_html::url::origin(&u));
             }
             "--fetch-private" => {
                 let v = val()?;
@@ -419,8 +423,8 @@ fn main() -> i32 {
         agent.set_direct(&format!("{}", d.origin));
     }
     let mut approvals = Approvals::new(args.yes, interactive);
-    for h in &args.fetch_hosts {
-        approvals.allow_host(h);
+    for o in &args.fetch_origins {
+        approvals.allow_origin(o);
     }
     let fetch = FetchConf {
         private: conf
@@ -428,10 +432,7 @@ fn main() -> i32 {
             .iter()
             .map(|(a, p)| (Ipv4Addr(*a), *p))
             .collect(),
-        deny: relay_addrs(conf.endpoint())
-            .into_iter()
-            .map(|(a, p)| (a, p, "the agent's relay (it holds the API keys)"))
-            .collect(),
+        deny: relay_addrs(conf.endpoint()),
     };
     let mut cx = Ctx {
         ws: Workspace { root: root.clone() },
@@ -628,14 +629,21 @@ fn ask(
     input: &Value,
 ) -> Answer {
     let question = match (spec.permission, scope) {
-        (Permission::Network, Some(h)) => {
+        (Permission::Network, Some(o)) => {
             format!(
-                "allow {} from {h}? (always: {h} only, this session)",
+                "allow {} from {o}? (always: this origin only — scheme, host and port — this session)",
                 spec.name
             )
         }
         _ => format!("allow {summary}?"),
     };
+    // Only a key pressed after the question is shown answers it.
+    ui.flush();
+    if cx.input.discard_typeahead().is_some() {
+        ui.ask(&preview(spec.name, input), &question);
+        ui.out.str("^C\n");
+        return Answer::Cancel;
+    }
     ui.ask(&preview(spec.name, input), &question);
     loop {
         match cx.input.read_key(&mut ui.out) {

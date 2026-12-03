@@ -48,10 +48,11 @@ pub enum Permission {
     Free,
     /// Changes something (files, processes): the user approves.
     Ask,
-    /// Reaches out to a host ([`Tool::scope`] names it): a request can carry data away in its
-    /// URL, so it is never free. The user approves each call; "always" approves that host
-    /// for the session, never every host; `--yes` does not cover it (only hosts approved by
-    /// name, [`Approvals::allow_host`], run without asking).
+    /// Reaches out to an origin ([`Tool::scope`] names it: scheme, host and port): a request
+    /// can carry data away in its URL, so it is never free. The user approves each call;
+    /// "always" approves that origin for the session, never another port or scheme of the
+    /// same host, never every origin; `--yes` does not cover it (only origins approved by
+    /// name, [`Approvals::allow_origin`], run without asking).
     Network,
 }
 
@@ -147,8 +148,9 @@ pub trait Tool<C> {
         let _ = input;
         String::from(self.spec().name)
     }
-    /// For [`Permission::Network`] tools: the host the call reaches, as it will be contacted
-    /// (`None`: the input names no valid host; the call then fails without any traffic).
+    /// For [`Permission::Network`] tools: the origin the call reaches (`https://a.test`,
+    /// `http://a.test:8080`), as it will be contacted (`None`: the input names no valid URL;
+    /// the call then fails without any traffic).
     fn scope(&self, input: &Value) -> Option<String> {
         let _ = input;
         None
@@ -219,15 +221,15 @@ pub enum Decision {
 }
 
 /// The approval policy: reads are free; changes ask, unless `--yes` or "always" was given
-/// for that tool this session; network calls ask unless their host was approved ("always"
-/// for that host, or named on the command line), and `--yes` does not cover them; with
+/// for that tool this session; network calls ask unless their origin was approved ("always"
+/// for that origin, or named on the command line), and `--yes` does not cover them; with
 /// nobody to ask (non-interactive), what would ask is refused.
 #[derive(Clone, Debug, Default)]
 pub struct Approvals {
     pub yes_all: bool,
     pub interactive: bool,
     always: Vec<String>,
-    hosts: Vec<String>,
+    origins: Vec<String>,
 }
 
 impl Approvals {
@@ -236,7 +238,7 @@ impl Approvals {
             yes_all,
             interactive,
             always: Vec::new(),
-            hosts: Vec::new(),
+            origins: Vec::new(),
         }
     }
 
@@ -248,7 +250,7 @@ impl Approvals {
             // Nothing to reach: the tool refuses the input by itself.
             Permission::Network => match scope {
                 None => true,
-                Some(h) => self.hosts.iter().any(|a| a.eq_ignore_ascii_case(h)),
+                Some(o) => self.origins.iter().any(|a| a.eq_ignore_ascii_case(o)),
             },
         };
         if allowed {
@@ -260,11 +262,11 @@ impl Approvals {
         }
     }
 
-    /// "Always" for `name` for the rest of the session (for a network tool: for the host
+    /// "Always" for `name` for the rest of the session (for a network tool: for the origin
     /// `scope` only).
     pub fn allow_always(&mut self, spec: &ToolSpec, scope: Option<&str>) {
         match (spec.permission, scope) {
-            (Permission::Network, Some(h)) => self.allow_host(h),
+            (Permission::Network, Some(o)) => self.allow_origin(o),
             (Permission::Network, None) => {}
             _ => {
                 if !self.always.iter().any(|a| a == spec.name) {
@@ -274,10 +276,10 @@ impl Approvals {
         }
     }
 
-    /// Network calls to `host` run without asking.
-    pub fn allow_host(&mut self, host: &str) {
-        if !self.hosts.iter().any(|a| a.eq_ignore_ascii_case(host)) {
-            self.hosts.push(host.to_ascii_lowercase());
+    /// Network calls to `origin` (as [`Tool::scope`] writes it) run without asking.
+    pub fn allow_origin(&mut self, origin: &str) {
+        if !self.origins.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+            self.origins.push(origin.to_ascii_lowercase());
         }
     }
 }
@@ -289,8 +291,8 @@ pub fn refused(spec: &ToolSpec, interactive: bool, scope: Option<&str>) -> ToolO
             "the user declined this {} call; do not retry it, ask the user or continue without it",
             spec.name
         ),
-        (false, Permission::Network, Some(h)) => format!(
-            "permission denied: {} of {h} needs approval and the agent runs non-interactively; --yes does not cover {}: the user can allow the host with --fetch-host {h}",
+        (false, Permission::Network, Some(o)) => format!(
+            "permission denied: {} of {o} needs approval and the agent runs non-interactively; --yes does not cover {}: the user can allow the origin with --fetch-origin {o}",
             spec.name, spec.name
         ),
         _ => format!(
@@ -318,28 +320,33 @@ mod tests {
     };
 
     #[test]
-    fn network_approvals_are_per_host_and_not_covered_by_yes() {
+    fn network_approvals_are_per_origin_and_not_covered_by_yes() {
+        let a_test = "https://a.test";
         let mut a = Approvals::new(true, true);
         assert_eq!(a.decide(&CHANGE, None), Decision::Allow);
-        assert_eq!(a.decide(&NET, Some("a.test")), Decision::Ask);
-        a.allow_always(&NET, Some("a.test"));
-        assert_eq!(a.decide(&NET, Some("A.TEST")), Decision::Allow);
-        assert_eq!(a.decide(&NET, Some("b.test")), Decision::Ask);
-        assert_eq!(a.decide(&NET, Some("sub.a.test")), Decision::Ask);
-        // "always" for the network tool did not approve the tool for every host.
+        assert_eq!(a.decide(&NET, Some(a_test)), Decision::Ask);
+        a.allow_always(&NET, Some(a_test));
+        assert_eq!(a.decide(&NET, Some("https://A.TEST")), Decision::Allow);
+        assert_eq!(a.decide(&NET, Some("https://b.test")), Decision::Ask);
+        assert_eq!(a.decide(&NET, Some("https://sub.a.test")), Decision::Ask);
+        // Another port or scheme of the same host is another origin.
+        assert_eq!(a.decide(&NET, Some("http://a.test")), Decision::Ask);
+        assert_eq!(a.decide(&NET, Some("https://a.test:8443")), Decision::Ask);
+        // "always" for the network tool did not approve the tool for every origin.
         let mut b = Approvals::new(false, true);
-        b.allow_always(&NET, Some("a.test"));
-        assert_eq!(b.decide(&NET, Some("c.test")), Decision::Ask);
+        b.allow_always(&NET, Some(a_test));
+        assert_eq!(b.decide(&NET, Some("https://c.test")), Decision::Ask);
         assert_eq!(b.decide(&CHANGE, None), Decision::Ask);
-        // Non-interactive: refused unless the host was named.
+        // Non-interactive: refused unless the origin was named.
         let mut c = Approvals::new(true, false);
-        assert_eq!(c.decide(&NET, Some("a.test")), Decision::Deny);
-        c.allow_host("a.test");
-        assert_eq!(c.decide(&NET, Some("a.test")), Decision::Allow);
-        assert_eq!(c.decide(&NET, Some("b.test")), Decision::Deny);
+        assert_eq!(c.decide(&NET, Some(a_test)), Decision::Deny);
+        c.allow_origin(a_test);
+        assert_eq!(c.decide(&NET, Some(a_test)), Decision::Allow);
+        assert_eq!(c.decide(&NET, Some("http://a.test:443")), Decision::Deny);
+        assert_eq!(c.decide(&NET, Some("https://b.test")), Decision::Deny);
         // An invalid URL reaches nothing: the tool reports it.
         assert_eq!(c.decide(&NET, None), Decision::Allow);
-        let r = refused(&NET, false, Some("b.test"));
-        assert!(r.content.contains("--fetch-host b.test") && r.is_error);
+        let r = refused(&NET, false, Some("https://b.test"));
+        assert!(r.content.contains("--fetch-origin https://b.test") && r.is_error);
     }
 }

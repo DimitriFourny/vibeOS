@@ -490,6 +490,7 @@ dependencies = [
 name = "web"
 version = "0.1.0"
 dependencies = [
+ "vibe-flate",
  "vibe-html",
  "vibe-http",
  "vibe-rt",
@@ -519,6 +520,7 @@ dependencies = [
  "vibe-abi",
  "vibe-agent",
  "vibe-crypto",
+ "vibe-flate",
  "vibe-fs",
  "vibe-http",
  "vibe-json",

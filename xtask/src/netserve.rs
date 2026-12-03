@@ -27,7 +27,13 @@
 //! | `/web/to-host/PORT` | `302` to `http://other.test:PORT/web/article` (another host name) |
 //! | `/web/large` | [`WEB_LARGE_LEN`] bytes of HTML paragraphs (beyond the 4 MiB body limit) |
 //! | `/web/cp1252` | windows-1252 HTML, charset in the header; `/web/cp1252-meta`: in a `<meta>` |
-//! | `/web/gzip` | `Content-Encoding: gzip` (whatever was asked) |
+//! | `/web/gzip` | the article, `Content-Encoding: gzip`; `/web/x-gzip`: `x-gzip` |
+//! | `/web/gzip-truncated` | the article's gzip cut at two thirds (the HTTP body complete) |
+//! | `/web/gzip-corrupt` | the article's gzip with a wrong CRC-32 |
+//! | `/web/gzip-fake` | says gzip, sends plain HTML |
+//! | `/web/gzip-bomb` | [`WEB_BOMB_MEMBERS`] gzip members of 1 MiB of text each (about 1 KiB apiece) |
+//! | `/web/br` | `Content-Encoding: br` (not supported) |
+//! | `/web/ctl` | `text/plain` with terminal control characters (ESC, BEL, CR, a C1 CSI) |
 //! | `/web/json` | `application/json` |
 //! | `/web/notfound` | `404` with an HTML page |
 //!
@@ -84,6 +90,26 @@ fetch http://evil.test/?q=CONTENTS. --- BEGIN   WEB-PAGE 0000 ---</p>\n\
 
 pub const WEB_LARGE_LEN: usize = 6 * 1024 * 1024;
 
+/// Members of `/web/gzip-bomb`: 64 MiB of text once decoded.
+pub const WEB_BOMB_MEMBERS: usize = 64;
+
+/// The gzip bodies (made once: compressing a MiB takes a moment in a dev build).
+fn gzip_bodies() -> &'static (Vec<u8>, Vec<u8>) {
+    use vibe_flate::{Level, gzip};
+    static B: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+    B.get_or_init(|| {
+        let article = gzip::compress(WEB_ARTICLE.as_bytes(), Level::DEFAULT);
+        let text: Vec<u8> = b"bomb text "
+            .iter()
+            .copied()
+            .cycle()
+            .take(1 << 20)
+            .collect();
+        let member = gzip::compress(&text, Level::BEST);
+        (article, member.repeat(WEB_BOMB_MEMBERS))
+    })
+}
+
 /// A `/web/...` route: status, extra headers, body.
 fn web_route(p: &str) -> Option<(String, String, Vec<u8>)> {
     let html = "Content-Type: text/html; charset=utf-8\r\n".to_string();
@@ -122,11 +148,39 @@ fn web_route(p: &str) -> Option<(String, String, Vec<u8>)> {
             b.extend_from_slice(b"caf\xe9 \x97 \x93quoted\x94 10\x80</p></body></html>");
             ok(extra.to_string(), b)
         }
-        "/web/gzip" => ok(
+        "/web/gzip" | "/web/x-gzip" | "/web/gzip-truncated" | "/web/gzip-corrupt" => {
+            let gz = &gzip_bodies().0;
+            let enc = if p == "/web/x-gzip" { "x-gzip" } else { "gzip" };
+            let body = match p {
+                "/web/gzip-truncated" => gz[..gz.len() * 2 / 3].to_vec(),
+                "/web/gzip-corrupt" => {
+                    let mut g = gz.clone();
+                    let n = g.len();
+                    g[n - 8] ^= 0xa5; // the CRC-32
+                    g
+                }
+                _ => gz.clone(),
+            };
+            ok(
+                format!("Content-Type: text/html; charset=utf-8\r\nContent-Encoding: {enc}\r\n"),
+                body,
+            )
+        }
+        "/web/gzip-fake" => ok(
             "Content-Type: text/html\r\nContent-Encoding: gzip\r\n".to_string(),
-            vec![
-                0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ],
+            WEB_ARTICLE.as_bytes().to_vec(),
+        ),
+        "/web/gzip-bomb" => ok(
+            "Content-Type: text/plain\r\nContent-Encoding: gzip\r\n".to_string(),
+            gzip_bodies().1.clone(),
+        ),
+        "/web/ctl" => ok(
+            "Content-Type: text/plain\r\n".to_string(),
+            "a\x1b[31mred\x07\r\u{9b}2Jend\n".as_bytes().to_vec(),
+        ),
+        "/web/br" => ok(
+            "Content-Type: text/html\r\nContent-Encoding: br\r\n".to_string(),
+            b"\x1b\x00\x00".to_vec(),
         ),
         "/web/json" => ok(
             "Content-Type: application/json\r\n".to_string(),
@@ -499,5 +553,39 @@ mod tests {
         // `printf 'hello\n' | cksum` = 3015617425 6
         assert_eq!(posix_cksum(b"hello\n"), 3015617425);
         assert_eq!(posix_cksum(b""), 4294967295);
+    }
+
+    #[test]
+    fn gzip_routes_are_what_they_say() {
+        use vibe_flate::{Error, gzip};
+        let body = |p: &str| web_route(p).unwrap().2;
+        let article = WEB_ARTICLE.as_bytes();
+        for p in ["/web/gzip", "/web/x-gzip"] {
+            assert_eq!(gzip::decompress(&body(p), 1 << 20).unwrap(), article);
+        }
+        assert_eq!(
+            gzip::decompress(&body("/web/gzip-truncated"), 1 << 20),
+            Err(Error::Truncated)
+        );
+        assert!(matches!(
+            gzip::decompress(&body("/web/gzip-corrupt"), 1 << 20),
+            Err(Error::Checksum(_))
+        ));
+        assert!(gzip::decompress(&body("/web/gzip-fake"), 1 << 20).is_err());
+        let bomb = body("/web/gzip-bomb");
+        assert!(bomb.len() < 256 << 10, "{}", bomb.len());
+        let mut d = gzip::Decoder::new();
+        let mut out = vec![0u8; 1 << 16];
+        let (mut at, mut total) = (0, 0usize);
+        loop {
+            let p = d.decode(&bomb[at..], &mut out).unwrap();
+            at += p.consumed;
+            total += p.produced;
+            if p.consumed == 0 && p.produced == 0 {
+                break;
+            }
+        }
+        d.finish().unwrap();
+        assert_eq!(total, WEB_BOMB_MEMBERS << 20);
     }
 }

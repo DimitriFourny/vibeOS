@@ -377,6 +377,13 @@ pub fn punycode(input: &[u32]) -> Option<String> {
     Some(out)
 }
 
+/// The origin of `u`: scheme, host and port (the port only when it is not the scheme's
+/// default), as `https://a.test` or `http://a.test:8080`. What the agent's approvals and
+/// same-origin redirects are scoped to.
+pub fn origin(u: &Url) -> String {
+    format!("{}://{}", u.scheme.as_str(), u.host_header())
+}
+
 /// Resolves a `Location` value against `base` with the checks of [`request`].
 pub fn redirect(base: &Url, loc: &str) -> Result<Url, Refusal> {
     let loc = loc.trim_matches(|c: char| c == ' ' || c == '\t');
@@ -484,6 +491,20 @@ mod tests {
             show("http://10.0.2.2:8787/v1"),
             Ok("http://10.0.2.2:8787/v1".into())
         );
+    }
+
+    #[test]
+    fn origins() {
+        for (u, o) in [
+            ("https://A.test/x?y", "https://a.test"),
+            ("https://a.test:443/", "https://a.test"),
+            ("http://a.test:443/", "http://a.test:443"),
+            ("http://a.test:80/p", "http://a.test"),
+            ("https://a.test:8443", "https://a.test:8443"),
+            ("http://10.0.2.2:8080/", "http://10.0.2.2:8080"),
+        ] {
+            assert_eq!(origin(&request(u).unwrap()), o, "{u}");
+        }
     }
 
     /// Numeric forms a browser reads as an address are refused (the review's list).

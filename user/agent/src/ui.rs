@@ -148,7 +148,9 @@ impl Ui {
     pub fn tool_call(&mut self, summary: &str) {
         self.end_reasoning();
         self.out.line_break();
-        let s = format!("* {}\n", one_line(summary, 200));
+        // Room for a fetch summary: an origin (up to 267 characters) is never cut; the tool
+        // shortens the path itself and says so.
+        let s = format!("* {}\n", one_line(summary, 420));
         self.paint(CYAN, &s);
         self.flush();
     }

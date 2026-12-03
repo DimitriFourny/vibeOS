@@ -12,3 +12,4 @@ vibe-agent = { workspace = true }
 vibe-ssh = { workspace = true }
 vibe-tls = { workspace = true }
 vibe-crypto = { workspace = true }
+vibe-flate = { workspace = true }

@@ -85,6 +85,10 @@ impl core::fmt::Write for Out {
 /// How long input must stay quiet after a secret prompt before it is taken again.
 pub const SECRET_QUIET: Duration = Duration::from_millis(250);
 
+/// How long input must stay quiet before an approval question is shown (what arrives
+/// meanwhile is dropped: [`In::discard_typeahead`]).
+pub const ANSWER_QUIET: Duration = Duration::from_millis(250);
+
 /// Why a wait ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wake {
@@ -486,8 +490,48 @@ impl In {
         }
     }
 
+    /// Call right before showing a question that [`In::read_key`] answers: erases and drops
+    /// the input typed ahead (held here or buffered in the stream), then keeps dropping
+    /// arrivals until the input has been quiet for [`ANSWER_QUIET`], so that only a key
+    /// pressed after the question is shown answers it. The wait covers a paste or a line
+    /// still arriving (they come in bursts much closer together); a typist who goes on
+    /// typing delays the question until they stop. `Some` for Ctrl-C (or the input gone)
+    /// meanwhile: the question is cancelled.
+    pub fn discard_typeahead(&mut self) -> Option<Wake> {
+        loop {
+            if let Some(w) = self.poll_interrupt() {
+                return Some(w);
+            }
+            secret::wipe(&mut self.pending);
+            self.esc = 0;
+            if let Some(s) = &mut self.s {
+                s.erase_buffered();
+            }
+            if !self.has_input() {
+                return None;
+            }
+            let s = self.s.as_ref().unwrap();
+            let mut items = [
+                wait_item(s, signals::READABLE | signals::PEER_CLOSED),
+                WaitItem::default(),
+            ];
+            let n = match &self.ctl {
+                Some(c) => {
+                    items[1] = wait_item(c, Control::SIGNALS);
+                    2
+                }
+                None => 1,
+            };
+            match wait_many(&mut items[..n], Some(Instant::after(ANSWER_QUIET))) {
+                Err(Error::TIMED_OUT) => return None,
+                Err(_) => return Some(Wake::Hangup),
+                Ok(_) => {}
+            }
+        }
+    }
+
     /// One answer key for a question (`y`, `n`, `a`...), lower-cased; `None` for Ctrl-C or
-    /// the end of input.
+    /// the end of input. Show the question after [`In::discard_typeahead`].
     pub fn read_key(&mut self, out: &mut Out) -> Option<u8> {
         loop {
             out.flush();

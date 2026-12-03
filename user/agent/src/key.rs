@@ -88,6 +88,12 @@ pub fn parse(words: &[&str]) -> Result<(Cmd, bool), String> {
 
 /// Asks a yes/no question; `true` for `y`.
 fn confirm(input: &mut In, out: &mut Out, q: &str) -> bool {
+    out.flush();
+    if input.discard_typeahead().is_some() {
+        out.str(q);
+        out.str(" (y/n) no\n");
+        return false;
+    }
     out.str(q);
     out.str(" (y/n) ");
     let a = input.read_key(out);
