@@ -68,6 +68,8 @@ pub fn main() -> i32 {
         Ok(()) => {}
         Err(Fail::Closed) => t.status = t.status.max(1),
         Err(Fail::Interrupted) => t.status = 130,
+        // What a Ctrl-C cut short is not an error of its own.
+        Err(_) if t.ui.interrupted() => t.status = 130,
         Err(e) => {
             t.ui.msg(format_args!("{e}"));
             t.status = 1;
@@ -196,11 +198,15 @@ impl Tar {
             Some(f) => {
                 let file =
                     File::open(&f).map_err(|e| Fail::Msg(format!("{f}: {}", describe(e))))?;
-                self.ui.catch_interrupts();
                 Src::File(file)
             }
             None => Src::Stream(input.ok_or_else(|| Fail::Msg(String::from("no input stream")))?),
         };
+        // Extracting leaves temporary files: Ctrl-C is caught so they are removed (from a
+        // pipeline, the producer ends and the read returns).
+        if self.o.op == Op::Extract {
+            self.ui.catch_interrupts();
+        }
         if self.o.op == Op::Extract
             && let Some(d) = self.o.dir.as_deref()
             && !fs::metadata(d).is_ok_and(|m| m.is_dir())

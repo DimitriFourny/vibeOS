@@ -20,8 +20,9 @@
 //! unless the output fills up or the stream ends; the caller presents what is left on the next
 //! call. Input may come in pieces of any size, output may be drained in pieces of any size
 //! (one byte works). A call that neither consumed nor produced anything has taken all its
-//! input and needs more (or the stream is complete, or `output` was empty). Memory is fixed when the coder is made: whatever the
-//! compression ratio, a decoder holds its window and tables, never the whole output.
+//! input and needs more (or the stream is complete, or `output` was empty). Memory is fixed
+//! when the coder is made: whatever the compression ratio, a decoder holds its window and
+//! tables, never the whole output.
 //!
 //! Decoding HTTP `Content-Encoding: gzip` body bytes as they arrive:
 //!

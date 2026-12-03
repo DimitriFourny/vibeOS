@@ -6,7 +6,7 @@
 //!
 //! **Ctrl-C**: [`Ui::catch_interrupts`] asks the terminal to deliver it instead of killing the
 //! program, which then checks [`Ui::interrupted`] between chunks and removes its temporary
-//! file. Only used when the input is a file (a read from a stream could wait forever).
+//! file. Used only while a temporary file exists (gzip: file to file; tar: extracting).
 
 use alloc::format;
 use alloc::string::String;
