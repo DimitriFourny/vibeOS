@@ -14,6 +14,10 @@ pub use crate::start::{
     take_startup_handle, take_startup_handle_of_type,
 };
 
+/// The most bytes arguments and environment may take in a [`Command`]: `limits::ARGS_MAX`
+/// less the room an error stream's declaration needs, kept whether or not there is one.
+pub const ARGS_ROOM: usize = vibe_abi::limits::ARGS_MAX - crate::env::DECL_ROOM;
+
 /// The error stream this process was started with ([`Command::stderr`]), if any: the
 /// startup handle its parent declared as such (never guessed from types or rights).
 pub fn take_stderr() -> Option<Handle> {
@@ -214,17 +218,18 @@ impl<'a> Command<'a> {
         Ok(())
     }
 
-    /// Starts the program. `INVALID` if [`Command::validate`] refuses it, or arguments and
-    /// environment exceed `limits::ARGS_MAX`.
+    /// Starts the program. `INVALID` if [`Command::validate`] refuses it; `TOO_BIG` if
+    /// arguments and environment take more than [`ARGS_ROOM`] bytes (with or without an
+    /// error stream: the same command fits everywhere or nowhere).
     pub fn spawn(mut self) -> Result<Process> {
         self.validate()?;
         crate::env::encode_for_child(&self.env, &mut self.args);
+        if self.args.len() > ARGS_ROOM {
+            return Err(crate::Error::TOO_BIG);
+        }
         if let Some(h) = self.stderr.take() {
             crate::env::declare(&mut self.args, "stderr", self.handles.len());
             self.handles.push(h);
-        }
-        if self.args.len() > vibe_abi::limits::ARGS_MAX {
-            return Err(crate::Error::INVALID);
         }
         let raw: Vec<u32> = self.handles.iter().map(|h| h.raw()).collect();
         let a = SpawnArgs {

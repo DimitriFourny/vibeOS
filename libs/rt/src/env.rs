@@ -11,7 +11,10 @@
 //! ```
 //!
 //! An empty cwd element means "the default". Arguments, cwd and variables share the
-//! kernel's `limits::ARGS_MAX` (4 KiB); a spawn that does not fit fails with `INVALID`.
+//! kernel's `limits::ARGS_MAX` (4 KiB) less [`DECL_ROOM`] bytes kept for the declarations
+//! below, whether or not a child gets one ([`crate::process::ARGS_ROOM`]: 4081 bytes), so a
+//! command fits in every position (alone, as a pipeline stage, with `2>`) or in none; a
+//! spawn that does not fit fails with `TOO_BIG`.
 //!
 //! The environment may end with **declarations** about this process's startup handles,
 //! behind a second marker element ([`DECL_MARK`], ASCII group separator alone; no cwd or
@@ -270,6 +273,10 @@ pub(crate) fn encode_for_child(c: &Changes, out: &mut Vec<u8>) {
     encode(&cwd, vars.iter().map(|(k, v)| (k, v)), out);
 }
 
+/// Room [`declare`] may take: an empty environment (`\0 \x1e \0`), the marker element
+/// (`\0 \x1d \0`) and `stderr=N` with `N < limits::SPAWN_HANDLES_MAX` (two digits).
+pub const DECL_ROOM: usize = 3 + 3 + "stderr=".len() + 2;
+
 /// Appends the declaration `name=index` to a child's blob that [`encode_for_child`] filled
 /// (it never holds declarations; an empty environment first if it passed none: an empty cwd
 /// is the default).
@@ -363,6 +370,11 @@ mod tests {
         assert_eq!(split_decls(b"\x1d\0K=v"), (&b"\x1d\0K=v"[..], &b""[..]));
         assert_eq!(split_decls(b"/\0\x1d=1"), (&b"/\0\x1d=1"[..], &b""[..]));
         assert_eq!(split_decls(b""), (&b""[..], &b""[..]));
+        // The room kept for it: the most a declaration adds (no environment before it, the
+        // largest index a spawn allows).
+        let mut out = Vec::from(&b"p"[..]);
+        declare(&mut out, "stderr", vibe_abi::limits::SPAWN_HANDLES_MAX - 1);
+        assert_eq!(out.len() - 1, DECL_ROOM);
     }
 
     #[test]
