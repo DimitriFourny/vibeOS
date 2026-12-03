@@ -436,35 +436,34 @@ impl Write for LineBuf {
 #[inline(never)]
 #[cfg_attr(feature = "selftest", track_caller)]
 fn lock() -> Held {
-    let t0 = section::ticks();
-    Held::new(CONSOLE.lock(), t0)
+    let pre = section::Start::now();
+    Held::new(CONSOLE.lock(), pre)
 }
 
 #[inline(never)]
 #[cfg_attr(feature = "selftest", track_caller)]
 fn try_lock() -> Option<Held> {
-    let t0 = section::ticks();
-    CONSOLE.try_lock().map(|g| Held::new(g, t0))
+    let pre = section::Start::now();
+    CONSOLE.try_lock().map(|g| Held::new(g, pre))
 }
 
 /// A console lock section.
 struct Held {
     guard: core::mem::ManuallyDrop<crate::sync::SpinLockGuard<'static, Console>>,
-    #[cfg(feature = "selftest")]
-    t0: u64,
+    /// Dropped after the guard.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+    start: section::Start,
     #[cfg(feature = "selftest")]
     t1: u64,
 }
 
 impl Held {
-    #[cfg_attr(not(feature = "selftest"), allow(unused_variables))]
-    fn new(guard: crate::sync::SpinLockGuard<'static, Console>, t0: u64) -> Self {
+    fn new(guard: crate::sync::SpinLockGuard<'static, Console>, start: section::Start) -> Self {
         Held {
             guard: core::mem::ManuallyDrop::new(guard),
+            start,
             #[cfg(feature = "selftest")]
-            t0,
-            #[cfg(feature = "selftest")]
-            t1: section::ticks(),
+            t1: crate::time::ticks(),
         }
     }
 }
@@ -487,8 +486,8 @@ impl Drop for Held {
     fn drop(&mut self) {
         #[cfg(feature = "selftest")]
         {
-            let t = section::ticks();
-            section::LONGEST.fetch_max(t.wrapping_sub(self.t0), Ordering::Relaxed);
+            let t = crate::time::ticks();
+            section::LONGEST.fetch_max(t.wrapping_sub(self.start.t0), Ordering::Relaxed);
             section::LONGEST_HOLD.fetch_max(t.wrapping_sub(self.t1), Ordering::Relaxed);
         }
         // SAFETY: dropped once, here; the field is not used again.
@@ -515,16 +514,34 @@ mod section {
     #[cfg(feature = "selftest")]
     pub(super) static LONGEST_HOLD: AtomicU64 = AtomicU64::new(0);
 
+    /// Where a section starts: interrupts masked first, so the time measured is the time they
+    /// stay masked (the wait for the lock included), never a preemption before it.
     #[cfg(feature = "selftest")]
-    #[inline]
-    pub(super) fn ticks() -> u64 {
-        crate::time::ticks()
+    pub(super) struct Start {
+        _irq: crate::sync::IrqGuard,
+        pub(super) t0: u64,
     }
 
     #[cfg(not(feature = "selftest"))]
-    #[inline]
-    pub(super) fn ticks() -> u64 {
-        0
+    pub(super) struct Start;
+
+    impl Start {
+        #[cfg(feature = "selftest")]
+        #[inline]
+        #[track_caller]
+        pub(super) fn now() -> Self {
+            let irq = crate::sync::IrqGuard::new();
+            Start {
+                _irq: irq,
+                t0: crate::time::ticks(),
+            }
+        }
+
+        #[cfg(not(feature = "selftest"))]
+        #[inline]
+        pub(super) fn now() -> Self {
+            Start
+        }
     }
 }
 
