@@ -135,10 +135,7 @@ const NOTES: &[(&str, &str)] = &[
         "",
         "f() { ...; } (local, return), $(...), $((...)), ${x:-d} ${x#p} ${x/a/b}",
     ),
-    (
-        "",
-        "one output stream: 2>file, 2>&1, >&2 are accepted and do nothing",
-    ),
+    ("", "2> f, 2>> f, 2>&1, >&2, &> f, a |& b: the error stream"),
     (
         "Keys",
         "Tab completes, Up/Down history, Ctrl-C interrupts, Ctrl-D exits",

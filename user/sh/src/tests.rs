@@ -241,50 +241,72 @@ fn redirections() {
     assert_eq!(parse("echo >"), Err(Error::NoTarget(">")));
     assert_eq!(parse("echo > | x"), Err(Error::NoTarget(">")));
     assert_eq!(parse("cat <"), Err(Error::NoTarget("<")));
-    // One output stream: the error stream's forms are accepted as nothing (`2>`'s file
-    // name too); `0<` and `1>` are `<` and `>`; any other number is refused, not misread.
-    for t in [
-        "cmd 2>err a",
-        "cmd 2> err a",
-        "cmd 2>>err a",
-        "cmd a 2>&1",
-        "cmd >&2 a",
-        "cmd 1>&2 a",
-        "cmd a >&1",
-        "cmd 2>/dev/null a 2>&1",
+    // The error stream's forms, in order, each with its file name (none for 2>&1, >&2);
+    // `0<` and `1>` are `<` and `>`; `1>&1`, `2>&2` do nothing; any other number is
+    // refused, not misread.
+    use RedirKind as R;
+    for (t, kinds, targets) in [
+        ("cmd 2>err a", &[R::ErrOut][..], &["err"][..]),
+        ("cmd 2> err a", &[R::ErrOut], &["err"]),
+        ("cmd 2>>err a", &[R::ErrAppend], &["err"]),
+        ("cmd a 2>&1", &[R::ErrToOut], &[""]),
+        ("cmd >&2 a", &[R::OutToErr], &[""]),
+        ("cmd 1>&2 a", &[R::OutToErr], &[""]),
+        ("cmd a >&1 2>&2 1>&1", &[], &[]),
+        (
+            "cmd 2>/dev/null a 2>&1",
+            &[R::ErrOut, R::ErrToOut],
+            &["/dev/null", ""],
+        ),
+        // Order is kept: `>f 2>&1` and `2>&1 >f` differ.
+        ("cmd >f 2>&1 a", &[R::Out, R::ErrToOut], &["f", ""]),
+        ("cmd 2>&1 >f a", &[R::ErrToOut, R::Out], &["", "f"]),
+        ("cmd &>f a", &[R::BothOut], &["f"]),
+        ("cmd &>>f a", &[R::BothAppend], &["f"]),
+        ("cmd 1>o 0<i a", &[R::Out, R::In], &["o", "i"]),
     ] {
         let c = one(t);
         assert_eq!(words(&c), ["cmd", "a"], "{t}");
-        assert!(c.redirs.is_empty(), "{t}");
+        let k: Vec<RedirKind> = c.redirs.iter().map(|r| r.kind).collect();
+        assert_eq!(k, kinds, "{t}");
+        let w: Vec<String> = c.redirs.iter().map(|r| exp(&r.target).text).collect();
+        assert_eq!(w, targets, "{t}");
     }
-    let c = one("cmd 1>o 0<i &>>l &>m");
-    let r: Vec<RedirKind> = c.redirs.iter().map(|r| r.kind).collect();
-    assert_eq!(
-        r,
-        [
-            RedirKind::Out,
-            RedirKind::In,
-            RedirKind::Append,
-            RedirKind::Out
-        ]
-    );
+    // `|&` is `2>&1 |`, after the command's own redirections.
+    let l = parse("a 2>e |& b").unwrap();
+    let p = &l[0].first.commands;
+    assert_eq!(p.len(), 2);
+    let k: Vec<RedirKind> = p[0].redirs.iter().map(|r| r.kind).collect();
+    assert_eq!(k, [R::ErrOut, R::ErrToOut]);
+    assert!(p[1].redirs.is_empty());
     let l = parse("a 2>&1 | b").unwrap();
     assert_eq!(words(&l[0].first.commands[0]), ["a"]);
     assert_eq!(l[0].first.commands.len(), 2);
+    // On compound commands and functions too.
+    let c = one("{ a; b; } 2>f");
+    assert_eq!(c.redirs[0].kind, R::ErrOut);
+    let c = one("if a; then b; fi 2>&1 >o");
+    let k: Vec<RedirKind> = c.redirs.iter().map(|r| r.kind).collect();
+    assert_eq!(k, [R::ErrToOut, R::Out]);
     assert_eq!(parse("cmd 3>err"), Err(Error::NumberedRedirection(3, '>')));
     assert_eq!(parse("cmd 2<in"), Err(Error::NumberedRedirection(2, '<')));
     assert_eq!(parse("cmd 1<in"), Err(Error::NumberedRedirection(1, '<')));
     assert_eq!(parse("cmd 0>o"), Err(Error::NumberedRedirection(0, '>')));
     assert_eq!(parse("cmd >&3"), Err(Error::Duplication));
     assert_eq!(parse("cmd 2>&-"), Err(Error::Duplication));
+    assert_eq!(parse("cmd 2>&3"), Err(Error::Duplication));
+    assert_eq!(parse("cmd 3>&1"), Err(Error::NumberedRedirection(3, '>')));
     assert_eq!(parse("cmd <&0"), Err(Error::Duplication));
     assert_eq!(parse("cmd >&2x"), Err(Error::Duplication));
+    assert_eq!(parse("cmd >&f"), Err(Error::Duplication));
     assert_eq!(parse("cmd 2>"), Err(Error::NoTarget("2>")));
+    assert_eq!(parse("cmd 2>>"), Err(Error::NoTarget("2>>")));
+    assert_eq!(parse("cmd &>"), Err(Error::NoTarget("&>")));
     assert_eq!(parse("cmd 2> | x"), Err(Error::NoTarget("2>")));
+    assert_eq!(parse("a |&"), Err(Error::Missing("|")));
     assert!(
-        format!("{}", Error::NumberedRedirection(3, '>')).starts_with(
-            "syntax error: 3> is not supported: there is one input and one output stream"
-        )
+        format!("{}", Error::NumberedRedirection(3, '>'))
+            .starts_with("syntax error: 3> is not supported: the streams are 0 (input)")
     );
     // ... but a quoted or spaced 2 is an argument.
     assert_eq!(words(&one("echo 2 >f")), ["echo", "2"]);

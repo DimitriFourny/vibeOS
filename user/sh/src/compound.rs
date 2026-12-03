@@ -222,7 +222,7 @@ impl Shell {
         match e {
             ExpError::Arith(m) => {
                 self.err_prefix(true);
-                out!(self, "{}\n", m);
+                eout!(self, "{}\n", m);
                 self.status = 1;
                 Flow::Next
             }
@@ -274,7 +274,7 @@ impl Shell {
             }
             if let Err(why) = self.vars.set(name, &it) {
                 self.err_prefix(true);
-                out!(self, "{}: {}\n", name, why);
+                eout!(self, "{}: {}\n", name, why);
                 self.status = 1;
                 return Flow::Abort;
             }
@@ -288,7 +288,7 @@ impl Shell {
     /// Prints the nesting error and gives the flow (everything stops).
     fn too_deep(&mut self, what: &str) -> Flow {
         self.err_prefix(true);
-        out!(
+        eout!(
             self,
             "{}: nested too deeply (functions, substitutions and . files: at most {} levels)\n",
             what,
@@ -534,7 +534,7 @@ impl Shell {
             }
             Err(e) => {
                 self.err_prefix(true);
-                out!(self, "{}: {}\n", name, crate::files::msg(e));
+                eout!(self, "{}: {}\n", name, crate::files::msg(e));
                 self.subst_status = Some(1);
                 Ok(String::new())
             }
@@ -563,7 +563,15 @@ impl Shell {
         }
         self.flush_out();
         self.sinks.push(Sink::new(SUBST_MAX));
+        // Output only: messages keep their destination (the output's, moved aside, when
+        // they shared it).
         let out = core::mem::replace(&mut self.out, Out::capture(self.sinks.len() - 1));
+        let out = if self.err.is_none() {
+            self.err = Some(out);
+            None
+        } else {
+            Some(out)
+        };
         let redirected = core::mem::replace(&mut self.redirected, true);
         let scope = self.save_scope();
         self.depth += 1;
@@ -572,6 +580,10 @@ impl Shell {
         self.flush_out();
         let mut sink = self.sinks.pop().unwrap_or_else(|| Sink::new(0));
         sink.drain();
+        let out = match out {
+            Some(o) => o,
+            None => self.err.take().unwrap_or_else(Out::null),
+        };
         self.restore_out(out);
         self.redirected = redirected;
         let st = match flow {
@@ -590,9 +602,7 @@ impl Shell {
             )));
         }
         if flow == Flow::Abort {
-            // A fatal error inside: what it printed, its message last, goes on to the outer
-            // output (else the message would be lost with the captured text).
-            let _ = self.write_out(&sink.data);
+            // A fatal error inside (its message is on the error stream): the text is lost.
             return Err(ExpError::Abort);
         }
         self.subst_status = Some(st);

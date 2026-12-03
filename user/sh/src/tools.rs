@@ -112,7 +112,7 @@ impl Shell {
             "tee" => self.tee(args),
             _ => match unsupported(cmd) {
                 Some(m) => {
-                    out!(self, "{}: {}\n", cmd, m);
+                    eout!(self, "{}: {}\n", cmd, m);
                     self.builtin_status = Some(2);
                 }
                 None => return false,
@@ -155,7 +155,7 @@ impl Shell {
             // `command` with a name was taken off before the command ran: this one has none
             // or only an unknown option.
             _ => {
-                out!(self, "usage: command -v NAME... | command NAME [ARGS...]\n");
+                eout!(self, "usage: command -v NAME... | command NAME [ARGS...]\n");
                 self.builtin_status = Some(2);
             }
         }
@@ -169,7 +169,7 @@ impl Shell {
                 Some(Found::Builtin) => out!(self, "{} is a shell builtin\n", n),
                 Some(Found::Program(p)) => out!(self, "{} is {}\n", n, p),
                 None => {
-                    out!(self, "{}: not found\n", n);
+                    eout!(self, "{}: not found\n", n);
                     missing = true;
                 }
             }

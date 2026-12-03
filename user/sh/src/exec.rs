@@ -63,22 +63,80 @@ pub fn status_of(code: i64) -> i32 {
     }
 }
 
-/// Redirections opened for one command (the last of each direction wins).
-#[derive(Default)]
+/// Redirections opened for one command: the input (the last wins), the output files
+/// (every one is created, even when a later one wins), and where streams 1 and 2 go once
+/// all were applied in order (`>f 2>&1` and `2>&1 >f` differ).
 pub struct Opened {
     pub input: Option<Handle>,
-    pub output: Option<Handle>,
-    /// `> /dev/null` (then `output` is `None`).
-    pub null: bool,
+    /// `None`: `/dev/null`.
+    pub files: Vec<Option<Handle>>,
+    pub out: To,
+    pub err: To,
+}
+
+impl Default for Opened {
+    fn default() -> Opened {
+        Opened {
+            input: None,
+            files: Vec::new(),
+            out: To::Out,
+            err: To::Err,
+        }
+    }
+}
+
+/// Where a stream goes, as redirections say it: the command's output or error stream as
+/// it was before them, or one of the files they opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum To {
+    Out,
+    Err,
+    File(usize),
+}
+
+/// What a stream of a process stage gets, compared before anything is made (equal: one
+/// handle, and the child gets no error stream of its own).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tgt {
+    /// The pipe to the next stage.
+    Pipe,
+    /// The shell's output (`$(...)`'s capture included) or error stream.
+    Out,
+    Err,
+    File(usize),
+}
+
+/// Where an output the shell had (1 or 2) went when redirections were applied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Went {
+    Out,
+    Err,
+    Kept,
+}
+
+impl Opened {
+    /// An output file (`None`: `/dev/null`) for stream 1, 2 or both.
+    fn redirect(&mut self, kind: RedirKind, h: Option<Handle>) {
+        let k = To::File(self.files.len());
+        self.files.push(h);
+        match kind {
+            RedirKind::ErrOut | RedirKind::ErrAppend => self.err = k,
+            RedirKind::BothOut | RedirKind::BothAppend => (self.out, self.err) = (k, k),
+            _ => self.out = k,
+        }
+    }
 }
 
 /// The file every redirection may name: nothing to read, writes dropped (the shell provides
 /// it; there is no device file).
 pub const DEV_NULL: &str = "/dev/null";
 
-/// What applying redirections in the shell replaced.
+/// What applying redirections in the shell replaced: where the outputs went (`None`:
+/// nothing changed), the ones set aside, and `redirected` as it was.
 pub struct Applied {
-    out: Option<(Out, bool)>,
+    went: Option<(Went, Went)>,
+    kept: (Option<Out>, Option<Out>),
+    redirected: bool,
     input: bool,
 }
 
@@ -95,13 +153,14 @@ struct Proc {
 impl Shell {
     /// Writes the start of an error message: `<name>: line N: ` in a script, else `sh: `.
     pub fn err_prefix(&mut self, sh_too: bool) {
+        let o = match &mut self.err {
+            Some(e) => e,
+            None => &mut self.out,
+        };
         if let Some(n) = &self.name {
-            let _ = core::fmt::Write::write_fmt(
-                &mut self.out,
-                format_args!("{}: line {}: ", n, self.line),
-            );
+            let _ = core::fmt::Write::write_fmt(o, format_args!("{}: line {}: ", n, self.line));
         } else if sh_too {
-            self.out.push(b"sh: ");
+            o.push(b"sh: ");
         }
     }
 
@@ -128,7 +187,7 @@ impl Shell {
     pub fn syntax_error(&mut self, e: &ParseError) {
         self.line = e.line;
         self.err_prefix(true);
-        out!(self, "{}\n", e);
+        eout!(self, "{}\n", e);
         self.status = 2;
     }
 
@@ -137,7 +196,7 @@ impl Shell {
     pub fn exp_fail(&mut self, e: ExpError) -> Flow {
         if let ExpError::Msg(m) | ExpError::Arith(m) = e {
             self.err_prefix(true);
-            out!(self, "{}\n", m);
+            eout!(self, "{}\n", m);
             self.status = 1;
         } else if !self.interrupted {
             self.status = 1;
@@ -159,7 +218,7 @@ impl Shell {
         if a.background {
             if !a.rest.is_empty() {
                 self.err_prefix(true);
-                out!(self, "& runs one pipeline (no && or || before it)\n");
+                eout!(self, "& runs one pipeline (no && or || before it)\n");
                 self.status = 2;
                 return Flow::Next;
             }
@@ -203,7 +262,7 @@ impl Shell {
         if !self.interrupted {
             let ms = start.elapsed().as_millis();
             // bash's format (real time only: there is no per-process CPU time to show).
-            out!(
+            eout!(
                 self,
                 "\nreal\t{}m{}.{:03}s\n",
                 ms / 60_000,
@@ -275,7 +334,7 @@ impl Shell {
         if run {
             argv.remove(0);
             if argv.is_empty() {
-                out!(self, "usage: run <prog> [args] [&]\n");
+                eout!(self, "usage: run <prog> [args] [&]\n");
                 self.status = 2;
                 return Flow::Next;
             }
@@ -318,7 +377,7 @@ impl Shell {
             let (k, v) = self.appended(k, v);
             if let Err(why) = self.vars.set(k, &v) {
                 self.err_prefix(true);
-                out!(self, "{}: {}\n", k, why);
+                eout!(self, "{}: {}\n", k, why);
                 self.status = 1;
                 return Flow::Next;
             }
@@ -387,7 +446,7 @@ impl Shell {
             quote(&mut s, a);
         }
         s.push('\n');
-        self.out.push(s.as_bytes());
+        self.eout().push(s.as_bytes());
     }
 
     /// A builtin in the shell, with its redirections and its `NAME=value` prefixes for its
@@ -494,7 +553,7 @@ impl Shell {
                 && let (Some(c), Some(pid)) = (last, pid)
                 && c != 0
             {
-                out!(self, "[{}] exited with {}\n", pid, c);
+                eout!(self, "[{}] exited with {}\n", pid, c);
             }
         }
         // `set -o pipefail`: the last stage that failed.
@@ -535,7 +594,7 @@ impl Shell {
         if heavy.len() > 1 {
             self.line = p.commands[heavy[1]].line;
             self.err_prefix(true);
-            out!(
+            eout!(
                 self,
                 "a pipeline runs at most one compound command or function (the shell runs it); \
                  put the others in a function called from 'sh -c' or a script\n"
@@ -600,7 +659,7 @@ impl Shell {
         if let Some(c) = p.commands.iter().find(|c| self.in_shell(c)) {
             self.line = c.line;
             self.err_prefix(true);
-            out!(
+            eout!(
                 self,
                 "& runs programs, not a compound command or function: use sh -c '...' &\n"
             );
@@ -635,7 +694,7 @@ impl Shell {
             return;
         };
         if self.mode == Mode::Interactive {
-            out!(self, "[{}] {}\n", pid, name);
+            eout!(self, "[{}] {}\n", pid, name);
         }
         self.last_job = Some(pid);
         self.jobs.push(Job { pid, name, procs });
@@ -650,7 +709,7 @@ impl Shell {
             argv.remove(0);
             run = true;
             if argv.is_empty() {
-                out!(self, "usage: run <prog> [args] [&]\n");
+                eout!(self, "usage: run <prog> [args] [&]\n");
                 self.status = 2;
                 return Err(Flow::Next);
             }
@@ -663,7 +722,7 @@ impl Shell {
                 .is_some_and(|w| self.funcs.contains_key(w.as_str()))
         {
             self.err_prefix(true);
-            out!(
+            eout!(
                 self,
                 "{}: a function named by an expansion cannot run in a pipeline\n",
                 argv[0]
@@ -723,6 +782,17 @@ impl Shell {
     pub fn open_redirs(&mut self, redirs: &[Redir]) -> Result<Opened, Flow> {
         let mut o = Opened::default();
         for r in redirs {
+            match r.kind {
+                RedirKind::ErrToOut => {
+                    o.err = o.out;
+                    continue;
+                }
+                RedirKind::OutToErr => {
+                    o.out = o.err;
+                    continue;
+                }
+                _ => {}
+            }
             if r.kind == RedirKind::Here {
                 let text = match r.here.as_ref().and_then(|c| c.get()) {
                     Some(w) => match expand_word(w, self) {
@@ -733,7 +803,7 @@ impl Shell {
                 };
                 if text.len() > HEREDOC_MAX {
                     self.err_prefix(true);
-                    out!(
+                    eout!(
                         self,
                         "here-document longer than {} KiB\n",
                         HEREDOC_MAX / 1024
@@ -745,7 +815,7 @@ impl Shell {
                     Ok(h) => o.input = Some(h),
                     Err(e) => {
                         self.err_prefix(true);
-                        out!(self, "here-document: {}\n", msg(e));
+                        eout!(self, "here-document: {}\n", msg(e));
                         self.status = 1;
                         return Err(Flow::Next);
                     }
@@ -761,7 +831,7 @@ impl Shell {
                 text.push('\n');
                 if text.len() > HEREDOC_MAX {
                     self.err_prefix(true);
-                    out!(self, "<<<: text longer than {} KiB\n", HEREDOC_MAX / 1024);
+                    eout!(self, "<<<: text longer than {} KiB\n", HEREDOC_MAX / 1024);
                     self.status = 1;
                     return Err(Flow::Next);
                 }
@@ -769,7 +839,7 @@ impl Shell {
                     Ok(h) => o.input = Some(h),
                     Err(e) => {
                         self.err_prefix(true);
-                        out!(self, "<<<: {}\n", msg(e));
+                        eout!(self, "<<<: {}\n", msg(e));
                         self.status = 1;
                         return Err(Flow::Next);
                     }
@@ -786,7 +856,7 @@ impl Shell {
             };
             let [name] = names.as_slice() else {
                 self.err_prefix(true);
-                out!(self, "ambiguous redirection\n");
+                eout!(self, "ambiguous redirection\n");
                 self.status = 1;
                 return Err(Flow::Next);
             };
@@ -797,26 +867,27 @@ impl Shell {
                         Ok((_, rd)) => o.input = Some(rd.into_handle()),
                         Err(e) => {
                             self.err_prefix(true);
-                            out!(self, "{}: {}\n", name, msg(e));
+                            eout!(self, "{}: {}\n", name, msg(e));
                             self.status = 1;
                             return Err(Flow::Next);
                         }
                     }
                 } else {
-                    o.output = None;
-                    o.null = true;
+                    o.redirect(r.kind, None);
                 }
                 continue;
             }
             let mut oo = OpenOptions::new();
             match r.kind {
-                RedirKind::Out => oo.write(true).create(true).truncate(true),
-                RedirKind::Append => oo.append(true).create(true),
-                _ => oo.read(true),
+                RedirKind::In => oo.read(true),
+                RedirKind::Append | RedirKind::ErrAppend | RedirKind::BothAppend => {
+                    oo.append(true).create(true)
+                }
+                _ => oo.write(true).create(true).truncate(true),
             };
             let fail = |sh: &mut Shell, e: Error| {
                 sh.err_prefix(true);
-                out!(sh, "{}: {}\n", name, msg(e));
+                eout!(sh, "{}: {}\n", name, msg(e));
                 sh.status = 1;
                 Flow::Next
             };
@@ -834,29 +905,56 @@ impl Shell {
             if r.kind == RedirKind::In {
                 o.input = Some(h);
             } else {
-                o.output = Some(h);
-                o.null = false;
+                o.redirect(r.kind, Some(h));
             }
         }
         Ok(o)
     }
 
-    /// Redirections for what runs in the shell: the output swapped, an input pushed.
+    /// Redirections for what runs in the shell: the outputs moved (each [`Out`] is one
+    /// object: the one a stream no longer uses is set aside, a new file gets one), an input
+    /// pushed. Nothing is touched when they leave both streams where they were.
     pub fn apply(&mut self, o: Opened) -> Applied {
         let mut a = Applied {
-            out: None,
+            went: None,
+            kept: (None, None),
+            redirected: self.redirected,
             input: false,
         };
-        let new = match o.output.map(Stream::new) {
-            Some(Ok(s)) => Some(Out::stream(s)),
-            _ if o.null => Some(Out::null()),
-            _ => None,
-        };
-        if let Some(new) = new {
+        // With one Out for both, "the error stream" is the output.
+        let joined = self.err.is_none();
+        let norm = |t: To| if joined && t == To::Err { To::Out } else { t };
+        let (t1, t2) = (norm(o.out), norm(o.err));
+        if t1 != To::Out || t2 != norm(To::Err) {
             self.flush_out();
-            let prev = core::mem::replace(&mut self.out, new);
-            a.out = Some((prev, self.redirected));
-            self.redirected = true;
+            let mut old1 = Some(core::mem::replace(&mut self.out, Out::null()));
+            let mut old2 = self.err.take();
+            let mut files = o.files;
+            let mut take = |t: To| {
+                match t {
+                    To::Out => old1.take(),
+                    To::Err => old2.take(),
+                    To::File(k) => files.get_mut(k).map(|f| match f.take().map(Stream::new) {
+                        Some(Ok(s)) => Out::stream(s),
+                        _ => Out::null(),
+                    }),
+                }
+                .unwrap_or_else(Out::null)
+            };
+            self.out = take(t1);
+            self.err = (t2 != t1).then(|| take(t2));
+            let went = |me: To| {
+                if t1 == me {
+                    Went::Out
+                } else if t2 == me {
+                    Went::Err
+                } else {
+                    Went::Kept
+                }
+            };
+            a.went = Some((went(To::Out), went(To::Err)));
+            a.kept = (old1, old2);
+            self.redirected |= t1 != To::Out;
         }
         if let Some(h) = o.input
             && let Ok(s) = Stream::new(h)
@@ -868,29 +966,65 @@ impl Shell {
     }
 
     pub fn unapply(&mut self, a: Applied) {
-        if let Some((prev, r)) = a.out {
+        if let Some((w1, w2)) = a.went {
             self.flush_out();
-            self.restore_out(prev);
-            self.redirected = r;
+            let mut cur = (
+                Some(core::mem::replace(&mut self.out, Out::null())),
+                self.err.take(),
+            );
+            let (mut k1, mut k2) = a.kept;
+            let mut back = |w: Went, kept: &mut Option<Out>| match w {
+                Went::Out => cur.0.take(),
+                Went::Err => cur.1.take(),
+                Went::Kept => kept.take(),
+            };
+            let o1 = back(w1, &mut k1).unwrap_or_else(Out::null);
+            self.err = back(w2, &mut k2);
+            self.redirected = a.redirected;
+            self.restore_out(o1);
         }
         if a.input {
             self.inputs.pop();
         }
     }
 
-    /// The output a program started now gets (a duplicate).
-    fn child_output(&mut self) -> Result<Handle, Error> {
-        match &self.out.t {
-            Target::Stream(s) => s.handle().duplicate(rights::SAME),
-            Target::Null => self.null_output(),
-            Target::Capture(i) => {
-                let i = *i;
-                self.sinks
-                    .get_mut(i)
-                    .ok_or(Error::INVALID)?
-                    .writer()?
-                    .duplicate(rights::SAME)
-            }
+    /// A duplicate of the output (`err`: of the error stream) for a program started now.
+    fn child_stream(&mut self, err: bool) -> Result<Handle, Error> {
+        let o = match &self.err {
+            Some(e) if err => e,
+            _ => &self.out,
+        };
+        let cap = match &o.t {
+            Target::Stream(s) => return s.handle().duplicate(rights::SAME),
+            Target::Null => None,
+            Target::Capture(i) => Some(*i),
+        };
+        match cap {
+            None => self.null_output(),
+            Some(i) => self
+                .sinks
+                .get_mut(i)
+                .ok_or(Error::INVALID)?
+                .writer()?
+                .duplicate(rights::SAME),
+        }
+    }
+
+    /// A process stage's stream `t` (each target is made at most once).
+    fn stage_stream(
+        &mut self,
+        t: Tgt,
+        pout: &mut Option<Handle>,
+        files: &mut [Option<Handle>],
+    ) -> Result<Handle, Error> {
+        match t {
+            Tgt::Pipe => pout.take().ok_or(Error::INVALID),
+            Tgt::Out => self.child_stream(false),
+            Tgt::Err => self.child_stream(true),
+            Tgt::File(k) => match files.get_mut(k).and_then(Option::take) {
+                Some(h) => Ok(h),
+                None => self.null_output(),
+            },
         }
     }
 
@@ -926,12 +1060,13 @@ impl Shell {
         let mut ends = Opened::default();
         for (i, st) in procs.into_iter().enumerate() {
             let pin = if i > 0 { pipes[i - 1].1.take() } else { None };
-            let pout = if i + 1 < n { pipes[i].0.take() } else { None };
+            let mut pout = if i + 1 < n { pipes[i].0.take() } else { None };
             let Some(st) = st else {
                 ends = Opened {
                     input: pin,
-                    output: pout,
-                    null: false,
+                    out: if pout.is_some() { To::File(0) } else { To::Out },
+                    files: pout.into_iter().map(Some).collect(),
+                    err: To::Err,
                 };
                 kids.push(None);
                 codes.push(None);
@@ -942,13 +1077,23 @@ impl Shell {
                 None if i == 0 => self.child_input(background),
                 None => Err(Error::INVALID),
             };
-            let output = match st.redir.output.or(pout) {
-                Some(h) => Ok(h),
-                None if st.redir.null => self.null_output(),
-                None if i + 1 == n => self.child_output(),
-                None => Err(Error::INVALID),
+            // The output and the error stream; one handle when they are the same (then the
+            // child gets no error stream: its messages go with its output, in order).
+            let joined = self.err.is_none();
+            let tgt = |t: To| match t {
+                To::Out if i + 1 < n => Tgt::Pipe,
+                To::Out => Tgt::Out,
+                To::Err if joined => Tgt::Out,
+                To::Err => Tgt::Err,
+                To::File(k) => Tgt::File(k),
             };
-            let (Ok(input), Ok(output)) = (input, output) else {
+            let (t1, t2) = (tgt(st.redir.out), tgt(st.redir.err));
+            let mut files = st.redir.files;
+            let output = self.stage_stream(t1, &mut pout, &mut files);
+            let errout = (t1 != t2)
+                .then(|| self.stage_stream(t2, &mut pout, &mut files))
+                .transpose();
+            let (Ok(input), Ok(output), Ok(errout)) = (input, output, errout) else {
                 kids.push(None);
                 codes.push(Some(126));
                 continue;
@@ -969,6 +1114,7 @@ impl Shell {
                 assigns: &st.assigns,
                 input: &input,
                 output: &output,
+                err: errout.as_ref(),
                 size,
             };
             let r = if st.builtin {
@@ -985,25 +1131,44 @@ impl Shell {
                     codes.push(None);
                 }
                 Err(f) => {
-                    self.err_prefix(false);
+                    let mut m = match &self.name {
+                        Some(n) => format!("{}: line {}: ", n, self.line),
+                        None => String::new(),
+                    };
                     let code = match f {
                         Fail::Spawn(Error::NOT_FOUND) => {
-                            out!(self, "{}: command not found\n", name);
+                            m += &format!("{name}: command not found\n");
                             127
                         }
                         Fail::Spawn(e) => {
-                            out!(self, "{}: {}\n", name, msg(e));
+                            m += &format!("{}: {}\n", name, msg(e));
                             126
                         }
                         Fail::Interpreter(i, e) => {
-                            out!(self, "{}: bad interpreter {}: {}\n", name, i, msg(e));
+                            m += &format!("{}: bad interpreter {}: {}\n", name, i, msg(e));
                             126
                         }
                         Fail::BadLine => {
-                            out!(self, "{}: bad #! line\n", name);
+                            m += &format!("{name}: bad #! line\n");
                             126
                         }
                     };
+                    // Where the command's own messages would have gone (`2>/dev/null` hides
+                    // "not found", as in bash).
+                    match t2 {
+                        Tgt::Err | Tgt::Out if joined || t2 == Tgt::Err => {
+                            self.eout().push(m.as_bytes())
+                        }
+                        Tgt::Out => self.out.push(m.as_bytes()),
+                        _ => {
+                            if let Ok(h) =
+                                errout.as_ref().unwrap_or(&output).duplicate(rights::SAME)
+                                && let Ok(mut s) = Stream::new(h)
+                            {
+                                let _ = s.write(m.as_bytes());
+                            }
+                        }
+                    }
                     kids.push(None);
                     codes.push(Some(code));
                 }
@@ -1038,6 +1203,8 @@ struct Launch<'a> {
     assigns: &'a [(String, String)],
     input: &'a Handle,
     output: &'a Handle,
+    /// The error stream, when it is not the output.
+    err: Option<&'a Handle>,
     /// In a terminal: a control channel, starting with this size.
     size: Option<WinSize>,
 }
@@ -1062,6 +1229,9 @@ impl Launch<'_> {
             let _ = c.send(Notice::WinSize(ws));
             cmd = cmd.handle(h);
             ctl = Some(c);
+        }
+        if let Some(e) = self.err {
+            cmd = cmd.stderr(e.duplicate(rights::SAME)?);
         }
         cmd.spawn().map(|p| Child::new(p, ctl))
     }

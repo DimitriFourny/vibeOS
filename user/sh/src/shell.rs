@@ -54,7 +54,10 @@ pub struct Shell {
     pub pending: Vec<u8>,
     /// Redirected inputs of the commands running in the shell, innermost last.
     pub inputs: Vec<In>,
+    /// The output of what runs in the shell (stream 1)...
     pub out: Out,
+    /// ...and its error stream (2): `None` while it is the output (see [`crate::out`]).
+    pub err: Option<Out>,
     /// Command substitutions being collected, innermost last.
     pub sinks: Vec<Sink>,
     pub root: Option<Handle>,
@@ -185,6 +188,15 @@ pub fn main() -> i32 {
             o.own = true;
             o
         },
+        // The error stream the parent declared (a pipeline stage's, inside `$(...)`, `2>f`),
+        // else the output's.
+        err: process::take_stderr()
+            .and_then(|h| Stream::new(h).ok())
+            .map(|s| {
+                let mut o = Out::stream(s);
+                o.own = true;
+                o
+            }),
         sinks: Vec::new(),
         root,
         jobs: Vec::new(),
@@ -236,13 +248,13 @@ pub fn main() -> i32 {
                 sh.script(&text, &args)
             }
             Err((code, m)) => {
-                out!(sh, "sh: {}: {}\n", path, m);
+                eout!(sh, "sh: {}: {}\n", path, m);
                 code
             }
         },
         (Mode::Interactive, _) => sh.interactive(),
         _ => {
-            out!(
+            eout!(
                 sh,
                 "usage: sh [-c commands [name [args]] | script [args]]\n"
             );
@@ -481,7 +493,7 @@ impl Shell {
                     .and_then(|p| p.try_wait().ok().flatten())
                     .unwrap_or(0);
                 if report {
-                    out!(self, "[{}] {} done ({})\n", j.pid, j.name, code);
+                    eout!(self, "[{}] {} done ({})\n", j.pid, j.name, code);
                 }
             } else {
                 i += 1;

@@ -230,6 +230,19 @@ pub enum RedirKind {
     Here,
     /// `<<< word`: the word and a newline as the input.
     HereString,
+    /// `2> file`: the error stream, create or truncate.
+    ErrOut,
+    /// `2>> file`: the error stream, create or append.
+    ErrAppend,
+    /// `&> file`: both streams, create or truncate (`> file 2>&1`).
+    BothOut,
+    /// `&>> file`: both streams, create or append.
+    BothAppend,
+    /// `2>&1`: the error stream goes where the output goes now (no file name; `|&` adds
+    /// it after the command's own redirections).
+    ErrToOut,
+    /// `>&2`, `1>&2`: the output goes where the error stream goes now (no file name).
+    OutToErr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,10 +376,10 @@ pub enum Error {
     Missing(&'static str),
     /// A redirection without a file name (the operator).
     NoTarget(&'static str),
-    /// `3>`, `2<`, `1<`...: a stream number other than the forms accepted for
-    /// compatibility (the number, the operator).
+    /// `3>`, `2<`, `1<`...: a stream number other than 0 for input, 1 and 2 for output
+    /// (the number, the operator).
     NumberedRedirection(u32, char),
-    /// `>&3`, `<&0`, `2>&-`...
+    /// `>&3`, `<&0`, `2>&-`...: a duplication other than `2>&1` and `>&2`.
     Duplication,
     /// More than [`PIPELINE_MAX`] commands in a pipeline.
     PipelineTooLong,
@@ -397,14 +410,12 @@ impl fmt::Display for Error {
             Error::NoTarget(op) => write!(f, "syntax error: '{op}' needs a file name"),
             Error::NumberedRedirection(fd, op) => write!(
                 f,
-                "syntax error: {fd}{op} is not supported: there is one input and one output \
-                 stream ({COMPAT})"
+                "syntax error: {fd}{op} is not supported: the streams are 0 (input), 1 \
+                 (output) and 2 (errors)"
             ),
-            Error::Duplication => write!(
-                f,
-                "syntax error: N>&M and <&N are not supported: there is one output stream \
-                 ({COMPAT})"
-            ),
+            Error::Duplication => {
+                f.write_str("syntax error: of N>&M and <&N, only 2>&1 and >&2 (1>&2) are supported")
+            }
             Error::PipelineTooLong => write!(f, "pipeline longer than {PIPELINE_MAX} commands"),
             Error::TooLong => write!(f, "input longer than {TEXT_MAX} bytes"),
             Error::Expected(want, got) => write!(f, "syntax error: expected {want}, found {got}"),
@@ -431,9 +442,6 @@ pub const NO_FALLTHROUGH: &str = "case's ;& and ;;& (fall through, test the next
 
 pub const NO_REGEX: &str = "[[ ... =~ ... ]] (regular expressions) is not supported: use \
      == with a pattern (*, ?, [...]), case, or grep";
-
-/// The error-stream forms that are accepted and do nothing.
-const COMPAT: &str = "accepted for compatibility, as nothing: 2>FILE, 2>>FILE, 2>&1, >&2, 1>&2";
 
 /// An [`Error`] with where it was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,6 +625,11 @@ enum Op {
     HereString,
     LParen,
     RParen,
+    /// `|&`: `2>&1 |`.
+    PipeBoth,
+    /// A redirection of the error stream (or of both): `2>`, `2>>`, `&>`, `&>>`, `2>&1`,
+    /// `>&2`.
+    Redir(RedirKind),
 }
 
 impl Op {
@@ -636,7 +649,24 @@ impl Op {
             Op::HereString => "<<<",
             Op::LParen => "(",
             Op::RParen => ")",
+            Op::PipeBoth => "|&",
+            Op::Redir(k) => match k {
+                RedirKind::ErrOut => "2>",
+                RedirKind::ErrAppend => "2>>",
+                RedirKind::BothOut => "&>",
+                RedirKind::BothAppend => "&>>",
+                RedirKind::ErrToOut => "2>&1",
+                _ => ">&2",
+            },
         }
+    }
+
+    /// The operator starts a redirection.
+    fn is_redir(self) -> bool {
+        matches!(
+            self,
+            Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::HereString | Op::Redir(_)
+        )
     }
 
     fn quoted(self) -> &'static str {
@@ -654,6 +684,8 @@ impl Op {
             Op::HereString => "'<<<'",
             Op::LParen => "'('",
             Op::RParen => "')'",
+            Op::PipeBoth => "'|&'",
+            Op::Redir(_) => "a redirection",
         }
     }
 }
@@ -797,8 +829,8 @@ impl<'a> P<'a> {
         }
     }
 
-    /// One token; `None` for a redirection of the error stream, accepted and dropped (there
-    /// is one output stream: `2>FILE`, `2>>FILE`, `2>&1`, `>&2`, `1>&2`).
+    /// One token; `None` for a redirection that does nothing (`1>&1`, `2>&2`) and for `0`
+    /// and `1` before `<` and `>` (the operator alone is the next token).
     fn lex1(&mut self) -> Result<Option<Tok>, Error> {
         loop {
             while matches!(self.byte(), Some(b' ' | b'\t' | b'\r')) {
@@ -842,16 +874,18 @@ impl<'a> P<'a> {
                 return Ok(Some(tok(K::Newline, start + 1)));
             }
             (b'|', Some(b'|')) => (Op::Or, 2),
+            (b'|', Some(b'&')) => (Op::PipeBoth, 2),
             (b'|', _) => (Op::Pipe, 1),
             (b'&', Some(b'&')) => (Op::And, 2),
-            // `&>FILE`, `&>>FILE`: both streams, which are one.
-            (b'&', Some(b'>')) if self.byte_at(2) == Some(b'>') => (Op::Append, 3),
-            (b'&', Some(b'>')) => (Op::Out, 2),
+            (b'&', Some(b'>')) if self.byte_at(2) == Some(b'>') => {
+                (Op::Redir(RedirKind::BothAppend), 3)
+            }
+            (b'&', Some(b'>')) => (Op::Redir(RedirKind::BothOut), 2),
             (b'&', _) => (Op::Amp, 1),
             (b'>' | b'<', Some(b'(')) => return Err(Error::Unsupported(NO_PROCESS_SUBST)),
             (b'>' | b'<', Some(b'&')) => {
                 self.pos += 2;
-                return self.duplicate(c == b'>');
+                return self.duplicate(c == b'>', 1, start, line);
             }
             (b';', Some(b';')) if self.byte_at(2) == Some(b'&') => {
                 return Err(Error::Unsupported(NO_FALLTHROUGH));
@@ -876,7 +910,7 @@ impl<'a> P<'a> {
                     if matches!(self.b.get(k), Some(b'<' | b'>')) {
                         let fd = self.s[self.pos..k].parse().unwrap_or(u32::MAX);
                         self.pos = k;
-                        return self.numbered(fd);
+                        return self.numbered(fd, start, line);
                     }
                 }
                 let w = self.word()?;
@@ -887,43 +921,43 @@ impl<'a> P<'a> {
         Ok(Some(tok(K::Op(op), self.pos)))
     }
 
-    /// `N` taken, at its `<` or `>`: `0<` and `1>` are `<` and `>`; the error stream's forms
-    /// are dropped (with `2>`'s file name); any other is refused, naming it.
-    fn numbered(&mut self, fd: u32) -> Result<Option<Tok>, Error> {
+    /// `N` taken, at its `<` or `>`: `0<` and `1>` are `<` and `>`, `2>` and `2>>` the error
+    /// stream's; any other is refused, naming it.
+    fn numbered(&mut self, fd: u32, start: usize, line: u32) -> Result<Option<Tok>, Error> {
         let out = self.byte() == Some(b'>');
-        match (fd, out, self.byte_at(1)) {
+        let kind = match (fd, out, self.byte_at(1)) {
             (1 | 2, true, Some(b'&')) => {
                 self.pos += 2;
-                self.duplicate(true)
+                return self.duplicate(true, fd, start, line);
             }
-            (0, false, _) | (1, true, _) => Ok(None),
-            (2, true, two) => {
-                self.pos += if two == Some(b'>') { 2 } else { 1 };
-                while matches!(self.byte(), Some(b' ' | b'\t')) {
-                    self.pos += 1;
-                }
-                let starts_word = self.byte().is_some_and(|c| {
-                    !matches!(
-                        c,
-                        b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')'
-                    )
-                });
-                if !starts_word {
-                    if self.byte().is_none() {
-                        self.incomplete = true;
-                    }
-                    return Err(Error::NoTarget("2>"));
-                }
-                self.word()?;
-                Ok(None)
+            (0, false, _) | (1, true, _) => return Ok(None),
+            (2, true, Some(b'>')) => {
+                self.pos += 2;
+                RedirKind::ErrAppend
             }
-            _ => Err(Error::NumberedRedirection(fd, if out { '>' } else { '<' })),
-        }
+            (2, true, _) => {
+                self.pos += 1;
+                RedirKind::ErrOut
+            }
+            _ => return Err(Error::NumberedRedirection(fd, if out { '>' } else { '<' })),
+        };
+        Ok(Some(Tok {
+            kind: K::Op(Op::Redir(kind)),
+            line,
+            start,
+            end: self.pos,
+        }))
     }
 
-    /// After `>&` or `<&`: only `>&1` and `>&2` (1 or 2 before
-    /// them) are accepted, as nothing.
-    fn duplicate(&mut self, out: bool) -> Result<Option<Tok>, Error> {
+    /// After `>&` or `<&` (`from` the stream before them, 1 without one): `2>&1` and `>&2`
+    /// (`1>&2`); `1>&1` and `2>&2` do nothing; any other is refused.
+    fn duplicate(
+        &mut self,
+        out: bool,
+        from: u32,
+        start: usize,
+        line: u32,
+    ) -> Result<Option<Tok>, Error> {
         let to = self.byte();
         let ends = self.byte_at(1).is_none_or(|c| {
             matches!(
@@ -931,11 +965,19 @@ impl<'a> P<'a> {
                 b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')'
             )
         });
-        if out && matches!(to, Some(b'1' | b'2')) && ends {
-            self.pos += 1;
-            return Ok(None);
-        }
-        Err(Error::Duplication)
+        let kind = match (out, from, to) {
+            (true, 1, Some(b'1')) | (true, 2, Some(b'2')) if ends => None,
+            (true, 2, Some(b'1')) if ends => Some(RedirKind::ErrToOut),
+            (true, 1, Some(b'2')) if ends => Some(RedirKind::OutToErr),
+            _ => return Err(Error::Duplication),
+        };
+        self.pos += 1;
+        Ok(kind.map(|k| Tok {
+            kind: K::Op(Op::Redir(k)),
+            line,
+            start,
+            end: self.pos,
+        }))
     }
 
     /// An unquoted word, from a byte that starts one.
@@ -1727,9 +1769,7 @@ impl<'a> P<'a> {
         let t = self.peek()?;
         Ok(match &t.kind {
             K::Word(w) => !w.plain().is_some_and(closing),
-            K::Op(
-                Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::HereString | Op::LParen,
-            ) => true,
+            K::Op(op) => op.is_redir() || *op == Op::LParen,
             _ => false,
         })
     }
@@ -1779,7 +1819,7 @@ impl<'a> P<'a> {
             match &self.peek()?.kind {
                 K::Eof | K::Op(Op::RParen | Op::DSemi) => break,
                 K::Word(w) if w.plain().is_some_and(closing) => break,
-                K::Op(op @ (Op::Semi | Op::Amp | Op::Pipe | Op::And | Op::Or)) => {
+                K::Op(op @ (Op::Semi | Op::Amp | Op::Pipe | Op::PipeBoth | Op::And | Op::Or)) => {
                     return Err(Error::Missing(op.text()));
                 }
                 _ => {}
@@ -1867,7 +1907,16 @@ impl<'a> P<'a> {
             if p.commands.len() > PIPELINE_MAX {
                 return Err(Error::PipelineTooLong);
             }
-            if matches!(self.peek()?.kind, K::Op(Op::Pipe)) {
+            if let K::Op(op @ (Op::Pipe | Op::PipeBoth)) = self.peek()?.kind {
+                if op == Op::PipeBoth
+                    && let Some(c) = p.commands.last_mut()
+                {
+                    c.redirs.push(Redir {
+                        kind: RedirKind::ErrToOut,
+                        target: Word::default(),
+                        here: None,
+                    });
+                }
                 self.next()?;
                 self.linebreak()?;
             } else {
@@ -2036,10 +2085,7 @@ impl<'a> P<'a> {
             line,
             ..Command::default()
         };
-        while matches!(
-            self.peek()?.kind,
-            K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::HereString)
-        ) {
+        while matches!(self.peek()?.kind, K::Op(op) if op.is_redir()) {
             self.redir(&mut c.redirs)?;
         }
         c.compound = Some(Box::new(Compound {
@@ -2193,9 +2239,7 @@ impl<'a> P<'a> {
                         self.push_word(&mut c.words, w)?;
                     }
                 }
-                K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. } | Op::HereString) => {
-                    self.redir(&mut c.redirs)?
-                }
+                K::Op(op) if op.is_redir() => self.redir(&mut c.redirs)?,
                 K::Op(Op::LParen) => {
                     if c.words.is_empty() && c.assigns.last().is_some_and(|a| a.1.parts.is_empty())
                     {
@@ -2255,6 +2299,14 @@ impl<'a> P<'a> {
         let K::Op(op) = self.next()?.kind else {
             unreachable!("peeked an operator")
         };
+        if let Op::Redir(k @ (RedirKind::ErrToOut | RedirKind::OutToErr)) = op {
+            redirs.push(Redir {
+                kind: k,
+                target: Word::default(),
+                here: None,
+            });
+            return Ok(());
+        }
         let t = self.next()?;
         let K::Word(mut target) = t.kind else {
             return Err(Error::NoTarget(op.text()));
@@ -2265,6 +2317,7 @@ impl<'a> P<'a> {
             Op::Append => RedirKind::Append,
             Op::In => RedirKind::In,
             Op::HereString => RedirKind::HereString,
+            Op::Redir(k) => k,
             Op::Here { strip } => {
                 let raw = &self.s[t.start..t.end];
                 let quoted = raw.contains(['\'', '"', '\\']);

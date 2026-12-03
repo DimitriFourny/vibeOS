@@ -6,6 +6,14 @@
 //! The output is a stream (the shell's own, a file, a pipe) or a capture: the text of a
 //! command substitution, collected in a [`Sink`] (programs started inside it write to a
 //! channel the shell drains into the sink while it waits).
+//!
+//! **Two streams.** What runs in the shell has an output ([`crate::Shell::out`], stream 1)
+//! and an error stream ([`crate::Shell::err`], stream 2): `None` while both are the same
+//! [`Out`] — the shell started without an error stream, and every redirection that joins
+//! them (`2>&1`) — so messages and output then share one buffer, in order, exactly as with
+//! one stream. A redirection of the output alone moves the old one into the error slot, so
+//! messages still go where they went. An error stream that is gone (or abandoned after a
+//! Ctrl-C) drops what is written to it: it never stops the shell.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -170,7 +178,24 @@ impl Sink {
     }
 }
 
+/// Why a channel write stopped.
+enum Chan {
+    Done,
+    /// Ctrl-C: not this output's turn any more.
+    Abandoned,
+    /// The reader is gone (or another error).
+    Broken,
+}
+
 impl crate::Shell {
+    /// Where messages go: the error stream, else the output.
+    pub fn eout(&mut self) -> &mut Out {
+        match &mut self.err {
+            Some(e) => e,
+            None => &mut self.out,
+        }
+    }
+
     /// Writes to the output of what runs in the shell. `Err` when it cannot go anywhere any
     /// more (the reader is gone, or Ctrl-C): the writer should stop.
     pub fn write_out(&mut self, data: &[u8]) -> Result<()> {
@@ -184,57 +209,88 @@ impl crate::Shell {
         Ok(())
     }
 
-    /// After formatted output ([`out!`]): flushes when the buffer is large.
+    /// After formatted output ([`out!`], [`eout!`]): flushes when a buffer is large.
     pub fn out_check(&mut self) {
-        if self.out.buf.len() >= FLUSH_AT {
+        if self.out.buf.len() >= FLUSH_AT
+            || self.err.as_ref().is_some_and(|e| e.buf.len() >= FLUSH_AT)
+        {
             self.flush_out();
         }
     }
 
-    /// Sends the buffered output on. To a channel, it writes without blocking and waits for
-    /// room watching for Ctrl-C (and draining substitutions): a Ctrl-C drops what was not
-    /// written yet. `false` if not everything could be written.
+    /// Sends the buffered output (and messages) on. To a channel, it writes without blocking
+    /// and waits for room watching for Ctrl-C (and draining substitutions): a Ctrl-C drops
+    /// what was not written yet. `false` if not all of the output could be written (what
+    /// the error stream could not take is dropped).
     pub fn flush_out(&mut self) -> bool {
-        if self.out.buf.is_empty() {
+        let ok = self.flush_slot(false);
+        if self.err.is_some() {
+            self.flush_slot(true);
+        }
+        ok
+    }
+
+    fn slot(&mut self, err: bool) -> &mut Out {
+        match &mut self.err {
+            Some(e) if err => e,
+            _ => &mut self.out,
+        }
+    }
+
+    fn flush_slot(&mut self, err: bool) -> bool {
+        let o = self.slot(err);
+        if o.buf.is_empty() {
             return true;
         }
-        let buf = core::mem::take(&mut self.out.buf);
-        let ok = match &mut self.out.t {
-            Target::Capture(i) => match self.sinks.get_mut(*i) {
-                Some(s) => {
-                    s.push(&buf);
-                    // Past the limit, like a reader gone: what writes stops.
-                    if s.over {
-                        self.out.broken = true;
+        let buf = core::mem::take(&mut o.buf);
+        let ok = match &mut o.t {
+            Target::Capture(i) => {
+                let i = *i;
+                match self.sinks.get_mut(i) {
+                    Some(s) => {
+                        s.push(&buf);
+                        let over = s.over;
+                        // Past the limit, like a reader gone: what writes stops.
+                        if over {
+                            self.slot(err).broken = true;
+                        }
+                        !over
                     }
-                    !s.over
+                    None => true,
                 }
-                None => true,
-            },
+            }
             Target::Null => true,
-            Target::Stream(_) if self.out.broken => false,
-            Target::Stream(s) if !self.out.chan => match s.write(&buf) {
+            Target::Stream(_) if o.broken => false,
+            Target::Stream(s) if !o.chan => match s.write(&buf) {
                 Ok(()) => true,
                 Err(_) => {
-                    self.out.broken = true;
+                    o.broken = true;
                     false
                 }
             },
             Target::Stream(s) => {
-                let raw = s.handle().raw();
-                self.write_chan(raw, &buf)
+                let (raw, own) = (s.handle().raw(), o.own);
+                match self.write_chan(raw, &buf, own) {
+                    Chan::Done => true,
+                    Chan::Abandoned => false,
+                    Chan::Broken => {
+                        self.slot(err).broken = true;
+                        false
+                    }
+                }
             }
         };
         // Keep the allocation.
         let mut buf = buf;
         buf.clear();
-        if self.out.buf.is_empty() {
-            self.out.buf = buf;
+        let o = self.slot(err);
+        if o.buf.is_empty() {
+            o.buf = buf;
         }
         ok
     }
 
-    fn write_chan(&mut self, raw: u32, data: &[u8]) -> bool {
+    fn write_chan(&mut self, raw: u32, data: &[u8], own: bool) -> Chan {
         use vibe_rt::time::{Duration, Instant};
         // After a Ctrl-C (`^C` to the shell's own output) the reader gets a moment, not
         // forever: it may be gone or stuck.
@@ -245,8 +301,8 @@ impl crate::Shell {
             loop {
                 if self.interrupted {
                     let d = *deadline.get_or_insert_with(|| Instant::after(Duration::from_secs(2)));
-                    if !self.out.own || Instant::now() >= d {
-                        return false;
+                    if !own || Instant::now() >= d {
+                        return Chan::Abandoned;
                     }
                 }
                 match vibe_rt::sys::channel_write(raw, chunk, &[]) {
@@ -275,13 +331,10 @@ impl crate::Shell {
                         }
                         vibe_rt::time::sleep(Duration::from_millis(1));
                     }
-                    Err(_) => {
-                        self.out.broken = true;
-                        return false;
-                    }
+                    Err(_) => return Chan::Broken,
                 }
             }
         }
-        true
+        Chan::Done
     }
 }

@@ -29,8 +29,10 @@
 //! paragraph of CLAUDE.md; the bash constructs left out are refused with a message naming
 //! them. Statuses: a program's exit code; `127` command not found, `126` cannot execute,
 //! `130` Ctrl-C, `128+n` for a program killed (`n` = 9) or crashed (11), `2` syntax or usage;
-//! builtins give 0, or 1 after an error. Each program has **one output stream**: errors and
-//! output go to the same place (`2>file`, `2>&1`, `>&2` are accepted and do nothing).
+//! builtins give 0, or 1 after an error. **Streams**: output, and an error stream for messages
+//! that is the output itself unless a redirection (`2>f`, `2>&1`, `>&2`, `&>f`, `|&`), a pipe
+//! or `$(...)` sets it apart ([`out`]): a program gets one (`Command::stderr`) only when its
+//! errors must go elsewhere than its output.
 //!
 //! **Builtins** (`help` lists them): the language's ([`lang`]: `test`, `read`, `printf`,
 //! `set`...), the file commands of [`files`], the shell commands of [`builtins`] and
@@ -57,10 +59,20 @@ macro_rules! out {
     }};
 }
 
-/// An error message from a builtin: printed like [`out!`], and the builtin's status is 1.
+/// A message (an error, a warning, a `set -x` trace) to the error stream of what runs in the
+/// shell, which is its output unless redirected apart.
+#[cfg(target_os = "none")]
+macro_rules! eout {
+    ($sh:expr, $($arg:tt)*) => {{
+        let _ = core::fmt::Write::write_fmt($sh.eout(), format_args!($($arg)*));
+        $sh.out_check();
+    }};
+}
+
+/// An error message from a builtin: printed like [`eout!`], and the builtin's status is 1.
 #[cfg(target_os = "none")]
 macro_rules! err {
-    ($sh:expr, $($arg:tt)*) => {{ $sh.failed = true; out!($sh, $($arg)*) }};
+    ($sh:expr, $($arg:tt)*) => {{ $sh.failed = true; eout!($sh, $($arg)*) }};
 }
 
 #[cfg(target_os = "none")]

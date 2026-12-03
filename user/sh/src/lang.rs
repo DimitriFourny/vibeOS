@@ -29,7 +29,7 @@ impl Shell {
             "[" => match args.split_last() {
                 Some((&"]", e)) => self.test("[", e),
                 _ => {
-                    out!(self, "[: missing ']'\n");
+                    eout!(self, "[: missing ']'\n");
                     2
                 }
             },
@@ -50,7 +50,7 @@ impl Shell {
             },
             "return" => {
                 if self.returnable == 0 {
-                    out!(self, "return: only in a function or a . file\n");
+                    eout!(self, "return: only in a function or a . file\n");
                     1
                 } else {
                     match status_arg(args.first()) {
@@ -60,7 +60,7 @@ impl Shell {
                         }
                         None => {
                             // As bash: the function still returns, with 255.
-                            out!(self, "return: {}: numeric argument required\n", args[0]);
+                            eout!(self, "return: {}: numeric argument required\n", args[0]);
                             flow = Flow::Return;
                             255
                         }
@@ -70,7 +70,7 @@ impl Shell {
             "break" | "continue" => match number(args.first()) {
                 Some(n) if n.is_none_or(|n| n >= 1) => {
                     if self.loops == 0 {
-                        out!(self, "{}: only in a loop\n", w[0]);
+                        eout!(self, "{}: only in a loop\n", w[0]);
                         1
                     } else {
                         let n = (n.unwrap_or(1) as u32).min(self.loops);
@@ -83,7 +83,7 @@ impl Shell {
                     }
                 }
                 _ => {
-                    out!(self, "{}: {}: not a positive number\n", w[0], args[0]);
+                    eout!(self, "{}: {}: not a positive number\n", w[0], args[0]);
                     2
                 }
             },
@@ -103,7 +103,7 @@ impl Shell {
                     }
                     None => {
                         // As bash: the shell still exits, with 255.
-                        out!(self, "exit: {}: numeric argument required\n", args[0]);
+                        eout!(self, "exit: {}: numeric argument required\n", args[0]);
                         self.builtin_status = Some(255);
                         return Some(Flow::Exit(255));
                     }
@@ -119,7 +119,7 @@ impl Shell {
         match cond::test(args, &mut stat) {
             Ok(v) => !v as i32,
             Err(m) => {
-                out!(self, "{}: {}\n", name, m);
+                eout!(self, "{}: {}\n", name, m);
                 2
             }
         }
@@ -137,21 +137,21 @@ impl Shell {
                 "-p" if names.is_empty() => match it.next() {
                     Some(p) => prompt = Some(*p),
                     None => {
-                        out!(self, "read: -p: needs a prompt\n");
+                        eout!(self, "read: -p: needs a prompt\n");
                         return Some(2);
                     }
                 },
                 "-a" if names.is_empty() => {
-                    out!(self, "read: -a: {}\n", syntax::NO_ARRAYS);
+                    eout!(self, "read: -a: {}\n", syntax::NO_ARRAYS);
                     return Some(2);
                 }
                 o if names.is_empty() && o.starts_with('-') && o.len() > 1 => {
-                    out!(self, "read: {}: not supported (only -r and -p)\n", o);
+                    eout!(self, "read: {}: not supported (only -r and -p)\n", o);
                     return Some(2);
                 }
                 n if valid_name(n) => names.push(n),
                 n => {
-                    out!(self, "read: {}: not a valid name\n", n);
+                    eout!(self, "read: {}: not a valid name\n", n);
                     return Some(2);
                 }
             }
@@ -159,11 +159,11 @@ impl Shell {
         if names.is_empty() {
             names.push("REPLY");
         }
-        // Shown to a person typing only.
+        // Shown to a person typing only, on the error stream (as bash: not captured).
         if let Some(p) = prompt
             && self.typed_input()
         {
-            let _ = self.write_out(p.as_bytes());
+            self.eout().push(p.as_bytes());
             self.flush_out();
         }
         let (line, end) = self.read_line(raw)?;
@@ -177,7 +177,7 @@ impl Shell {
         let vals = read::fields(&line, names.len(), raw, ifs.as_deref());
         for (n, v) in names.iter().zip(vals) {
             if let Err(why) = self.vars.set(n, &v) {
-                out!(self, "read: {}: {}\n", n, why);
+                eout!(self, "read: {}: {}\n", n, why);
                 return Some(2);
             }
         }
@@ -193,7 +193,7 @@ impl Shell {
             _ => (None, args),
         };
         let Some((f, rest)) = args.split_first() else {
-            out!(self, "usage: printf [-v NAME] FORMAT [ARGUMENTS...]\n");
+            eout!(self, "usage: printf [-v NAME] FORMAT [ARGUMENTS...]\n");
             return 2;
         };
         let mut buf = Vec::new();
@@ -203,11 +203,11 @@ impl Shell {
                 buf.retain(|&b| b != 0);
                 let v = String::from_utf8_lossy(&buf);
                 if !valid_name(n) {
-                    out!(self, "printf: -v {}: not a valid name\n", n);
+                    eout!(self, "printf: -v {}: not a valid name\n", n);
                     return 2;
                 }
                 if let Err(why) = self.vars.set(n, &v) {
-                    out!(self, "printf: -v {}: {}\n", n, why);
+                    eout!(self, "printf: -v {}: {}\n", n, why);
                     return 1;
                 }
             }
@@ -217,7 +217,7 @@ impl Shell {
         }
         match e {
             Some(m) => {
-                out!(self, "{}\n", m);
+                eout!(self, "{}\n", m);
                 1
             }
             None => 0,
@@ -311,7 +311,7 @@ impl Shell {
             Some(a) => match a.parse::<u64>() {
                 Ok(p) => Some(p),
                 Err(_) => {
-                    out!(self, "wait: {}: not a process id\n", a);
+                    eout!(self, "wait: {}: not a process id\n", a);
                     return Some(2);
                 }
             },

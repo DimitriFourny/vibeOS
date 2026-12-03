@@ -441,7 +441,8 @@ impl Shell {
         if !self.tick.is_multiple_of(POLL_EVERY) {
             return false;
         }
-        if !self.out.buf.is_empty() && !self.flush_out() {
+        let held = !self.out.buf.is_empty() || self.err.as_ref().is_some_and(|e| !e.buf.is_empty());
+        if held && !self.flush_out() {
             return true;
         }
         self.check_interrupt()
