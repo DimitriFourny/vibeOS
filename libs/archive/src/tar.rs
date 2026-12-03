@@ -349,8 +349,11 @@ fn pax_time(v: &[u8]) -> Result<Option<u64>, Error> {
     Ok(if neg { None } else { Some(s) })
 }
 
+/// A pax record: key, value.
+type Record<'a> = (&'a [u8], &'a [u8]);
+
 /// The `LEN KEY=VALUE\n` records of a pax header.
-fn pax_records(mut d: &[u8]) -> Result<Vec<(&[u8], &[u8])>, Error> {
+fn pax_records(mut d: &[u8]) -> Result<Vec<Record<'_>>, Error> {
     let bad = Error::Invalid("malformed pax header");
     let mut out = Vec::new();
     // A pax header may be padded with NULs.

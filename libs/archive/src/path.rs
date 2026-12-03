@@ -18,7 +18,12 @@ pub enum Refusal {
     Empty,
     NotUtf8,
     Nul,
+    /// Longer than [`MAX_PATH`].
+    TooLong,
 }
+
+/// Longest member path extracted (vibeOS's `PATH_MAX`).
+pub const MAX_PATH: usize = 4096;
 
 impl core::fmt::Display for Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -28,6 +33,7 @@ impl core::fmt::Display for Refusal {
             Refusal::Empty => "empty name",
             Refusal::NotUtf8 => "name is not UTF-8",
             Refusal::Nul => "name contains a NUL byte",
+            Refusal::TooLong => "name too long",
         })
     }
 }
@@ -35,6 +41,9 @@ impl core::fmt::Display for Refusal {
 /// The relative path `name` stands for (`a/b/c`: no leading, trailing or repeated slash, no
 /// `.` component), or why it is refused.
 pub fn sanitize(name: &[u8]) -> Result<String, Refusal> {
+    if name.len() > MAX_PATH {
+        return Err(Refusal::TooLong);
+    }
     if name.contains(&0) {
         return Err(Refusal::Nul);
     }
@@ -144,6 +153,54 @@ pub fn member_name(path: &str) -> Option<(String, bool)> {
     Some((parts.join("/"), removed))
 }
 
+/// Whether member `name` (a sanitized path) is selected by the command-line `pattern`: equal
+/// to it, below it (`dir` selects `dir/a/b`), or matched by its wildcards (`*` any run of
+/// characters, `/` included; `?` one character), the whole name or a leading directory part.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    let pat = pattern.trim_end_matches('/');
+    let pat = pat.strip_prefix("./").unwrap_or(pat);
+    if pat.is_empty() {
+        return true;
+    }
+    if !pat.contains(['*', '?']) {
+        return name == pat || name.strip_prefix(pat).is_some_and(|r| r.starts_with('/'));
+    }
+    let mut p: Vec<char> = pat.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    if glob(&p, &n) {
+        return true;
+    }
+    // A leading directory part: `*` matches `/` too, so this is "some prefix ending before a
+    // slash matches", in one pass.
+    p.extend_from_slice(&['/', '*']);
+    glob(&p, &n)
+}
+
+/// `*`/`?` matching, linear backtracking on the last star.
+fn glob(p: &[char], n: &[char]) -> bool {
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +225,8 @@ mod tests {
         assert_eq!(sanitize(b"a\0b"), Err(Refusal::Nul));
         assert_eq!(sanitize(b"caf\xe9"), Err(Refusal::NotUtf8));
         assert_eq!(sanitize("café/ü".as_bytes()).unwrap(), "café/ü");
+        assert_eq!(sanitize(&[b'a'; MAX_PATH + 1]), Err(Refusal::TooLong));
+        assert!(sanitize(&[b'a'; MAX_PATH]).is_ok());
     }
 
     #[test]
@@ -187,6 +246,28 @@ mod tests {
         assert_eq!(printable(b"caf\xe9", 100), "caf\\xe9");
         assert_eq!(printable("\u{9b}x".as_bytes(), 100), "\\x9bx");
         assert_eq!(printable(b"abcdef", 3), "abc...");
+    }
+
+    #[test]
+    fn patterns() {
+        assert!(matches("a", "a"));
+        assert!(matches("a", "a/b/c"));
+        assert!(matches("a/", "a/b"));
+        assert!(matches("./a", "a/b"));
+        assert!(!matches("a", "ab"));
+        assert!(!matches("a/b", "a"));
+        assert!(matches("*.txt", "x.txt"));
+        assert!(matches("*.txt", "d/x.txt"));
+        assert!(!matches("*.txt", "x.txt2"));
+        assert!(matches("d?r", "dir/x"));
+        assert!(matches("d*", "dir/x/y"));
+        assert!(matches("a*b*c", "aXbYbZc"));
+        assert!(!matches("a*b*c", "aXbYbZ"));
+        assert!(matches("*", "anything/at/all"));
+        assert!(matches("", "x"));
+        assert!(matches("é?", "éü"));
+        let long = "a".repeat(5000);
+        assert!(!matches(&("*".repeat(50) + "b"), &long));
     }
 
     #[test]

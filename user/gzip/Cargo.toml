@@ -17,8 +17,6 @@ path = "src/main.rs"
 test = false
 bench = false
 
-[dependencies]
-vibe-flate = { workspace = true }
-
 [target.'cfg(target_os = "none")'.dependencies]
+vibe-flate = { workspace = true }
 vibe-rt = { workspace = true }

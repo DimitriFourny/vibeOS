@@ -7,5 +7,5 @@ edition.workspace = true
 bench = false
 doctest = false
 
-[dependencies]
+[dev-dependencies]
 vibe-flate = { workspace = true }

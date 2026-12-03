@@ -18,6 +18,7 @@ mod bench_sched;
 mod child;
 mod t_agent;
 mod t_agent_direct;
+mod t_archive;
 mod t_basic;
 mod t_chan;
 mod t_crypto;
@@ -237,6 +238,7 @@ static TESTS: &[&[Test]] = &[
     t_initctl::TESTS,
     t_tls::TESTS,
     t_secrets::TESTS,
+    t_archive::TESTS,
 ];
 
 fn main() -> i32 {

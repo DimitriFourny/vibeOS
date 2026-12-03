@@ -295,11 +295,9 @@ fn parse_entry(d: &[u8]) -> Result<(Entry<'_>, usize), Error> {
                 take(&mut e.compressed)?;
                 take(&mut e.offset)?;
             }
-            0x5455 => {
-                if len >= 5 && f[0] & 1 != 0 {
-                    let t = u32le(f, 1) as i32;
-                    e.unix_mtime = (t > 0).then_some(t as u64);
-                }
+            0x5455 if len >= 5 && f[0] & 1 != 0 => {
+                let t = u32le(f, 1) as i32;
+                e.unix_mtime = (t > 0).then_some(t as u64);
             }
             _ => {}
         }

@@ -217,6 +217,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-archive",
+ "vibe-flate",
+ "vibe-rt",
+]
+
+[[package]]
 name = "terminal"
 version = "0.1.0"
 dependencies = [
@@ -234,6 +244,7 @@ dependencies = [
  "vibe-agent",
  "vibe-app",
  "vibe-crypto",
+ "vibe-flate",
  "vibe-gfx",
  "vibe-http",
  "vibe-proto",
@@ -247,6 +258,16 @@ dependencies = [
 name = "true"
 version = "0.1.0"
 dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "unzip"
+version = "0.1.0"
+dependencies = [
+ "gzip",
+ "vibe-archive",
+ "vibe-flate",
  "vibe-rt",
 ]
 
