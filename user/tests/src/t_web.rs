@@ -111,8 +111,8 @@ fn private_refused() {
             String::from("refused: 10.0.2.2, a private address"),
         ),
         (
-            format!("http://host.test:{h}/web/article"),
-            String::from("refused: host.test is 10.0.2.2, a private address"),
+            format!("http://other.test:{h}/web/article"),
+            String::from("refused: other.test is 10.0.2.2, a private address"),
         ),
         (
             format!("http://127.0.0.1:{h}/hello"),
@@ -353,9 +353,12 @@ fn https() {
     );
     let (code, out) = sh(&format!("web --allow-private {url}"));
     check!(code == 0 && out == "hello over TLS 1.3\n", "{code} {out:?}");
-    // The name is checked against the certificate: the same server by address is refused.
-    let (code, out) = sh(&format!("web --allow-private https://10.0.2.2:{p}/hello"));
-    check_eq!(code, 60, "{out:?}");
+    // The certificate is checked: one for another name (tlstest= order: `wronghost` is the
+    // sixth) is refused.
+    if let Some(w) = cmdline_ports("tlstest=").and_then(|v| v.get(5).copied()) {
+        let (code, out) = sh(&format!("web --allow-private https://tls.test:{w}/hello"));
+        check_eq!(code, 60, "{out:?}");
+    }
 }
 
 // ---- the agent's fetch tool -----------------------------------------------------------------
@@ -516,7 +519,7 @@ fn agent_interactive() {
         fetch_call(&format!("{base}/web/soup")),
         fetch_call(&format!("{base}/web/soup?a")),
         fetch_call(&format!("{base}/web/chain/2")),
-        fetch_call(&format!("http://host.test:{h}/web/article")),
+        fetch_call(&format!("http://other.test:{h}/web/article")),
     );
     r.send(&script);
     r.send("\r");
@@ -561,7 +564,7 @@ fn agent_interactive() {
     );
     check!(r.until_n("[y]es [n]o [a]lways: ", 4, 20), "{:?}", r.text);
     check!(
-        r.text.contains("allow fetch from host.test?"),
+        r.text.contains("allow fetch from other.test?"),
         "{:?}",
         r.text
     );
@@ -615,11 +618,11 @@ fn agent_policy() {
     );
     check!(
         out.contains(&format!(
-            "a redirect to another host, not followed: http://host.test:{h}/web/article"
+            "a redirect to another host, not followed: http://other.test:{h}/web/article"
         )),
         "{out:?}"
     );
-    check!(!out.contains("url: http://host.test:"), "{out:?}");
+    check!(!out.contains("url: http://other.test:"), "{out:?}");
     // The relay is never fetched, even with its address allowed.
     let (code, out) = print(
         a,

@@ -24,7 +24,7 @@
 //! | `/web/inject` | a page with instructions for an agent and a forged end-of-page marker |
 //! | `/web/chain/N` | `302` to `/web/chain/N-1`; `/web/chain/0` → `302` to `/web/article` |
 //! | `/web/to-local/PORT` | `302` to `http://127.0.0.1:PORT/hello` (loopback) |
-//! | `/web/to-host/PORT` | `302` to `http://host.test:PORT/web/article` (another host name) |
+//! | `/web/to-host/PORT` | `302` to `http://other.test:PORT/web/article` (another host name) |
 //! | `/web/large` | [`WEB_LARGE_LEN`] bytes of HTML paragraphs (beyond the 4 MiB body limit) |
 //! | `/web/cp1252` | windows-1252 HTML, charset in the header; `/web/cp1252-meta`: in a `<meta>` |
 //! | `/web/gzip` | `Content-Encoding: gzip` (whatever was asked) |
@@ -152,7 +152,7 @@ fn web_route(p: &str) -> Option<(String, String, Vec<u8>)> {
             }
             if let Some(port) = p.strip_prefix("/web/to-host/") {
                 let port: u16 = port.parse().ok()?;
-                return moved(format!("http://host.test:{port}/web/article"));
+                return moved(format!("http://other.test:{port}/web/article"));
             }
             None
         }

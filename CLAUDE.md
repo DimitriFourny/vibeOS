@@ -40,6 +40,10 @@ libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP,
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and
                              push), server-sent events (pure library)
 libs/json/     vibe-json     strict JSON (RFC 8259) parser and serializer (pure library)
+libs/html/     vibe-html     reading web pages (pure library): a tolerant HTML tokenizer, text extraction (title,
+                             headings, lists, tables, `text [n]` links, main content), encodings (UTF-8,
+                             windows-1252, UTF-16), strict request URLs and links (IDN as punycode), the address
+                             rules and the untrusted-data frame of the agent's `fetch`
 libs/agent/    vibe-agent    the agent's core: provider wire formats (Anthropic Messages, DeepSeek Chat Completions),
                              the loop as a state machine, tools, sessions, agent.conf (pure library; also the
                              scripted fake model the tests use)
@@ -71,15 +75,16 @@ libs/app/      vibe-app      GUI app glue: compositor connection, window buffers
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
                              files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
-                             ifconfig, host, cksum), text tools (grep, head, tail, wc, find, env, true,
-                             false, sort, uniq, cut, tr, sed, diff, patch), archives (gzip, gunzip, zcat, tar, unzip),
-                             agent (the coding/operations agent), sshd (the SSH server), tests, gfxdemo; every crate
-                             here is built and installed as /bin/<name> in the system image
+                             ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
+                             text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
+                             diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
+                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and installed
+                             as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `agent`, `crypto`, `ssh`, `tls`,
-`flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+`tls`, `flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -385,10 +390,10 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
                              # in the data disk (target/vibeos/disk.img unless --disk)
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent, vibe-crypto, vibe-ssh, vibe-tls,
-                             # vibe-flate, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns, `-p vibe-rt` the
-                             # runtime's pure parts: paths, environment encoding, line editor; `-p gzip`, `-p tar`,
-                             # `-p unzip` the tools' options and names)
+                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
+                             # vibe-tls, vibe-flate, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
+                             # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
+                             # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed
 cargo test -p vibe-archive --release -- --ignored    # + 1M mutations, host bsdtar/GNU tar both ways, zip, python3 zip64
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
@@ -410,10 +415,12 @@ Network tests are hermetic: `test` and `e2e` start small servers on the host's 1
 HTTP routes, TCP/UDP echo, DNS) and pass their ports as `nettest=`; tests needing them say `skipped` without them.
 With OpenSSL 3+ on the host, `openssl s_server` peers (`xtask/src/tlsserve.rs`, ports as `tlstest=`) serve HTTPS with
 a throw-away CA under `target/tls-test/` that the test image trusts (its `/etc/hosts` maps `tls.test`, `x.wild.test`,
-`other.test` to 10.0.2.2). Nothing reaches the Internet or the host's DNS. The agent's tests use a scripted fake model
-server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`) and, for the direct path, the same server
-behind real TLS 1.3 (`xtask/src/tlsfront.rs`, `agenttls=PORT`: one `openssl s_server -quiet` per connection as a byte
-pipe, the guest's `tls.test`); `test` stores fresh fake keys bound to it in the test disk and afterwards checks that
+`other.test` to 10.0.2.2). Nothing reaches the Internet or the host's DNS. `/bin/web` and the agent's `fetch` are tested
+against netserve's `/web/...` pages (an article, tag soup, a forged end-of-page marker, redirects to loopback and to
+another host, a page beyond the body limit, windows-1252, gzip); the default must refuse 10.0.2.2 itself. The agent's
+tests use a scripted fake model server in both wire formats (`xtask/src/fakemodel.rs`, `agenttest=PORT`) and, for the
+direct path, the same server behind real TLS 1.3 (`xtask/src/tlsfront.rs`, `agenttls=PORT`: one `openssl s_server
+-quiet` per connection as a byte pipe, the guest's `tls.test`); `test` stores fresh fake keys bound to it in the test disk and afterwards checks that
 they reached only the front, in their provider's header, and appear in no serial line and no file of the disk but
 their records; a second front (`agenttls2=`) is certified by a CA the image does not trust (the test installs it as a
 user certificate: no key may reach it), and no request to any fake server may carry the `LEAKMARK` input the tests type
@@ -448,6 +455,19 @@ writing `agent.conf` (it can switch the agent to a relay: the key is then not us
 there). The provider comes from `/data/etc/agent.conf` (`provider`, `endpoint`, `model`,
 `max_tokens`, `effort`; `fallbacks = on` enables Anthropic's beta server-side refusal fallback, off by default) or,
 when unset, from the stored keys or the relay's `GET /status`. Sessions: `/data/agent/sessions/*.jsonl`.
+
+The agent's **`fetch`** tool (`url`, `offset`, `max`, `raw`) reads a web page as text through the same code as `/bin/web`
+(`user/web/src/lib.rs`: one GET, `Accept-Encoding: identity`, a generic User-Agent, no cookies, credentials or referrer;
+30 s, 10 s to connect, 5 redirects, 4 MiB of body; http and https with the system trust store; never the secret store
+or the direct-HTTPS code). It is `Permission::Network`: every call asks with the full URL; "always" approves that host
+for the session; `--yes` does not cover it (with `-p`, only `--fetch-host HOST` hosts are fetched). Addresses are
+checked where they are connected to, every redirect hop included: loopback, private, CGNAT, link-local, multicast,
+broadcast and reserved addresses are refused unless agent.conf `fetch_private = ADDR[:PORT], ...` (or
+`--fetch-private`) lists them, and the relay's address and port never; a redirect to another host is not followed (the
+model must ask again, so "always" cannot be widened by an open redirect). The result is framed as untrusted data between
+`--- BEGIN/END WEB PAGE <random nonce> ---` lines, lookalike markers in the page neutralised. Not protected: what the
+user approves (a URL can carry data out; the prompt tells the model never to put file contents or secrets in one), a
+page's content steering the model's answers, and `run`, which with `--yes` can reach the network with curl or web.
 
 ## Conventions
 
