@@ -267,24 +267,67 @@ userspace).
   on first use and inherited by children (`Command::current_dir`/`env`/`env_remove`/`env_clear`). Relative
   paths in `vibe_rt::fs` resolve against the working directory (default `/data`, else `/`); the kernel and
   `Command::new` take absolute paths only.
-- **Shell** (`/bin/sh`; its parser is the host-tested library `user/sh/src/syntax.rs`): interactive,
-  `sh -c '<commands>' [name [args]]` or `sh <script> [args]`, exit status of the last command. A command
-  is a builtin, a path, or a name in `/bin` (no search path). A file the kernel refuses as not a program
-  runs as a script (`user/sh/src/script.rs`): `#!/abs/interpreter [one-arg]` → `interpreter [arg] <path>
-  <args>` (`<path>` as named; an interpreter that is not a program is an error, 126); text without `#!` →
-  `/bin/sh <path> <args>`; binary → 126. No permission bits: any text file named with a path runs this way
-  (`./hello.sh`). Positional parameters, the shell's own (never inherited: a script passes them on,
-  `./b.sh "$@"`): `$0` (the script as named; `sh -c`: the name after the commands, else `sh`), `$1`..`$9`
-  (`$10` is `$1` then `0`), `${10}`.., `$#`; like a variable, `$1` is one word, never split nor a pattern.
-  `$@` and `"$@"`: one word per argument as given (the only expansion making several words; none for no
-  arguments); `$*` and `"$*"`: the arguments joined by spaces, one word; `shift [n]` (past `$#`: error,
-  status 1). Quoting `"..."`, `'...'`, `\`; `$NAME`, `${NAME}`, `$?`; `NAME=value` (with a command: for
-  it only), `export`, `unset`; `a | b | c` (builtins too, at most 16), `;`, `&&`, `||`, `&`, newlines, `#`
-  comments; `> f`, `>> f`, `< f` on any command; `*`/`?` filename patterns. Status: 127 not found, 126
-  cannot execute, 130 Ctrl-C, 128+n killed/crashed. Deliberately not POSIX: no `if`/`for`/`while`,
-  functions, subshells, command substitution, here-documents, `2>`, field splitting. On the serial console
-  the shell runs a second shell in a session, so Ctrl-C (byte 0x03) follows the same rule as in the GUI
-  terminal; `TERM=dumb` keeps the output plain text.
+- **Shell** (`/bin/sh`; its pure half — parser into a tree, expansion, arithmetic, `test`/`[[`, `printf`,
+  `read` splitting, patterns — is the host-tested library in `user/sh/src/`, the binary runs the tree):
+  interactive, `sh -c '<commands>' [name [args]]` or `sh <script> [args]`; text is parsed once, then run;
+  exit status of the last command. A command is a function, a builtin, a path, or a name in `/bin` (no search
+  path; `run NAME` skips functions and builtins, `command NAME` functions). A file the kernel refuses as not a
+  program runs as a script (`user/sh/src/script.rs`): `#!/abs/interpreter [one-arg]` → `interpreter [arg]
+  <path> <args>` (`<path>` as named; an interpreter that is not a program is an error, 126); text without
+  `#!` → `/bin/sh <path> <args>`; binary → 126. No permission bits: any text file named with a path runs this
+  way (`./hello.sh`). Positional parameters are the shell's own (never inherited: `./b.sh "$@"`), a
+  function's or a `. FILE args` its own: `$0` (the script as named; `sh -c`: the name after the commands,
+  else `sh`), `$1`..`$9` (`$10` is `$1` then `0`), `${10}`.., `$#`, `$@`, `$*`, `shift [n]` (past `$#`:
+  error, status 1).
+  **Language**: `;`, `&`, newlines, `#` comments, `&&`, `||`, `!`, `a | b` (at most 16 stages), `{ ...; }`,
+  `if/elif/else/fi`, `while`/`until ...; do ...; done`, `for NAME [in WORDS]; do`, `for ((i=0; i<n; i++))`,
+  `case WORD in PAT|PAT) ...;; esac` (`*`, `?`, `[a-z]`/`[!x]` classes), `((expr))` (status 0 if not zero),
+  `[[ expr ]]` (`test`'s operators plus `&&` `||` `!` `( )`, `==`/`!=` with a pattern on the right, no
+  splitting, no `=~`), `name() { ...; }` / `function name { ...; }` (`local`, `local -r` accepted, `return
+  [n]`), `break [n]`, `continue [n]`, `. FILE`/`source FILE [args]`. Redirections `> >> < <<WORD <<'WORD'
+  <<-WORD` on any command, compound commands and functions included (as a whole); `/dev/null` is provided by
+  the shell in redirections only (empty input; output dropped — for a background program its writes fail).
+  There is **one output stream**: `2>FILE`, `2>>FILE` (the file is not touched), `2>&1`, `>&2`, `1>&2` are
+  accepted for compatibility and do nothing; `&>FILE` is `>FILE`, `1>`/`0<` are `>`/`<`; any other stream
+  number or `N>&M` is a syntax error naming it.
+  **Expansion**: `$NAME`, `${NAME}`, `$?`, `$$`, `$!`, `$RANDOM`, `$LINENO`; `${N:-w}`, `${N:=w}`, `${N:+w}`,
+  `${N:?msg}`, `${#N}`, `${N#p}` `##` `%` `%%`, `${N/p/r}` `//` `/#` `/%`, `${N^^}` `${N,,}` `^` `,`,
+  `${N:off[:len]}`; `$(...)` and backquotes (nested; run inside the shell like a subshell — variables, `cd`,
+  functions and options changed there stay there; output at most 1 MiB, NULs and trailing newlines removed;
+  `$(< FILE)` reads the file); `$((...))` (64-bit, wraps on overflow; division by zero is an error);
+  `'...'`, `"..."`, `\`, `$'\n\t\xHH'`; `*`/`?`/`[...]` filename patterns. **The splitting rule**
+  (deliberately not POSIX): a variable or parameter is never split nor a pattern (`$x` is one word; unquoted
+  and empty, it vanishes); an unquoted `$(...)` is split at spaces, tabs and newlines, `"$(...)"` is one
+  word; `$@`/`"$@"` give one word per argument; substituted text is never a pattern (in `case`, `[[ == ]]`
+  and `${x#p}` too). `IFS` is used by `read` only.
+  **Builtins** (run in the shell): `echo [-n] [-e]`, `printf [-v NAME]`, `read [-r] [-p PROMPT] [NAME...]`
+  (last name takes the rest; status 1 at the end of input), `test`/`[`, `true`, `false`, `:`, `set [-eux]
+  [-o errexit|nounset|pipefail|xtrace] [-- args]`, `export`, `unset [-f|-v]`, `local`, `shift`, `exit`,
+  `return`, `break`, `continue`, `.`/`source`, `wait [pid]`, `command -v`, `type`, `which`, `sleep N[smh]`,
+  `seq`, `basename`, `dirname`, `mktemp [-d]` (in `/data/tmp`), `tee [-a]`, `date [-u] [+FORMAT]`, the file
+  commands (`ls cat cd pwd mkdir rm rmdir mv cp touch write df stat sync`), `jobs kill ps threads mem uptime
+  uname history clear help poweroff reboot`. `declare`, `typeset`, `readonly`, `trap`, `eval`, `alias`,
+  `shopt`, `let`, `exec`, `getopts`, `mapfile`, `pushd`/`popd`... are refused with what to use instead
+  (status 2), as are arrays, `${!N}`, `=~`, subshells `( ... )` (use `{ ...; }` or `sh -c`).
+  **Options**: `set -e`: a failing simple command, `((...))`, `[[ ]]` or pipeline ends the shell with its
+  status, except in an `if`/`while`/`until` condition, left of `&&`/`||` and after `!` (a compound command
+  fails through the command inside it; an assignment fails with its `$(...)`). `set -u`: an unset variable
+  is an error (not in `${N:-w}` and its kind). `set -x`: `+ command` before each simple command. `set -o
+  pipefail`: a pipeline's status is its last failing stage's.
+  **Running**: builtins, compound commands and functions run in the shell; in a pipeline at most one stage
+  does (the compound command or function, else a last builtin — so `cmd | while read l; do ...; done` and
+  `cmd | read x` keep their variables), the others are processes (builtins as `sh --builtin`); a second such
+  stage, or `&` on one, is an error. Ctrl-C stops everything at once, loops of builtins included: the shell
+  looks at its terminal control channel every 32 commands or loop turns (no system call per command) and in
+  every wait (`read`, `sleep`, a full output, programs). Errors: syntax errors name what was expected
+  (nothing runs); in a script, multi-line `-c` text or a `. FILE`, messages start `NAME: line N:`;
+  expansion errors (`${N:?}`, arithmetic, `set -u`, a substitution too large) end a script with status 1.
+  Limits, each a clear error: 64 levels of syntactic nesting, 200 of function calls + substitutions + `.`
+  files (and a stack guard), 1 MiB of script, of `-c` text, of substitution output and of here-document.
+  Interactive: an unfinished construct continues on a `> ` prompt (Ctrl-C drops it) and the history keeps it
+  as one line. Status: 127 not found, 126 cannot execute, 130 Ctrl-C, 128+n killed/crashed, 2 syntax or
+  usage. On the serial console the shell runs a second shell in a session, so Ctrl-C (byte 0x03) follows the
+  same rule as in the GUI terminal; `TERM=dumb` keeps the output plain text.
 - **Tools**: `grep TEXT` (fixed strings by default; `-E` extended / `-G` basic regex, `-F`, `-e PAT` (repeatable),
   `-i -n -v -r -l -c -q -o -w -x`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`), `find` (`-name PATTERN`, `-type
   f|d`), `env`, `true`, `false`, `sort` (`-r -n -f -b -u -s -t SEP` `-k N[.C][bfnr][,M[.C][bfnr]]`, stable, input

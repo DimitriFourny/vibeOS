@@ -22,6 +22,8 @@ pub enum Target {
     Stream(Stream),
     /// A command substitution: index in the shell's sinks.
     Capture(usize),
+    /// `> /dev/null`: dropped.
+    Null,
 }
 
 pub struct Out {
@@ -47,6 +49,15 @@ impl Out {
         }
     }
 
+    pub fn null() -> Out {
+        Out::capture(0).with(Target::Null)
+    }
+
+    fn with(mut self, t: Target) -> Out {
+        self.t = t;
+        self
+    }
+
     pub fn capture(i: usize) -> Out {
         Out {
             t: Target::Capture(i),
@@ -61,7 +72,9 @@ impl Out {
         if let Some(&b) = data.last() {
             self.last = b;
         }
-        self.buf.extend_from_slice(data);
+        if !matches!(self.t, Target::Null) {
+            self.buf.extend_from_slice(data);
+        }
     }
 }
 
@@ -84,12 +97,14 @@ impl Drop for Out {
     }
 }
 
-/// What a command substitution printed, at most `max` bytes.
+/// What a command substitution printed, at most `max` bytes (or, for `> /dev/null`, what
+/// a program writes there, dropped).
 pub struct Sink {
     pub data: Vec<u8>,
     /// More than `max` was printed.
     pub over: bool,
     max: usize,
+    discard: bool,
     /// For programs: the write end they get, the read end the shell drains.
     pub chan: Option<(Handle, Stream)>,
 }
@@ -100,11 +115,22 @@ impl Sink {
             data: Vec::new(),
             over: false,
             max,
+            discard: false,
             chan: None,
         }
     }
 
+    /// A program's `> /dev/null`: drained, dropped.
+    pub fn null() -> Sink {
+        let mut s = Sink::new(0);
+        s.discard = true;
+        s
+    }
+
     pub fn push(&mut self, b: &[u8]) {
+        if self.discard {
+            return;
+        }
         let room = self.max.saturating_sub(self.data.len());
         if b.len() > room {
             self.over = true;
@@ -168,12 +194,18 @@ impl crate::Shell {
         }
         let buf = core::mem::take(&mut self.out.buf);
         let ok = match &mut self.out.t {
-            Target::Capture(i) => {
-                if let Some(s) = self.sinks.get_mut(*i) {
+            Target::Capture(i) => match self.sinks.get_mut(*i) {
+                Some(s) => {
                     s.push(&buf);
+                    // Past the limit, like a reader gone: what writes stops.
+                    if s.over {
+                        self.out.broken = true;
+                    }
+                    !s.over
                 }
-                true
-            }
+                None => true,
+            },
+            Target::Null => true,
             Target::Stream(_) if self.out.broken => false,
             Target::Stream(s) if !self.out.chan => match s.write(&buf) {
                 Ok(()) => true,
@@ -204,7 +236,8 @@ impl crate::Shell {
                 match vibe_rt::sys::channel_write(raw, chunk, &[]) {
                     Ok(_) => break,
                     Err(Error::SHOULD_WAIT) => {
-                        let sig = vibe_rt::abi::signals::WRITABLE | vibe_rt::abi::signals::PEER_CLOSED;
+                        let sig =
+                            vibe_rt::abi::signals::WRITABLE | vibe_rt::abi::signals::PEER_CLOSED;
                         if self.interrupted {
                             // What is left to say after a Ctrl-C (`^C`): wait for the reader.
                             let mut w = [vibe_rt::abi::WaitItem {

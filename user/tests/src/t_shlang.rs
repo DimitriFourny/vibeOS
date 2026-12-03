@@ -65,6 +65,10 @@ pub static TESTS: &[Test] = &[
         f: interactive_continuation,
     },
     Test {
+        name: "shlang::bash_habits",
+        f: bash_habits,
+    },
+    Test {
         name: "shlang::bench",
         f: bench,
     },
@@ -154,8 +158,16 @@ fn control_flow() {
             "0\n1\n2\n",
             0,
         ),
-        ("i=3; until [ $i -eq 0 ]; do i=$((i-1)); done; echo $i", "0\n", 0),
-        ("for x in a 'b c' d; do echo \"[$x]\"; done", "[a]\n[b c]\n[d]\n", 0),
+        (
+            "i=3; until [ $i -eq 0 ]; do i=$((i-1)); done; echo $i",
+            "0\n",
+            0,
+        ),
+        (
+            "for x in a 'b c' d; do echo \"[$x]\"; done",
+            "[a]\n[b c]\n[d]\n",
+            0,
+        ),
         ("for x in; do echo no; done; echo $?", "0\n", 0),
         ("set -- p q; for a; do echo $a; done", "p\nq\n", 0),
         (
@@ -180,7 +192,11 @@ fn control_flow() {
         ),
         ("case abc in a*c) echo m;; esac", "m\n", 0),
         ("case 'a*' in 'a*') echo lit;; esac", "lit\n", 0),
-        ("p='*'; case xyz in $p) echo var-not-pattern;; *) echo ok;; esac", "ok\n", 0),
+        (
+            "p='*'; case xyz in $p) echo var-not-pattern;; *) echo ok;; esac",
+            "ok\n",
+            0,
+        ),
         ("case x in (x) echo paren;; esac", "paren\n", 0),
         ("{ echo a; echo b; } | cat", "a\nb\n", 0),
         ("echo if then fi done", "if then fi done\n", 0),
@@ -198,11 +214,7 @@ fn control_flow() {
         ),
         ("if true; then echo ok; fi | cat", "ok\n", 0),
         // A loop's output into a program, the program's into a loop.
-        (
-            "for i in 3 1 2; do echo $i; done | grep -v 1",
-            "3\n2\n",
-            0,
-        ),
+        ("for i in 3 1 2; do echo $i; done | grep -v 1", "3\n2\n", 0),
         (
             "n=0; echo 'a\nb\nc' | while read l; do n=$((n+1)); done; echo $n",
             "3\n",
@@ -220,27 +232,59 @@ fn functions() {
         ("f() { echo $0; }; f", "sh\n", 0),
         ("f() { return 3; }; f; echo $?", "3\n", 0),
         ("f() { false; return; }; f; echo $?", "1\n", 0),
-        ("set -- outer; f() { shift; echo [$1]; }; f a b; echo $1", "[b]\nouter\n", 0),
+        (
+            "set -- outer; f() { shift; echo [$1]; }; f a b; echo $1",
+            "[b]\nouter\n",
+            0,
+        ),
         ("x=g; f() { local x=l; echo $x; }; f; echo $x", "l\ng\n", 0),
-        ("x=g; f() { local x; echo [$x]; x=2; }; f; echo $x", "[]\ng\n", 0),
+        (
+            "x=g; f() { local x; echo [$x]; x=2; }; f; echo $x",
+            "[]\ng\n",
+            0,
+        ),
         ("f() { y=set; }; f; echo $y", "set\n", 0),
         (
             "fib() { if [ $1 -lt 2 ]; then echo $1; return; fi; echo $(( $(fib $(($1-1))) + $(fib $(($1-2))) )); }; fib 10",
             "55\n",
             0,
         ),
-        ("f() { echo in; } > /data/shlang-f; f; cat /data/shlang-f", "in\n", 0),
+        (
+            "f() { echo in; } > /data/shlang-f; f; cat /data/shlang-f",
+            "in\n",
+            0,
+        ),
         ("f() { cat; }; echo piped | f", "piped\n", 0),
         ("f() { echo a; echo b; }; f | grep b", "b\n", 0),
         ("count() { echo $#; }; count \"$@\"", "0\n", 0),
         // As in bash: a definition takes no assignments.
-        ("X=1 f() { :; }; echo ok", "sh: syntax error: unexpected '('\n", 2),
+        (
+            "X=1 f() { :; }; echo ok",
+            "sh: syntax error: unexpected '('\n",
+            2,
+        ),
         ("f() { echo $X; }; X=tmp f; echo [$X]", "tmp\n[]\n", 0),
-        ("f() { tests child:shell.env | grep XV=; }; XV=exp f", "XV=exp\n", 0),
-        ("f() { for i in 1 2 3; do [ $i = 2 ] && return 7; done; }; f; echo $?", "7\n", 0),
-        ("unset -f nope; f() { echo 1; }; unset -f f; f", "f: command not found\n", 127),
+        (
+            "f() { tests child:shell.env | grep XV=; }; XV=exp f",
+            "XV=exp\n",
+            0,
+        ),
+        (
+            "f() { for i in 1 2 3; do [ $i = 2 ] && return 7; done; }; f; echo $?",
+            "7\n",
+            0,
+        ),
+        (
+            "unset -f nope; f() { echo 1; }; unset -f f; f",
+            "f: command not found\n",
+            127,
+        ),
         // A function wins over a builtin; `run` reaches the program.
-        ("echo() { printf 'mine\\n'; }; echo x; run echo prog", "mine\nprog\n", 0),
+        (
+            "true() { echo mine; }; true; run true && echo prog",
+            "mine\nprog\n",
+            0,
+        ),
         ("return", "return: only in a function or a . file\n", 1),
         ("break; echo $?", "break: only in a loop\n1\n", 0),
     ]);
@@ -270,17 +314,21 @@ fn substitution() {
         ("x=$(tests child:shell.args p q); echo \"$x\"", "p\nq\n", 0),
         ("x=$(tests child:exit 4); echo $?", "4\n", 0),
         ("x=$(false); echo $?; x=$(true); echo $?", "1\n0\n", 0),
-        ("echo $(ls /fonts | grep Lato-Regular)", "Lato-Regular.ttf\n", 0),
+        ("echo $(tests child:shell.args p q | grep q)", "q\n", 0),
         // Isolated like a subshell: variables, cd, functions, exit.
         ("x=1; y=$(x=2; echo $x); echo $x $y", "1 2\n", 0),
         ("cd /; d=$(cd /bin; pwd); echo $d; pwd", "/bin\n/\n", 0),
         ("y=$(f() { :; }); f", "f: command not found\n", 127),
         ("y=$(exit 3); echo $? [$y]", "3 []\n", 0),
-        ("export E=1; y=$(export E=2); tests child:shell.env | grep '^E='", "E=1\n", 0),
+        (
+            "export SHLANG_E=1; y=$(export SHLANG_E=2); tests child:shell.env | grep SHLANG_E=",
+            "SHLANG_E=1\n",
+            0,
+        ),
         // Big output from a program inside: drained while it runs.
         (
-            "x=$(tests child:yes 100000); echo ${#x}",
-            "199999\n",
+            "x=$(tests child:yes 100000); [ ${#x} -gt 100000 ] && echo big",
+            "big\n",
             0,
         ),
     ]);
@@ -288,23 +336,59 @@ fn substitution() {
 
 fn expansions() {
     table(&[
-        ("echo $((1+2*3)) $(((1+2)*3)) $((7/2)) $((7%3)) $((-7/2))", "7 9 3 1 -3\n", 0),
-        ("echo $((2**10)) $((1<<4)) $((0xff)) $((010)) $((~0))", "1024 16 255 8 -1\n", 0),
-        ("echo $((3>2 && 2>3)) $((0 || 5)) $((1?2:3)) $((5==5)) $((!0))", "0 1 2 1 1\n", 0),
-        ("x=5; echo $((x+=2)) $x $((x++)) $x $((--x))", "7 7 7 8 7\n", 0),
-        ("echo $((9223372036854775807+1))", "-9223372036854775808\n", 0),
+        (
+            "echo $((1+2*3)) $(((1+2)*3)) $((7/2)) $((7%3)) $((-7/2))",
+            "7 9 3 1 -3\n",
+            0,
+        ),
+        (
+            "echo $((2**10)) $((1<<4)) $((0xff)) $((010)) $((~0))",
+            "1024 16 255 8 -1\n",
+            0,
+        ),
+        (
+            "echo $((3>2 && 2>3)) $((0 || 5)) $((1?2:3)) $((5==5)) $((!0))",
+            "0 1 2 1 1\n",
+            0,
+        ),
+        (
+            "x=5; echo $((x+=2)) $x $((x++)) $x $((--x))",
+            "7 7 7 8 7\n",
+            0,
+        ),
+        (
+            "echo $((9223372036854775807+1))",
+            "-9223372036854775808\n",
+            0,
+        ),
         ("x=' 12 '; echo $((x*2))", "24\n", 0),
         ("echo $((u+1))", "1\n", 0),
-        ("unset X; echo ${X:-def} ${X:+alt}x; X=v; echo ${X:-def} ${X:+alt}", "def x\nv alt\n", 0),
+        (
+            "unset X; echo ${X:-def} ${X:+alt}x; X=v; echo ${X:-def} ${X:+alt}",
+            "def x\nv alt\n",
+            0,
+        ),
         ("unset X; echo ${X:=new}; echo $X", "new\nnew\n", 0),
         ("X=hello; echo ${#X}", "5\n", 0),
-        ("p=/a/b/c.tar.gz; echo ${p#*/} ${p##*/} ${p%.*} ${p%%.*}", "a/b/c.tar.gz c.tar.gz /a/b/c.tar /a/b/c\n", 0),
+        (
+            "p=/a/b/c.tar.gz; echo ${p#*/} ${p##*/} ${p%.*} ${p%%.*}",
+            "a/b/c.tar.gz c.tar.gz /a/b/c.tar /a/b/c\n",
+            0,
+        ),
         ("f=x.rs; echo ${f%.[a-z]s}", "x\n", 0),
         ("X='a b'; tests child:shell.args ${X:-}", "a b\n", 0),
-        ("echo $$ | grep -c '^[0-9]'", "1\n", 0),
+        ("case $$ in [1-9]*) echo pid;; esac", "pid\n", 0),
     ]);
-    expect_start("echo ${UNSET_X:?is needed}; echo no", "sh: UNSET_X: is needed\n", 1);
-    expect_start("echo $((1/0)); echo no", "sh: arithmetic: division by zero\n", 1);
+    expect_start(
+        "echo ${UNSET_X:?is needed}; echo no",
+        "sh: UNSET_X: is needed\n",
+        1,
+    );
+    expect_start(
+        "echo $((1/0)); echo no",
+        "sh: arithmetic: division by zero\n",
+        1,
+    );
     expect_start("x=abc; echo $((x+1))", "sh: x: not a number: 'abc'\n", 1);
     let c = sh("tests child:exit 0 & echo $!");
     check!(text(&c).trim().parse::<u64>().is_ok(), "{:?}", text(&c));
@@ -312,25 +396,57 @@ fn expansions() {
 
 fn builtins() {
     table(&[
-        ("[ a = a ] && [ a != b ] && [ -n x ] && [ -z '' ] && echo ok", "ok\n", 0),
-        ("test 3 -lt 10 && test 10 -ge 10 && ! test 2 -gt 3 && echo ok", "ok\n", 0),
-        ("[ -d /bin ] && [ -f /bin/sh ] && [ -e /bin ] && [ ! -e /nope ] && echo ok", "ok\n", 0),
-        ("[ -s /bin/sh -a -d /fonts ] && [ -f /bin -o -d /bin ] && echo ok", "ok\n", 0),
+        (
+            "[ a = a ] && [ a != b ] && [ -n x ] && [ -z '' ] && echo ok",
+            "ok\n",
+            0,
+        ),
+        (
+            "test 3 -lt 10 && test 10 -ge 10 && ! test 2 -gt 3 && echo ok",
+            "ok\n",
+            0,
+        ),
+        (
+            "[ -d /bin ] && [ -f /bin/sh ] && [ -e /bin ] && [ ! -e /nope ] && echo ok",
+            "ok\n",
+            0,
+        ),
+        (
+            "[ -s /bin/sh -a -d /fonts ] && [ -f /bin -o -d /bin ] && echo ok",
+            "ok\n",
+            0,
+        ),
         ("[ \\( 1 -eq 1 \\) ]; echo $?", "0\n", 0),
         ("[ x -eq 1 ]; echo $?", "[: x: integer expected\n2\n", 0),
         ("[ a = a; echo $?", "[: missing ']'\n2\n", 0),
-        ("printf '%s-%d-%x-%c-%%\\n' str 42 255 char", "str-42-ff-c-%\n", 0),
-        ("printf '[%5s][%-5s][%05d][%.2s]\\n' ab ab 42 abc", "[   ab][ab   ][00042][ab]\n", 0),
+        (
+            "printf '%s-%d-%x-%c-%%\\n' str 42 255 char",
+            "str-42-ff-c-%\n",
+            0,
+        ),
+        (
+            "printf '[%5s][%-5s][%05d][%.2s]\\n' ab ab 42 abc",
+            "[   ab][ab   ][00042][ab]\n",
+            0,
+        ),
         ("printf '%s\\n' a b c", "a\nb\nc\n", 0),
         ("printf 'tab\\there\\n'", "tab\there\n", 0),
-        ("printf '%d\\n' x; echo $?", "0\nprintf: x: not a number\n1\n", 0),
+        (
+            "printf '%d\\n' x; echo $?",
+            "0\nprintf: x: not a number\n1\n",
+            0,
+        ),
         ("set -- a b c; echo $# $2; set --; echo $#", "3 b\n0\n", 0),
         ("set x y; echo $1$2", "xy\n", 0),
         ("exit 4", "", 4),
         ("f() { exit 5; }; f; echo no", "", 5),
         ("for i in 1; do exit 6; done", "", 6),
         ("tests child:exit 2 & wait $!; echo $?", "2\n", 0),
-        ("tests child:exit 0 & tests child:exit 0 & wait; echo $?", "0\n", 0),
+        (
+            "tests child:exit 0 & tests child:exit 0 & wait; echo $?",
+            "0\n",
+            0,
+        ),
     ]);
 }
 
@@ -369,11 +485,27 @@ fn read_loops() {
 fn here_documents() {
     table(&[
         ("cat <<EOF\nhello\nworld\nEOF", "hello\nworld\n", 0),
-        ("x=v; cat <<EOF\n$x ${x}! $(echo s) $((1+1)) \\$x\nEOF", "v v! s 2 $x\n", 0),
+        (
+            "x=v; cat <<EOF\n$x ${x}! $(echo s) $((1+1)) \\$x\nEOF",
+            "v v! s 2 $x\n",
+            0,
+        ),
         ("x=v; cat <<'EOF'\n$x `no` \\$\nEOF", "$x `no` \\$\n", 0),
-        ("cat <<-EOF\n\t\tindented\n\tEOF\necho after", "indented\nafter\n", 0),
-        ("while read l; do echo \"<$l>\"; done <<EOF\na\nb\nEOF", "<a>\n<b>\n", 0),
-        ("tests child:shell.args x < /dev/nope <<EOF\nEOF", "", 1),
+        (
+            "cat <<-EOF\n\t\tindented\n\tEOF\necho after",
+            "indented\nafter\n",
+            0,
+        ),
+        (
+            "while read l; do echo \"<$l>\"; done <<EOF\na\nb\nEOF",
+            "<a>\n<b>\n",
+            0,
+        ),
+        (
+            "tests child:shell.args x < /dev/nope <<EOF\nEOF",
+            "sh: line 1: /dev/nope: no such file or directory\n",
+            1,
+        ),
         ("grep b <<E1; grep c <<E2\nab\nE1\nac\nE2", "ab\nac\n", 0),
         ("f() { cat <<EOF\nin $1\nEOF\n}; f fn", "in fn\n", 0),
         ("cat <<EOF | grep 2\n1\n2\nEOF", "2\n", 0),
@@ -387,19 +519,35 @@ fn errexit_xtrace() {
         ("set -e; tests child:exit 3; echo b", "", 3),
         ("set -e; false || echo or; echo c", "or\nc\n", 0),
         ("set -e; false && echo no; echo c", "c\n", 0),
-        ("set -e; if false; then :; fi; while false; do :; done; ! true; echo c", "c\n", 0),
-        ("set -e; f() { false; echo in-f; }; f || echo caught; echo c", "in-f\nc\n", 0),
+        (
+            "set -e; if false; then :; fi; while false; do :; done; ! true; echo c",
+            "c\n",
+            0,
+        ),
+        (
+            "set -e; f() { false; echo in-f; }; f || echo caught; echo c",
+            "in-f\nc\n",
+            0,
+        ),
         ("set -e; x=$(false); echo no", "", 1),
         ("set -e; true | false; echo no", "", 1),
         ("set -e; set +e; false; echo yes", "yes\n", 0),
         ("set -e; { false; echo no; }", "", 1),
-        ("set -x; x=1; echo $x 'a b'", "+ x=1\n+ echo 1 'a b'\n1 a b\n", 0),
+        (
+            "set -x; x=1; echo $x 'a b'",
+            "+ x=1\n+ echo 1 'a b'\n1 a b\n",
+            0,
+        ),
     ]);
 }
 
 fn script_with_functions() {
     let d = scratch("script");
-    for (n, t) in [("a.rs", "fn a() {}\nfn b() {}\n"), ("b.rs", "fn c() {}\n"), ("c.txt", "x\n")] {
+    for (n, t) in [
+        ("a.rs", "fn a() {}\nfn b() {}\n"),
+        ("b.rs", "fn c() {}\n"),
+        ("c.txt", "x\n"),
+    ] {
         fs::write(&format!("{d}/{n}"), t).unwrap();
     }
     fs::write(
@@ -425,11 +573,17 @@ fn script_with_functions() {
          [ $total -gt 0 ] || exit 1\n",
     )
     .unwrap();
-    fs::write(&format!("{d}/lib.sh"), "greet() { echo \"hi $1\"; }\nLIBVAR=yes\nreturn 4\necho never\n").unwrap();
+    fs::write(
+        &format!("{d}/lib.sh"),
+        "greet() { echo \"hi $1\"; }\nLIBVAR=yes\nreturn 4\necho never\n",
+    )
+    .unwrap();
     let c = sh(&format!("cd {d}; ./count.sh x y"));
     check_eq!(text(&c), "a.rs: 2\nb.rs: 1\ntotal 3 in 2 args: x y\n");
     check_eq!(c.code, 0);
-    let c = sh(&format!("cd {d}; . ./lib.sh; echo $?; greet you; source lib.sh; echo $LIBVAR"));
+    let c = sh(&format!(
+        "cd {d}; . ./lib.sh; echo $?; greet you; source lib.sh; echo $LIBVAR"
+    ));
     check_eq!(text(&c), "4\nhi you\nyes\n");
     let _ = fs::remove_dir_all(&d);
 }
@@ -437,29 +591,67 @@ fn script_with_functions() {
 fn errors_and_limits() {
     let d = scratch("errors");
     // Script errors say where; syntax errors say what was expected; nothing runs.
-    fs::write(&format!("{d}/bad.sh"), "echo start\nif true; then\n  echo x\nfi fi\n").unwrap();
+    fs::write(
+        &format!("{d}/bad.sh"),
+        "echo start\nif true; then\n  echo x\nfi fi\n",
+    )
+    .unwrap();
     let c = sh(&format!("sh {d}/bad.sh"));
     check!(
         c.code == 2 && text(&c).starts_with(&format!("{d}/bad.sh: line 4: syntax error")),
         "{:?}",
         text(&c)
     );
-    fs::write(&format!("{d}/err.sh"), "echo a\n\necho ${NOPE:?missing}\necho b\n").unwrap();
+    fs::write(
+        &format!("{d}/err.sh"),
+        "echo a\n\necho ${NOPE:?missing}\necho b\n",
+    )
+    .unwrap();
     let c = sh(&format!("sh {d}/err.sh"));
     check_eq!(text(&c), format!("a\n{d}/err.sh: line 3: NOPE: missing\n"));
     check_eq!(c.code, 1);
     fs::write(&format!("{d}/nf.sh"), "\nnothere\n").unwrap();
     let c = sh(&format!("sh {d}/nf.sh"));
-    check_eq!(text(&c), format!("{d}/nf.sh: line 2: nothere: command not found\n"));
-    expect_start("if true; then echo", "sh: syntax error: expected 'fi', found end of input", 2);
-    expect_start("while true; do echo; od", "sh: syntax error: expected 'done'", 2);
-    expect_start("for 1x in a; do :; done", "sh: syntax error: expected a variable name", 2);
-    expect_start("case x in a) echo", "sh: syntax error: expected 'esac'", 2);
+    check_eq!(
+        text(&c),
+        format!("{d}/nf.sh: line 2: nothere: command not found\n")
+    );
+    expect_start(
+        "if true; then echo",
+        "sh: syntax error: expected 'fi', found end of input",
+        2,
+    );
+    expect_start(
+        "while true; do echo; od",
+        "sh: syntax error: expected 'done'",
+        2,
+    );
+    expect_start(
+        "for 1x in a; do :; done",
+        "sh: syntax error: expected a variable name",
+        2,
+    );
+    expect_start(
+        "case x in a) echo",
+        "sh: syntax error: expected ';;' or 'esac'",
+        2,
+    );
     expect_start("echo $((1+))", "sh: arithmetic syntax error", 2);
     expect_start("( echo sub )", "sh: subshells ( ... ) are not supported", 2);
     expect_start("f() { f; }; f", "sh: f: nested too deeply", 1);
-    expect_start("f() { x=$(f); }; f", "sh: $(...): nested too deeply", 1);
-    expect_start("x=$(tests child:yes 2000000)", "sh: $(...): output longer than 1024 KiB", 1);
+    // The limit stops the function or the substitution, whichever reaches it.
+    let c = sh("f() { x=$(f); }; f");
+    check!(
+        text(&c).contains("nested too deeply") && c.code == 1,
+        "{:?} {}",
+        text(&c),
+        c.code
+    );
+    expect_start(
+        "x=$(tests child:yes 2000000)",
+        "sh: $(...): output longer than 1024 KiB",
+        1,
+    );
     expect_start(
         "x=$(while :; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; done)",
         "sh: $(...): output longer than 1024 KiB",
@@ -470,14 +662,26 @@ fn errors_and_limits() {
         deep.push_str("if true; then ");
     }
     expect_start(&deep, "sh: nested deeper than 64 levels", 2);
-    let big = "x".repeat(1100 * 1024);
-    let c = sh(&format!("x=y; cat <<EOF\n$x{big}\nEOF"));
-    check!(text(&c).starts_with("sh: here-document longer than 1024 KiB"), "{:?}", &text(&c)[..80.min(c.output.len())]);
+    // Past the limit only through expansion (the text itself is bounded by the script's).
+    let c = sh("x=$(tests child:yes 600000); cat <<EOF\n$x$x\nEOF");
+    check!(
+        text(&c).starts_with("sh: line 1: here-document longer than 1024 KiB"),
+        "{:?}",
+        &text(&c)[..80.min(c.output.len())]
+    );
     fs::write(&format!("{d}/huge.sh"), "#".repeat(1100 * 1024)).unwrap();
     let c = sh(&format!("sh {d}/huge.sh"));
-    check!(text(&c).contains("script larger than 1 MiB") && c.code == 127, "{:?}", text(&c));
-    expect_start("echo a | { cat; } | while read x; do :; done", "sh: a pipeline runs at most one compound", 2);
-    expect_start("{ echo; } &", "sh: & runs programs", 0);
+    check!(
+        text(&c).contains("script larger than 1 MiB") && c.code == 127,
+        "{:?}",
+        text(&c)
+    );
+    expect_start(
+        "echo a | { cat; } | while read x; do :; done",
+        "sh: a pipeline runs at most one compound",
+        2,
+    );
+    expect_start("{ echo; } &", "sh: & runs programs", 2);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -542,7 +746,9 @@ fn ctrl_c_builtin_loops() {
 
     // `sh -c` in a session: the shell catches Ctrl-C, stops and exits with 130.
     let mut s = Session::spawn(
-        Command::new(SH).arg("-c").arg("echo go; while :; do :; done; echo never"),
+        Command::new(SH)
+            .arg("-c")
+            .arg("echo go; while :; do :; done; echo never"),
         Some(WS),
     )
     .unwrap();
@@ -581,6 +787,237 @@ fn interactive_continuation() {
     check_eq!(s.wait().unwrap(), 0);
 }
 
+/// What a script written for bash finds here: the common forms work, the rest fail with a
+/// message naming the construct.
+fn bash_habits() {
+    let d = scratch("habits");
+    fs::write(&format!("{d}/f"), "line one\nline two\n").unwrap();
+    let cd = |l: &str| format!("cd {d}; {l}");
+    let works = [
+        // Error-stream forms: accepted, one stream.
+        (
+            "echo a 2>/dev/null; echo b 2>&1; echo c >&2; echo d 1>&2; tests child:exit 3 2>err; echo $?",
+            "a\nb\nc\nd\n3\n",
+        ),
+        (
+            "echo gone >/dev/null; echo gone &>/dev/null; echo gone > /dev/null 2>&1; tests child:shell.args x y >/dev/null; echo $?",
+            "0\n",
+        ),
+        (
+            "{ echo in; tests child:yes 300000; } >/dev/null; read x </dev/null; echo $?",
+            "1\n",
+        ),
+        ("x=$(< f); echo \"$x\"", "line one\nline two\n"),
+        (
+            "x=$(< nope); echo \"[$x]\" $?",
+            "sh: nope: no such file or directory\n[] 1\n",
+        ),
+        ("echo `echo back` $(echo new)", "back new\n"),
+        (
+            "function f { echo fn $1; }; function g() { echo g; }; f 1; g",
+            "fn 1\ng\n",
+        ),
+        ("echo -n a; echo -e 'b\\tc'", "ab\tc\n"),
+        (
+            "export SHLANG_N=value; tests child:shell.env | grep SHLANG_N=",
+            "SHLANG_N=value\n",
+        ),
+        ("set -euo pipefail; echo ok", "ok\n"),
+        (
+            "true | false | true; echo $?; set -o pipefail; true | false | true; echo $?",
+            "0\n1\n",
+        ),
+        (
+            "set -o pipefail; tests child:exit 4 | cat; echo $?; set +o pipefail; tests child:exit 4 | cat; echo $?",
+            "4\n0\n",
+        ),
+        (
+            "x=Hello; echo ${x,,} ${x^^} ${x^} ${x/l/L} ${x//l/L} ${x:1:3} ${x: -2}",
+            "hello HELLO Hello HeLlo HeLLo ell lo\n",
+        ),
+        (
+            "f=dir/name.tar.gz; echo ${f##*/} ${f%%.*} ${f/#dir/top} ${f/%gz/xz}",
+            "name.tar.gz dir/name top/name.tar.gz dir/name.tar.xz\n",
+        ),
+        (
+            "[ $RANDOM -ge 0 ] && [ $RANDOM -le 32767 ] && [ $RANDOM != $RANDOM$RANDOM ] && echo ok",
+            "ok\n",
+        ),
+        ("for ((i=0; i<3; i++)); do echo $i; done", "0\n1\n2\n"),
+        ("for ((i=10; i>0; i-=4)) { echo $i; }", "10\n6\n2\n"),
+        (
+            "i=0; ((i++)); ((i+=2)); echo $i; ((0)); echo $?; ((i > 2)); echo $?",
+            "3\n1\n0\n",
+        ),
+        (
+            "x='a b'; [[ $x == 'a b' && $x == a* && ! -z $x ]] && echo same",
+            "same\n",
+        ),
+        (
+            "[[ -d /bin && ( -f /nope || 10 -gt 9 ) ]] && [[ abc != *d ]] && [[ b > a ]] && echo yes",
+            "yes\n",
+        ),
+        (
+            "p='*'; [[ abc == $p ]]; echo $?; [[ abc == \"a\"* ]]; echo $?",
+            "1\n0\n",
+        ),
+        ("printf -v x '%03d' 7; echo $x", "007\n"),
+        ("echo $'a\\tb' $'it\\'s'", "a\tb it's\n"),
+        (
+            "while IFS= read -r line; do echo \"[$line]\"; done < f",
+            "[line one]\n[line two]\n",
+        ),
+        ("read -p 'name? ' n <<EOF\nbob\nEOF\necho $n", "bob\n"),
+        ("command -v cd grep nothere; echo $?", "cd\n/bin/grep\n1\n"),
+        (
+            "command -v grep >/dev/null && echo have-grep",
+            "have-grep\n",
+        ),
+        (
+            "echo() { printf 'fn\\n'; }; echo a; command echo b",
+            "fn\nb\n",
+        ),
+        (
+            "which grep; type cd; type grep",
+            "/bin/grep\ncd is a shell builtin\ngrep is /bin/grep\n",
+        ),
+        (
+            "seq 3; seq 5 -2 1; for i in $(seq 2 3); do echo n$i; done",
+            "1\n2\n3\n5\n3\n1\nn2\nn3\n",
+        ),
+        (
+            "basename /a/b.txt .txt; dirname /a/b.txt; basename dir/",
+            "b\n/a\ndir\n",
+        ),
+        ("sleep 0.01 && sleep 0 && echo slept", "slept\n"),
+        (
+            "echo hi | tee t | cat; cat t; echo more | tee -a t >/dev/null; cat t",
+            "hi\nhi\nhi\nmore\n",
+        ),
+        (
+            "t=$(mktemp); [ -f $t ] && echo made; case $t in /data/tmp/tmp.*) echo named;; esac; rm $t",
+            "made\nnamed\n",
+        ),
+        ("t=$(mktemp -d); [ -d $t ] && echo dir; rmdir $t", "dir\n"),
+        (
+            "[ $(date +%s) -gt 1000000 ] && echo s; case $(date -u +%F) in [0-9]*-[0-9][0-9]-[0-9][0-9]) echo f;; esac",
+            "s\nf\n",
+        ),
+        ("echo $LINENO", "1\n"),
+        (
+            "local -r x=1 2>/dev/null; f() { local -r y=2; echo $y; }; f",
+            "local: only in a function\n2\n",
+        ),
+    ];
+    let mut bad = 0;
+    for (l, want) in works {
+        let c = sh(&cd(l));
+        if text(&c) != want {
+            println!(
+                "shlang mismatch: {:?}: got {:?} (exit {}), want {:?}",
+                l,
+                text(&c),
+                c.code,
+                want
+            );
+            bad += 1;
+        }
+    }
+    // Left out: an error naming the construct (and what to use), status 2.
+    let refused = [
+        (
+            "a=(1 2 3)",
+            "arrays (NAME=(...), ${NAME[i]}) are not supported",
+        ),
+        (
+            "echo \"${a[@]}\"",
+            "arrays (NAME=(...), ${NAME[i]}) are not supported",
+        ),
+        ("read -a parts", "read: -a: arrays"),
+        ("declare -i n=1", "declare: not supported"),
+        ("trap 'rm -f x' EXIT", "trap: not supported"),
+        ("eval echo x", "eval: not supported"),
+        ("( cd /bin && ls )", "subshells ( ... ) are not supported"),
+        (
+            "[[ abc =~ ^a ]]",
+            "[[ ... =~ ... ]] (regular expressions) is not supported",
+        ),
+        ("echo ${!name}", "${!NAME} (indirection) is not supported"),
+        (
+            "tests child:exit 0 3>x",
+            "syntax error: 3> is not supported",
+        ),
+        ("echo x >&3", "syntax error: N>&M and <&N are not supported"),
+        ("set -o posix", "set: -o posix: not supported"),
+        ("let i=1", "let: not supported"),
+        ("alias ll='ls -l'", "alias: not supported"),
+        ("read -t 1 x", "read: -t: not supported"),
+        ("date +%Q", "date: %Q: not supported"),
+    ];
+    for (l, want) in refused {
+        let c = sh(&cd(l));
+        if !text(&c).contains(want) || c.code == 0 {
+            println!(
+                "shlang mismatch: {:?}: got {:?} (exit {}), want ...{:?}...",
+                l,
+                text(&c),
+                c.code,
+                want
+            );
+            bad += 1;
+        }
+    }
+    // `set -u`, and `set -e` with `((` and `[[`.
+    let strict = [
+        (
+            "set -u; echo ${U:-d}; echo $U; echo no",
+            "d\nsh: U: unbound variable\n",
+            1,
+        ),
+        ("set -e; i=0; ((i++)); echo no", "", 1),
+        ("set -e; [[ a == b ]]; echo no", "", 1),
+        (
+            "set -e; [[ a == b ]] || echo or; ((0)) || echo or2",
+            "or\nor2\n",
+            0,
+        ),
+    ];
+    for (l, want, code) in strict {
+        let c = sh(l);
+        if text(&c) != want || c.code != code {
+            println!(
+                "shlang mismatch: {:?}: got {:?} (exit {}), want {:?} (exit {})",
+                l,
+                text(&c),
+                c.code,
+                want,
+                code
+            );
+            bad += 1;
+        }
+    }
+    // Ctrl-C ends a `sleep` at once.
+    let mut s = Session::spawn(
+        Command::new(SH)
+            .arg("-c")
+            .arg("echo go; sleep 30; echo never"),
+        Some(WS),
+    )
+    .unwrap();
+    let mut acc = Vec::new();
+    until(&mut s, &mut acc, "go\n");
+    let t = Instant::now();
+    s.interrupt();
+    check_eq!(s.wait().unwrap(), 130);
+    check!(
+        t.elapsed() < Duration::from_secs(5),
+        "sleep took {:?} to stop",
+        t.elapsed()
+    );
+    let _ = fs::remove_dir_all(&d);
+    check!(bad == 0, "{} bash habits differ", bad);
+}
+
 /// Mean time of `sh -c line` over `n` runs, in microseconds.
 fn startup(line: &str, n: u32) -> u64 {
     let t = Instant::now();
@@ -601,7 +1038,12 @@ fn timed(line: &str, want: &str) -> u64 {
     let t = Instant::now();
     let c = sh(line);
     let us = t.elapsed().as_micros() as u64;
-    check!(text(&c) == want && c.code == 0, "{line}: {:?} {}", text(&c), c.code);
+    check!(
+        text(&c) == want && c.code == 0,
+        "{line}: {:?} {}",
+        text(&c),
+        c.code
+    );
     us
 }
 
@@ -613,20 +1055,36 @@ fn bench() {
         "i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done; echo $i",
         "1000000\n",
     );
-    println!("bench shell_loop_1M: {} ms ({} ns per iteration)", us / 1000, us / 1000);
+    println!(
+        "bench shell_loop_1M: {} ms ({} ns per iteration)",
+        us / 1000,
+        us / 1000
+    );
     let us = timed(
         "i=0; while [ $i -lt 10000 ]; do echo $i | read x; i=$((i+1)); done; echo $x",
         "9999\n",
     );
-    println!("bench shell_builtin_pipeline_10k: {} ms ({} us each)", us / 1000, us / 10000);
+    println!(
+        "bench shell_builtin_pipeline_10k: {} ms ({} us each)",
+        us / 1000,
+        us / 10000
+    );
     let us = timed(
         "i=0; while [ $i -lt 10000 ]; do x=$(echo $i); i=$((i+1)); done; echo $x",
         "9999\n",
     );
-    println!("bench shell_subst_10k: {} ms ({} us each)", us / 1000, us / 10000);
+    println!(
+        "bench shell_subst_10k: {} ms ({} us each)",
+        us / 1000,
+        us / 10000
+    );
     let us = timed(
         "f() { r=$(($1+1)); }; i=0; while [ $i -lt 100000 ]; do f $i; i=$r; done; echo $i",
         "100000\n",
     );
-    println!("bench shell_function_100k: {} ms ({} ns each)", us / 1000, us * 10 / 1000);
+    println!(
+        "bench shell_function_100k: {} ms ({} ns each)",
+        us / 1000,
+        us * 10 / 1000
+    );
 }

@@ -12,6 +12,11 @@
 //! With up to four arguments the POSIX rules by count apply (so `[ -n ]` and `[ = ]` test a
 //! string); past that, a precedence parser. The result is the status: 0 true, 1 false, 2 for
 //! an error (with a message).
+//!
+//! `[[ EXPRESSION ]]` ([`double`]): the same tests, with `&&`, `||`, `!`, `( )`, and `==`/`=`/
+//! `!=` matching the right side as a pattern (`*`, `?`, `[...]` written unquoted in it; what a
+//! variable or a substitution produces stays literal, as everywhere in this shell). Words are
+//! never split nor matched against files. No `-a`/`-o`, no `=~`.
 
 use alloc::format;
 use alloc::string::String;
@@ -58,6 +63,134 @@ pub fn test(args: &[&str], stat: &mut Stat) -> Result<bool, String> {
                 Some(x) => Err(format!("{x}: unexpected argument")),
             }
         }
+    }
+}
+
+/// One word of `[[ ... ]]` after expansion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub text: String,
+    /// Written unquoted as an operator (`&&`, `-f`, `==`...).
+    pub op: bool,
+    /// The right side of `==`, `=`, `!=`: the pattern (see [`crate::glob`]).
+    pub pattern: Option<String>,
+}
+
+/// The words that are operators in `[[ ... ]]` when written unquoted.
+pub fn is_double_op(w: &str) -> bool {
+    matches!(w, "&&" | "||" | "!" | "(" | ")")
+        || (is_unary(w) || is_binary(w)) && !matches!(w, "-a" | "-o")
+}
+
+/// Evaluates `[[ items ]]`.
+pub fn double(items: &[Item], stat: &mut Stat) -> Result<bool, String> {
+    let mut d = D {
+        a: items,
+        i: 0,
+        depth: 0,
+    };
+    let v = d.or(stat)?;
+    match items.get(d.i) {
+        None => Ok(v),
+        Some(x) => Err(format!("{}: unexpected word", x.text)),
+    }
+}
+
+struct D<'a> {
+    a: &'a [Item],
+    i: usize,
+    depth: usize,
+}
+
+impl D<'_> {
+    fn is(&self, k: usize, op: &str) -> bool {
+        self.a.get(k).is_some_and(|x| x.op && x.text == op)
+    }
+
+    fn or(&mut self, stat: &mut Stat) -> Result<bool, String> {
+        let mut v = self.and(stat)?;
+        while self.is(self.i, "||") {
+            self.i += 1;
+            let r = self.and(stat)?;
+            v = v || r;
+        }
+        Ok(v)
+    }
+
+    fn and(&mut self, stat: &mut Stat) -> Result<bool, String> {
+        let mut v = self.not(stat)?;
+        while self.is(self.i, "&&") {
+            self.i += 1;
+            let r = self.not(stat)?;
+            v = v && r;
+        }
+        Ok(v)
+    }
+
+    fn not(&mut self, stat: &mut Stat) -> Result<bool, String> {
+        let mut neg = false;
+        while self.is(self.i, "!") {
+            self.i += 1;
+            neg = !neg;
+        }
+        self.primary(stat).map(|v| v != neg)
+    }
+
+    fn primary(&mut self, stat: &mut Stat) -> Result<bool, String> {
+        let Some(x) = self.a.get(self.i) else {
+            return Err(String::from("expression expected"));
+        };
+        if self.is(self.i, "(") {
+            self.i += 1;
+            self.depth += 1;
+            if self.depth > DEPTH_MAX {
+                return Err(String::from("too many '('"));
+            }
+            let v = self.or(stat)?;
+            self.depth -= 1;
+            if !self.is(self.i, ")") {
+                return Err(String::from("')' expected"));
+            }
+            self.i += 1;
+            return Ok(v);
+        }
+        let ends = |d: &Self, k: usize| {
+            d.a.get(k).is_none() || d.is(k, "&&") || d.is(k, "||") || d.is(k, ")")
+        };
+        if x.op && is_unary(&x.text) && !ends(self, self.i + 1) {
+            let arg = &self.a[self.i + 1].text;
+            self.i += 2;
+            let mut t = T {
+                a: &[],
+                i: 0,
+                depth: 0,
+            };
+            return t.unary(&x.text, arg, stat);
+        }
+        if let (Some(op), Some(y)) = (self.a.get(self.i + 1), self.a.get(self.i + 2))
+            && op.op
+            && is_binary(&op.text)
+            && !matches!(op.text.as_str(), "-a" | "-o")
+        {
+            self.i += 3;
+            return match (op.text.as_str(), &y.pattern) {
+                ("==" | "=", Some(p)) => Ok(crate::glob::matches_name(p, &x.text)),
+                ("!=", Some(p)) => Ok(!crate::glob::matches_name(p, &x.text)),
+                _ => {
+                    let mut t = T {
+                        a: &[],
+                        i: 0,
+                        depth: 0,
+                    };
+                    t.binary(&x.text, &op.text, &y.text)
+                }
+            };
+        }
+        if x.op && !matches!(x.text.as_str(), "&&" | "||" | ")") || !x.op {
+            self.i += 1;
+            return Ok(!x.text.is_empty());
+        }
+        Err(format!("{}: unexpected", x.text))
     }
 }
 

@@ -5,7 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sh::syntax::valid_name;
+use sh::syntax::{self, valid_name};
 use sh::{cond, printf, read};
 use vibe_rt::abi::WaitItem;
 use vibe_rt::abi::signals;
@@ -113,14 +113,6 @@ impl Shell {
     }
 
     fn test(&mut self, name: &str, args: &[&str]) -> i32 {
-        let mut stat = |p: &str| -> Option<(bool, u64)> {
-            if p.is_empty() {
-                return None;
-            }
-            fs::metadata(&env::absolute(p))
-                .ok()
-                .map(|m| (m.is_dir(), m.size))
-        };
         match cond::test(args, &mut stat) {
             Ok(v) => !v as i32,
             Err(m) => {
@@ -130,13 +122,30 @@ impl Shell {
         }
     }
 
-    /// `read [-r] [NAME...]`; `None` on Ctrl-C.
+    /// `read [-r] [-p PROMPT] [NAME...]`; `None` on Ctrl-C.
     fn read(&mut self, args: &[&str]) -> Option<i32> {
         let mut raw = false;
+        let mut prompt = None;
         let mut names: Vec<&str> = Vec::new();
-        for a in args {
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
             match *a {
                 "-r" if names.is_empty() => raw = true,
+                "-p" if names.is_empty() => match it.next() {
+                    Some(p) => prompt = Some(*p),
+                    None => {
+                        out!(self, "read: -p: needs a prompt\n");
+                        return Some(2);
+                    }
+                },
+                "-a" if names.is_empty() => {
+                    out!(self, "read: -a: {}\n", syntax::NO_ARRAYS);
+                    return Some(2);
+                }
+                o if names.is_empty() && o.starts_with('-') && o.len() > 1 => {
+                    out!(self, "read: {}: not supported (only -r and -p)\n", o);
+                    return Some(2);
+                }
                 n if valid_name(n) => names.push(n),
                 n => {
                     out!(self, "read: {}: not a valid name\n", n);
@@ -146,6 +155,13 @@ impl Shell {
         }
         if names.is_empty() {
             names.push("REPLY");
+        }
+        // Shown to a person typing only.
+        if let Some(p) = prompt
+            && self.typed_input()
+        {
+            let _ = self.write_out(p.as_bytes());
+            self.flush_out();
         }
         let (line, end) = self.read_line(raw)?;
         if end && line.is_empty() {
@@ -166,14 +182,32 @@ impl Shell {
         Some(end as i32)
     }
 
+    /// `printf [-v NAME] FORMAT [ARGUMENTS...]`.
     fn printf(&mut self, args: &[&str]) -> i32 {
+        let (var, args) = match args {
+            ["-v", n, rest @ ..] => (Some(*n), rest),
+            ["--", rest @ ..] => (None, rest),
+            _ => (None, args),
+        };
         let Some((f, rest)) = args.split_first() else {
-            out!(self, "usage: printf FORMAT [ARGUMENTS...]\n");
+            out!(self, "usage: printf [-v NAME] FORMAT [ARGUMENTS...]\n");
             return 2;
         };
         let mut buf = Vec::new();
         let e = printf::printf(f, rest, &mut buf);
-        let _ = self.write_out(&buf);
+        match var {
+            Some(n) => {
+                buf.retain(|&b| b != 0);
+                let v = String::from_utf8_lossy(&buf);
+                if !valid_name(n) || self.vars.set(n, &v).is_err() {
+                    out!(self, "printf: -v {}: not a valid name\n", n);
+                    return 2;
+                }
+            }
+            None => {
+                let _ = self.write_out(&buf);
+            }
+        }
         match e {
             Some(m) => {
                 out!(self, "{}\n", m);
@@ -183,7 +217,8 @@ impl Shell {
         }
     }
 
-    /// `set` (lists the variables), `set -e|+e|-x|+x...`, `set -- args`, `set args`.
+    /// `set` (lists the variables), `set -e|+e|-u|+u|-x|+x...`, `set -o|+o OPTION`,
+    /// `set -- args`, `set args`.
     fn set(&mut self, args: &[&str]) -> i32 {
         if args.is_empty() {
             let mut s = String::new();
@@ -208,17 +243,51 @@ impl Shell {
                 Some(b'+') if a.len() > 1 => (false, &a[1..]),
                 _ => break,
             };
+            i += 1;
             for c in flags.chars() {
                 match c {
                     'e' => self.errexit = on,
                     'x' => self.xtrace = on,
+                    'u' => self.nounset = on,
+                    'o' => {
+                        let Some(name) = args.get(i) else {
+                            let opts = [
+                                ("errexit", self.errexit),
+                                ("nounset", self.nounset),
+                                ("pipefail", self.pipefail),
+                                ("xtrace", self.xtrace),
+                            ];
+                            for (n, v) in opts {
+                                out!(self, "{:<10}{}\n", n, if v { "on" } else { "off" });
+                            }
+                            return 0;
+                        };
+                        i += 1;
+                        match *name {
+                            "errexit" => self.errexit = on,
+                            "xtrace" => self.xtrace = on,
+                            "nounset" => self.nounset = on,
+                            "pipefail" => self.pipefail = on,
+                            n => {
+                                out!(
+                                    self,
+                                    "set: -o {}: not supported (errexit, nounset, pipefail, xtrace)\n",
+                                    n
+                                );
+                                return 2;
+                            }
+                        }
+                    }
                     _ => {
-                        out!(self, "set: -{}: not supported (only -e and -x)\n", c);
+                        out!(
+                            self,
+                            "set: -{}: not supported (-e, -u, -x, -o errexit|nounset|pipefail|xtrace)\n",
+                            c
+                        );
                         return 2;
                     }
                 }
             }
-            i += 1;
         }
         if i < args.len() || args.last() == Some(&"--") {
             let mut p = alloc::vec![self.params[0].clone()];
@@ -290,6 +359,16 @@ impl Shell {
             }
         }
     }
+}
+
+/// What `test -e/-f/-d/-s` need about a path.
+pub fn stat(p: &str) -> Option<(bool, u64)> {
+    if p.is_empty() {
+        return None;
+    }
+    fs::metadata(&env::absolute(p))
+        .ok()
+        .map(|m| (m.is_dir(), m.size))
 }
 
 /// An optional numeric argument: `Some(None)` if absent, `None` if not a number.

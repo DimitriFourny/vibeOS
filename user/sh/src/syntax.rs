@@ -122,13 +122,34 @@ pub enum ParamOp {
     Prefix { longest: bool },
     /// `${NAME%pat}`, `${NAME%%pat}`: without the shortest / longest matching suffix.
     Suffix { longest: bool },
+    /// `${NAME/pat/rep}` (first match), `${NAME//pat/rep}` (all), `${NAME/#pat/rep}` (at the
+    /// start), `${NAME/%pat/rep}` (at the end): the longest match is replaced.
+    Replace { all: bool, anchor: Anchor },
+    /// `${NAME^^}`, `${NAME,,}` (all), `${NAME^}`, `${NAME,}` (the first character).
+    Case { upper: bool, all: bool },
+    /// `${NAME:offset}`, `${NAME:offset:length}` (in characters; arithmetic; a negative
+    /// offset counts from the end, a negative length stops that far from the end).
+    Slice,
+}
+
+/// Where `${NAME/pat/rep}` may match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    Any,
+    Start,
+    End,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub name: ParamName,
     pub op: ParamOp,
+    /// The word, or the pattern (`#`, `%`, `/`).
     pub word: Word,
+    /// `/`: the replacement.
+    pub rep: Word,
+    /// `:offset:length`.
+    pub slice: Option<Box<(Arith, Option<Arith>)>>,
     /// Inside double quotes.
     pub quoted: bool,
 }
@@ -252,6 +273,17 @@ pub enum Kind {
     Case { word: Word, arms: Vec<CaseArm> },
     /// `name() compound`: defines a function.
     Function(Rc<Function>),
+    /// `((expression))`: status 0 if it is not zero.
+    Arith(Arith),
+    /// `for ((init; cond; step)); do b; done` (a missing condition is true).
+    ArithFor {
+        init: Option<Arith>,
+        cond: Option<Arith>,
+        step: Option<Arith>,
+        body: List,
+    },
+    /// `[[ expression ]]`: its words, unexpanded (see [`crate::cond`]).
+    Test(Vec<Word>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,8 +350,11 @@ pub enum Error {
     Missing(&'static str),
     /// A redirection without a file name (the operator).
     NoTarget(&'static str),
-    /// `2>`, `2>>`, `1<`...: there is one output stream.
-    NumberedRedirection,
+    /// `3>`, `2<`, `1<`...: a stream number other than the forms accepted for
+    /// compatibility (the number, the operator).
+    NumberedRedirection(u32, char),
+    /// `>&3`, `<&0`, `2>&-`...
+    Duplication,
     /// More than [`PIPELINE_MAX`] commands in a pipeline.
     PipelineTooLong,
     /// More than [`TEXT_MAX`] bytes.
@@ -336,6 +371,8 @@ pub enum Error {
     HereDoc,
     /// `$((...))` is not a valid expression (why).
     Arith(&'static str),
+    /// A bash construct the shell does not have (the whole message: what, and what to use).
+    Unsupported(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -345,8 +382,15 @@ impl fmt::Display for Error {
             Error::BadSubstitution => f.write_str("bad ${...} substitution"),
             Error::Missing(op) => write!(f, "syntax error: missing command around '{op}'"),
             Error::NoTarget(op) => write!(f, "syntax error: '{op}' needs a file name"),
-            Error::NumberedRedirection => f.write_str(
-                "numbered redirections (2>) are not supported: programs have one output stream",
+            Error::NumberedRedirection(fd, op) => write!(
+                f,
+                "syntax error: {fd}{op} is not supported: there is one input and one output \
+                 stream ({COMPAT})"
+            ),
+            Error::Duplication => write!(
+                f,
+                "syntax error: N>&M and <&N are not supported: there is one output stream \
+                 ({COMPAT})"
             ),
             Error::PipelineTooLong => write!(f, "pipeline longer than {PIPELINE_MAX} commands"),
             Error::TooLong => write!(f, "input longer than {TEXT_MAX} bytes"),
@@ -358,9 +402,19 @@ impl fmt::Display for Error {
             Error::TooDeep => write!(f, "nested deeper than {DEPTH_MAX} levels"),
             Error::HereDoc => f.write_str("here-document has no end line"),
             Error::Arith(why) => write!(f, "arithmetic syntax error: {why}"),
+            Error::Unsupported(m) => f.write_str(m),
         }
     }
 }
+
+pub const NO_ARRAYS: &str = "arrays (NAME=(...), ${NAME[i]}) are not supported: use a \
+     list in one string and `for x in $(...)`, or positional parameters (set -- a b c; \"$@\")";
+pub const NO_INDIRECT: &str = "${!NAME} (indirection) is not supported";
+pub const NO_REGEX: &str = "[[ ... =~ ... ]] (regular expressions) is not supported: use \
+     == with a pattern (*, ?, [...]), case, or grep";
+
+/// The error-stream forms that are accepted and do nothing.
+const COMPAT: &str = "accepted for compatibility, as nothing: 2>FILE, 2>>FILE, 2>&1, >&2, 1>&2";
 
 /// An [`Error`] with where it was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,6 +746,16 @@ impl<'a> P<'a> {
 
     fn lex(&mut self) -> Result<Tok, Error> {
         loop {
+            if let Some(t) = self.lex1()? {
+                return Ok(t);
+            }
+        }
+    }
+
+    /// One token; `None` for a redirection of the error stream, accepted and dropped (there
+    /// is one output stream: `2>FILE`, `2>>FILE`, `2>&1`, `>&2`, `1>&2`).
+    fn lex1(&mut self) -> Result<Option<Tok>, Error> {
+        loop {
             while matches!(self.byte(), Some(b' ' | b'\t' | b'\r')) {
                 self.pos += 1;
             }
@@ -720,7 +784,7 @@ impl<'a> P<'a> {
         };
         let Some(c) = self.byte() else {
             self.read_heres()?;
-            return Ok(tok(K::Eof, start));
+            return Ok(Some(tok(K::Eof, start)));
         };
         let two = self.byte_at(1);
         let (op, n) = match (c, two) {
@@ -730,12 +794,19 @@ impl<'a> P<'a> {
                 // Not a separator unless the parser says so.
                 self.edits.edits.push((start, start + 1, " "));
                 self.read_heres()?;
-                return Ok(tok(K::Newline, start + 1));
+                return Ok(Some(tok(K::Newline, start + 1)));
             }
             (b'|', Some(b'|')) => (Op::Or, 2),
             (b'|', _) => (Op::Pipe, 1),
             (b'&', Some(b'&')) => (Op::And, 2),
+            // `&>FILE`, `&>>FILE`: both streams, which are one.
+            (b'&', Some(b'>')) if self.byte_at(2) == Some(b'>') => (Op::Append, 3),
+            (b'&', Some(b'>')) => (Op::Out, 2),
             (b'&', _) => (Op::Amp, 1),
+            (b'>' | b'<', Some(b'&')) => {
+                self.pos += 2;
+                return self.duplicate(c == b'>');
+            }
             (b';', Some(b';')) => (Op::DSemi, 2),
             (b';', _) => (Op::Semi, 1),
             (b'>', Some(b'>')) => (Op::Append, 2),
@@ -746,18 +817,68 @@ impl<'a> P<'a> {
             (b'(', _) => (Op::LParen, 1),
             (b')', _) => (Op::RParen, 1),
             _ => {
-                let w = self.word()?;
-                if matches!(self.byte(), Some(b'<' | b'>'))
-                    && w.plain()
-                        .is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    return Err(Error::NumberedRedirection);
+                if c.is_ascii_digit() {
+                    let mut k = self.pos;
+                    while self.b.get(k).is_some_and(u8::is_ascii_digit) {
+                        k += 1;
+                    }
+                    if matches!(self.b.get(k), Some(b'<' | b'>')) {
+                        let fd = self.s[self.pos..k].parse().unwrap_or(u32::MAX);
+                        self.pos = k;
+                        return self.numbered(fd);
+                    }
                 }
-                return Ok(tok(K::Word(w), self.pos));
+                let w = self.word()?;
+                return Ok(Some(tok(K::Word(w), self.pos)));
             }
         };
         self.pos += n;
-        Ok(tok(K::Op(op), self.pos))
+        Ok(Some(tok(K::Op(op), self.pos)))
+    }
+
+    /// `N` taken, at its `<` or `>`: `0<` and `1>` are `<` and `>`; the error stream's forms
+    /// are dropped (with `2>`'s file name); any other is refused, naming it.
+    fn numbered(&mut self, fd: u32) -> Result<Option<Tok>, Error> {
+        let out = self.byte() == Some(b'>');
+        match (fd, out, self.byte_at(1)) {
+            (1 | 2, true, Some(b'&')) => {
+                self.pos += 2;
+                self.duplicate(true)
+            }
+            (0, false, _) | (1, true, _) => Ok(None),
+            (2, true, two) => {
+                self.pos += if two == Some(b'>') { 2 } else { 1 };
+                while matches!(self.byte(), Some(b' ' | b'\t')) {
+                    self.pos += 1;
+                }
+                let starts_word = self.byte().is_some_and(|c| {
+                    !matches!(c, b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')')
+                });
+                if !starts_word {
+                    if self.byte().is_none() {
+                        self.incomplete = true;
+                    }
+                    return Err(Error::NoTarget("2>"));
+                }
+                self.word()?;
+                Ok(None)
+            }
+            _ => Err(Error::NumberedRedirection(fd, if out { '>' } else { '<' })),
+        }
+    }
+
+    /// After `>&` or `<&`: only `>&1` and `>&2` (1 or 2 before
+    /// them) are accepted, as nothing.
+    fn duplicate(&mut self, out: bool) -> Result<Option<Tok>, Error> {
+        let to = self.byte();
+        let ends = self.byte_at(1).is_none_or(|c| {
+            matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')')
+        });
+        if out && matches!(to, Some(b'1' | b'2')) && ends {
+            self.pos += 1;
+            return Ok(None);
+        }
+        Err(Error::Duplication)
     }
 
     /// An unquoted word, from a byte that starts one.
@@ -940,6 +1061,10 @@ impl<'a> P<'a> {
             return Ok(());
         }
         match c {
+            b'\'' if !quoted => {
+                self.pos += 1;
+                self.ansi_c(w)?;
+            }
             b'(' if self.byte_at(1) == Some(b'(') => {
                 self.pos += 2;
                 self.enter()?;
@@ -993,7 +1118,23 @@ impl<'a> P<'a> {
             }
             Error::BadSubstitution
         };
-        // `${#NAME}`, but `${#}` is not a substitution here.
+        // `${@}`, `${#}`...
+        let special = match (self.byte(), self.byte_at(1)) {
+            (Some(b'@'), Some(b'}')) => Some(Part::Args),
+            (Some(b'*'), Some(b'}')) => Some(Part::ArgsJoined { quoted }),
+            (Some(b'#'), Some(b'}')) => Some(Part::ArgCount),
+            (Some(b'?'), Some(b'}')) => Some(Part::Status),
+            (Some(b'$'), Some(b'}')) => Some(Part::Pid),
+            (Some(b'!'), Some(b'}')) => Some(Part::LastJob),
+            (Some(b'!'), _) => return Err(Error::Unsupported(NO_INDIRECT)),
+            _ => None,
+        };
+        if let Some(part) = special {
+            self.pos += 2;
+            w.parts.push(part);
+            return Ok(());
+        }
+        // `${#NAME}`.
         let length = self.byte() == Some(b'#')
             && self
                 .byte_at(1)
@@ -1010,6 +1151,9 @@ impl<'a> P<'a> {
             self.pos += 1;
         }
         let name = &self.s[start..self.pos];
+        if self.byte() == Some(b'[') {
+            return Err(Error::Unsupported(NO_ARRAYS));
+        }
         let name = if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
             // Past any real count: unset.
             ParamName::Arg(name.parse().unwrap_or(usize::MAX))
@@ -1026,6 +1170,8 @@ impl<'a> P<'a> {
                         name,
                         op: ParamOp::Length,
                         word: Word::default(),
+                        rep: Word::default(),
+                        slice: None,
                         quoted,
                     })),
                     (false, ParamName::Var(name)) => Part::Var { name, quoted },
@@ -1043,26 +1189,190 @@ impl<'a> P<'a> {
             (Some(b'%'), Some(b'%')) => ParamOp::Suffix { longest: true },
             (Some(b'#'), _) => ParamOp::Prefix { longest: false },
             (Some(b'%'), _) => ParamOp::Suffix { longest: false },
+            (Some(b'/'), c) => ParamOp::Replace {
+                all: c == Some(b'/'),
+                anchor: match c {
+                    Some(b'#') => Anchor::Start,
+                    Some(b'%') => Anchor::End,
+                    _ => Anchor::Any,
+                },
+            },
+            (Some(b'^'), c) => ParamOp::Case {
+                upper: true,
+                all: c == Some(b'^'),
+            },
+            (Some(b','), c) => ParamOp::Case {
+                upper: false,
+                all: c == Some(b','),
+            },
+            (Some(b':'), _) => ParamOp::Slice,
             _ => return Err(bad(self)),
         };
         self.pos += match op {
-            ParamOp::Prefix { longest: false } | ParamOp::Suffix { longest: false } => 1,
+            ParamOp::Prefix { longest: false }
+            | ParamOp::Suffix { longest: false }
+            | ParamOp::Slice
+            | ParamOp::Replace {
+                all: false,
+                anchor: Anchor::Any,
+            }
+            | ParamOp::Case { all: false, .. } => 1,
             _ => 2,
         };
-        let pattern = matches!(op, ParamOp::Prefix { .. } | ParamOp::Suffix { .. });
-        let word = self.brace_word(quoted && !pattern)?;
-        w.parts.push(Part::Param(Box::new(Param {
+        let mut param = Param {
             name,
             op,
-            word,
+            word: Word::default(),
+            rep: Word::default(),
+            slice: None,
             quoted,
-        })));
+        };
+        match op {
+            ParamOp::Case { .. } => {
+                if self.byte() != Some(b'}') {
+                    return Err(bad(self));
+                }
+                self.pos += 1;
+            }
+            ParamOp::Slice => {
+                let off = self.arith_to(b':')?;
+                let len = if self.byte() == Some(b':') {
+                    self.pos += 1;
+                    Some(self.arith_to(b'}')?)
+                } else {
+                    None
+                };
+                if self.byte() != Some(b'}') {
+                    return Err(bad(self));
+                }
+                self.pos += 1;
+                param.slice = Some(Box::new((off, len)));
+            }
+            ParamOp::Replace { .. } => {
+                let (pat, end) = self.brace_word_to(false, true)?;
+                param.word = pat;
+                if end == b'/' {
+                    param.rep = self.brace_word(quoted)?;
+                }
+            }
+            ParamOp::Prefix { .. } | ParamOp::Suffix { .. } => {
+                param.word = self.brace_word(false)?;
+            }
+            _ => param.word = self.brace_word(quoted)?,
+        }
+        w.parts.push(Part::Param(Box::new(param)));
+        Ok(())
+    }
+
+    /// An arithmetic expression inside `${...}`, up to `stop` or `}` (not taken).
+    fn arith_to(&mut self, stop: u8) -> Result<Arith, Error> {
+        let e = self.a_comma()?;
+        match self.apeek.take() {
+            None | Some(A::Bad) if matches!(self.byte(), Some(b'}')) || self.byte() == Some(stop) => {
+                Ok(e)
+            }
+            Some(A::Op(":")) if stop == b':' => {
+                // a_lex took the `:`: give it back.
+                self.pos -= 1;
+                Ok(e)
+            }
+            _ if self.pos >= self.b.len() => Err(self.eof(Error::BadSubstitution)),
+            _ => Err(Error::BadSubstitution),
+        }
+    }
+
+    /// After `$'`: an ANSI-C string (`\n`, `\t`, `\r`, `\\`, `\'`, `\"`, `\a`, `\b`, `\e`, `\f`,
+    /// `\v`, `\0NNN`/`\NNN` octal, `\xHH`), quoted.
+    fn ansi_c(&mut self, w: &mut Word) -> Result<(), Error> {
+        w.mark_quoted();
+        let mut text = String::new();
+        loop {
+            let Some(c) = self.byte() else {
+                return Err(self.eof(Error::UnterminatedQuote));
+            };
+            match c {
+                b'\'' => {
+                    self.pos += 1;
+                    break;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(e) = self.byte() else {
+                        return Err(self.eof(Error::UnterminatedQuote));
+                    };
+                    self.pos += 1;
+                    let ch = match e {
+                        b'n' => '\n',
+                        b't' => '\t',
+                        b'r' => '\r',
+                        b'a' => '\x07',
+                        b'b' => '\x08',
+                        b'e' | b'E' => '\x1b',
+                        b'f' => '\x0c',
+                        b'v' => '\x0b',
+                        b'\\' | b'\'' | b'"' | b'?' => e as char,
+                        b'x' => {
+                            let mut v = 0u32;
+                            let mut n = 0;
+                            while n < 2
+                                && let Some(d) = self.byte().and_then(|b| (b as char).to_digit(16))
+                            {
+                                v = v * 16 + d;
+                                self.pos += 1;
+                                n += 1;
+                            }
+                            if n == 0 {
+                                text.push_str("\\x");
+                                continue;
+                            }
+                            char::from_u32(v).unwrap_or('?')
+                        }
+                        b'0'..=b'7' => {
+                            let mut v = (e - b'0') as u32;
+                            let mut n = 1;
+                            while n < 3
+                                && let Some(d @ b'0'..=b'7') = self.byte()
+                            {
+                                v = v * 8 + (d - b'0') as u32;
+                                self.pos += 1;
+                                n += 1;
+                            }
+                            char::from_u32(v & 0xff).unwrap_or('?')
+                        }
+                        b'\n' => {
+                            self.line += 1;
+                            text.push('\\');
+                            '\n'
+                        }
+                        _ => {
+                            self.pos -= 1;
+                            let ch = self.char();
+                            text.push('\\');
+                            ch
+                        }
+                    };
+                    text.push(ch);
+                }
+                _ => {
+                    if c == b'\n' {
+                        self.line += 1;
+                    }
+                    text.push(self.char());
+                }
+            }
+        }
+        w.push_str(&text, true);
         Ok(())
     }
 
     /// The word of `${NAME op word}`, up to the `}` (taken). Blanks and operators are
     /// ordinary characters in it; `quoted`: it is inside double quotes.
     fn brace_word(&mut self, quoted: bool) -> Result<Word, Error> {
+        self.brace_word_to(quoted, false).map(|(w, _)| w)
+    }
+
+    /// [`Self::brace_word`], also ended by a `/` when `slash`: the word and what ended it.
+    fn brace_word_to(&mut self, quoted: bool, slash: bool) -> Result<(Word, u8), Error> {
         let mut w = Word::default();
         loop {
             let Some(c) = self.byte() else {
@@ -1071,7 +1381,11 @@ impl<'a> P<'a> {
             match c {
                 b'}' => {
                     self.pos += 1;
-                    return Ok(w);
+                    return Ok((w, c));
+                }
+                b'/' if slash => {
+                    self.pos += 1;
+                    return Ok((w, c));
                 }
                 b'\'' if !quoted => {
                     self.pos += 1;
@@ -1449,7 +1763,16 @@ impl<'a> P<'a> {
         let t = self.peek()?;
         let (line, start) = (t.line, t.start);
         if matches!(t.kind, K::Op(Op::LParen)) {
+            // `((`: arithmetic (the peeked `(` ends right before the second).
+            if t.end == self.pos && self.byte() == Some(b'(') {
+                return self.compound(line, start);
+            }
             return Err(Error::Subshell);
+        }
+        if let K::Word(w) = &t.kind
+            && w.plain() == Some("[[")
+        {
+            return self.compound(line, start);
         }
         match t.keyword() {
             Some("{" | "if" | "while" | "until" | "for" | "case") => self.compound(line, start),
@@ -1457,10 +1780,103 @@ impl<'a> P<'a> {
         }
     }
 
+    /// After `((`: the expression and `))`.
+    fn arith_command(&mut self) -> Result<Kind, Error> {
+        self.pos += 1;
+        self.peeked = None;
+        let e = self.arith_top()?;
+        Ok(Kind::Arith(e))
+    }
+
+    /// After `for ((`: `init; cond; step))`, then the body.
+    fn arith_for(&mut self) -> Result<Kind, Error> {
+        self.pos += 1;
+        self.peeked = None;
+        let mut parts: [Option<Arith>; 3] = [None, None, None];
+        for (i, part) in parts.iter_mut().enumerate() {
+            let last = i == 2;
+            if !matches!(self.a_peek()?, A::Bad | A::Op(")")) {
+                *part = Some(self.a_comma()?);
+            }
+            match self.a_next()? {
+                A::Bad if !last && self.byte() == Some(b';') => self.pos += 1,
+                A::Op(")") if last && self.byte() == Some(b')') => self.pos += 1,
+                _ if self.incomplete => return Err(Error::Arith("missing '))'")),
+                _ if last => return Err(Error::Arith("expected '))'")),
+                _ => return Err(Error::Arith("expected ';'")),
+            }
+        }
+        let [init, cond, step] = parts;
+        if matches!(self.peek()?.kind, K::Op(Op::Semi)) {
+            self.next()?;
+        }
+        self.linebreak()?;
+        let body = if self.keyword("{")? {
+            let l = self.body()?;
+            self.expect_keyword("}", "'}'")?;
+            l
+        } else {
+            self.expect_keyword("do", "'do'")?;
+            let l = self.body()?;
+            self.expect_keyword("done", "'done'")?;
+            l
+        };
+        Ok(Kind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        })
+    }
+
+    /// After `[[`: the words up to `]]`. `&&`, `||`, `(`, `)`, `<`, `>` are operators there;
+    /// newlines are blanks.
+    fn double_test(&mut self) -> Result<Kind, Error> {
+        let mut words = Vec::new();
+        loop {
+            let t = self.next()?;
+            let op = match t.kind {
+                K::Word(w) => match w.plain() {
+                    Some("]]") => break,
+                    Some("=~") => return Err(Error::Unsupported(NO_REGEX)),
+                    _ => {
+                        words.push(w);
+                        continue;
+                    }
+                },
+                K::Newline => continue,
+                K::Op(o @ (Op::And | Op::Or | Op::LParen | Op::RParen | Op::In | Op::Out)) => o,
+                _ => return Err(self.expected_tok("']]'", &t)),
+            };
+            let text = match op {
+                Op::In => "<",
+                Op::Out => ">",
+                o => o.text(),
+            };
+            words.push(Word {
+                parts: alloc::vec![Part::Lit {
+                    text: String::from(text),
+                    quoted: false,
+                }],
+            });
+        }
+        if words.is_empty() {
+            return Err(self.expected("an expression after '[['"));
+        }
+        Ok(Kind::Test(words))
+    }
+
     fn compound(&mut self, line: u32, start: usize) -> Result<Command, Error> {
         self.enter()?;
         let kw = self.next()?;
-        let kind = match kw.keyword().unwrap_or("") {
+        let word = match &kw.kind {
+            K::Op(Op::LParen) => "((",
+            K::Word(w) if w.plain() == Some("[[") => "[[",
+            _ => kw.keyword().unwrap_or(""),
+        };
+        let kind = match word {
+            "((" => self.arith_command()?,
+            "[[" => self.double_test()?,
             "{" => {
                 let l = self.body()?;
                 self.expect_keyword("}", "'}'")?;
@@ -1533,6 +1949,9 @@ impl<'a> P<'a> {
 
     fn for_clause(&mut self) -> Result<Kind, Error> {
         let t = self.next()?;
+        if matches!(t.kind, K::Op(Op::LParen)) && t.end == self.pos && self.byte() == Some(b'(') {
+            return self.arith_for();
+        }
         let name = match &t.kind {
             K::Word(w) if w.plain().is_some_and(valid_name) => {
                 String::from(w.plain().unwrap_or(""))
@@ -1630,11 +2049,21 @@ impl<'a> P<'a> {
                                 continue;
                             }
                             Err(w) => {
-                                if c.assigns.is_empty()
-                                    && c.redirs.is_empty()
-                                    && matches!(self.peek()?.kind, K::Op(Op::LParen))
-                                {
-                                    return self.function(w, line, start);
+                                if c.assigns.is_empty() && c.redirs.is_empty() {
+                                    if matches!(self.peek()?.kind, K::Op(Op::LParen)) {
+                                        return self.function(w, line, start);
+                                    }
+                                    if w.plain() == Some("function")
+                                        && matches!(self.peek()?.kind, K::Word(_))
+                                    {
+                                        let K::Word(name) = self.next()?.kind else {
+                                            unreachable!("peeked a word")
+                                        };
+                                        if matches!(self.peek()?.kind, K::Op(Op::LParen)) {
+                                            return self.function(name, line, start);
+                                        }
+                                        return self.function_body(name, line, start);
+                                    }
                                 }
                                 c.words.push(w);
                             }
@@ -1646,7 +2075,13 @@ impl<'a> P<'a> {
                 K::Op(Op::Out | Op::Append | Op::In | Op::Here { .. }) => {
                     self.redir(&mut c.redirs)?
                 }
-                K::Op(Op::LParen) => return Err(Error::Unexpected("'('")),
+                K::Op(Op::LParen) => {
+                    if c.words.is_empty() && c.assigns.last().is_some_and(|a| a.1.parts.is_empty())
+                    {
+                        return Err(Error::Unsupported(NO_ARRAYS));
+                    }
+                    return Err(Error::Unexpected("'('"));
+                }
                 _ => break,
             }
         }
@@ -1655,15 +2090,20 @@ impl<'a> P<'a> {
 
     /// `name ( ) compound`, after the name.
     fn function(&mut self, name: Word, line: u32, start: usize) -> Result<Command, Error> {
-        let name = match name.plain() {
-            Some(n) if valid_function_name(n) => String::from(n),
-            _ => return Err(Error::Expected("a function name before '('", "a word")),
-        };
         self.next()?;
         let t = self.next()?;
         if !matches!(t.kind, K::Op(Op::RParen)) {
             return Err(self.expected_tok("')'", &t));
         }
+        self.function_body(name, line, start)
+    }
+
+    /// A function's body, after `name()` or `function name`.
+    fn function_body(&mut self, name: Word, line: u32, start: usize) -> Result<Command, Error> {
+        let name = match name.plain() {
+            Some(n) if valid_function_name(n) => String::from(n),
+            _ => return Err(Error::Expected("a function name", "a word")),
+        };
         self.linebreak()?;
         if !matches!(
             self.peek()?.keyword(),

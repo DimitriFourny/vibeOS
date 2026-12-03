@@ -16,12 +16,14 @@ pub const NAMES: &[&str] = &[
     "kill", "ls", "mem", "mkdir", "mv", "poweroff", "ps", "pwd", "reboot", "rm", "rmdir", "run",
     "shift", "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write", ":", ".",
     "[", "break", "continue", "false", "local", "printf", "read", "return", "set", "source",
-    "test", "true", "wait",
+    "test", "true", "wait", "basename", "command", "dirname", "mktemp", "seq", "sleep", "tee",
+    "type", "which",
 ];
 
-/// `name` runs inside the shell rather than as `/bin/<name>`.
+/// `name` runs inside the shell rather than as `/bin/<name>` (the bash builtins the shell
+/// refuses too: they say what to use instead).
 pub fn is_builtin(name: &str) -> bool {
-    name != "run" && NAMES.contains(&name)
+    name != "run" && (NAMES.contains(&name) || crate::tools::unsupported(name).is_some())
 }
 
 /// `help`: (group, usage, description). New commands: add a row (and the name to `NAMES`).
@@ -88,6 +90,26 @@ const HELP: &[(&str, &str, &str)] = &[
         "shift [n]",
         "drop the first n (1) arguments: $2 becomes $1",
     ),
+    (
+        "",
+        "printf [-v V] FMT ARG..., read [-r] [-p P] V...",
+        "formatted output; read a line into variables",
+    ),
+    (
+        "",
+        "test/[ ], set -euxo pipefail, local, wait",
+        "conditions; options; function variables",
+    ),
+    (
+        "",
+        "command -v, type, which",
+        "what a name runs (function, builtin, /bin/...)",
+    ),
+    (
+        "",
+        "sleep, seq, basename, dirname, mktemp, tee",
+        "small tools, built in",
+    ),
     ("", "clear, history", "clear the screen; list the history"),
     ("", "help, exit [n]", ""),
 ];
@@ -101,10 +123,18 @@ const NOTES: &[(&str, &str)] = &[
         "",
         "$0 name, $1..$9 ${10} arguments, $# count, $@ each one, $* joined",
     ),
-    ("", "a | b, a; b, a && b, a || b, > f, >> f, < f, # comment"),
+    ("", "a | b, a; b, a && b, a || b, > f, >> f, < f, <<EOF, # comment"),
     (
         "",
-        "one output stream per program: messages go with the output (no 2>)",
+        "if/elif/else/fi, while/until/for ... do ... done, case ... esac, { ...; }",
+    ),
+    (
+        "",
+        "f() { ...; } (local, return), $(...), $((...)), ${x:-d} ${x#p} ${x/a/b}",
+    ),
+    (
+        "",
+        "one output stream: 2>file, 2>&1, >&2 are accepted and do nothing",
     ),
     (
         "Keys",
@@ -206,7 +236,7 @@ impl Shell {
                     out!(self, "vibeOS\n");
                 }
             }
-            "date" => self.date(),
+            "date" => self.date(args),
             "uptime" => {
                 if let Ok(s) = sysinfo::system() {
                     let t = s.uptime_ns / 1_000_000_000;
@@ -281,20 +311,44 @@ impl Shell {
         }
     }
 
-    fn date(&mut self) {
+    /// `date [-u] [+FORMAT]`.
+    fn date(&mut self, args: &[&str]) {
+        let mut utc = false;
+        let mut format = None;
+        for a in args {
+            match *a {
+                "-u" => utc = true,
+                f if f.starts_with('+') => format = Some(&f[1..]),
+                o => return err!(self, "date: {}: not supported (only -u and +FORMAT)\n", o),
+            }
+        }
         let Ok(ns) = vibe_rt::time::wall_clock_ns() else {
             return err!(self, "date: no real-time clock\n");
         };
         // The desktop's `tz=<minutes>` boot option, if any.
-        let tz: i64 = sysinfo::cmdline()
-            .ok()
-            .and_then(|c| {
-                c.split_whitespace()
-                    .find_map(|a| a.strip_prefix("tz=").and_then(|v| v.parse().ok()))
-            })
-            .unwrap_or(0);
+        let tz: i64 = if utc {
+            0
+        } else {
+            sysinfo::cmdline()
+                .ok()
+                .and_then(|c| {
+                    c.split_whitespace()
+                        .find_map(|a| a.strip_prefix("tz=").and_then(|v| v.parse().ok()))
+                })
+                .unwrap_or(0)
+        };
         let local = (ns as i64 + tz * 60_000_000_000).max(0) as u64;
         let d = DateTime::from_unix_ns(local);
+        if let Some(f) = format {
+            return match date_format(f, &d, ns) {
+                Ok(t) => out!(self, "{}\n", t),
+                Err(c) => err!(
+                    self,
+                    "date: %{}: not supported (%Y %m %d %H %M %S %N %s %F %T %j %a %b %%)\n",
+                    c
+                ),
+            };
+        }
         let zone = if tz == 0 {
             String::from("UTC")
         } else {
@@ -318,4 +372,42 @@ impl Shell {
             d.year
         );
     }
+}
+
+/// `date +FORMAT`: the conversions scripts use; another is an error (its character).
+fn date_format(f: &str, d: &DateTime, unix_ns: u64) -> Result<String, char> {
+    use core::fmt::Write;
+    let mut o = String::new();
+    let mut it = f.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            o.push(c);
+            continue;
+        }
+        let _ = match it.next() {
+            Some('Y') => write!(o, "{}", d.year),
+            Some('m') => write!(o, "{:02}", d.month),
+            Some('d') => write!(o, "{:02}", d.day),
+            Some('H') => write!(o, "{:02}", d.hour),
+            Some('M') => write!(o, "{:02}", d.minute),
+            Some('S') => write!(o, "{:02}", d.second),
+            Some('N') => write!(o, "{:09}", d.nanosecond),
+            Some('s') => write!(o, "{}", unix_ns / 1_000_000_000),
+            Some('F') => write!(o, "{}-{:02}-{:02}", d.year, d.month, d.day),
+            Some('T') => write!(o, "{:02}:{:02}:{:02}", d.hour, d.minute, d.second),
+            Some('j') => {
+                const DAYS: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+                let leap = d.year.is_multiple_of(4)
+                    && (!d.year.is_multiple_of(100) || d.year.is_multiple_of(400));
+                let n = DAYS[(d.month as usize - 1) % 12] + d.day + (leap && d.month > 2) as u32;
+                write!(o, "{n:03}")
+            }
+            Some('a') => write!(o, "{}", d.weekday_name()),
+            Some('b') => write!(o, "{}", d.month_name()),
+            Some('%') => write!(o, "%"),
+            Some(c) => return Err(c),
+            None => return Err('%'),
+        };
+    }
+    Ok(o)
 }

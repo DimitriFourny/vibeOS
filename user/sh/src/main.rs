@@ -21,22 +21,21 @@
 //! `TERM=dumb` in the environment, or without a control channel, output is plain text.
 //! `-c` and scripts: no prompt, no line editor, no colours.
 //!
-//! **Language** (the parser is the pure [`sh::syntax`], tested on the host): words with
-//! `"..."`, `'...'`, `\` quoting; `$NAME`, `${NAME}`, `$?`; positional parameters `$0`..`$9`,
-//! `${10}`, `$#`, `$@` (one word each), `$*` (joined) and `shift`, the shell's own (not
-//! inherited: pass them on, `./other.sh "$@"`); `NAME=value` (shell variable, or
-//! for one command: `NAME=value cmd`); `export`, `unset`; `a | b | c` (builtins too);
-//! `> file`, `>> file`, `< file` on any command; `;`, `&&`, `||`, `&`, newlines; `#`
-//! comments; `*` and `?` filename patterns ([`sh::glob`]). Statuses: a program's exit code;
-//! `127` command not found, `126` cannot execute, `130` interrupted by Ctrl-C, `128+n` for
-//! a program killed (`n` = 9) or crashed (11); builtins give 0, or 1 after an error. Each
-//! program has **one output stream**: errors and output go to the same place (`2>` is
-//! refused). Not a POSIX shell: no `if`/`for`/`while`, functions, subshells, command
-//! substitution, here-documents or field splitting.
+//! **Language**: a small scripting language, parsed once into a tree ([`sh::syntax`]) and run
+//! by [`exec`] and [`compound`]: lists, pipelines, `if`/`while`/`until`/`for`/`case`,
+//! `{ }`, `((...))`, `[[ ]]`, functions, `$(...)`, `$((...))`, `${...}` forms, here-documents.
+//! Expansion is [`sh::expand`] with one splitting rule: variables are never split nor
+//! patterns, an unquoted `$(...)` is split at blanks. The reference is the **Shell**
+//! paragraph of CLAUDE.md; the bash constructs left out are refused with a message naming
+//! them. Statuses: a program's exit code; `127` command not found, `126` cannot execute,
+//! `130` Ctrl-C, `128+n` for a program killed (`n` = 9) or crashed (11), `2` syntax or usage;
+//! builtins give 0, or 1 after an error. Each program has **one output stream**: errors and
+//! output go to the same place (`2>file`, `2>&1`, `>&2` are accepted and do nothing).
 //!
-//! **Builtins** (`help` lists them): the file commands of [`files`], the shell commands of
-//! [`builtins`] and [`shell`] (`ps`, `threads`, `mem`, `jobs`, `kill`, `poweroff`,
-//! `reboot`, `exit`, `run`). Anything else runs `/bin/<name>` (or a path) with the shell's
+//! **Builtins** (`help` lists them): the language's ([`lang`]: `test`, `read`, `printf`,
+//! `set`...), the file commands of [`files`], the shell commands of [`builtins`] and
+//! [`shell`] (`ps`, `threads`, `mem`, `jobs`, `kill`, `poweroff`, `reboot`, `run`), the
+//! small tools of [`tools`] (`sleep`, `seq`, `command -v`...). Anything else runs `/bin/<name>` (or a path) with the shell's
 //! environment (working directory and exported variables, see `vibe_rt::env`); a file the
 //! kernel refuses as not a program runs as a script when it is one (`#!` line, or text:
 //! [`sh::script`]), so `./hello.sh` works like `sh hello.sh`. In a
@@ -84,6 +83,8 @@ mod out;
 mod shell;
 #[cfg(target_os = "none")]
 mod term;
+#[cfg(target_os = "none")]
+mod tools;
 #[cfg(target_os = "none")]
 mod vars;
 

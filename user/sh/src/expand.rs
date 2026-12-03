@@ -25,7 +25,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::glob;
-use crate::syntax::{List, Param, ParamName, ParamOp, Part, Word};
+use crate::syntax::{Anchor, List, Param, ParamName, ParamOp, Part, Word};
 
 /// Why an expansion failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +62,14 @@ pub trait Env {
     }
     /// Runs a command substitution: its output, whole (trailing newlines are removed here).
     fn subst(&mut self, body: &List) -> Result<String, ExpError>;
+    /// `set -u`: expanding an unset variable or parameter is an error.
+    fn nounset(&self) -> bool {
+        false
+    }
+}
+
+fn unbound(name: &str) -> ExpError {
+    ExpError::Msg(format!("{name}: unbound variable"))
 }
 
 /// A word after expansion.
@@ -225,13 +233,19 @@ fn parts(
         match p {
             Part::Lit { text, quoted } => b.lit(text, *quoted),
             Part::Var { name, quoted } => {
-                let v = env.var(name).unwrap_or("");
-                b.value(v, *quoted);
+                let strict = env.nounset();
+                match env.var(name) {
+                    Some(v) => b.value(v, *quoted),
+                    None if strict => return Err(unbound(name)),
+                    None => b.value("", *quoted),
+                }
             }
             Part::Status => b.number(env.status() as i64),
-            Part::Arg { n, quoted } => {
-                b.value(env.params().get(*n).map_or("", String::as_str), *quoted);
-            }
+            Part::Arg { n, quoted } => match env.params().get(*n) {
+                Some(v) => b.value(v, *quoted),
+                None if env.nounset() => return Err(unbound(&format!("${n}"))),
+                None => b.value("", *quoted),
+            },
             Part::ArgCount => b.number(env.params().len().saturating_sub(1) as i64),
             Part::Args if mode == Mode::Fields => {
                 let params = env.params();
@@ -302,6 +316,18 @@ fn param(
         ParamName::Arg(n) => env.params().get(*n).cloned(),
     };
     let set = val.as_deref().is_some_and(|v| !v.is_empty());
+    if val.is_none()
+        && env.nounset()
+        && !matches!(
+            p.op,
+            ParamOp::Default | ParamOp::Assign | ParamOp::Alternate | ParamOp::Error
+        )
+    {
+        return Err(unbound(&match &p.name {
+            ParamName::Var(n) => n.clone(),
+            ParamName::Arg(n) => format!("${n}"),
+        }));
+    }
     let v = val.as_deref().unwrap_or("");
     match p.op {
         ParamOp::Length => b.number(v.chars().count() as i64),
@@ -355,8 +381,97 @@ fn param(
             let cut = glob::suffix(&pat, v, longest).unwrap_or(v.len());
             b.value(&v[..cut], p.quoted);
         }
+        ParamOp::Replace { all, anchor } => {
+            let pat = expand_pattern(&p.word, env)?;
+            let rep = expand_word(&p.rep, env)?.text;
+            b.value(&replace(v, &pat, &rep, all, anchor), p.quoted);
+        }
+        ParamOp::Case { upper, all } => {
+            let mut t = String::with_capacity(v.len());
+            for (i, c) in v.chars().enumerate() {
+                match (i == 0 || all, upper) {
+                    (true, true) => t.extend(c.to_uppercase()),
+                    (true, false) => t.extend(c.to_lowercase()),
+                    _ => t.push(c),
+                }
+            }
+            b.value(&t, p.quoted);
+        }
+        ParamOp::Slice => {
+            let Some(sl) = &p.slice else {
+                return Err(ExpError::msg("bad ${...} substitution"));
+            };
+            let off = sl.0.eval(env)?;
+            let len = match &sl.1 {
+                Some(l) => Some(l.eval(env)?),
+                None => None,
+            };
+            b.value(slice(v, off, len), p.quoted);
+        }
     }
     Ok(())
+}
+
+/// `${v:off:len}` in characters (bash's rules for negative numbers; out of range: empty).
+pub fn slice(v: &str, off: i64, len: Option<i64>) -> &str {
+    let n = v.chars().count() as i64;
+    let start = if off < 0 { n + off } else { off };
+    if start < 0 || start > n {
+        return "";
+    }
+    let end = match len {
+        None => n,
+        Some(l) if l < 0 => n + l,
+        Some(l) => start.saturating_add(l).min(n),
+    };
+    if end <= start {
+        return "";
+    }
+    let at = |k: i64| v.char_indices().nth(k as usize).map_or(v.len(), |(i, _)| i);
+    &v[at(start)..at(end)]
+}
+
+/// `${v/pat/rep}` and its forms: the longest match at the leftmost place (every place when
+/// `all`); an empty match replaces nothing.
+pub fn replace(v: &str, pat: &str, rep: &str, all: bool, anchor: Anchor) -> String {
+    if pat.is_empty() {
+        return String::from(v);
+    }
+    match anchor {
+        Anchor::Start => match glob::prefix(pat, v, true) {
+            Some(n) if n > 0 => [rep, &v[n..]].concat(),
+            _ => String::from(v),
+        },
+        Anchor::End => match glob::suffix(pat, v, true) {
+            Some(n) if n < v.len() => [&v[..n], rep].concat(),
+            _ => String::from(v),
+        },
+        Anchor::Any if !glob::has_wildcards(pat) => {
+            let lit = glob::unescape(pat);
+            if all {
+                v.replace(&lit, rep)
+            } else {
+                v.replacen(&lit, rep, 1)
+            }
+        }
+        Anchor::Any => {
+            let mut out = String::with_capacity(v.len());
+            let mut i = 0;
+            let mut done = false;
+            while i < v.len() {
+                if !done && let Some(n) = glob::prefix(pat, &v[i..], true).filter(|&n| n > 0) {
+                    out.push_str(rep);
+                    i += n;
+                    done = !all;
+                    continue;
+                }
+                let c = v[i..].chars().next().unwrap_or(' ');
+                out.push(c);
+                i += c.len_utf8();
+            }
+            out
+        }
+    }
 }
 
 /// The environment of the old closure-based API: no substitutions, no assignments.

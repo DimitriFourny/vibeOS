@@ -78,9 +78,15 @@ pub struct Shell {
     pub interrupted: bool,
     /// The running builtin's output is redirected (no colours).
     pub redirected: bool,
-    /// `set -e`, `set -x`.
+    /// `set -e`, `set -x`, `set -u`, `set -o pipefail`.
     pub errexit: bool,
     pub xtrace: bool,
+    pub nounset: bool,
+    pub pipefail: bool,
+    /// `$RANDOM`'s generator (0: not seeded yet), and the text of the last special variable
+    /// read (`$RANDOM`, `$LINENO`).
+    pub rng: u64,
+    pub special: String,
     /// Inside a condition (`if`, `while`, `until`, `!`, the left of `&&`/`||`): `set -e`
     /// does not apply.
     pub quiet: u32,
@@ -169,6 +175,10 @@ pub fn main() -> i32 {
         redirected: false,
         errexit: false,
         xtrace: false,
+        nounset: false,
+        pipefail: false,
+        rng: 0,
+        special: String::new(),
         quiet: 0,
         loops: 0,
         depth: 0,

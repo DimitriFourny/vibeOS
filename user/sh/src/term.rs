@@ -30,7 +30,9 @@ use vibe_rt::fs::{self, path};
 use vibe_rt::handle::{wait_item, wait_many};
 use vibe_rt::lineedit::{Complete, Editor, Event, NoComplete};
 use vibe_rt::session::{Child, Interrupted};
+use vibe_rt::time::{Duration, Instant};
 use vibe_rt::tty::{Control, Notice, WinSize};
+use vibe_rt::Error;
 
 use sh::syntax;
 
@@ -405,8 +407,9 @@ impl Shell {
     }
 
     /// Called for every command and loop turn: `true` if the shell must stop what it runs
-    /// (Ctrl-C, or its output is gone). Looks for Ctrl-C every [`POLL_EVERY`] calls, so a
-    /// loop of builtins runs flat out and still stops at once.
+    /// (Ctrl-C, or its output is gone). Every [`POLL_EVERY`] calls it looks for Ctrl-C and
+    /// sends on what was printed, so a loop of builtins runs flat out, still stops at once,
+    /// and its output (or what came before it) is not held back.
     pub fn poll(&mut self) -> bool {
         if self.interrupted || self.out.broken {
             return true;
@@ -414,6 +417,9 @@ impl Shell {
         self.tick = self.tick.wrapping_add(1);
         if !self.tick.is_multiple_of(POLL_EVERY) {
             return false;
+        }
+        if !self.out.buf.is_empty() && !self.flush_out() {
+            return true;
         }
         self.check_interrupt()
     }
@@ -453,6 +459,45 @@ impl Shell {
                 return false;
             }
             if items[0].observed & sig != 0 {
+                return true;
+            }
+        }
+    }
+
+    /// Sleeps for `d`; `false` if Ctrl-C ended it (substitutions' channels are drained
+    /// meanwhile).
+    pub fn sleep_for(&mut self, d: Duration) -> bool {
+        self.flush_out();
+        let deadline = Instant::after(d);
+        let mut items: Vec<WaitItem> = Vec::with_capacity(1 + self.sinks.len());
+        loop {
+            items.clear();
+            if let Some(c) = &self.term.ctl {
+                items.push(wait_item(c, Control::SIGNALS));
+            } else if self.mode == Mode::Interactive {
+                items.push(wait_item(&self.input, signals::READABLE));
+            }
+            let watch = items.len();
+            for s in &self.sinks {
+                if let Some((_, r)) = &s.chan {
+                    items.push(wait_item(r.handle(), signals::READABLE));
+                }
+            }
+            if items.is_empty() {
+                vibe_rt::time::sleep_until(deadline);
+                return true;
+            }
+            let r = wait_many(&mut items, Some(deadline));
+            for s in self.sinks.iter_mut() {
+                s.drain();
+            }
+            if watch == 1 && items[0].observed != 0 && self.check_interrupt() {
+                return false;
+            }
+            if r.is_err() || Instant::now() >= deadline {
+                if r.is_err_and(|e| e != Error::TIMED_OUT) {
+                    vibe_rt::time::sleep_until(deadline);
+                }
                 return true;
             }
         }
@@ -512,7 +557,7 @@ impl Shell {
             for s in self.sinks.iter_mut() {
                 s.drain();
             }
-            if !over && self.sinks.last().is_some_and(|s| s.over) {
+            if !over && self.sinks.iter().any(|s| s.over) {
                 // A substitution's output is over its limit: its programs are stopped.
                 over = true;
                 for k in kids.iter_mut().flatten() {

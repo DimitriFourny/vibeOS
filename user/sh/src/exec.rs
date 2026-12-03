@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use sh::expand::{ExpError, expand_fields, expand_word};
 use sh::glob;
 use sh::script::{self, Script};
-use sh::syntax::{self, AndOr, Command, Connector, ParseError, Pipeline, Redir, RedirKind};
+use sh::syntax::{self, AndOr, Command, Connector, Kind, ParseError, Pipeline, Redir, RedirKind};
 use vibe_rt::abi::{EXIT_KILLED, rights};
 use vibe_rt::channel::Channel;
 use vibe_rt::fs::{self, OpenOptions};
@@ -31,7 +31,7 @@ use vibe_rt::{AsHandle, Error, Handle, env, sys};
 use crate::builtins::is_builtin;
 use crate::files::msg;
 use crate::input::In;
-use crate::out::{Out, Target};
+use crate::out::{Out, Sink, Target};
 use crate::shell::{Job, Mode, Shell};
 
 /// Largest here-document (its text goes through a channel whose queue holds 4 MiB).
@@ -68,7 +68,13 @@ pub fn status_of(code: i64) -> i32 {
 pub struct Opened {
     pub input: Option<Handle>,
     pub output: Option<Handle>,
+    /// `> /dev/null` (then `output` is `None`).
+    pub null: bool,
 }
+
+/// The file every redirection may name: nothing to read, writes dropped (the shell provides
+/// it; there is no device file).
+pub const DEV_NULL: &str = "/dev/null";
 
 /// What applying redirections in the shell replaced.
 pub struct Applied {
@@ -207,7 +213,11 @@ impl Shell {
             && self.errexit
             && self.quiet == 0
             && self.status != 0
-            && (p.commands.len() > 1 || p.commands[0].compound.is_none())
+            && (p.commands.len() > 1
+                || p.commands[0]
+                    .compound
+                    .as_ref()
+                    .is_none_or(|k| matches!(k.kind, Kind::Arith(_) | Kind::Test(_))))
         {
             return Flow::Exit(self.status);
         }
@@ -252,6 +262,11 @@ impl Shell {
         if argv.is_empty() {
             return self.assign_only(c);
         }
+        // `command NAME args`: not a function.
+        let plain = !run && argv.len() > 1 && argv[0] == "command" && !argv[1].starts_with('-');
+        if plain {
+            argv.remove(0);
+        }
         let assigns = match self.expand_assigns(c) {
             Ok(a) => a,
             Err(e) => return self.exp_fail(e),
@@ -260,7 +275,7 @@ impl Shell {
             self.trace(&assigns, &argv);
         }
         if !run {
-            if let Some(f) = self.funcs.get(argv[0].as_str()).cloned() {
+            if !plain && let Some(f) = self.funcs.get(argv[0].as_str()).cloned() {
                 return self.call(f, argv, assigns, &c.redirs);
             }
             if is_builtin(&argv[0]) {
@@ -368,6 +383,7 @@ impl Shell {
             None => {
                 if !(self.file_command(w[0], &w[1..])
                     || self.shell_builtin(w[0], &w[1..])
+                    || self.tool_builtin(w[0], &w[1..])
                     || self.proc_builtin(w[0], &w[1..]))
                 {
                     err!(self, "sh: {}: not a builtin\n", w[0]);
@@ -375,7 +391,11 @@ impl Shell {
                 Flow::Next
             }
         };
-        self.status = self.builtin_status.unwrap_or(self.failed as i32);
+        self.status = if self.interrupted {
+            130
+        } else {
+            self.builtin_status.unwrap_or(self.failed as i32)
+        };
         self.out_check();
         f
     }
@@ -394,8 +414,11 @@ impl Shell {
         };
         let mut kids = Vec::with_capacity(1);
         let mut codes = Vec::with_capacity(1);
+        let mark = self.sinks.len();
         self.start_stages(alloc::vec![Some(p)], false, &mut kids, &mut codes);
-        self.finish(&mut kids, &mut codes, None)
+        let f = self.finish(&mut kids, &mut codes, None);
+        self.sinks.truncate(mark);
+        f
     }
 
     /// Waits for a job's processes and sets `$?` from the last stage (or `inside`, the
@@ -420,6 +443,13 @@ impl Shell {
             {
                 out!(self, "[{}] exited with {}\n", pid, c);
             }
+        }
+        // `set -o pipefail`: the last stage that failed.
+        if self.pipefail
+            && self.status == 0
+            && let Some(c) = codes.iter().rev().flatten().find(|c| **c != 0)
+        {
+            self.status = status_of(*c);
         }
         if self.interrupted {
             self.status = self.status.max(1);
@@ -477,9 +507,12 @@ impl Shell {
         }
         let mut kids = Vec::with_capacity(n);
         let mut codes = Vec::with_capacity(n);
+        let mark = self.sinks.len();
         let ends = self.start_stages(procs, false, &mut kids, &mut codes);
         let Some(i) = inside else {
-            return self.finish(&mut kids, &mut codes, None);
+            let f = self.finish(&mut kids, &mut codes, None);
+            self.sinks.truncate(mark);
+            return f;
         };
         let applied = self.apply(ends);
         let mut flow = self.command(&p.commands[i]);
@@ -496,6 +529,10 @@ impl Shell {
             }
         }
         let f = self.finish(&mut kids, &mut codes, (i + 1 == n).then_some(st));
+        self.sinks.truncate(mark);
+        if self.pipefail && self.status == 0 && st != 0 {
+            self.status = st;
+        }
         if f == Flow::Next { flow } else { f }
     }
 
@@ -526,7 +563,9 @@ impl Shell {
             .unwrap_or_default();
         let mut kids = Vec::new();
         let mut codes = Vec::new();
+        let mark = self.sinks.len();
         self.start_stages(procs, true, &mut kids, &mut codes);
+        self.sinks.truncate(mark);
         let procs: Vec<_> = kids.into_iter().flatten().map(Child::into_process).collect();
         self.status = 0;
         let Some(pid) = procs.last().map(|p| p.pid()) else {
@@ -553,7 +592,9 @@ impl Shell {
                 return Err(Flow::Next);
             }
         }
-        if !run && argv.first().is_some_and(|w| self.funcs.contains_key(w.as_str())) {
+        if !run && argv.len() > 1 && argv[0] == "command" && !argv[1].starts_with('-') {
+            argv.remove(0);
+        } else if !run && argv.first().is_some_and(|w| self.funcs.contains_key(w.as_str())) {
             self.err_prefix(true);
             out!(
                 self,
@@ -657,6 +698,24 @@ impl Shell {
                 self.status = 1;
                 return Err(Flow::Next);
             };
+            if name == DEV_NULL {
+                if r.kind == RedirKind::In {
+                    // A channel whose writer is gone: the end of input at once.
+                    match Channel::create() {
+                        Ok((_, rd)) => o.input = Some(rd.into_handle()),
+                        Err(e) => {
+                            self.err_prefix(true);
+                            out!(self, "{}: {}\n", name, msg(e));
+                            self.status = 1;
+                            return Err(Flow::Next);
+                        }
+                    }
+                } else {
+                    o.output = None;
+                    o.null = true;
+                }
+                continue;
+            }
             let mut oo = OpenOptions::new();
             match r.kind {
                 RedirKind::Out => oo.write(true).create(true).truncate(true),
@@ -684,6 +743,7 @@ impl Shell {
                 o.input = Some(h);
             } else {
                 o.output = Some(h);
+                o.null = false;
             }
         }
         Ok(o)
@@ -695,11 +755,14 @@ impl Shell {
             out: None,
             input: false,
         };
-        if let Some(h) = o.output
-            && let Ok(s) = Stream::new(h)
-        {
+        let new = match o.output.map(Stream::new) {
+            Some(Ok(s)) => Some(Out::stream(s)),
+            _ if o.null => Some(Out::null()),
+            _ => None,
+        };
+        if let Some(new) = new {
             self.flush_out();
-            let prev = core::mem::replace(&mut self.out, Out::stream(s));
+            let prev = core::mem::replace(&mut self.out, new);
             a.out = Some((prev, self.redirected));
             self.redirected = true;
         }
@@ -727,6 +790,7 @@ impl Shell {
     fn child_output(&mut self) -> Result<Handle, Error> {
         match &self.out.t {
             Target::Stream(s) => s.handle().duplicate(rights::SAME),
+            Target::Null => self.null_output(),
             Target::Capture(i) => {
                 let i = *i;
                 self.sinks
@@ -736,6 +800,15 @@ impl Shell {
                     .duplicate(rights::SAME)
             }
         }
+    }
+
+    /// A writer for a program's `> /dev/null`: a channel the shell drains while it waits
+    /// (until the job that started it is over; a background job's reader is closed at once,
+    /// so its writes fail).
+    fn null_output(&mut self) -> Result<Handle, Error> {
+        self.sinks.push(Sink::null());
+        let s = self.sinks.last_mut().ok_or(Error::INVALID)?;
+        s.writer()?.duplicate(rights::SAME)
     }
 
     /// Starts the stages connected by channels (`None` entries run in the shell: the
@@ -766,6 +839,7 @@ impl Shell {
                 ends = Opened {
                     input: pin,
                     output: pout,
+                    null: false,
                 };
                 kids.push(None);
                 codes.push(None);
@@ -778,6 +852,7 @@ impl Shell {
             };
             let output = match st.redir.output.or(pout) {
                 Some(h) => Ok(h),
+                None if st.redir.null => self.null_output(),
                 None if i + 1 == n => self.child_output(),
                 None => Err(Error::INVALID),
             };

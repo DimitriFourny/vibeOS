@@ -150,9 +150,11 @@ fn positional_parameters() {
         c.redirs[0].target.expand(&mut look, 0, &params).text,
         "a b c  *"
     );
-    // `$#` is not a comment; `${#}`, `${@}`, `${1a}` are not substitutions.
-    assert_eq!(argv("echo $#", &p), ["echo", "10"]);
-    for bad in ["echo ${#}", "echo ${@}", "echo ${1a}", "echo ${-1}"] {
+    // `$#` is not a comment; `${#}` and `${@}` are `$#` and `$@`; `${1a}` is not a
+    // substitution.
+    assert_eq!(argv("echo $# ${#}", &p), ["echo", "10", "10"]);
+    assert_eq!(argv("echo ${@}", &p).len(), 11);
+    for bad in ["echo ${1a}", "echo ${-1}"] {
         assert_eq!(parse(bad), Err(Error::BadSubstitution), "{bad}");
     }
     // A huge index is just unset.
@@ -237,10 +239,35 @@ fn redirections() {
     assert_eq!(parse("echo >"), Err(Error::NoTarget(">")));
     assert_eq!(parse("echo > | x"), Err(Error::NoTarget(">")));
     assert_eq!(parse("cat <"), Err(Error::NoTarget("<")));
-    // One output stream: `2>` is refused, not misread.
-    assert_eq!(parse("cmd 2>err"), Err(Error::NumberedRedirection));
-    assert_eq!(parse("cmd 2>>err"), Err(Error::NumberedRedirection));
-    assert_eq!(parse("cmd 0<in"), Err(Error::NumberedRedirection));
+    // One output stream: the error stream's forms are accepted as nothing (`2>`'s file
+    // name too); `0<` and `1>` are `<` and `>`; any other number is refused, not misread.
+    for t in [
+        "cmd 2>err a", "cmd 2> err a", "cmd 2>>err a", "cmd a 2>&1", "cmd >&2 a", "cmd 1>&2 a",
+        "cmd a >&1", "cmd 2>/dev/null a 2>&1",
+    ] {
+        let c = one(t);
+        assert_eq!(words(&c), ["cmd", "a"], "{t}");
+        assert!(c.redirs.is_empty(), "{t}");
+    }
+    let c = one("cmd 1>o 0<i &>>l &>m");
+    let r: Vec<RedirKind> = c.redirs.iter().map(|r| r.kind).collect();
+    assert_eq!(r, [RedirKind::Out, RedirKind::In, RedirKind::Append, RedirKind::Out]);
+    let l = parse("a 2>&1 | b").unwrap();
+    assert_eq!(words(&l[0].first.commands[0]), ["a"]);
+    assert_eq!(l[0].first.commands.len(), 2);
+    assert_eq!(parse("cmd 3>err"), Err(Error::NumberedRedirection(3, '>')));
+    assert_eq!(parse("cmd 2<in"), Err(Error::NumberedRedirection(2, '<')));
+    assert_eq!(parse("cmd 1<in"), Err(Error::NumberedRedirection(1, '<')));
+    assert_eq!(parse("cmd 0>o"), Err(Error::NumberedRedirection(0, '>')));
+    assert_eq!(parse("cmd >&3"), Err(Error::Duplication));
+    assert_eq!(parse("cmd 2>&-"), Err(Error::Duplication));
+    assert_eq!(parse("cmd <&0"), Err(Error::Duplication));
+    assert_eq!(parse("cmd >&2x"), Err(Error::Duplication));
+    assert_eq!(parse("cmd 2>"), Err(Error::NoTarget("2>")));
+    assert_eq!(parse("cmd 2> | x"), Err(Error::NoTarget("2>")));
+    assert!(
+        format!("{}", Error::NumberedRedirection(3, '>')).starts_with("syntax error: 3> is not supported: there is one input and one output stream")
+    );
     // ... but a quoted or spaced 2 is an argument.
     assert_eq!(words(&one("echo 2 >f")), ["echo", "2"]);
     assert_eq!(words(&one("echo '2'>f")), ["echo", "2"]);

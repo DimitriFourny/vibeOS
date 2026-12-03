@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use sh::read;
 use vibe_rt::abi::{fs as vfs, obj, rights, signals};
 use vibe_rt::channel::Channel;
+use vibe_rt::fs::File;
 use vibe_rt::io::Stream;
 use vibe_rt::lineedit::Editor;
 use vibe_rt::{Error, Handle, sys};
@@ -85,7 +86,7 @@ impl Shell {
     }
 
     /// The person types the input (lines are edited, echoed).
-    fn typed_input(&self) -> bool {
+    pub fn typed_input(&self) -> bool {
         self.inputs.is_empty() && (self.mode == Mode::Interactive || self.term.ctl.is_some())
     }
 
@@ -186,9 +187,19 @@ impl Shell {
     /// `cat` without files: copies the input to the output until it ends (or Ctrl-C, or the
     /// output is gone).
     pub fn copy_input(&mut self) {
+        self.copy_input_to(&[]);
+    }
+
+    /// [`Self::copy_input`], each piece also written to `files` (`tee`).
+    pub fn copy_input_to(&mut self, files: &[File]) {
         loop {
             let chunk = self.take_buffered(64 * 1024);
             if !chunk.is_empty() {
+                for f in files {
+                    if f.write_all(&chunk).is_err() {
+                        self.failed = true;
+                    }
+                }
                 // Passed on as it comes (the input may be a person typing).
                 if self.write_out(&chunk).is_err() || !self.flush_out() {
                     self.failed = true;

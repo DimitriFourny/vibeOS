@@ -13,10 +13,11 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use sh::arith::Arith;
 use sh::expand::{Env, ExpError, expand_pattern, expand_word};
-use sh::glob;
-use sh::syntax::{self, Compound, Function, Kind, List, Redir};
-use vibe_rt::env;
+use sh::syntax::{self, Compound, Function, Kind, List, Redir, RedirKind, Word};
+use sh::{cond, glob};
+use vibe_rt::{env, fs};
 
 use crate::exec::Flow;
 use crate::out::{Out, Sink};
@@ -33,6 +34,8 @@ struct Scope {
     params: Vec<String>,
     errexit: bool,
     xtrace: bool,
+    nounset: bool,
+    pipefail: bool,
     loops: u32,
     frames: (usize, usize),
     status: i32,
@@ -117,9 +120,109 @@ impl Shell {
                 self.status = 0;
                 Flow::Next
             }
+            Kind::Arith(e) => match e.eval(self) {
+                Ok(n) => {
+                    self.status = (n == 0) as i32;
+                    Flow::Next
+                }
+                Err(e) => self.exp_fail(e),
+            },
+            Kind::ArithFor {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                self.loops += 1;
+                let f = self.arith_for(init.as_ref(), cond.as_ref(), step.as_ref(), body);
+                self.loops -= 1;
+                f
+            }
+            Kind::Test(words) => self.double_test(words),
             // Handled by the caller.
             Kind::Function(_) => Flow::Next,
         }
+    }
+
+    fn arith_for(
+        &mut self,
+        init: Option<&Arith>,
+        cond: Option<&Arith>,
+        step: Option<&Arith>,
+        body: &List,
+    ) -> Flow {
+        if let Some(e) = init
+            && let Err(e) = e.eval(self)
+        {
+            return self.exp_fail(e);
+        }
+        let mut last = 0;
+        loop {
+            if self.poll() {
+                return self.stop();
+            }
+            if let Some(c) = cond {
+                match c.eval(self) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => return self.exp_fail(e),
+                }
+            }
+            let f = self.list(body);
+            last = self.status;
+            if let Some(f) = Self::turn(f) {
+                return f;
+            }
+            if let Some(e) = step
+                && let Err(e) = e.eval(self)
+            {
+                return self.exp_fail(e);
+            }
+        }
+        self.status = last;
+        Flow::Next
+    }
+
+    /// `[[ ... ]]`: the right side of `==`, `=`, `!=` is a pattern; nothing is split.
+    fn double_test(&mut self, words: &[Word]) -> Flow {
+        let mut items: Vec<cond::Item> = Vec::with_capacity(words.len());
+        for w in words {
+            let pat = items
+                .last()
+                .is_some_and(|i| i.op && matches!(i.text.as_str(), "==" | "=" | "!="));
+            let item = match w.plain() {
+                Some(t) if cond::is_double_op(t) && !pat => cond::Item {
+                    text: String::from(t),
+                    op: true,
+                    pattern: None,
+                },
+                _ if pat => match expand_pattern(w, self) {
+                    Ok(p) => cond::Item {
+                        text: glob::unescape(&p),
+                        op: false,
+                        pattern: Some(p),
+                    },
+                    Err(e) => return self.exp_fail(e),
+                },
+                _ => match expand_word(w, self) {
+                    Ok(e) => cond::Item {
+                        text: e.text,
+                        op: false,
+                        pattern: None,
+                    },
+                    Err(e) => return self.exp_fail(e),
+                },
+            };
+            items.push(item);
+        }
+        match cond::double(&items, &mut crate::lang::stat) {
+            Ok(v) => self.status = !v as i32,
+            Err(m) => {
+                err!(self, "[[: {}\n", m);
+                self.status = 2;
+            }
+        }
+        Flow::Next
     }
 
     /// One loop turn's flow: `Some(flow)` leaves the loop with it.
@@ -251,6 +354,18 @@ impl Shell {
             return err!(self, "local: only in a function\n");
         };
         for a in args {
+            // `local -r`: accepted (nothing is read-only here).
+            if *a == "-r" {
+                continue;
+            }
+            if a.starts_with('-') {
+                err!(
+                    self,
+                    "local: {}: not supported (only -r, which does nothing)\n",
+                    a
+                );
+                continue;
+            }
             let (n, v) = match a.split_once('=') {
                 Some((n, v)) => (n, Some(v)),
                 None => (*a, None),
@@ -330,11 +445,10 @@ impl Shell {
             params: self.params.clone(),
             errexit: self.errexit,
             xtrace: self.xtrace,
+            nounset: self.nounset,
+            pipefail: self.pipefail,
             loops: core::mem::replace(&mut self.loops, 0),
-            frames: (
-                self.frames.len(),
-                self.frames.last().map_or(0, Vec::len),
-            ),
+            frames: (self.frames.len(), self.frames.last().map_or(0, Vec::len)),
             status: self.status,
             line: self.line,
         }
@@ -349,6 +463,8 @@ impl Shell {
         self.params = s.params;
         self.errexit = s.errexit;
         self.xtrace = s.xtrace;
+        self.nounset = s.nounset;
+        self.pipefail = s.pipefail;
         self.loops = s.loops;
         self.frames.truncate(s.frames.0);
         if let Some(top) = self.frames.last_mut() {
@@ -358,6 +474,21 @@ impl Shell {
         self.line = s.line;
     }
 
+    /// `$RANDOM`: 0..=32767 (xorshift, seeded from the kernel's generator, else the clock).
+    pub fn random(&mut self) -> u32 {
+        if self.rng == 0 {
+            self.rng = vibe_rt::random::u64()
+                .unwrap_or_else(|_| vibe_rt::time::Instant::now().as_nanos())
+                | 1;
+        }
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        (x >> 33) as u32 & 0x7fff
+    }
+
     /// `cd` is about to change the working directory: a substitution puts it back.
     pub fn note_cd(&mut self) {
         if let Some(slot @ None) = self.cwd_saves.last_mut() {
@@ -365,8 +496,51 @@ impl Shell {
         }
     }
 
+    /// `$(< FILE)`: the file's text, read directly.
+    fn read_file_subst(&mut self, target: &Word) -> Result<String, ExpError> {
+        let name = expand_word(target, self)?.text;
+        let path = env::absolute(&name);
+        let r = match fs::metadata(&path) {
+            Ok(m) if m.size > SUBST_MAX as u64 => {
+                return Err(ExpError::Msg(format!(
+                    "$(< {name}): file larger than {} KiB",
+                    SUBST_MAX / 1024
+                )));
+            }
+            Ok(_) => fs::read(&path),
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(mut data) => {
+                data.retain(|&b| b != 0);
+                self.subst_status = Some(0);
+                Ok(String::from_utf8(data)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+            }
+            Err(e) => {
+                self.err_prefix(true);
+                out!(self, "{}: {}\n", name, crate::files::msg(e));
+                self.subst_status = Some(1);
+                Ok(String::new())
+            }
+        }
+    }
+
     /// Runs `$(body)` in the shell; its output.
     pub fn substitute(&mut self, body: &List) -> Result<String, ExpError> {
+        if let [a] = body.as_slice()
+            && a.rest.is_empty()
+            && !a.background
+            && !a.first.bang
+            && let [c] = a.first.commands.as_slice()
+            && c.compound.is_none()
+            && c.words.is_empty()
+            && c.assigns.is_empty()
+            && let [r] = c.redirs.as_slice()
+            && r.kind == RedirKind::In
+        {
+            return self.read_file_subst(&r.target);
+        }
         if !self.may_nest() {
             self.too_deep("$(...)");
             return Err(ExpError::Abort);
@@ -393,16 +567,19 @@ impl Shell {
             self.status = 130;
             return Err(ExpError::Abort);
         }
-        if flow == Flow::Abort {
-            return Err(ExpError::Abort);
-        }
-        self.subst_status = Some(st);
         if sink.over {
             return Err(ExpError::Msg(format!(
                 "$(...): output longer than {} KiB",
                 SUBST_MAX / 1024
             )));
         }
+        if flow == Flow::Abort {
+            // A fatal error inside: what it printed, its message last, goes on to the outer
+            // output (else the message would be lost with the captured text).
+            let _ = self.write_out(&sink.data);
+            return Err(ExpError::Abort);
+        }
+        self.subst_status = Some(st);
         let mut data = sink.data;
         // A shell string holds no NUL.
         data.retain(|&b| b != 0);
@@ -413,7 +590,22 @@ impl Shell {
 
 impl Env for Shell {
     fn var(&mut self, name: &str) -> Option<&str> {
+        // Special variables, unless set.
+        if matches!(name, "RANDOM" | "LINENO") && self.vars.get(name).is_none() {
+            let n = if name == "RANDOM" {
+                self.random() as i64
+            } else {
+                self.line as i64
+            };
+            self.special.clear();
+            sh::expand::push_i64(&mut self.special, n);
+            return Some(&self.special);
+        }
         self.vars.get(name)
+    }
+
+    fn nounset(&self) -> bool {
+        self.nounset
     }
 
     fn set_var(&mut self, name: &str, value: &str) -> Result<(), ExpError> {

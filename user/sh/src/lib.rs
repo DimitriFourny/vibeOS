@@ -18,6 +18,7 @@ pub mod printf;
 pub mod read;
 pub mod script;
 pub mod syntax;
+pub mod util;
 
 #[cfg(test)]
 mod tests;

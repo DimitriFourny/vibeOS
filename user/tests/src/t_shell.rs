@@ -211,7 +211,7 @@ fn c_basics() {
     );
     let c = sh("echo 'open");
     check!(c.code == 2 && text(&c).contains("unterminated quote"));
-    let c = sh("tests child:exit 0 2>/data/x");
+    let c = sh("tests child:exit 0 3>/data/x");
     check!(c.code == 2 && text(&c).contains("one output stream"));
 }
 
