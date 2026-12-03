@@ -640,10 +640,11 @@ fn env_api() {
         Command::new("/bin/tests").env("A=B", "x").spawn().err(),
         Some(Error::INVALID)
     );
+    // Too long: `TOO_BIG` (`process::ARGS_ROOM`).
     let big = "v".repeat(5000);
     check_eq!(
         Command::new("/bin/tests").env("BIG", &big).spawn().err(),
-        Some(Error::INVALID)
+        Some(Error::TOO_BIG)
     );
 }
 
