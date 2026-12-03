@@ -135,6 +135,7 @@ This is a demonstration, not a product.
   it has not been audited itself. Do not trust it with real secrets.
 - The shell is bash-like, not bash: no arrays, and variables are never split into words.
 
-## Fonts
+## Licence
 
-Lato and Source Code Pro, under the SIL Open Font License 1.1 (see `assets/fonts`).
+The code is under the [MIT licence](LICENSE). The fonts baked into the image, Lato and Source
+Code Pro, are under the SIL Open Font License 1.1 (see `assets/fonts`).
