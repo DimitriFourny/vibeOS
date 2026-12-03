@@ -271,10 +271,11 @@ userspace).
   program whose streams the caller wired. `capture(cmd, input, max_output, deadline)` runs a program to
   completion: output bounded (`truncated`), killed at the deadline (`timed_out`), exit code.
 - **Environment** (`vibe_rt::env`): the working directory and variables travel in the startup argument blob
-  after the arguments (behind the marker element `"\x1e"`; all of it within `limits::ARGS_MAX`), are parsed
-  on first use and inherited by children (`Command::current_dir`/`env`/`env_remove`/`env_clear`). Relative
-  paths in `vibe_rt::fs` resolve against the working directory (default `/data`, else `/`); the kernel and
-  `Command::new` take absolute paths only.
+  after the arguments (behind the marker element `"\x1e"`; all of it within `process::ARGS_ROOM`, 4081
+  bytes: `limits::ARGS_MAX` less the room an error stream's declaration needs, kept always; else
+  `TOO_BIG`), are parsed on first use and inherited by children
+  (`Command::current_dir`/`env`/`env_remove`/`env_clear`). Relative paths in `vibe_rt::fs` resolve against
+  the working directory (default `/data`, else `/`); the kernel and `Command::new` take absolute paths only.
 - **Shell** (`/bin/sh`; its pure half — parser into a tree, expansion, arithmetic, `test`/`[[`, `printf`,
   `read` splitting, patterns — is the host-tested library in `user/sh/src/`, the binary runs the tree):
   interactive, `sh -c '<commands>' [name [args]]` or `sh <script> [args]`; text is parsed once, then run;
@@ -304,8 +305,11 @@ userspace).
   `&>>FILE`, `a |& b` (`2>&1 |`), applied in order (`>f 2>&1` both to f; `2>&1 >f` errors where the output
   was); `1>`/`0<` are `>`/`<`, `1>&1`/`2>&2` nothing; any other stream number or `N>&M` is a syntax error
   naming it. Unless redirected apart, the error stream is the output (a shell started without one, as
-  terminals start it, writes both in one buffer, in order); a pipeline stage's errors go to the shell's error
-  destination, not into the pipe; `$(...)` captures the output only (`$(cmd 2>&1)` both). The shell's own
+  terminals start it, writes both in one buffer, in order); apart, the shell keeps the order of its own
+  writes to the two (not across programs, nor over SSH); a pipeline stage's errors go to the shell's error
+  destination, not into the pipe (in a terminal: straight to it, before the pipe's output); `$(...)`
+  captures the output only (`$(cmd 2>&1)` both). A redirection that cannot be made reports where those
+  before it sent errors (`2>/dev/null >/bad` says nothing, `>/bad 2>/dev/null` does). The shell's own
   messages (syntax errors, not found — where the command's errors go, so `2>/dev/null` hides it —, builtin
   errors, `${N:?}`, `set -x`, `time`, job notices, `read -p`'s prompt) are on it; the `> ` prompt is not.
   **Expansion**: first, when parsed, brace expansion (`a{b,c}d`, nested; `{1..10}`, `{05..1..2}`, `{a..e}`;
@@ -366,8 +370,9 @@ userspace).
   parsed, so nothing of a script runs, even when the error (a brace limit too) is in a branch never taken;
   in a script, multi-line `-c` text or a `. FILE`, messages start `NAME: line N:`; expansion errors
   (`${N:?}`, `$((1/0))`, `set -u`, a value too large) end a script with status 1 (as bash 3.2 does for
-  `$((...))`); an arithmetic error in `((...))`, `for ((...))` or `[[ ]]`'s `-eq`... only fails that
-  command (status 1, a message), so `if [[ $ans -eq 1 ]]` with bad input takes the `else` branch.
+  `$((...))`; inside `$(...)` only the substitution, its text kept); an arithmetic error in `((...))`,
+  `for ((...))` or `[[ ]]`'s `-eq`... only fails that command (status 1, a message), so
+  `if [[ $ans -eq 1 ]]` with bad input takes the `else` branch.
   Limits, each a clear error (never an allocation failure): 64 levels of syntactic nesting, 200 of function
   calls + substitutions + `.` files (and a stack guard), 1 MiB of script (126), of `-c` text, of
   substitution output, of here-document and of a line `read` takes (continuations included; the rest is the
