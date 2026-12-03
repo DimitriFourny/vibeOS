@@ -868,7 +868,7 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         }
         verdict = Some(false);
     }
-    let console_problems = consolecheck::problems(&lines);
+    let console_problems = consolecheck::problems(&lines, !o.append.contains("utest="));
     if !console_problems.is_empty() {
         for p in &console_problems {
             eprintln!("xtask: CONSOLE CHECK FAILED: {p}");

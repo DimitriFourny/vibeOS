@@ -18,18 +18,20 @@ fn kernel_text(l: &str) -> Option<&str> {
     Some(text)
 }
 
-/// Problems found in the serial output `lines` (none when the tests did not run).
-pub fn problems(lines: &[String]) -> Vec<String> {
+/// Problems found in the serial output `lines` (none when the tests did not run). `whole_suite`:
+/// the userspace suite was not filtered, so its console test must have run if the suite passed.
+pub fn problems(lines: &[String], whole_suite: bool) -> Vec<String> {
     let mut p = Vec::new();
-    fill(lines, &mut p);
+    fill(lines, whole_suite, &mut p);
     flood(lines, &mut p);
     irqflood(lines, &mut p);
     p
 }
 
 /// `console::full_ring_at_power_off`: 320 lines queued just before the power off, then the
-/// kernel's power-off line.
-fn fill(lines: &[String], p: &mut Vec<String>) {
+/// kernel's power-off line. Required once the whole userspace suite reported its result (it
+/// prints that after the test).
+fn fill(lines: &[String], whole_suite: bool, p: &mut Vec<String>) {
     let mut next = 0;
     let mut end = None;
     for (i, l) in lines.iter().enumerate() {
@@ -49,7 +51,11 @@ fn fill(lines: &[String], p: &mut Vec<String>) {
         }
     }
     match end {
-        None if next == 0 => {}
+        None if next == 0 => {
+            if whole_suite && lines.iter().any(|l| l.starts_with("VIBEOS-UTEST: PASS")) {
+                p.push("console fill: the userspace suite passed without its lines".into());
+            }
+        }
         None => p.push(format!(
             "console fill: {next} lines, then nothing (lost at power off?)"
         )),
@@ -214,6 +220,10 @@ fn irqflood(lines: &[String], p: &mut Vec<String>) {
 mod tests {
     use super::*;
 
+    fn problems_all(lines: &[String]) -> Vec<String> {
+        problems(lines, true)
+    }
+
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
     }
@@ -225,15 +235,20 @@ mod tests {
             .collect();
         ok.push("CONSOLE-FILL END 320".into());
         ok.push("[   3.1 I0] proc: power off requested by pid 1 'init'".into());
-        assert!(problems(&ok).is_empty(), "{:?}", problems(&ok));
+        assert!(problems_all(&ok).is_empty(), "{:?}", problems_all(&ok));
         let mut gap = ok.clone();
         gap.remove(100);
-        assert!(!problems(&gap).is_empty());
+        assert!(!problems_all(&gap).is_empty());
         let mut cut = ok.clone();
         cut[5].truncate(30);
-        assert!(!problems(&cut).is_empty());
+        assert!(!problems_all(&cut).is_empty());
         let lost = ok[..200].to_vec();
-        assert!(!problems(&lost).is_empty());
+        assert!(!problems_all(&lost).is_empty());
+        // All of it lost, the suite's verdict through.
+        let none = s(&["VIBEOS-UTEST: PASS (99/99) in 1000 ms"]);
+        assert!(!problems_all(&none).is_empty());
+        assert!(problems(&none, false).is_empty());
+        assert!(problems_all(&[]).is_empty());
     }
 
     #[test]
@@ -251,14 +266,14 @@ mod tests {
             "console flood 0: 2 threads x 3 kernel lines, 3 user lines; IRQs masked at most 5 us"
                 .into(),
         );
-        let p = problems(&v);
+        let p = problems_all(&v);
         assert_eq!(p.len(), 1, "{p:?}"); // thread 0 sent nothing
         assert!(p[0].contains("thread 0"), "{p:?}");
         let mut bad = v.clone();
         bad.swap(0, 2);
-        assert!(!problems(&bad).is_empty());
+        assert!(!problems_all(&bad).is_empty());
         let early = s(&["[   1.0 I0] console-mark 0 00000"]);
-        assert!(!problems(&early).is_empty());
+        assert!(!problems_all(&early).is_empty());
     }
 
     #[test]
@@ -271,17 +286,25 @@ mod tests {
                 .into(),
         );
         v.push("console irqflood: 8 lines, 3 dropped".into());
-        assert!(problems(&v).is_empty(), "{:?}", problems(&v));
+        assert!(problems_all(&v).is_empty(), "{:?}", problems_all(&v));
         // Reported in two parts, one between the lines.
         let mut split = v.clone();
         split[5] = split[5].replace(": 3 ", ": 2 ");
         split.insert(2, split[5].replace(": 2 ", ": 1 "));
-        assert!(problems(&split).is_empty(), "{:?}", problems(&split));
+        assert!(
+            problems_all(&split).is_empty(),
+            "{:?}",
+            problems_all(&split)
+        );
         // A second attempt starts again from line 0.
         let mut twice = v.clone();
         twice.extend(v.clone());
-        assert!(problems(&twice).is_empty(), "{:?}", problems(&twice));
+        assert!(
+            problems_all(&twice).is_empty(),
+            "{:?}",
+            problems_all(&twice)
+        );
         v.remove(5);
-        assert!(!problems(&v).is_empty());
+        assert!(!problems_all(&v).is_empty());
     }
 }
