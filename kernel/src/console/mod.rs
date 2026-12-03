@@ -10,9 +10,10 @@
 //! descheduled). The transmit FIFO is never seen busy. So no section with interrupts masked
 //! writes the data register once the system runs, and none does more than a few register
 //! accesses, whatever is queued and however many CPUs log at once:
-//! * All output goes through one ring ([`TX_RING`] bytes), in the order it was queued. Kernel
-//!   lines are formatted straight into it, whole, under the lock (lines from different CPUs
-//!   never interleave); userspace bytes are copied into it.
+//! * All output goes through one ring ([`TX_RING`] bytes), in the order it was queued. A kernel
+//!   line is formatted first with the lock not held (up to [`LINE_BUF`] bytes; longer ones are
+//!   formatted into the ring), then its header and text are copied in whole under the lock
+//!   (lines from different CPUs never interleave); userspace bytes are copied into it.
 //! * The *transmitter* (the right to write the data register, [`TX_BUSY`]) is claimed under
 //!   the lock together with one FIFO burst taken off the ring; the claimant writes the burst with
 //!   the lock released and interrupts as it had them. Claimants: the `console-tx` thread
@@ -63,6 +64,8 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     head: 0,
     len: 0,
     pending_lf: false,
+    inflight: [0; FIFO_DEPTH],
+    inflight_n: 0,
     drain_awake: true,
     imsc: 0,
     dropped: 0,
@@ -112,6 +115,10 @@ struct Console {
     len: usize,
     /// The CR of a CRLF ended the last burst; its LF goes first in the next one.
     pending_lf: bool,
+    /// The burst last claimed: a stealer sends it again (its holder may have been stopped
+    /// before writing it, by a panic on another CPU).
+    inflight: [u8; FIFO_DEPTH],
+    inflight_n: usize,
     /// The drain thread will look at the ring again before it sleeps; else whoever queues
     /// output wakes it (kernel lines through the transmit interrupt).
     drain_awake: bool,
@@ -176,9 +183,9 @@ impl Console {
         n
     }
 
-    /// Formats a kernel line (`level`'s header, `args`, a newline; `None`: `args` alone) at the
-    /// tail and queues it if it fits whole. A line longer than the whole ring is cut to it.
-    fn try_line(&mut self, level: Option<Level>, args: fmt::Arguments) -> bool {
+    /// Queues a kernel line (`level`'s header, then `body`) if it fits whole. A line longer
+    /// than the whole ring is cut to it.
+    fn try_line(&mut self, level: Option<Level>, body: Body) -> bool {
         let room = TX_RING - self.len;
         let mut w = RingWriter {
             con: self,
@@ -186,12 +193,12 @@ impl Console {
             room,
             full: false,
         };
-        let _ = match level {
-            Some(l) => header(&mut w, l)
-                .and_then(|_| w.write_fmt(args))
-                .and_then(|_| w.write_str("\n")),
-            None => w.write_fmt(args),
-        };
+        let _ = level
+            .map_or(Ok(()), |l| header(&mut w, l))
+            .and_then(|_| match body {
+                Body::Text(t) => w.write_bytes(t),
+                Body::Fmt(args) => w.write_fmt(args).and_then(|_| w.write_str("\n")),
+            });
         let (n, full) = (w.n, w.full);
         if full {
             if room < TX_RING {
@@ -211,9 +218,9 @@ impl Console {
         let dropped = self.dropped;
         if self.try_line(
             Some(Level::Warn),
-            format_args!(
+            Body::Fmt(format_args!(
                 "console: {dropped} kernel log lines dropped (output faster than the serial line)"
-            ),
+            )),
         ) {
             self.dropped = 0;
         }
@@ -262,13 +269,27 @@ impl Console {
     }
 
     /// Claims the transmitter with one burst, unless the ring is empty or (`steal` aside) the
-    /// transmitter is taken. With no UART, the ring is discarded.
+    /// transmitter is taken. With no UART, the ring is discarded. Stealing the transmitter
+    /// sends its holder's burst again first (bytes it wrote already come out twice: better than
+    /// losing those a stopped CPU held).
     fn claim(&mut self, out: &mut [u8; FIFO_DEPTH], steal: bool) -> Claim {
+        let busy = TX_BUSY.load(Ordering::Acquire);
+        if busy
+            && steal
+            && self.inflight_n > 0
+            && let Some(uart) = self.uart
+        {
+            *out = self.inflight;
+            let n = core::mem::take(&mut self.inflight_n);
+            return Claim::Got(uart, n);
+        }
+        if busy && !steal {
+            // Even with the ring empty: whoever waits for the output to be out (a flush) waits
+            // for this burst too.
+            return Claim::Busy;
+        }
         if self.idle() {
             return Claim::Idle;
-        }
-        if TX_BUSY.load(Ordering::Acquire) && !steal {
-            return Claim::Busy;
         }
         let Some(uart) = self.uart else {
             self.stats.sent += self.len as u64;
@@ -279,7 +300,10 @@ impl Console {
             return Claim::Idle;
         };
         TX_BUSY.store(true, Ordering::Relaxed);
-        Claim::Got(uart, self.take_burst(out))
+        let n = self.take_burst(out);
+        self.inflight = *out;
+        self.inflight_n = n;
+        Claim::Got(uart, n)
     }
 }
 
@@ -288,7 +312,7 @@ enum Claim {
     Idle,
     /// Someone else holds the transmitter.
     Busy,
-    /// The transmitter and a burst of this many bytes: write them, then [`release`].
+    /// The transmitter and a burst of this many bytes: write them, then clear [`TX_BUSY`].
     Got(Pl011, usize),
 }
 
@@ -307,7 +331,7 @@ fn send_polled(uart: Pl011, b: &[u8]) {
 /// ring is empty.
 fn transmit_burst(may_yield: bool) -> bool {
     let mut buf = [0; FIFO_DEPTH];
-    let claim = CONSOLE.lock().claim(&mut buf, false);
+    let claim = lock().claim(&mut buf, false);
     match claim {
         Claim::Idle => false,
         Claim::Busy => {
@@ -335,9 +359,8 @@ struct RingWriter<'a> {
     full: bool,
 }
 
-impl Write for RingWriter<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let b = s.as_bytes();
+impl RingWriter<'_> {
+    fn write_bytes(&mut self, b: &[u8]) -> fmt::Result {
         let k = b.len().min(self.room - self.n);
         self.con.put(self.n, &b[..k]);
         self.n += k;
@@ -346,6 +369,130 @@ impl Write for RingWriter<'_> {
             return Err(fmt::Error);
         }
         Ok(())
+    }
+}
+
+impl Write for RingWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.write_bytes(s.as_bytes())
+    }
+}
+
+/// What follows a kernel line's header.
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    /// Formatted already, newline included.
+    Text(&'a [u8]),
+    /// To be formatted under the lock (too long for a [`LineBuf`]); a newline follows.
+    Fmt(fmt::Arguments<'a>),
+}
+
+/// Kernel lines up to this long (after the header) are formatted before taking the lock.
+const LINE_BUF: usize = 256;
+/// Longest header (`[ssss.uuuuuu Lc] `, wider past 9999 s or with three-digit CPU numbers).
+const HEADER_MAX: usize = 32;
+
+/// A kernel line's body, formatted with the lock not held (the lock is held only to copy it).
+struct LineBuf {
+    b: [u8; LINE_BUF],
+    n: usize,
+}
+
+impl Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let s = s.as_bytes();
+        let end = self.n + s.len();
+        if end > LINE_BUF {
+            return Err(fmt::Error);
+        }
+        self.b[self.n..end].copy_from_slice(s);
+        self.n = end;
+        Ok(())
+    }
+}
+
+/// The console lock. Self-test builds also measure how long each section keeps it, waiting
+/// for it included ([`take_longest_section`]): the console's own share of the time IRQs are
+/// masked, which the tests bound.
+#[cfg(not(feature = "selftest"))]
+#[inline]
+fn lock() -> crate::sync::SpinLockGuard<'static, Console> {
+    CONSOLE.lock()
+}
+
+#[cfg(not(feature = "selftest"))]
+#[inline]
+fn try_lock() -> Option<crate::sync::SpinLockGuard<'static, Console>> {
+    CONSOLE.try_lock()
+}
+
+#[cfg(feature = "selftest")]
+#[track_caller]
+fn lock() -> section::Held {
+    let t0 = crate::time::ticks();
+    section::Held::new(CONSOLE.lock(), t0)
+}
+
+#[cfg(feature = "selftest")]
+#[track_caller]
+fn try_lock() -> Option<section::Held> {
+    let t0 = crate::time::ticks();
+    CONSOLE.try_lock().map(|g| section::Held::new(g, t0))
+}
+
+/// Longest console lock section since the previous call, in ns: from the call that takes the
+/// lock (interrupts are masked while it waits) to the release, and the longest hold alone.
+#[cfg(feature = "selftest")]
+pub fn take_longest_section() -> (u64, u64) {
+    let ns =
+        |t: &core::sync::atomic::AtomicU64| crate::time::ticks_to_ns(t.swap(0, Ordering::Relaxed));
+    (ns(&section::LONGEST), ns(&section::LONGEST_HOLD))
+}
+
+#[cfg(feature = "selftest")]
+mod section {
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use super::Console;
+    use crate::sync::SpinLockGuard;
+
+    /// In counter ticks.
+    pub(super) static LONGEST: AtomicU64 = AtomicU64::new(0);
+    pub(super) static LONGEST_HOLD: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) struct Held {
+        guard: SpinLockGuard<'static, Console>,
+        t0: u64,
+        t1: u64,
+    }
+
+    impl Held {
+        pub(super) fn new(guard: SpinLockGuard<'static, Console>, t0: u64) -> Self {
+            let t1 = crate::time::ticks();
+            Held { guard, t0, t1 }
+        }
+    }
+
+    impl Deref for Held {
+        type Target = Console;
+        fn deref(&self) -> &Console {
+            &self.guard
+        }
+    }
+
+    impl DerefMut for Held {
+        fn deref_mut(&mut self) -> &mut Console {
+            &mut self.guard
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let t = crate::time::ticks();
+            LONGEST.fetch_max(t.wrapping_sub(self.t0), Ordering::Relaxed);
+            LONGEST_HOLD.fetch_max(t.wrapping_sub(self.t1), Ordering::Relaxed);
+        }
     }
 }
 
@@ -358,7 +505,7 @@ fn install(regs: MmioRegion) {
     RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
     let uart = Pl011::new(regs);
     uart.init();
-    let mut c = CONSOLE.lock();
+    let mut c = lock();
     c.imsc = uart.imsc();
     c.uart = Some(uart);
 }
@@ -394,7 +541,7 @@ pub fn early_init(fdt: Option<&Fdt>) {
 /// Runs `switch` (the page-table switch) with the console locked and installs the UART mapping
 /// it returns, so no output can hit the old mapping after it disappears.
 pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {
-    let mut c = CONSOLE.lock();
+    let mut c = lock();
     // A transmitter writes through the old mapping with the lock released.
     while TX_BUSY.load(Ordering::Acquire) {
         core::hint::spin_loop();
@@ -436,11 +583,23 @@ fn emit(level: Option<Level>, args: fmt::Arguments) {
     // Interrupts enabled: thread context with no spinlock held, so this caller may write bursts
     // itself while the ring is full (with interrupts enabled in between).
     let may_wait = cpu::irqs_enabled();
+    // The body is formatted first, with the lock not held; the header under it, so timestamps
+    // follow the order of the lines.
+    let mut text = LineBuf {
+        b: [0; LINE_BUF],
+        n: 0,
+    };
+    let short = text.write_fmt(args).is_ok() && (level.is_none() || text.write_str("\n").is_ok());
+    let (body, need) = if short {
+        (Body::Text(&text.b[..text.n]), HEADER_MAX + text.n)
+    } else {
+        (Body::Fmt(args), TX_RING)
+    };
     loop {
-        let mut c = CONSOLE.lock();
+        let mut c = lock();
         c.report_dropped();
         let sync = !ASYNC.load(Ordering::Acquire);
-        if c.try_line(level, args) {
+        if c.try_line(level, body) {
             if !sync {
                 c.kick();
             }
@@ -456,7 +615,14 @@ fn emit(level: Option<Level>, args: fmt::Arguments) {
             return;
         }
         drop(c);
-        transmit_burst(!sync);
+        // Write bursts until there is room (a long line: until the ring is empty); the lock is
+        // taken again only then.
+        loop {
+            let sent = transmit_burst(!sync);
+            if !sent || QUEUED.load(Ordering::Acquire) + need <= TX_RING {
+                break;
+            }
+        }
     }
 }
 
@@ -481,7 +647,7 @@ pub fn write_bytes(b: &[u8]) -> usize {
         // Early boot: written out before returning.
         let mut done = 0;
         while done < b.len() {
-            done += CONSOLE.lock().push(&b[done..], TX_RING);
+            done += lock().push(&b[done..], TX_RING);
             while transmit_burst(false) {}
         }
         return b.len();
@@ -489,7 +655,7 @@ pub fn write_bytes(b: &[u8]) -> usize {
     let mut done = 0;
     while done < b.len() {
         let (n, wake) = {
-            let mut c = CONSOLE.lock();
+            let mut c = lock();
             let n = c.push(&b[done..], USER_LIMIT);
             let wake = n > 0 && !c.drain_awake;
             c.drain_awake |= wake;
@@ -520,7 +686,7 @@ pub fn write_bytes(b: &[u8]) -> usize {
 fn wait_for_room(uart: Pl011) {
     while !uart.tx_empty() {
         {
-            let mut c = CONSOLE.lock();
+            let mut c = lock();
             // A stale interrupt must not count as "FIFO drained"; one that latches after this
             // clear is not missed (the FIFO is checked again before sleeping).
             uart.clear_tx_irq();
@@ -566,7 +732,7 @@ fn drain_thread() {
                 since = crate::time::now_ns();
             }
             let next = {
-                let mut c = CONSOLE.lock();
+                let mut c = lock();
                 c.report_dropped();
                 match c.claim(&mut buf, false) {
                     Claim::Got(uart, n) => Next::Write(uart, n),
@@ -616,7 +782,7 @@ fn drain_thread() {
 /// UART interrupt, transmit side (IRQ context): the FIFO has room again, or a kernel line
 /// kicked the drain thread.
 pub fn tx_irq() {
-    let mut c = CONSOLE.lock();
+    let mut c = lock();
     let Some(uart) = c.uart else { return };
     if c.imsc & INT_TX == 0 || !uart.tx_irq_pending() {
         return;
@@ -661,7 +827,7 @@ fn flush_inner(panicking: bool) {
     let mut attempts = 0u32;
     loop {
         let waited = crate::time::now_ns().saturating_sub(since);
-        let claim = match CONSOLE.try_lock() {
+        let claim = match try_lock() {
             Some(mut c) => {
                 let left = *budget.get_or_insert(c.len + TX_RING);
                 if left == 0 {
@@ -695,7 +861,7 @@ fn flush_inner(panicking: bool) {
 
 /// Enables UART receive interrupts.
 pub fn rx_enable() {
-    let mut c = CONSOLE.lock();
+    let mut c = lock();
     if let Some(u) = c.uart {
         c.imsc = u.enable_rx(c.imsc);
     }
@@ -704,7 +870,7 @@ pub fn rx_enable() {
 /// Drains received bytes into `f` and acknowledges the RX interrupt (IRQ context). Reading
 /// needs no lock (the receive registers are this handler's alone).
 pub fn rx_drain(mut f: impl FnMut(u8)) {
-    let uart = CONSOLE.lock().uart;
+    let uart = lock().uart;
     if let Some(u) = uart {
         // Acknowledge first: a byte arriving after the last FIFO-empty check re-raises the
         // interrupt. Acknowledging after draining would clear its interrupt and leave it in
@@ -719,7 +885,7 @@ pub fn rx_drain(mut f: impl FnMut(u8)) {
 /// Totals since boot (tests).
 #[cfg(feature = "selftest")]
 pub fn stats() -> Stats {
-    let c = CONSOLE.lock();
+    let c = lock();
     Stats {
         unreported: c.dropped,
         ..c.stats

@@ -173,8 +173,12 @@ fn irqflood(lines: &[String], p: &mut Vec<String>) {
             last = Some(seq);
             seen += 1;
         } else if let Some(t) = text.and_then(|t| t.strip_prefix("console: ")) {
-            if seen > 0 {
-                reported = t.split(' ').next().and_then(|x| x.parse::<usize>().ok());
+            // Reports may come between the lines too (the drain thread reports as soon as
+            // there is room, from another CPU).
+            if seen > 0
+                && let Some(n) = t.split(' ').next().and_then(|x| x.parse::<usize>().ok())
+            {
+                reported = Some(reported.unwrap_or(0) + n);
             }
         } else if let Some(s) = l.strip_prefix("console irqflood: ") {
             // `L lines, D dropped`
@@ -266,6 +270,11 @@ mod tests {
         );
         v.push("console irqflood: 8 lines, 3 dropped".into());
         assert!(problems(&v).is_empty(), "{:?}", problems(&v));
+        // Reported in two parts, one between the lines.
+        let mut split = v.clone();
+        split[5] = split[5].replace(": 3 ", ": 2 ");
+        split.insert(2, split[5].replace(": 2 ", ": 1 "));
+        assert!(problems(&split).is_empty(), "{:?}", problems(&split));
         v.remove(5);
         assert!(!problems(&v).is_empty());
     }

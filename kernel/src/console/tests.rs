@@ -1,5 +1,6 @@
 //! Console self-tests.
 
+use core::panic::Location;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
@@ -139,20 +140,67 @@ fn payload_str(p: &[u8; 48]) -> &str {
 /// Kernel lines per flood thread, and userspace-like lines from the writer.
 const FLOOD_LINES: usize = 120;
 const UFLOOD_LINES: usize = 640;
-/// Longest section with IRQs masked allowed during the flood (any CPU, waits for the lock
-/// included); a host stall can exceed it, so a run fails only if all attempts do. On HVF the
-/// console's sections take a few us; the old design wrote kernel lines to the UART under its
-/// lock (300-700 us per line, more behind other CPUs').
-const FLOOD_BOUND_NS: u64 = 250_000;
+/// Longest console lock section allowed during the flood (any CPU, the wait for the lock
+/// included: IRQs are masked meanwhile), unless a like section with no console in it took
+/// longer on that machine meanwhile (the control below). Measured 4-17 us on HVF (1 and 4
+/// CPUs) and 9-36 us on TCG with 1 CPU. With 4 TCG vCPUs every short section stretches,
+/// console or not (the control measured 178-230 us, the console 122-145 us): QEMU's
+/// multi-threaded TCG stops all vCPUs for some operations of any one of them, such as a
+/// broadcast TLB invalidation. A host stall can exceed it, so a run fails only if all attempts
+/// do. The old design wrote kernel lines to the UART under the lock: 200-220 us with one CPU,
+/// 680-730 us with four (HVF).
+const FLOOD_BOUND_NS: u64 = 100_000;
+
+/// A section like the console's (an uncontended spinlock, a line's worth of bytes copied)
+/// timed again and again on one CPU during the flood: what any short masked section costs
+/// there, the console's design aside (vCPU stalls show here too).
+static CONTROL: crate::sync::SpinLock<[u8; 256]> = crate::sync::SpinLock::new([0; 256]);
+static CONTROL_STOP: AtomicBool = AtomicBool::new(false);
+static CONTROL_WORST: AtomicU64 = AtomicU64::new(0);
+
+fn control_sections() -> u64 {
+    let mut worst = 0;
+    let mut seq = 0u8;
+    while !CONTROL_STOP.load(Ordering::Acquire) {
+        for _ in 0..64 {
+            let t0 = time::ticks();
+            {
+                let mut g = CONTROL.lock();
+                for (i, b) in g.iter_mut().take(128).enumerate() {
+                    *b = seq.wrapping_add(i as u8);
+                }
+            }
+            worst = worst.max(time::ticks() - t0);
+            seq = seq.wrapping_add(1);
+        }
+        crate::sched::yield_now();
+    }
+    time::ticks_to_ns(worst)
+}
 
 /// One flood: a writer queues userspace output in 4 KiB writes (blocking while the ring is
 /// full) and logs a marker after each, while one thread per CPU (three on one CPU) logs
-/// lines. Returns the longest IRQs-masked section meanwhile and where it began.
-fn flood(attempt: usize) -> (u64, Option<&'static core::panic::Location<'static>>, usize) {
+/// lines. Returns the longest console lock section meanwhile, the longest IRQs-masked section
+/// of any kind and where it began, and the number of logging threads.
+fn flood(
+    attempt: usize,
+) -> (
+    (u64, u64, u64),
+    u64,
+    Option<&'static Location<'static>>,
+    usize,
+) {
     let cpus: alloc::vec::Vec<usize> = percpu::online_cpus().map(|c| c.id()).collect();
     let threads = cpus.len().max(3);
     assert!(drained(5000), "console never drained before the flood");
     irqwatch::take_worst();
+    super::take_longest_section();
+    CONTROL_STOP.store(false, Ordering::Release);
+    let control = crate::sched::spawn_on(*cpus.last().unwrap(), "ktest-control", || {
+        let ns = control_sections();
+        CONTROL_WORST.store(ns, Ordering::Release);
+    })
+    .expect("spawn");
     let writer = crate::sched::spawn("ktest-uflood", move || {
         let mut chunk = alloc::vec::Vec::with_capacity(4096);
         for seq in 0..UFLOOD_LINES {
@@ -188,9 +236,13 @@ fn flood(attempt: usize) -> (u64, Option<&'static core::panic::Location<'static>
     for l in loggers {
         l.join();
     }
+    CONTROL_STOP.store(true, Ordering::Release);
+    control.join();
     assert!(drained(5000), "console never drained after the flood");
+    let (console, hold) = super::take_longest_section();
     let (worst, at) = irqwatch::take_worst();
-    (worst, at, threads)
+    let control = CONTROL_WORST.load(Ordering::Acquire);
+    ((console, hold, control), worst, at, threads)
 }
 
 ktest!(
@@ -204,15 +256,19 @@ ktest!(
             return;
         }
         let before = super::stats();
-        let mut best = u64::MAX;
+        let mut best = (u64::MAX, 0);
+        let mut within = false;
         for attempt in 0..3 {
-            let (worst, at, threads) = flood(attempt);
+            let ((console, hold, control), worst, at, threads) = flood(attempt);
             crate::kprint!(
-                "console flood {}: {} threads x {} kernel lines, {} user lines; IRQs masked at most {} us{}\n",
+                "console flood {}: {} threads x {} kernel lines, {} user lines; console lock sections at most {} us (held {} us; a like section elsewhere {} us), IRQs masked at most {} us{}\n",
                 attempt,
                 threads,
                 FLOOD_LINES,
                 UFLOOD_LINES,
+                console / 1000,
+                hold / 1000,
+                control / 1000,
                 worst / 1000,
                 at.map_or(alloc::string::String::new(), |l| alloc::format!(
                     " ({}:{})",
@@ -220,17 +276,19 @@ ktest!(
                     l.line()
                 ))
             );
-            best = best.min(worst);
-            if best < FLOOD_BOUND_NS {
+            best = best.min((console, control));
+            if console < FLOOD_BOUND_NS.max(control) {
+                within = true;
                 break;
             }
         }
         let after = super::stats();
         assert_eq!(after.dropped, before.dropped, "kernel lines dropped");
         assert!(
-            best < FLOOD_BOUND_NS,
-            "IRQs masked for {} us during a console flood, at best of 3",
-            best / 1000
+            within,
+            "console lock sections up to {} us during a flood (a like section elsewhere: {} us), at best of 3",
+            best.0 / 1000,
+            best.1 / 1000
         );
     }
 );
