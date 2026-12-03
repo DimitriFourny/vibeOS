@@ -100,8 +100,8 @@ pub struct Command<'a> {
     name: &'a str,
     cpu: u32,
     env: crate::env::Changes,
-    /// The startup index of the error stream ([`Command::stderr`]).
-    stderr: Option<usize>,
+    /// The error stream ([`Command::stderr`]), moved in after the other handles.
+    stderr: Option<Handle>,
     /// An argument equal to the environment marker, or holding a NUL (the separator of the
     /// startup blob), was given: refused at spawn rather than silently split.
     bad_arg: bool,
@@ -178,13 +178,12 @@ impl<'a> Command<'a> {
         self
     }
 
-    /// Moves `h` into the child as its **error stream**: appended like [`Command::handle`],
-    /// and its index declared in the startup blob ([`crate::env`]), where the child's
-    /// [`take_stderr`] finds it. A child started without one writes its messages with its
-    /// output (`vibe_rt::cli`).
+    /// Moves `h` into the child as its **error stream**: the startup handle after all the
+    /// others (whenever this is called), its index declared in the startup blob
+    /// ([`crate::env`]), where the child's [`take_stderr`] finds it. A child started without
+    /// one writes its messages with its output (`vibe_rt::cli`).
     pub fn stderr(mut self, h: Handle) -> Self {
-        self.stderr = Some(self.handles.len());
-        self.handles.push(h);
+        self.stderr = Some(h);
         self
     }
 
@@ -220,8 +219,9 @@ impl<'a> Command<'a> {
     pub fn spawn(mut self) -> Result<Process> {
         self.validate()?;
         crate::env::encode_for_child(&self.env, &mut self.args);
-        if let Some(i) = self.stderr {
-            crate::env::declare(&mut self.args, "stderr", i);
+        if let Some(h) = self.stderr.take() {
+            crate::env::declare(&mut self.args, "stderr", self.handles.len());
+            self.handles.push(h);
         }
         if self.args.len() > vibe_abi::limits::ARGS_MAX {
             return Err(crate::Error::INVALID);
