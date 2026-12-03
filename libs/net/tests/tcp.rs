@@ -978,6 +978,104 @@ fn connect_skips_a_port_whose_four_tuple_is_taken() {
     n.s(0).check_consistency().unwrap();
 }
 
+/// RFC 6056 algorithm 3 advances its counter for every port it tries. A connection that had
+/// to skip a busy port must not leave its own port as the next connection's first choice:
+/// the next connection to the same server would reuse the 4-tuple the server still holds in
+/// TIME-WAIT. QEMU's user networking answers such a SYN with RST ("connection refused": the
+/// intermittent TLS guest-test failures); other peers drop or challenge it.
+#[test]
+fn a_skipped_port_does_not_hand_the_last_four_tuple_back() {
+    let mut n = Net::new(2, 27);
+    let l = n.s(1).socket(Kind::Tcp).unwrap();
+    n.s(1)
+        .bind(l, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 80))
+        .unwrap();
+    n.s(1).listen(l, 16).unwrap();
+    // One connection to the server, closed by the server first (it keeps the TIME-WAIT,
+    // the client's side is freed at once): the client's port, and how long it took.
+    let once = |n: &mut Net| -> (u16, u64) {
+        let c = n.s(0).socket(Kind::Tcp).unwrap();
+        let (t0, now) = (n.now, n.now);
+        n.s(0).connect(c, sa(2, 80), now).unwrap();
+        let port = n.s(0).socket_info(c).unwrap().local.port;
+        let mut acc = None;
+        let ok = n.run_until(10 * S, |n| {
+            if acc.is_none()
+                && let Ok((s, _)) = n.s(1).accept(l)
+            {
+                acc = Some(s);
+            }
+            acc.is_some() && n.s(0).connect_status(c).is_ok()
+        });
+        assert!(ok, "port {port}: {:?}", n.s(0).connect_status(c));
+        let took = n.now - t0;
+        let now = n.now;
+        n.s(1).close(acc.unwrap(), now);
+        n.run_for(10 * MS);
+        let now = n.now;
+        n.s(0).close(c, now);
+        n.run_for(10 * MS);
+        (port, took)
+    };
+    for round in 0..20 {
+        let (z, _) = once(&mut n);
+        // Z's successor (A's first choice) is busy: A takes the port after it, B's first
+        // choice under a per-connection counter.
+        let hold = n.s(0).socket(Kind::Tcp).unwrap();
+        n.s(0)
+            .bind(hold, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, z + 1))
+            .unwrap();
+        n.s(0).listen(hold, 1).unwrap();
+        let (a, _) = once(&mut n);
+        assert_eq!(a, z + 2, "round {round}");
+        let (b, took) = once(&mut n);
+        assert_ne!(
+            b, a,
+            "round {round}: B reuses A's 4-tuple (the server's TIME-WAIT)"
+        );
+        assert!(took < 100 * MS, "round {round}: B took {} ms", took / MS);
+        let now = n.now;
+        n.s(0).close(hold, now);
+        n.run_for(10 * MS);
+    }
+    // Busy ports just ahead of the walk (other connections, listeners): no port to this
+    // server comes back before the whole range has been walked.
+    let mut r = Rng(27);
+    let mut held = Vec::new();
+    let mut used: Vec<u16> = Vec::new();
+    for _ in 0..300 {
+        if let Some(&last) = used.last()
+            && r.chance(300)
+        {
+            let h = n.s(0).socket(Kind::Tcp).unwrap();
+            let p = last.wrapping_add(1 + r.below(3) as u16).max(49152);
+            if n.s(0)
+                .bind(h, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, p))
+                .is_ok()
+            {
+                held.push(h);
+            } else {
+                let now = n.now;
+                n.s(0).close(h, now);
+            }
+        }
+        let (p, _) = once(&mut n);
+        assert!(
+            !used.contains(&p),
+            "port {p} came back after {} connections",
+            used.len()
+        );
+        used.push(p);
+    }
+    for h in held {
+        let now = n.now;
+        n.s(0).close(h, now);
+    }
+    n.run_for(10 * MS);
+    assert_eq!(n.s(0).socket_count(), 0);
+    n.s(0).check_consistency().unwrap();
+}
+
 /// Loopback churn in a small ephemeral range (ports collide all the time): listeners come
 /// and go, connections close in every order, time jumps through TIME-WAIT. No connect may
 /// fail with AddrInUse while a port is left (each blocked port needs a socket of its own,

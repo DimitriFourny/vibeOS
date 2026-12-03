@@ -999,7 +999,12 @@ impl Stack {
     /// destination plus a counter). Consecutive connections to one server walk through the
     /// whole range before a port comes back, so a port is never reused while the server
     /// may still hold the previous connection in TIME-WAIT (a SYN that hits one is
-    /// typically answered with RST: "connection refused").
+    /// typically answered with RST: "connection refused"; QEMU's user networking does).
+    ///
+    /// The counter advances for every port tried, not once per connection (as in the RFC):
+    /// a connection that skipped a busy port would otherwise leave the port it took as the
+    /// next connection's first choice, and once it is closed that next connection to the
+    /// same server would get the very 4-tuple the server holds in TIME-WAIT.
     ///
     /// A free port is not enough: the 4-tuple must be free too (RFC 6056 3.3.3). An
     /// accepted connection holds no port of its own (its listener does) and can outlive
@@ -1009,10 +1014,18 @@ impl Stack {
         let mut k = [0u8; 6];
         k[..4].copy_from_slice(&remote.ip.v4().0);
         k[4..].copy_from_slice(&remote.port.to_be_bytes());
-        self.port_counter = self.port_counter.wrapping_add(1);
-        let start =
-            (self.rng.hash(&k) as u32).wrapping_add(self.port_counter) % self.ephemeral_span();
-        self.ephemeral_from(Kind::Tcp, start, Some((src, remote)))
+        let span = self.ephemeral_span();
+        let offset = (self.rng.hash(&k) % span as u64) as u32;
+        let start = (offset + self.port_counter % span) % span;
+        let r = self.ephemeral_from(Kind::Tcp, start, Some((src, remote)));
+        // `ephemeral_from` takes `start + k` after k busy ports: the next search starts
+        // after the port it returned (a failed one tried the whole range).
+        let tried = match r {
+            Ok(p) => (p.wrapping_sub(self.cfg.ephemeral.0) as u32 + span - start) % span + 1,
+            Err(_) => span,
+        };
+        self.port_counter = (self.port_counter % span + tried) % span;
+        r
     }
 
     /// First port from `start` (an offset in the range) that no socket of `kind` holds and,

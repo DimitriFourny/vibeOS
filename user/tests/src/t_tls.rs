@@ -52,6 +52,10 @@ pub static TESTS: &[Test] = &[
         f: nonblocking_same_answers,
     },
     Test {
+        name: "tls::no_four_tuple_reuse_after_a_skipped_port",
+        f: port_after_a_skip,
+    },
+    Test {
         name: "tls::https_fetch",
         f: https_fetch,
     },
@@ -518,6 +522,65 @@ fn nonblocking_same_answers() {
     let img = tls::image_roots();
     check!(img.len() <= tls::system_roots().len());
     check!(Arc::ptr_eq(&img, &tls::image_roots()));
+}
+
+/// A connection that found its first-choice port busy took the next one: that port must
+/// not be the next connection's first choice. The TLS 1.2-only server closes first, so QEMU's
+/// user networking keeps the 4-tuple in TIME-WAIT; once the guest has freed the connection, a
+/// SYN on the same 4-tuple is answered with RST ("connection refused": the intermittent
+/// failures of `nonblocking_same_answers` and `tools` under TCG, where the close completes
+/// before the next connect). Here the port after Z's is held, so A has to skip it.
+fn port_after_a_skip() {
+    if !servers() {
+        return;
+    }
+    let p = port("tls12").unwrap();
+    let tcp = |end| {
+        let addr = net::resolve("tls.test").unwrap()[0];
+        vibe_rt::net::TcpStream::connect_deadline(vibe_rt::net::SocketAddr::v4(addr, p), end)
+    };
+    // One refused handshake: (local port, result).
+    let once = || -> (u16, Result<(), String>) {
+        let tcp = match tcp(deadline(20)) {
+            Ok(t) => t,
+            Err(e) => return (0, Err(alloc::format!("connect: {}", net::error_text(e)))),
+        };
+        let port = tcp.local_addr().map(|a| a.port).unwrap_or(0);
+        let r = match TlsStream::handshake(tcp, "tls.test", tls::config(&[])) {
+            Err(e) if e.problem() == Problem::NoTls13 => Ok(()),
+            Err(e) => Err(alloc::format!("{e} ({e:?})")),
+            Ok(_) => Err("a TLS 1.3 handshake with a TLS 1.2 server".into()),
+        };
+        (port, r)
+    };
+    for round in 0..3 {
+        let (z, r) = once();
+        check!(r.is_ok(), "round {round}: Z: {:?}", r);
+        if z == u16::MAX {
+            continue;
+        }
+        let hold = vibe_rt::net::TcpListener::bind(vibe_rt::net::SocketAddr::v4(
+            vibe_rt::net::Ipv4Addr::UNSPECIFIED,
+            z + 1,
+        ));
+        check!(
+            hold.is_ok(),
+            "round {round}: holding {}: {:?}",
+            z + 1,
+            hold.err()
+        );
+        let (a, r) = once();
+        check!(r.is_ok() && a != z + 1, "round {round}: A on {a}: {:?}", r);
+        // Time for A's last ACK: the guest frees A (and its port).
+        vibe_rt::time::sleep(Duration::from_millis(20));
+        let (b, r) = once();
+        check!(
+            r.is_ok() && b != a,
+            "round {round}: B after A on port {a} (Z {z}): port {b}, {:?}",
+            r
+        );
+        drop(hold);
+    }
 }
 
 /// A port of the plain network test servers (`nettest=HTTP,TCPECHO,UDPECHO,DNS`).
