@@ -23,6 +23,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use vibe_rt::Error;
 use vibe_rt::abi::WaitItem;
 use vibe_rt::abi::{limits, obj, signals};
 use vibe_rt::env;
@@ -32,7 +33,6 @@ use vibe_rt::lineedit::{Complete, Editor, Event, NoComplete};
 use vibe_rt::session::{Child, Interrupted};
 use vibe_rt::time::{Duration, Instant};
 use vibe_rt::tty::{Control, Notice, WinSize};
-use vibe_rt::Error;
 
 use sh::syntax;
 

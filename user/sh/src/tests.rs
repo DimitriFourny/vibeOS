@@ -242,8 +242,14 @@ fn redirections() {
     // One output stream: the error stream's forms are accepted as nothing (`2>`'s file
     // name too); `0<` and `1>` are `<` and `>`; any other number is refused, not misread.
     for t in [
-        "cmd 2>err a", "cmd 2> err a", "cmd 2>>err a", "cmd a 2>&1", "cmd >&2 a", "cmd 1>&2 a",
-        "cmd a >&1", "cmd 2>/dev/null a 2>&1",
+        "cmd 2>err a",
+        "cmd 2> err a",
+        "cmd 2>>err a",
+        "cmd a 2>&1",
+        "cmd >&2 a",
+        "cmd 1>&2 a",
+        "cmd a >&1",
+        "cmd 2>/dev/null a 2>&1",
     ] {
         let c = one(t);
         assert_eq!(words(&c), ["cmd", "a"], "{t}");
@@ -251,7 +257,15 @@ fn redirections() {
     }
     let c = one("cmd 1>o 0<i &>>l &>m");
     let r: Vec<RedirKind> = c.redirs.iter().map(|r| r.kind).collect();
-    assert_eq!(r, [RedirKind::Out, RedirKind::In, RedirKind::Append, RedirKind::Out]);
+    assert_eq!(
+        r,
+        [
+            RedirKind::Out,
+            RedirKind::In,
+            RedirKind::Append,
+            RedirKind::Out
+        ]
+    );
     let l = parse("a 2>&1 | b").unwrap();
     assert_eq!(words(&l[0].first.commands[0]), ["a"]);
     assert_eq!(l[0].first.commands.len(), 2);
@@ -266,7 +280,9 @@ fn redirections() {
     assert_eq!(parse("cmd 2>"), Err(Error::NoTarget("2>")));
     assert_eq!(parse("cmd 2> | x"), Err(Error::NoTarget("2>")));
     assert!(
-        format!("{}", Error::NumberedRedirection(3, '>')).starts_with("syntax error: 3> is not supported: there is one input and one output stream")
+        format!("{}", Error::NumberedRedirection(3, '>')).starts_with(
+            "syntax error: 3> is not supported: there is one input and one output stream"
+        )
     );
     // ... but a quoted or spaced 2 is an argument.
     assert_eq!(words(&one("echo 2 >f")), ["echo", "2"]);

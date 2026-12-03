@@ -36,7 +36,8 @@ pub fn fields(line: &str, n: usize, raw: bool, ifs: Option<&str>) -> Vec<String>
     }
     let ifs = ifs.unwrap_or(" \t\n");
     let is_sep = |&(c, esc): &(char, bool)| !esc && ifs.contains(c);
-    let is_blank = |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && matches!(c, ' ' | '\t' | '\n');
+    let is_blank =
+        |&(c, esc): &(char, bool)| !esc && ifs.contains(c) && matches!(c, ' ' | '\t' | '\n');
     let text = |s: &[(char, bool)]| s.iter().map(|p| p.0).collect::<String>();
     let mut out = Vec::with_capacity(n);
     let (mut a, mut b) = (0, cs.len());

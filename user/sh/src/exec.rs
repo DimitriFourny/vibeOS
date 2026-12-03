@@ -354,7 +354,12 @@ impl Shell {
 
     /// A builtin in the shell, with its redirections and its `NAME=value` prefixes for its
     /// duration (`IFS= read -r line`).
-    fn run_builtin(&mut self, argv: &[String], assigns: &[(String, String)], redirs: &[Redir]) -> Flow {
+    fn run_builtin(
+        &mut self,
+        argv: &[String],
+        assigns: &[(String, String)],
+        redirs: &[Redir],
+    ) -> Flow {
         let opened = match self.open_redirs(redirs) {
             Ok(o) => o,
             Err(f) => return f,
@@ -401,7 +406,12 @@ impl Shell {
     }
 
     /// A program in the foreground.
-    fn run_program(&mut self, argv: Vec<String>, assigns: Vec<(String, String)>, redirs: &[Redir]) -> Flow {
+    fn run_program(
+        &mut self,
+        argv: Vec<String>,
+        assigns: Vec<(String, String)>,
+        redirs: &[Redir],
+    ) -> Flow {
         let redir = match self.open_redirs(redirs) {
             Ok(o) => o,
             Err(f) => return f,
@@ -423,7 +433,12 @@ impl Shell {
 
     /// Waits for a job's processes and sets `$?` from the last stage (or `inside`, the
     /// status of a stage the shell ran).
-    fn finish(&mut self, kids: &mut [Option<Child>], codes: &mut [Option<i64>], inside: Option<i32>) -> Flow {
+    fn finish(
+        &mut self,
+        kids: &mut [Option<Child>],
+        codes: &mut [Option<i64>],
+        inside: Option<i32>,
+    ) -> Flow {
         let n = kids.len();
         let pid = kids[n - 1].as_ref().map(|k| k.process().pid());
         self.wait_children(kids, codes);
@@ -566,7 +581,11 @@ impl Shell {
         let mark = self.sinks.len();
         self.start_stages(procs, true, &mut kids, &mut codes);
         self.sinks.truncate(mark);
-        let procs: Vec<_> = kids.into_iter().flatten().map(Child::into_process).collect();
+        let procs: Vec<_> = kids
+            .into_iter()
+            .flatten()
+            .map(Child::into_process)
+            .collect();
         self.status = 0;
         let Some(pid) = procs.last().map(|p| p.pid()) else {
             return;
@@ -594,7 +613,11 @@ impl Shell {
         }
         if !run && argv.len() > 1 && argv[0] == "command" && !argv[1].starts_with('-') {
             argv.remove(0);
-        } else if !run && argv.first().is_some_and(|w| self.funcs.contains_key(w.as_str())) {
+        } else if !run
+            && argv
+                .first()
+                .is_some_and(|w| self.funcs.contains_key(w.as_str()))
+        {
             self.err_prefix(true);
             out!(
                 self,
@@ -665,7 +688,11 @@ impl Shell {
                 };
                 if text.len() > HEREDOC_MAX {
                     self.err_prefix(true);
-                    out!(self, "here-document longer than {} KiB\n", HEREDOC_MAX / 1024);
+                    out!(
+                        self,
+                        "here-document longer than {} KiB\n",
+                        HEREDOC_MAX / 1024
+                    );
                     self.status = 1;
                     return Err(Flow::Next);
                 }

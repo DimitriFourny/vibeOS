@@ -96,7 +96,9 @@ fn once(
                     }
                 }
                 let Some(&conv) = f.get(k) else {
-                    *err = err.take().or(Some(String::from("printf: % at the end of the format")));
+                    *err = err
+                        .take()
+                        .or(Some(String::from("printf: % at the end of the format")));
                     out.push(b'%');
                     break;
                 };
@@ -136,10 +138,9 @@ fn once(
                         spec.integer(n, conv, out);
                     }
                     c => {
-                        *err = err.take().or(Some(format!(
-                            "printf: %{}: unknown conversion",
-                            c as char
-                        )));
+                        *err = err
+                            .take()
+                            .or(Some(format!("printf: %{}: unknown conversion", c as char)));
                         out.push(b'%');
                         out.push(c);
                     }
@@ -258,7 +259,10 @@ fn number(a: &str, err: &mut Option<String>) -> i64 {
     let mut overflow = false;
     for c in digits.chars() {
         let Some(d) = c.to_digit(radix) else { break };
-        match v.checked_mul(radix as u64).and_then(|x| x.checked_add(d as u64)) {
+        match v
+            .checked_mul(radix as u64)
+            .and_then(|x| x.checked_add(d as u64))
+        {
             Some(x) => v = x,
             None => overflow = true,
         }
@@ -268,7 +272,11 @@ fn number(a: &str, err: &mut Option<String>) -> i64 {
     if !complete || overflow {
         *err = err.take().or(Some(format!(
             "printf: {a}: {}",
-            if overflow { "too large" } else { "not a number" }
+            if overflow {
+                "too large"
+            } else {
+                "not a number"
+            }
         )));
     }
     let v = v as i64;

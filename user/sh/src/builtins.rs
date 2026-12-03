@@ -5,8 +5,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sh::syntax::valid_name;
-use vibe_rt::time::DateTime;
 use vibe_rt::sysinfo;
+use vibe_rt::time::DateTime;
 
 use crate::Shell;
 
@@ -123,7 +123,10 @@ const NOTES: &[(&str, &str)] = &[
         "",
         "$0 name, $1..$9 ${10} arguments, $# count, $@ each one, $* joined",
     ),
-    ("", "a | b, a; b, a && b, a || b, > f, >> f, < f, <<EOF, # comment"),
+    (
+        "",
+        "a | b, a; b, a && b, a || b, > f, >> f, < f, <<EOF, # comment",
+    ),
     (
         "",
         "if/elif/else/fi, while/until/for ... do ... done, case ... esac, { ...; }",

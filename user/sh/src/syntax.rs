@@ -396,9 +396,9 @@ impl fmt::Display for Error {
             Error::TooLong => write!(f, "input longer than {TEXT_MAX} bytes"),
             Error::Expected(want, got) => write!(f, "syntax error: expected {want}, found {got}"),
             Error::Unexpected(t) => write!(f, "syntax error: unexpected {t}"),
-            Error::Subshell => f.write_str(
-                "subshells ( ... ) are not supported: use { ...; } or sh -c '...'",
-            ),
+            Error::Subshell => {
+                f.write_str("subshells ( ... ) are not supported: use { ...; } or sh -c '...'")
+            }
             Error::TooDeep => write!(f, "nested deeper than {DEPTH_MAX} levels"),
             Error::HereDoc => f.write_str("here-document has no end line"),
             Error::Arith(why) => write!(f, "arithmetic syntax error: {why}"),
@@ -852,7 +852,10 @@ impl<'a> P<'a> {
                     self.pos += 1;
                 }
                 let starts_word = self.byte().is_some_and(|c| {
-                    !matches!(c, b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')')
+                    !matches!(
+                        c,
+                        b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')'
+                    )
                 });
                 if !starts_word {
                     if self.byte().is_none() {
@@ -872,7 +875,10 @@ impl<'a> P<'a> {
     fn duplicate(&mut self, out: bool) -> Result<Option<Tok>, Error> {
         let to = self.byte();
         let ends = self.byte_at(1).is_none_or(|c| {
-            matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')')
+            matches!(
+                c,
+                b' ' | b'\t' | b'\r' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')'
+            )
         });
         if out && matches!(to, Some(b'1' | b'2')) && ends {
             self.pos += 1;
@@ -1268,7 +1274,9 @@ impl<'a> P<'a> {
     fn arith_to(&mut self, stop: u8) -> Result<Arith, Error> {
         let e = self.a_comma()?;
         match self.apeek.take() {
-            None | Some(A::Bad) if matches!(self.byte(), Some(b'}')) || self.byte() == Some(stop) => {
+            None | Some(A::Bad)
+                if matches!(self.byte(), Some(b'}')) || self.byte() == Some(stop) =>
+            {
                 Ok(e)
             }
             Some(A::Op(":")) if stop == b':' => {
@@ -1412,9 +1420,7 @@ impl<'a> P<'a> {
                             self.pos += 1;
                             self.line += 1;
                         }
-                        Some(c)
-                            if !quoted || matches!(c, b'$' | b'`' | b'"' | b'\\' | b'}') =>
-                        {
+                        Some(c) if !quoted || matches!(c, b'$' | b'`' | b'"' | b'\\' | b'}') => {
                             let ch = self.char();
                             w.push_char(ch, true);
                         }
@@ -2265,9 +2271,7 @@ impl<'a> P<'a> {
             }
             A::Op(")") if self.byte().is_none() => Err(self.eof(Error::Arith("missing '))'"))),
             _ if self.incomplete => Err(Error::Arith("missing '))'")),
-            A::Op(_) | A::Num(_) | A::Name(_) | A::Word(_) => {
-                Err(Error::Arith("unexpected token"))
-            }
+            A::Op(_) | A::Num(_) | A::Name(_) | A::Word(_) => Err(Error::Arith("unexpected token")),
             A::Bad => Err(Error::Arith("missing '))'")),
         }
     }
