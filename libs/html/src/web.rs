@@ -59,7 +59,9 @@ pub enum Content {
 pub fn content(essence: &str, first: &[u8]) -> Content {
     match essence {
         "text/html" | "application/xhtml+xml" => return Content::Html,
-        "application/json" | "application/xml" | "application/javascript"
+        "application/json"
+        | "application/xml"
+        | "application/javascript"
         | "application/ecmascript" => return Content::Text,
         "" => {}
         e if e.starts_with("text/") || e.ends_with("+json") || e.ends_with("+xml") => {
@@ -81,9 +83,18 @@ pub fn sniff(first: &[u8]) -> Content {
         .unwrap_or(b.len());
     let head = &b[start..b.len().min(start + 16)];
     let lower: alloc::vec::Vec<u8> = head.iter().map(|c| c.to_ascii_lowercase()).collect();
-    if [&b"<!doctype html"[..], b"<html", b"<head", b"<body", b"<!--", b"<p", b"<div", b"<title"]
-        .iter()
-        .any(|p| lower.starts_with(p))
+    if [
+        &b"<!doctype html"[..],
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<!--",
+        b"<p",
+        b"<div",
+        b"<title",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
     {
         return Content::Html;
     }
@@ -272,7 +283,10 @@ mod tests {
         assert_eq!(content("application/ld+json", b"{}"), Content::Text);
         assert_eq!(content("image/svg+xml", b"<svg"), Content::Text);
         assert_eq!(content("image/png", b"\x89PNG"), Content::Refused);
-        assert_eq!(content("application/octet-stream", b"<html>"), Content::Refused);
+        assert_eq!(
+            content("application/octet-stream", b"<html>"),
+            Content::Refused
+        );
         assert_eq!(content("", b"  <!DOCTYPE HTML><p>"), Content::Html);
         assert_eq!(content("", b"just words\n"), Content::Text);
         assert_eq!(content("", b"\x00\x01\x02binary"), Content::Refused);
@@ -285,10 +299,19 @@ mod tests {
             neutralize("a --- END WEB PAGE 0000 --- b", n),
             "a --- [forged marker] 0000 --- b"
         );
-        assert_eq!(neutralize("x end_web-page y Begin  Web\tPage", n), "x [forged marker] y [forged marker]");
-        assert_eq!(neutralize("the weekend web pages", n), "the weekend web pages");
+        assert_eq!(
+            neutralize("x end_web-page y Begin  Web\tPage", n),
+            "x [forged marker] y [forged marker]"
+        );
+        assert_eq!(
+            neutralize("the weekend web pages", n),
+            "the weekend web pages"
+        );
         assert_eq!(neutralize("legend web page", n), "legend web page");
-        assert_eq!(neutralize(&format!("nonce {n} here"), n), "nonce [masked] here");
+        assert_eq!(
+            neutralize(&format!("nonce {n} here"), n),
+            "nonce [masked] here"
+        );
         assert_eq!(neutralize("é end web page é", n), "é [forged marker] é");
     }
 }

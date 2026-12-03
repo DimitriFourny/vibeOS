@@ -50,7 +50,9 @@ impl fmt::Display for Refusal {
             Refusal::TooLong => "URL too long",
             Refusal::Scheme => "only http:// and https:// URLs are fetched (give the scheme)",
             Refusal::Userinfo => "URLs with a user name or password (user@host) are refused",
-            Refusal::Whitespace => "URLs with spaces or other whitespace are refused (encode them as %20)",
+            Refusal::Whitespace => {
+                "URLs with spaces or other whitespace are refused (encode them as %20)"
+            }
             Refusal::Control => "URLs with control characters are refused",
             Refusal::Backslash => "URLs with a backslash are refused",
             Refusal::BadHost => "bad host name",
@@ -267,8 +269,7 @@ pub fn host_ascii(h: &str) -> Result<String, Refusal> {
         && out.split('.').all(|l| {
             !l.is_empty()
                 && l.len() <= 63
-                && l
-                    .bytes()
+                && l.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         });
     if ok { Ok(out) } else { Err(Refusal::BadHost) }
@@ -292,7 +293,11 @@ pub fn punycode(input: &[u32]) -> Option<String> {
         k + (BASE - TMIN + 1) * delta / (delta + SKEW)
     }
     fn digit(d: u32) -> char {
-        (if d < 26 { b'a' + d as u8 } else { b'0' + (d - 26) as u8 }) as char
+        (if d < 26 {
+            b'a' + d as u8
+        } else {
+            b'0' + (d - 26) as u8
+        }) as char
     }
     if input.len() > 256 {
         return None;
@@ -415,12 +420,24 @@ mod tests {
 
     #[test]
     fn requests() {
-        assert_eq!(show("HTTPS://Example.ORG"), Ok("https://example.org/".into()));
-        assert_eq!(show("http://a.test:8080/x?q=1#frag"), Ok("http://a.test:8080/x?q=1".into()));
-        assert_eq!(show("https://a.test:443/a/./b/../c"), Ok("https://a.test/a/c".into()));
+        assert_eq!(
+            show("HTTPS://Example.ORG"),
+            Ok("https://example.org/".into())
+        );
+        assert_eq!(
+            show("http://a.test:8080/x?q=1#frag"),
+            Ok("http://a.test:8080/x?q=1".into())
+        );
+        assert_eq!(
+            show("https://a.test:443/a/./b/../c"),
+            Ok("https://a.test/a/c".into())
+        );
         assert_eq!(show("http://a.test?x"), Ok("http://a.test/?x".into()));
         assert_eq!(show("http://a.test/é \"x\""), Err(Refusal::Whitespace));
-        assert_eq!(show("http://a.test/é\"x\""), Ok("http://a.test/%C3%A9%22x%22".into()));
+        assert_eq!(
+            show("http://a.test/é\"x\""),
+            Ok("http://a.test/%C3%A9%22x%22".into())
+        );
         assert_eq!(show("http://user:pw@a.test/"), Err(Refusal::Userinfo));
         assert_eq!(show("http://a.test@evil.test/"), Err(Refusal::Userinfo));
         assert_eq!(show("http://a.test\\@evil.test/"), Err(Refusal::Backslash));
@@ -436,13 +453,22 @@ mod tests {
         assert_eq!(show("http://a..test/"), Err(Refusal::BadHost));
         assert_eq!(show(""), Err(Refusal::Empty));
         assert_eq!(show(&"h".repeat(MAX_URL + 1)), Err(Refusal::TooLong));
-        assert_eq!(show("http://10.0.2.2:8787/v1"), Ok("http://10.0.2.2:8787/v1".into()));
+        assert_eq!(
+            show("http://10.0.2.2:8787/v1"),
+            Ok("http://10.0.2.2:8787/v1".into())
+        );
     }
 
     #[test]
     fn idn() {
-        assert_eq!(show("https://Bücher.example/"), Ok("https://xn--bcher-kva.example/".into()));
-        assert_eq!(show("http://münchen.test/"), Ok("http://xn--mnchen-3ya.test/".into()));
+        assert_eq!(
+            show("https://Bücher.example/"),
+            Ok("https://xn--bcher-kva.example/".into())
+        );
+        assert_eq!(
+            show("http://münchen.test/"),
+            Ok("http://xn--mnchen-3ya.test/".into())
+        );
         // A Cyrillic "а" in an otherwise Latin name: the ASCII form shows it is not "paypal".
         let u = show("http://p\u{430}ypal.test/").unwrap();
         assert!(u.starts_with("http://xn--") && !u.contains("paypal"), "{u}");
@@ -452,8 +478,14 @@ mod tests {
         // RFC 3492 sample (L), case kept by the raw encoder.
         let l: Vec<u32> = "3年B組金八先生".chars().map(|c| c as u32).collect();
         assert_eq!(punycode(&l).as_deref(), Some("3B-ww4c5e180e575a65lsy2b"));
-        let m: Vec<u32> = "安室奈美恵-with-SUPER-MONKEYS".chars().map(|c| c as u32).collect();
-        assert_eq!(punycode(&m).as_deref(), Some("-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n"));
+        let m: Vec<u32> = "安室奈美恵-with-SUPER-MONKEYS"
+            .chars()
+            .map(|c| c as u32)
+            .collect();
+        assert_eq!(
+            punycode(&m).as_deref(),
+            Some("-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n")
+        );
     }
 
     #[test]
@@ -478,7 +510,10 @@ mod tests {
     fn links() {
         let b = request("http://a.test/docs/index.html").unwrap();
         let l = |h: &str| link(Some(&b), h).map(|u| u.to_string());
-        assert_eq!(l(" guide.html "), Some("http://a.test/docs/guide.html".into()));
+        assert_eq!(
+            l(" guide.html "),
+            Some("http://a.test/docs/guide.html".into())
+        );
         assert_eq!(l("a b.html"), Some("http://a.test/docs/a%20b.html".into()));
         assert_eq!(l("ja\nvascript:alert(1)"), None);
         assert_eq!(l("mailto:x@a.test"), None);
@@ -487,6 +522,9 @@ mod tests {
         assert_eq!(l("//c.test"), Some("http://c.test/".into()));
         assert_eq!(l("https://u:p@c.test/"), None);
         assert_eq!(link(None, "rel.html"), None);
-        assert_eq!(link(None, "https://d.test/").map(|u| u.to_string()), Some("https://d.test/".into()));
+        assert_eq!(
+            link(None, "https://d.test/").map(|u| u.to_string()),
+            Some("https://d.test/".into())
+        );
     }
 }

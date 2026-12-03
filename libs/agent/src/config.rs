@@ -113,7 +113,10 @@ impl Config {
                     for item in v.split(',').map(str::trim).filter(|i| !i.is_empty()) {
                         match parse_addr_port(item) {
                             Some(a) => c.fetch_private.push(a),
-                            None => bad(&mut errs, "want IPv4 addresses, ADDR or ADDR:PORT, separated by commas"),
+                            None => bad(
+                                &mut errs,
+                                "want IPv4 addresses, ADDR or ADDR:PORT, separated by commas",
+                            ),
                         }
                     }
                 }
@@ -296,8 +299,12 @@ mod fetch_private_tests {
 
     #[test]
     fn parsed_and_overlaid() {
-        let (c, errs) = Config::parse("fetch_private = 10.0.2.2:8080, 192.168.1.20\nfetch_private = 1.2.3\n");
-        assert_eq!(c.fetch_private, alloc::vec![([10, 0, 2, 2], Some(8080)), ([192, 168, 1, 20], None)]);
+        let (c, errs) =
+            Config::parse("fetch_private = 10.0.2.2:8080, 192.168.1.20\nfetch_private = 1.2.3\n");
+        assert_eq!(
+            c.fetch_private,
+            alloc::vec![([10, 0, 2, 2], Some(8080)), ([192, 168, 1, 20], None)]
+        );
         assert_eq!(errs.len(), 1);
         let mut f = c.clone();
         let mut cli = Config::default();

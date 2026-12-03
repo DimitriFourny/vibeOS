@@ -334,7 +334,15 @@ fn classify(name: &str) -> El {
         "html" | "head" | "body" => el(K::Ignored, sp),
         "script" | "style" | "noscript" | "template" | "iframe" | "object" | "select"
         | "button" | "textarea" | "noembed" | "noframes" | "frameset" | "title" | "applet"
-        | "marquee" => el(K::Inline, sp | DROP | if matches!(name, "template" | "object" | "applet" | "marquee") { BOUNDARY } else { 0 }),
+        | "marquee" => el(
+            K::Inline,
+            sp | DROP
+                | if matches!(name, "template" | "object" | "applet" | "marquee") {
+                    BOUNDARY
+                } else {
+                    0
+                },
+        ),
         "canvas" | "audio" | "video" | "datalist" | "map" | "dialog" => el(K::Inline, DROP),
         "svg" => el(K::Inline, DROP | FOREIGN | BOUNDARY),
         "math" => el(K::Inline, FOREIGN | BOUNDARY),
@@ -774,10 +782,13 @@ impl Render {
         };
         // The marker stays on the link's line; a break the link's end asked for comes after.
         let brk = core::mem::take(&mut self.brk);
+        // Space that ended the link's text (`<a>back </a>next`) goes after the marker.
+        let trailing = self.space;
         self.space = true;
         // The marker's position once the pending space is written.
         let here = self.w.total + (!self.line_start) as usize;
         self.put_str(&format!("[{n}]"));
+        self.space = trailing;
         self.brk = brk;
         if here >= self.w.offset && here - self.w.offset < self.w.max {
             self.shown.push(n);
@@ -1122,10 +1133,9 @@ impl Tree {
                     |e| e.hash == hash,
                     |e| e.f & BOUNDARY != 0 || matches!(e.k, K::List(_)),
                 ),
-                K::Dt | K::Dd => self.pop_to(
-                    |e| e.hash == hash,
-                    |e| e.f & BOUNDARY != 0 || e.k == K::Dl,
-                ),
+                K::Dt | K::Dd => {
+                    self.pop_to(|e| e.hash == hash, |e| e.f & BOUNDARY != 0 || e.k == K::Dl)
+                }
                 // Table parts close through cells up to their table.
                 K::Table => self.pop_to(|e| e.hash == hash, |_| false),
                 K::Tr | K::Section | K::Cell | K::Caption => {
@@ -1296,9 +1306,7 @@ impl Extractor {
                 ));
             }
             let use_main = match &t.main_r {
-                Some(m) => {
-                    t.saw_main && (m.w.total >= MIN_MAIN || m.w.total * 3 >= t.all.w.total)
-                }
+                Some(m) => t.saw_main && (m.w.total >= MIN_MAIN || m.w.total * 3 >= t.all.w.total),
                 None => false,
             };
             let r = if use_main {

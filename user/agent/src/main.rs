@@ -1,4 +1,4 @@
-//! agent: the vibeOS coding/operations agent — a small loop around a model and six tools.
+//! agent: the vibeOS coding/operations agent — a small loop around a model and seven tools.
 //!
 //! ```text
 //! agent [options]              interactive: a prompt, streamed answers, tool calls shown
@@ -6,9 +6,11 @@
 //!                              3 stopped early, 130 interrupted)
 //! ```
 //!
-//! Options: `--yes` (approve write/edit/run without asking), `--continue` (resume the
-//! latest session), `--workspace DIR` (default: the working directory), `--provider anthropic|deepseek`,
-//! `--model M`, `--endpoint URL`, `--max-tokens N`.
+//! Options: `--yes` (approve write/edit/run without asking; not fetch), `--continue` (resume
+//! the latest session), `--workspace DIR` (default: the working directory), `--provider
+//! anthropic|deepseek`, `--model M`, `--endpoint URL`, `--max-tokens N`, `--fetch-host HOST`
+//! (fetch from HOST without asking; repeatable), `--fetch-private ADDR[:PORT]` (a local or
+//! private address fetch may reach; repeatable, adds to agent.conf's `fetch_private`).
 //!
 //! The model is reached in one of two ways (`vibe_agent::config::choose_route`):
 //!
@@ -23,8 +25,12 @@
 //! Configuration: `/data/etc/agent.conf` (`vibe_agent::config`); sessions:
 //! `/data/agent/sessions/*.jsonl` (`vibe_agent::session`).
 //! Tools: read, list, search run freely; write, edit, run ask first (yes / no / always);
-//! with `-p` and without `--yes` they are refused. Ctrl-C cancels the current request or
-//! tool and keeps the conversation; Ctrl-D (or `/exit`) quits.
+//! with `-p` and without `--yes` they are refused. fetch (a web page as text, through the
+//! code of `/bin/web`) asks for each call with the full URL; "always" approves that host for
+//! the session; `--yes` does not cover it, so with `-p` only `--fetch-host` hosts are
+//! fetched. Local and private addresses are refused unless `fetch_private` lists them, and
+//! the relay's address and port always are. Ctrl-C cancels the current request or tool and
+//! keeps the conversation; Ctrl-D (or `/exit`) quits.
 
 #![no_std]
 #![no_main]
@@ -47,12 +53,13 @@ use vibe_agent::config::{
     CONF_PATH, Config, DEFAULT_MAX_TOKENS, Route, StoredKeys, choose_provider, choose_route,
 };
 use vibe_agent::keystore;
-use vibe_agent::tool::{Approvals, Decision, Registry, ToolOutput, refused};
+use vibe_agent::tool::{Approvals, Decision, Permission, Registry, ToolOutput, ToolSpec, refused};
 use vibe_agent::{
     Agent, Conversation, Outcome, ProviderId, Settings, Step, prompt, provider, session,
 };
 use vibe_json::Value;
 use vibe_rt::fs::{self, File};
+use vibe_rt::net::Ipv4Addr;
 use vibe_rt::process;
 use vibe_rt::secret::SecretKeeper;
 use vibe_rt::time::{DateTime, Duration, Instant};
@@ -60,12 +67,12 @@ use vibe_rt::time::{DateTime, Duration, Instant};
 use direct::Direct;
 use net::Endpoint;
 use term::{Line, Wake};
-use tools::{Ctx, Workspace};
+use tools::{Ctx, FetchConf, Workspace};
 use ui::Ui;
 
 vibe_rt::entry!(main);
 
-const USAGE: &str = "usage: agent [-p PROMPT] [--yes] [--continue] [--workspace DIR] [--provider anthropic|deepseek] [--model M] [--endpoint URL] [--max-tokens N]\n       agent key status | key set anthropic|deepseek [https://host[:port]] [--yes] | key remove anthropic|deepseek [--yes]\n";
+const USAGE: &str = "usage: agent [-p PROMPT] [--yes] [--continue] [--workspace DIR] [--provider anthropic|deepseek] [--model M] [--endpoint URL] [--max-tokens N] [--fetch-host HOST]... [--fetch-private ADDR[:PORT]]...\n       agent key status | key set anthropic|deepseek [https://host[:port]] [--yes] | key remove anthropic|deepseek [--yes]\n";
 
 /// How requests travel.
 enum Via {
@@ -126,6 +133,8 @@ struct Args {
     cont: bool,
     workspace: Option<String>,
     cli: Config,
+    /// `--fetch-host`: hosts fetched without asking.
+    fetch_hosts: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -135,6 +144,7 @@ fn parse_args() -> Result<Args, String> {
         cont: false,
         workspace: None,
         cli: Config::default(),
+        fetch_hosts: Vec::new(),
     };
     let argv: Vec<&str> = process::args().skip(1).collect();
     let mut it = argv.iter();
@@ -158,6 +168,21 @@ fn parse_args() -> Result<Args, String> {
             "--endpoint" => a.cli.endpoint = Some(val()?),
             "--max-tokens" => {
                 a.cli.max_tokens = Some(val()?.parse().map_err(|_| "bad --max-tokens")?)
+            }
+            "--fetch-host" => {
+                let v = val()?;
+                // The host exactly as fetch will name it (lower case, punycode).
+                let u = web::vibe_html::url::request(&format!("http://{v}/"))
+                    .ok()
+                    .filter(|u| u.port == 80 && !v.contains(['/', ':']))
+                    .ok_or_else(|| format!("--fetch-host wants a host name, not '{v}'"))?;
+                a.fetch_hosts.push(u.host);
+            }
+            "--fetch-private" => {
+                let v = val()?;
+                let ap = vibe_agent::config::parse_addr_port(&v)
+                    .ok_or_else(|| format!("--fetch-private wants ADDR or ADDR:PORT, not '{v}'"))?;
+                a.cli.fetch_private.push(ap);
             }
             "-h" | "--help" => return Err(String::new()),
             o => return Err(format!("unknown option '{o}'")),
@@ -394,9 +419,24 @@ fn main() -> i32 {
         agent.set_direct(&format!("{}", d.origin));
     }
     let mut approvals = Approvals::new(args.yes, interactive);
+    for h in &args.fetch_hosts {
+        approvals.allow_host(h);
+    }
+    let fetch = FetchConf {
+        private: conf
+            .fetch_private
+            .iter()
+            .map(|(a, p)| (Ipv4Addr(*a), *p))
+            .collect(),
+        deny: relay_addrs(conf.endpoint())
+            .into_iter()
+            .map(|(a, p)| (a, p, "the agent's relay (it holds the API keys)"))
+            .collect(),
+    };
     let mut cx = Ctx {
         ws: Workspace { root: root.clone() },
         input,
+        fetch,
     };
 
     if let Some(p) = &args.prompt {
@@ -510,6 +550,19 @@ fn main() -> i32 {
     0
 }
 
+/// The relay's addresses and port, which `fetch` never connects to (a name is resolved now;
+/// one that does not resolve is not reachable by fetch either at this moment).
+fn relay_addrs(endpoint: &str) -> Vec<(Ipv4Addr, u16)> {
+    let Ok(u) = vibe_http::url::Url::parse(endpoint) else {
+        return Vec::new();
+    };
+    let addrs = match Ipv4Addr::parse(&u.host) {
+        Some(a) => alloc::vec![a],
+        None => vibe_rt::net::resolve(&u.host).unwrap_or_default(),
+    };
+    addrs.into_iter().map(|a| (a, u.port)).collect()
+}
+
 fn latest_session() -> Result<(String, session::Loaded), String> {
     let rd = fs::read_dir(session::DIR).map_err(|e| format!("{}: {e}", session::DIR))?;
     let names: Vec<String> = rd.flatten().map(|e| e.name).collect();
@@ -542,6 +595,19 @@ fn preview(name: &str, v: &Value) -> String {
             o.push_str(&first(s("new_text"), "+ "));
             o
         }
+        // The whole URL as it will be requested, never shortened: what leaves the machine
+        // is in it.
+        "fetch" => {
+            let u = tools::fetch_url(v);
+            let chars: Vec<char> = u.chars().collect();
+            let mut o = String::new();
+            for (i, c) in chars.chunks(120).enumerate() {
+                o.push_str(if i == 0 { "GET " } else { "    " });
+                o.extend(c.iter());
+                o.push('\n');
+            }
+            o
+        }
         _ => String::new(),
     }
 }
@@ -556,11 +622,21 @@ fn ask(
     ui: &mut Ui,
     cx: &mut Ctx,
     approvals: &mut Approvals,
-    name: &str,
+    spec: &ToolSpec,
+    scope: Option<&str>,
     summary: &str,
     input: &Value,
 ) -> Answer {
-    ui.ask(&preview(name, input), &format!("allow {summary}?"));
+    let question = match (spec.permission, scope) {
+        (Permission::Network, Some(h)) => {
+            format!(
+                "allow {} from {h}? (always: {h} only, this session)",
+                spec.name
+            )
+        }
+        _ => format!("allow {summary}?"),
+    };
+    ui.ask(&preview(spec.name, input), &question);
     loop {
         match cx.input.read_key(&mut ui.out) {
             Some(b'y') => {
@@ -569,7 +645,7 @@ fn ask(
             }
             Some(b'a') => {
                 ui.out.str("always\n");
-                approvals.allow_always(name);
+                approvals.allow_always(spec, scope);
                 return Answer::Yes;
             }
             Some(b'n') => {
@@ -649,17 +725,26 @@ fn run_tools(
         ui.tool_call(&summary);
         let out: ToolOutput = match tools.check(&call) {
             Err(e) => e,
-            Ok(t) => match approvals.decide(t.spec()) {
+            Ok(t) => match approvals.decide(t.spec(), t.scope(&call.input).as_deref()) {
                 Decision::Allow => t.run(&call.input, cx),
-                Decision::Deny => refused(t.spec(), false),
+                Decision::Deny => refused(t.spec(), false, t.scope(&call.input).as_deref()),
                 Decision::Ask => {
                     let spec = *t.spec();
-                    match ask(ui, cx, approvals, spec.name, &summary, &call.input) {
+                    let scope = t.scope(&call.input);
+                    match ask(
+                        ui,
+                        cx,
+                        approvals,
+                        &spec,
+                        scope.as_deref(),
+                        &summary,
+                        &call.input,
+                    ) {
                         Answer::Yes => match tools.get_mut(&call.name) {
                             Some(t) => t.run(&call.input, cx),
                             None => ToolOutput::err("tool disappeared"),
                         },
-                        Answer::No => refused(&spec, true),
+                        Answer::No => refused(&spec, true, scope.as_deref()),
                         Answer::Cancel => {
                             ui.tool_result("cancelled", true);
                             agent.cancel(&mut |e| ui.event(e));

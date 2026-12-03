@@ -94,9 +94,8 @@ pub fn media_type(v: &str) -> MediaType {
     let token = |s: &str| {
         !s.is_empty()
             && s.len() <= 64
-            && s.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b)
-            })
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
     };
     let essence = match ess.split_once('/') {
         Some((a, b)) if token(a) && token(b) => ess.clone(),
@@ -196,7 +195,12 @@ fn attributes(b: &[u8]) -> (Vec<(String, String)>, usize) {
             return (out, i + 1);
         }
         let ns = i;
-        while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>' | b'=') {
+        while i < b.len()
+            && !matches!(
+                b[i],
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>' | b'='
+            )
+        {
             i += 1;
         }
         let name = String::from_utf8_lossy(&b[ns..i]).to_ascii_lowercase();
@@ -220,7 +224,8 @@ fn attributes(b: &[u8]) -> (Vec<(String, String)>, usize) {
                 i += 1;
             } else {
                 let vs = i;
-                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>') {
+                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>')
+                {
                     i += 1;
                 }
                 value = String::from_utf8_lossy(&b[vs..i]).into_owned();
@@ -389,9 +394,8 @@ impl Decoder {
             Charset::Windows1252 => {
                 for &b in bytes {
                     let c = match b {
-                        0x80..=0x9F => {
-                            char::from_u32(CP1252_HIGH[(b - 0x80) as usize] as u32).unwrap_or('\u{FFFD}')
-                        }
+                        0x80..=0x9F => char::from_u32(CP1252_HIGH[(b - 0x80) as usize] as u32)
+                            .unwrap_or('\u{FFFD}'),
                         b => b as char,
                     };
                     self.put(c, out);
@@ -541,21 +545,36 @@ mod tests {
         assert_eq!(dec(Charset::Utf8, &[b"a\xffb"]), "a\u{FFFD}b");
         assert_eq!(dec(Charset::Utf8, &[b"a\xe2\x82"]), "a\u{FFFD}");
         assert_eq!(dec(Charset::Utf8, &[b"a\xe2", b"\x82x"]), "a\u{FFFD}x");
-        assert_eq!(dec(Charset::Utf8, &[b"\xc3", b"\xff", b"z"]), "\u{FFFD}\u{FFFD}z");
+        assert_eq!(
+            dec(Charset::Utf8, &[b"\xc3", b"\xff", b"z"]),
+            "\u{FFFD}\u{FFFD}z"
+        );
         assert_eq!(dec(Charset::Utf8, &[b"a\r", b"\nb\rc"]), "a\nb\nc");
     }
 
     #[test]
     fn single_byte_and_utf16() {
-        assert_eq!(dec(Charset::Windows1252, &[b"caf\xe9 \x80 \x93q\x94"]), "café € “q”");
-        let le: Vec<u8> = "hé😀".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(
+            dec(Charset::Windows1252, &[b"caf\xe9 \x80 \x93q\x94"]),
+            "café € “q”"
+        );
+        let le: Vec<u8> = "hé😀"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
         for cut in 0..le.len() {
             assert_eq!(dec(Charset::Utf16Le, &[&le[..cut], &le[cut..]]), "hé😀");
         }
-        let be: Vec<u8> = "hé😀".encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        let be: Vec<u8> = "hé😀"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
         assert_eq!(dec(Charset::Utf16Be, &[&be]), "hé😀");
         // Unpaired surrogates, odd byte at the end.
-        assert_eq!(dec(Charset::Utf16Le, &[&[0x00, 0xD8, 0x41, 0x00, 0x42]]), "\u{FFFD}A\u{FFFD}");
+        assert_eq!(
+            dec(Charset::Utf16Le, &[&[0x00, 0xD8, 0x41, 0x00, 0x42]]),
+            "\u{FFFD}A\u{FFFD}"
+        );
     }
 
     #[test]
@@ -563,21 +582,45 @@ mod tests {
         let c = choose(b"\xEF\xBB\xBFx", Some("iso-8859-1"), true);
         assert_eq!((c.charset, c.skip), (Charset::Utf8, 3));
         assert_eq!(choose(b"\xFF\xFEx\0", None, true).charset, Charset::Utf16Le);
-        assert_eq!(choose(b"x", Some("ISO-8859-1"), true).charset, Charset::Windows1252);
-        assert_eq!(choose(b"<meta charset=\"windows-1252\">\xe9", None, true).charset, Charset::Windows1252);
-        assert_eq!(choose(b"<meta charset=\"windows-1252\">", Some("utf-8"), true).charset, Charset::Utf8);
+        assert_eq!(
+            choose(b"x", Some("ISO-8859-1"), true).charset,
+            Charset::Windows1252
+        );
+        assert_eq!(
+            choose(b"<meta charset=\"windows-1252\">\xe9", None, true).charset,
+            Charset::Windows1252
+        );
+        assert_eq!(
+            choose(b"<meta charset=\"windows-1252\">", Some("utf-8"), true).charset,
+            Charset::Utf8
+        );
         let he = b"<!-- <meta charset=koi8-r> --><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=latin1\">";
         assert_eq!(choose(he, None, true).charset, Charset::Windows1252);
-        assert_eq!(choose(b"<meta charset=utf-16>", None, true).charset, Charset::Utf8);
-        assert_eq!(choose(b"plain \xe9t\xe9", None, true).charset, Charset::Windows1252);
-        assert_eq!(choose("plain été".as_bytes(), None, true).charset, Charset::Utf8);
+        assert_eq!(
+            choose(b"<meta charset=utf-16>", None, true).charset,
+            Charset::Utf8
+        );
+        assert_eq!(
+            choose(b"plain \xe9t\xe9", None, true).charset,
+            Charset::Windows1252
+        );
+        assert_eq!(
+            choose("plain été".as_bytes(), None, true).charset,
+            Charset::Utf8
+        );
         let c = choose(b"<meta charset=shift_jis>", None, true);
         assert_eq!(c.charset, Charset::Windows1252);
         assert!(c.note.unwrap().contains("shift_jis"));
         // A `>` inside a quoted attribute of another tag does not end the scan early.
-        assert_eq!(choose(b"<a title=\"x>y\"><meta charset=latin1>", None, true).charset, Charset::Windows1252);
+        assert_eq!(
+            choose(b"<a title=\"x>y\"><meta charset=latin1>", None, true).charset,
+            Charset::Windows1252
+        );
         // Not HTML: no prescan.
-        assert_eq!(choose(b"<meta charset=latin1>", None, false).charset, Charset::Utf8);
+        assert_eq!(
+            choose(b"<meta charset=latin1>", None, false).charset,
+            Charset::Utf8
+        );
     }
 
     #[test]

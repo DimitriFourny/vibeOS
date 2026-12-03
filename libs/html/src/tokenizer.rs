@@ -120,9 +120,7 @@ fn ws(c: char) -> bool {
 
 fn raw_kind(name: &str) -> Option<bool> {
     match name {
-        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => {
-            Some(false)
-        }
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => Some(false),
         "title" | "textarea" => Some(true),
         _ => None,
     }
@@ -636,16 +634,27 @@ mod tests {
                 "</p>"
             ]
         );
-        assert_eq!(all_cuts("<br/><img src=a.png />"), vec!["<br/>", "<img src=\"a.png\"/>"]);
+        assert_eq!(
+            all_cuts("<br/><img src=a.png />"),
+            vec!["<br/>", "<img src=\"a.png\"/>"]
+        );
         assert_eq!(all_cuts("a < b <3 </ x>"), vec!["\"a < b <3 \""]);
-        assert_eq!(all_cuts("<a href=x?a=1&amp;b=2&copy=3>"), vec!["<a href=\"x?a=1&b=2&copy=3\">"]);
-        assert_eq!(all_cuts("<a title=\"&copy 2024\">"), vec!["<a title=\"© 2024\">"]);
+        assert_eq!(
+            all_cuts("<a href=x?a=1&amp;b=2&copy=3>"),
+            vec!["<a href=\"x?a=1&b=2&copy=3\">"]
+        );
+        assert_eq!(
+            all_cuts("<a title=\"&copy 2024\">"),
+            vec!["<a title=\"© 2024\">"]
+        );
     }
 
     #[test]
     fn comments_and_doctype() {
         assert_eq!(
-            all_cuts("<!DOCTYPE html>a<!-- x <b> -->b<!-->c<!--->d<!-- y --!>e<?php x ?>f<![CDATA[g]]>h"),
+            all_cuts(
+                "<!DOCTYPE html>a<!-- x <b> -->b<!-->c<!--->d<!-- y --!>e<?php x ?>f<![CDATA[g]]>h"
+            ),
             vec!["\"abcdefh\""]
         );
         assert_eq!(all_cuts("x<!-- never closed <p>"), vec!["\"x\""]);
@@ -666,14 +675,22 @@ mod tests {
             all_cuts("<title>A &amp; B <i>c</i></TITLE>"),
             vec!["<title>", "\"A & B <i>c</i>\"", "</title>"]
         );
-        assert_eq!(all_cuts("<style>p{}</styl"), vec!["<style>", "\"p{}</styl\""]);
-        assert_eq!(all_cuts("<plaintext><b>x</plaintext>"), vec!["<plaintext>", "\"<b>x</plaintext>\""]);
+        assert_eq!(
+            all_cuts("<style>p{}</styl"),
+            vec!["<style>", "\"p{}</styl\""]
+        );
+        assert_eq!(
+            all_cuts("<plaintext><b>x</plaintext>"),
+            vec!["<plaintext>", "\"<b>x</plaintext>\""]
+        );
     }
 
     #[test]
     fn references() {
         assert_eq!(
-            all_cuts("&lt;&gt;&amp;&eacute;&#233;&#xE9;&#X20ac;&#128;&#0;&#x110000;&nosuch;&;&#;&#x;&notit;&copy2"),
+            all_cuts(
+                "&lt;&gt;&amp;&eacute;&#233;&#xE9;&#X20ac;&#128;&#0;&#x110000;&nosuch;&;&#;&#x;&notit;&copy2"
+            ),
             vec!["\"<>&ééé€€\u{FFFD}\u{FFFD}&nosuch;&;&#;&#x;¬it;©2\""]
         );
         assert_eq!(all_cuts("a &amp"), vec!["\"a &\""]);
@@ -693,7 +710,10 @@ mod tests {
         }
         let mut l = L(Vec::new());
         let attrs: String = (0..100).map(|i| format!(" a{i}=1")).collect();
-        t.feed(&format!("<a href=\"{long}\"{attrs}><{}>", "q".repeat(500)), &mut l);
+        t.feed(
+            &format!("<a href=\"{long}\"{attrs}><{}>", "q".repeat(500)),
+            &mut l,
+        );
         assert_eq!(l.0[0].attrs.len(), MAX_ATTRS);
         assert!(l.0[0].attrs[0].truncated);
         assert_eq!(l.0[0].attrs[0].value.len(), MAX_VALUE);

@@ -66,7 +66,10 @@ fn whitespace_collapsing() {
     );
     assert_eq!(text("x<span> </span>y"), "x y");
     assert_eq!(text("x&nbsp;&nbsp;y"), "x y");
-    assert_eq!(text("soft\u{AD}hy\u{200B}phen \u{202E}bidi\u{1B}[31m"), "softhyphen bidi[31m");
+    assert_eq!(
+        text("soft\u{AD}hy\u{200B}phen \u{202E}bidi\u{1B}[31m"),
+        "softhyphen bidi[31m"
+    );
 }
 
 #[test]
@@ -88,7 +91,10 @@ fn lists() {
         "- a\n- b\n  - b1\n  - b2\n    3. x\n    4. y\n- c"
     );
     assert_eq!(text("<ol><li>one<br>more</li></ol>"), "1. one\n  more");
-    assert_eq!(text("<dl><dt>term<dd>definition<dt>t2<dd>d2</dl>"), "term\n  definition\nt2\n  d2");
+    assert_eq!(
+        text("<dl><dt>term<dd>definition<dt>t2<dd>d2</dl>"),
+        "term\n  definition\nt2\n  d2"
+    );
     // Deep nesting: indentation stops growing.
     let deep: String = "<ul><li>x".repeat(40);
     let t = text(&deep);
@@ -99,17 +105,24 @@ fn lists() {
 #[test]
 fn pre_and_code() {
     assert_eq!(
-        text("<p>Run <code>make  all</code>:</p><pre>\nfn main() {\n    x  =  1;\n}\n</pre><p>after"),
+        text(
+            "<p>Run <code>make  all</code>:</p><pre>\nfn main() {\n    x  =  1;\n}\n</pre><p>after"
+        ),
         "Run `make all`:\n\n```\nfn main() {\n    x  =  1;\n}\n```\n\nafter"
     );
-    assert_eq!(text("<pre><b>bold</b>  <i>i</i></pre>"), "```\nbold  i\n```");
+    assert_eq!(
+        text("<pre><b>bold</b>  <i>i</i></pre>"),
+        "```\nbold  i\n```"
+    );
     assert_eq!(text("<xmp><b>raw</b></xmp>"), "```\n<b>raw</b>\n```");
 }
 
 #[test]
 fn tables() {
     assert_eq!(
-        text("<table><caption>Cap</caption><tr><th>Name<th>Value</tr><tr><td>a<td><p>1</p><td>x</table>after"),
+        text(
+            "<table><caption>Cap</caption><tr><th>Name<th>Value</tr><tr><td>a<td><p>1</p><td>x</table>after"
+        ),
         "Cap\nName | Value\na | 1 | x\n\nafter"
     );
     // Unclosed cells and rows, a table in a cell.
@@ -121,8 +134,14 @@ fn tables() {
 
 #[test]
 fn quotes_and_images() {
-    assert_eq!(text("<blockquote><p>q1</p><p>q2</p></blockquote>x"), "> q1\n>\n> q2\n\nx");
-    assert_eq!(text("a<img src=x.png alt=\"A cat\">b<img src=y.png>c"), "a A cat bc");
+    assert_eq!(
+        text("<blockquote><p>q1</p><p>q2</p></blockquote>x"),
+        "> q1\n>\n> q2\n\nx"
+    );
+    assert_eq!(
+        text("a<img src=x.png alt=\"A cat\">b<img src=y.png>c"),
+        "a A cat bc"
+    );
 }
 
 #[test]
@@ -150,7 +169,10 @@ fn links_numbered_and_resolved() {
 #[test]
 fn base_href() {
     let p = page("<head><base href=\"https://cdn.test/docs/\"></head><a href=\"a.html\">a</a>");
-    assert_eq!(p.links, vec![(1, "https://cdn.test/docs/a.html".to_string())]);
+    assert_eq!(
+        p.links,
+        vec![(1, "https://cdn.test/docs/a.html".to_string())]
+    );
     // Without a document URL relative links are not numbered; absolute ones are.
     let p = extract(
         Kind::Html,
@@ -165,6 +187,11 @@ fn base_href() {
 fn nested_anchors_close() {
     let p = page("<a href=a>one<a href=b>two</a>three");
     assert_eq!(p.text, "one [1]two [2]three");
+    // A space ending the link's text stays between the marker and what follows.
+    assert_eq!(
+        text("<a href=a>back </a>next <a href=b>x\n</a>y"),
+        "back [1] next x [2] y"
+    );
 }
 
 #[test]
@@ -190,8 +217,19 @@ fn main_content_preferred() {
     );
     let p = page(&html);
     assert!(p.main);
-    assert!(p.text.starts_with("# Article\n\nReal content."), "{:?}", p.text);
-    for junk in ["Home", "Sidebar", "in-main nav", "search form", "main footer", "Copyright"] {
+    assert!(
+        p.text.starts_with("# Article\n\nReal content."),
+        "{:?}",
+        p.text
+    );
+    for junk in [
+        "Home",
+        "Sidebar",
+        "in-main nav",
+        "search form",
+        "main footer",
+        "Copyright",
+    ] {
         assert!(!p.text.contains(junk), "{junk}: {:?}", p.text);
     }
     let w = all(&html);
@@ -220,7 +258,13 @@ fn main_content_fallback_when_nearly_empty() {
 
 #[test]
 fn paging() {
-    let html = format!("<p>{}</p>", (0..200).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" "));
+    let html = format!(
+        "<p>{}</p>",
+        (0..200)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     let whole = page(&html).text;
     let mut got = String::new();
     let mut off = 0;
@@ -248,21 +292,47 @@ fn paging() {
     assert_eq!(n, whole.len().div_ceil(100));
     // Links listed are those whose marker is in the window.
     let html = "<a href=http://a.test/>aaaa</a> <a href=http://b.test/>bbbb</a>";
-    let p = extract(Kind::Html, html.as_bytes(), Options { offset: 9, max: 100, ..Options::default() }, None);
+    let p = extract(
+        Kind::Html,
+        html.as_bytes(),
+        Options {
+            offset: 9,
+            max: 100,
+            ..Options::default()
+        },
+        None,
+    );
     assert_eq!(p.text, "bbbb [2]");
     assert_eq!(p.links, vec![(2, "http://b.test/".to_string())]);
-    let p = extract(Kind::Html, b"short", Options { offset: 99, max: 10, ..Options::default() }, None);
+    let p = extract(
+        Kind::Html,
+        b"short",
+        Options {
+            offset: 99,
+            max: 10,
+            ..Options::default()
+        },
+        None,
+    );
     assert!(p.text.is_empty() && p.notes.iter().any(|n| n.contains("past the end")));
 }
 
 #[test]
 fn tag_soup() {
     assert_eq!(
-        text("<p>one<p>two<div>three</p>four</div></span></b><li>five<li>six</ul></ol></table>seven"),
+        text(
+            "<p>one<p>two<div>three</p>four</div></span></b><li>five<li>six</ul></ol></table>seven"
+        ),
         "one\n\ntwo\n\nthree\n\nfour\n- five\n- sixseven"
     );
-    assert_eq!(text("<b>bold <i>both</b> italic?</i> plain"), "bold both italic? plain");
-    assert_eq!(text("<td>cell outside a table<tr>row"), "cell outside a table\nrow");
+    assert_eq!(
+        text("<b>bold <i>both</b> italic?</i> plain"),
+        "bold both italic? plain"
+    );
+    assert_eq!(
+        text("<td>cell outside a table<tr>row"),
+        "cell outside a table\nrow"
+    );
     assert_eq!(text("<h1>a<h2>b</h1>c"), "# a\n\n## b\n\nc");
     assert_eq!(text("<<p>>x <3 & y < z"), "<\n\n>x <3 & y < z");
 }
@@ -281,10 +351,20 @@ fn split_anywhere() {
 #[test]
 fn encodings() {
     // windows-1252 from the HTTP header.
-    let p = extract(Kind::Html, b"<p>caf\xe9 \x93q\x94 \x80</p>", Options::default(), Some("ISO-8859-1"));
+    let p = extract(
+        Kind::Html,
+        b"<p>caf\xe9 \x93q\x94 \x80</p>",
+        Options::default(),
+        Some("ISO-8859-1"),
+    );
     assert_eq!((p.text.as_str(), p.charset), ("café “q” €", "windows-1252"));
     // From <meta>.
-    let p = extract(Kind::Html, b"<meta charset=windows-1252><p>\xe9", Options::default(), None);
+    let p = extract(
+        Kind::Html,
+        b"<meta charset=windows-1252><p>\xe9",
+        Options::default(),
+        None,
+    );
     assert_eq!(p.text, "é");
     let p = extract(
         Kind::Html,
@@ -294,11 +374,20 @@ fn encodings() {
     );
     assert_eq!(p.text, "é");
     // BOM wins over the header.
-    let p = extract(Kind::Html, "\u{FEFF}<p>é".as_bytes(), Options::default(), Some("latin1"));
+    let p = extract(
+        Kind::Html,
+        "\u{FEFF}<p>é".as_bytes(),
+        Options::default(),
+        Some("latin1"),
+    );
     assert_eq!(p.text, "é");
     // UTF-16 with a BOM.
     let mut b = vec![0xFF, 0xFE];
-    b.extend("<p>héllo 😀</p>".encode_utf16().flat_map(|u| u.to_le_bytes()));
+    b.extend(
+        "<p>héllo 😀</p>"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes()),
+    );
     let p = extract(Kind::Html, &b, Options::default(), None);
     assert_eq!((p.text.as_str(), p.charset), ("héllo 😀", "utf-16le"));
     // Invalid UTF-8 declared as UTF-8: replaced.
@@ -323,7 +412,15 @@ fn plain_text_kinds() {
     );
     assert_eq!(p.text, "{\"a\": \"<b>x</b>\"}\n[2Jline2");
     assert!(p.title.is_none() && p.links.is_empty());
-    let p = extract(Kind::Source, b"<meta charset=latin1><p>\xe9", Options { max: 10, ..Options::default() }, None);
+    let p = extract(
+        Kind::Source,
+        b"<meta charset=latin1><p>\xe9",
+        Options {
+            max: 10,
+            ..Options::default()
+        },
+        None,
+    );
     assert_eq!(p.text, "<meta char");
     assert_eq!(p.next, Some(10));
 }

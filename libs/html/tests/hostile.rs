@@ -71,18 +71,99 @@ impl Rng {
 }
 
 const NAMES: &[&str] = &[
-    "p", "div", "a", "b", "i", "span", "li", "ul", "ol", "table", "tr", "td", "th", "pre",
-    "code", "h1", "h3", "br", "hr", "img", "script", "style", "title", "svg", "math", "main",
-    "article", "nav", "aside", "form", "blockquote", "dl", "dt", "dd", "select", "option",
-    "textarea", "plaintext", "xmp", "head", "body", "html", "base", "meta", "template", "x-y",
-    "caption", "tbody", "noscript", "iframe", "dialog",
+    "p",
+    "div",
+    "a",
+    "b",
+    "i",
+    "span",
+    "li",
+    "ul",
+    "ol",
+    "table",
+    "tr",
+    "td",
+    "th",
+    "pre",
+    "code",
+    "h1",
+    "h3",
+    "br",
+    "hr",
+    "img",
+    "script",
+    "style",
+    "title",
+    "svg",
+    "math",
+    "main",
+    "article",
+    "nav",
+    "aside",
+    "form",
+    "blockquote",
+    "dl",
+    "dt",
+    "dd",
+    "select",
+    "option",
+    "textarea",
+    "plaintext",
+    "xmp",
+    "head",
+    "body",
+    "html",
+    "base",
+    "meta",
+    "template",
+    "x-y",
+    "caption",
+    "tbody",
+    "noscript",
+    "iframe",
+    "dialog",
 ];
 
 const BITS: &[&str] = &[
-    "<", ">", "</", "<!", "<!--", "-->", "--!>", "<?", "&", "&amp", "&amp;", "&#", "&#x",
-    "&#x1F600;", "&#99999999;", "&notin", "&copy", "=", "\"", "'", "/", " ", "\n", "\r\n",
-    "\t", "é", "€", "😀", "\u{0}", "\u{1b}[31m", "\u{202e}", "]]>", "<![CDATA[", "text ",
-    "hidden", "aria-hidden=true", "style=display:none", "href=", "alt=",
+    "<",
+    ">",
+    "</",
+    "<!",
+    "<!--",
+    "-->",
+    "--!>",
+    "<?",
+    "&",
+    "&amp",
+    "&amp;",
+    "&#",
+    "&#x",
+    "&#x1F600;",
+    "&#99999999;",
+    "&notin",
+    "&copy",
+    "=",
+    "\"",
+    "'",
+    "/",
+    " ",
+    "\n",
+    "\r\n",
+    "\t",
+    "é",
+    "€",
+    "😀",
+    "\u{0}",
+    "\u{1b}[31m",
+    "\u{202e}",
+    "]]>",
+    "<![CDATA[",
+    "text ",
+    "hidden",
+    "aria-hidden=true",
+    "style=display:none",
+    "href=",
+    "alt=",
 ];
 
 fn generate(rng: &mut Rng, len: usize) -> Vec<u8> {
@@ -99,7 +180,11 @@ fn generate(rng: &mut Rng, len: usize) -> Vec<u8> {
                 s.push_str(n);
                 for _ in 0..rng.below(4) {
                     s.push(' ');
-                    s.push_str(["href", "alt", "class", "hidden", "start", "role", "style", "x"][rng.below(8)]);
+                    s.push_str(
+                        [
+                            "href", "alt", "class", "hidden", "start", "role", "style", "x",
+                        ][rng.below(8)],
+                    );
                     match rng.below(4) {
                         0 => {}
                         1 => s.push_str("=v"),
@@ -142,12 +227,28 @@ fn opts(max: usize) -> Options {
 fn check_bounds(doc: &[u8], p: &Page, max: usize) {
     let bytes = doc.len() as u64;
     assert!(p.text.chars().count() <= max);
-    assert!(p.total as u64 <= 8 * bytes + 100, "total {} for {bytes} bytes", p.total);
-    assert!(p.stats.steps <= 40 * bytes + 100, "steps {} for {bytes} bytes", p.stats.steps);
+    assert!(
+        p.total as u64 <= 8 * bytes + 100,
+        "total {} for {bytes} bytes",
+        p.total
+    );
+    assert!(
+        p.stats.steps <= 40 * bytes + 100,
+        "steps {} for {bytes} bytes",
+        p.stats.steps
+    );
     assert!(p.stats.deepest <= vibe_html::extract::MAX_DEPTH);
     assert!(p.links.len() <= vibe_html::extract::MAX_LINKS);
-    assert!(p.title.as_ref().is_none_or(|t| t.chars().count() <= vibe_html::extract::MAX_TITLE));
-    assert!(!p.text.chars().any(|c| c.is_control() && c != '\n' && c != '\t'));
+    assert!(
+        p.title
+            .as_ref()
+            .is_none_or(|t| t.chars().count() <= vibe_html::extract::MAX_TITLE)
+    );
+    assert!(
+        !p.text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    );
 }
 
 #[test]
@@ -163,12 +264,27 @@ fn generated_soup_never_panics_and_ignores_cuts() {
         assert_eq!(cut, whole, "seed {seed}: pieces of {piece} differ");
         // A window of the same rendering is a slice of it.
         let off = rng.below(whole.total.max(1));
-        let w = run(&doc, piece, Options { offset: off, max: 500, ..opts(500) });
+        let w = run(
+            &doc,
+            piece,
+            Options {
+                offset: off,
+                max: 500,
+                ..opts(500)
+            },
+        );
         let expect: String = whole.text.chars().skip(off).take(500).collect();
         assert_eq!(w.text, expect, "seed {seed}");
         assert_eq!(w.total, whole.total);
         // The other mode, and the source view, do not panic either.
-        let a = run(&doc, piece, Options { mode: Mode::All, ..opts(2000) });
+        let a = run(
+            &doc,
+            piece,
+            Options {
+                mode: Mode::All,
+                ..opts(2000)
+            },
+        );
         check_bounds(&doc, &a, 2000);
     }
 }
@@ -180,7 +296,11 @@ fn random_bytes_never_panic() {
         let n = rng.below(5000);
         let doc: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
         for kind in [Kind::Html, Kind::Text, Kind::Source] {
-            let mut x = Extractor::new(kind, opts(1000), ["utf-16", "utf-8", "latin1", "x"][rng.below(4)].into());
+            let mut x = Extractor::new(
+                kind,
+                opts(1000),
+                ["utf-16", "utf-8", "latin1", "x"][rng.below(4)].into(),
+            );
             for c in doc.chunks(1 + rng.below(50)) {
                 x.push(c);
             }
@@ -206,7 +326,10 @@ fn pathological_pages_stay_linear_and_bounded() {
         ("unclosed divs", "<div>"),
         ("unclosed spans", "<span>x"),
         ("stray end tags", "</b>"),
-        ("stray end of open b behind a cell", "<b><td><span><span><span><span></b>"),
+        (
+            "stray end of open b behind a cell",
+            "<b><td><span><span><span><span></b>",
+        ),
         ("formatting soup", "<b><i><u><s>"),
         ("list items", "<ul><li>"),
         ("tables", "<table><tr><td>"),
@@ -227,7 +350,10 @@ fn pathological_pages_stay_linear_and_bounded() {
         // Twice the input: about twice the work (linear), not four times.
         assert!(s2 <= s1 * 2 + s1 / 5 + 1000, "{what}: steps {s1} -> {s2}");
         // Memory does not grow with the input beyond the window and the fixed tables.
-        assert!(m2 <= 3 << 20, "{what}: peak {m2} bytes ({m1} at half the size)");
+        assert!(
+            m2 <= 3 << 20,
+            "{what}: peak {m2} bytes ({m1} at half the size)"
+        );
         assert!(p2.text.chars().count() <= 50_000, "{what}");
     }
 }
@@ -236,23 +362,41 @@ fn pathological_pages_stay_linear_and_bounded() {
 fn every_limit() {
     use vibe_html::extract::{MAX_DEPTH, MAX_LINKS, MAX_TITLE};
     // Nesting beyond the stack: flattened, said in the notes, text kept.
-    let doc = format!("{}deep text{}", "<div><span>".repeat(MAX_DEPTH), "</span></div>".repeat(MAX_DEPTH));
+    let doc = format!(
+        "{}deep text{}",
+        "<div><span>".repeat(MAX_DEPTH),
+        "</span></div>".repeat(MAX_DEPTH)
+    );
     let p = run(doc.as_bytes(), 4096, opts(usize::MAX));
     assert_eq!(p.stats.deepest, MAX_DEPTH);
     assert_eq!(p.text, "deep text");
-    assert!(p.notes.iter().any(|n| n.contains("flattened")), "{:?}", p.notes);
+    assert!(
+        p.notes.iter().any(|n| n.contains("flattened")),
+        "{:?}",
+        p.notes
+    );
     // Links beyond the table: text kept, not numbered, said in the notes.
-    let doc: String = (0..MAX_LINKS + 50).map(|i| format!("<a href=/p{i}>l{i}</a> ")).collect();
+    let doc: String = (0..MAX_LINKS + 50)
+        .map(|i| format!("<a href=/p{i}>l{i}</a> "))
+        .collect();
     let p = run(doc.as_bytes(), 4096, opts(usize::MAX));
     assert_eq!(p.links.len(), MAX_LINKS);
     assert!(p.text.contains("l999 [1000]") && p.text.contains("l1000 l1001"));
     assert!(p.notes.iter().any(|n| n.contains("first 1000 links")));
     // A link URL longer than its limit is not numbered; a cut attribute value is not a URL.
     let long = "x".repeat(3000);
-    let p = run(format!("<a href=/{long}>long</a>").as_bytes(), 4096, opts(usize::MAX));
+    let p = run(
+        format!("<a href=/{long}>long</a>").as_bytes(),
+        4096,
+        opts(usize::MAX),
+    );
     assert_eq!((p.text.as_str(), p.links.len()), ("long", 0));
     // Title capped.
-    let p = run(format!("<title>{}</title>", "t".repeat(5000)).as_bytes(), 4096, opts(usize::MAX));
+    let p = run(
+        format!("<title>{}</title>", "t".repeat(5000)).as_bytes(),
+        4096,
+        opts(usize::MAX),
+    );
     assert_eq!(p.title.unwrap().chars().count(), MAX_TITLE);
     // A huge attribute is consumed without being kept whole.
     let doc = format!("<p title=\"{}\">after", "v".repeat(1 << 20));

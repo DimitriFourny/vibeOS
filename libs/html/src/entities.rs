@@ -351,7 +351,10 @@ pub fn legacy(name: &str) -> bool {
     match lookup(name) {
         Some(c) => {
             (0xA0..=0xFF).contains(&(c as u32))
-                || matches!(name, "amp" | "lt" | "gt" | "quot" | "AMP" | "LT" | "GT" | "QUOT")
+                || matches!(
+                    name,
+                    "amp" | "lt" | "gt" | "quot" | "AMP" | "LT" | "GT" | "QUOT"
+                )
         }
         None => false,
     }
@@ -373,9 +376,9 @@ pub fn longest_legacy_prefix(name: &str) -> Option<(usize, char)> {
 /// windows-1252's characters for 0x80..=0x9F (the five unassigned bytes map to the C1
 /// control of the same value, as in the WHATWG encoding standard).
 pub const CP1252_HIGH: [u16; 32] = [
-    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
-    0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
-    0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
 ];
 
 /// The character a numeric reference stands for (`value` saturates: anything above
@@ -383,7 +386,9 @@ pub const CP1252_HIGH: [u16; 32] = [
 pub fn numeric(value: u32) -> char {
     match value {
         0 => '\u{FFFD}',
-        0x80..=0x9F => char::from_u32(CP1252_HIGH[(value - 0x80) as usize] as u32).unwrap_or('\u{FFFD}'),
+        0x80..=0x9F => {
+            char::from_u32(CP1252_HIGH[(value - 0x80) as usize] as u32).unwrap_or('\u{FFFD}')
+        }
         v => char::from_u32(v).unwrap_or('\u{FFFD}'),
     }
 }

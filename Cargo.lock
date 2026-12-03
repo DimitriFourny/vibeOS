@@ -19,6 +19,7 @@ dependencies = [
  "vibe-http",
  "vibe-json",
  "vibe-rt",
+ "web",
 ]
 
 [[package]]

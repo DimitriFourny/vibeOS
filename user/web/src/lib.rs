@@ -31,8 +31,10 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use vibe_html::encoding;
 use vibe_html::url::{self as hurl, Refusal, Scheme, Url};
@@ -103,6 +105,10 @@ pub struct Request {
     pub deny: Vec<(Ipv4Addr, u16, &'static str)>,
     pub follow: Follow,
     pub limits: Limits,
+    /// Set by another thread to stop the fetch early (checked between reads; the result is
+    /// then whatever arrived, with [`Fetched::cut`] unset). The limits still bound a read
+    /// in progress.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Request {
@@ -115,7 +121,14 @@ impl Request {
             deny: Vec::new(),
             follow: Follow::All,
             limits: Limits::default(),
+            cancel: None,
         }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     /// Why `a:port` may not be connected to, or `None`.
@@ -169,10 +182,7 @@ pub struct Fetched {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetError {
     Http(HttpNetError),
-    Refused {
-        addr: Ipv4Addr,
-        why: &'static str,
-    },
+    Refused { addr: Ipv4Addr, why: &'static str },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,7 +430,7 @@ pub fn fetch(req: &Request, mut sink: Option<Sink>) -> Result<Fetched, Error> {
             true
         };
         let mut more = take(&first, &mut x, &mut f);
-        while more && !ended {
+        while more && !ended && !req.cancelled() {
             match resp.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => more = take(&buf[..n], &mut x, &mut f),
@@ -458,16 +468,21 @@ pub fn describe(e: &Error) -> (i32, String) {
             } else {
                 format!("{host} is ")
             };
-            (
-                9,
+            // A [`Request::deny`] reason names what it is ("the agent's relay ...").
+            let msg = if why.starts_with("the ") {
+                format!("refused: {name}{addr}, {why}: never fetched")
+            } else {
                 format!(
                     "refused: {name}{addr}, a {why} address (local and private addresses are not fetched)"
-                ),
-            )
+                )
+            };
+            (9, msg)
         }
         Error::Compressed(enc) => (
             61,
-            format!("the server sent compressed content ({enc}): compressed content is not supported yet"),
+            format!(
+                "the server sent compressed content ({enc}): compressed content is not supported yet"
+            ),
         ),
         Error::Http(h) => match h {
             HErr::Url(u) => (3, format!("URL refused: {u}")),
@@ -500,7 +515,10 @@ pub fn describe(e: &Error) -> (i32, String) {
                 56,
                 format!("receive failure: {}", vibe_rt::net::error_text(*e)),
             ),
-            HErr::Truncated => (18, String::from("the connection closed before the end of the body")),
+            HErr::Truncated => (
+                18,
+                String::from("the connection closed before the end of the body"),
+            ),
             HErr::TooManyRedirects => (47, String::from("too many redirects")),
             HErr::RedirectLoop => (47, String::from("redirect loop")),
             HErr::BadRequestHeader => (3, String::from("bad request")),

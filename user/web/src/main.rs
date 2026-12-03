@@ -92,7 +92,9 @@ fn parse(args: &[&str]) -> Result<Opts, String> {
         let a = args[i];
         let mut val = || -> Result<&str, String> {
             i += 1;
-            args.get(i).copied().ok_or_else(|| format!("option {a} needs a value"))
+            args.get(i)
+                .copied()
+                .ok_or_else(|| format!("option {a} needs a value"))
         };
         match a {
             "-r" | "--raw" => o.raw = true,
@@ -217,15 +219,25 @@ fn local(io: &mut Io, o: &Opts, target: &str) -> i32 {
         return 0;
     }
     let lower = target.to_ascii_lowercase();
-    let content = if [".html", ".htm", ".xhtml"].iter().any(|s| lower.ends_with(s)) {
+    let content = if [".html", ".htm", ".xhtml"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+    {
         Content::Html
-    } else if [".txt", ".json", ".xml", ".md", ".csv"].iter().any(|s| lower.ends_with(s)) {
+    } else if [".txt", ".json", ".xml", ".md", ".csv"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+    {
         Content::Text
     } else {
         hweb::sniff(&data)
     };
     if content == Content::Refused {
-        let _ = writeln!(io.out, "web: (4) {target}: not text ({}): not shown", size(data.len() as u64));
+        let _ = writeln!(
+            io.out,
+            "web: (4) {target}: not text ({}): not shown",
+            size(data.len() as u64)
+        );
         return 4;
     }
     let mut opts = options(o);
@@ -238,7 +250,11 @@ fn local(io: &mut Io, o: &Opts, target: &str) -> i32 {
             }
         }
     }
-    let kind = if content == Content::Html { Kind::Html } else { Kind::Text };
+    let kind = if content == Content::Html {
+        Kind::Html
+    } else {
+        Kind::Text
+    };
     let p = vibe_html::extract(kind, &data, opts, None);
     print_page(&mut io.out, &p, o, target);
     if cut {
@@ -309,7 +325,11 @@ fn main() -> i32 {
             "url: {}\nstatus: {}\ntype: {}\n",
             f.url,
             f.status,
-            if f.media.is_empty() { "unknown" } else { &f.media }
+            if f.media.is_empty() {
+                "unknown"
+            } else {
+                &f.media
+            }
         );
     }
     let again = format!("{}", f.url);
@@ -318,8 +338,18 @@ fn main() -> i32 {
         Outcome::Bytes => {}
         Outcome::NotShown => {
             let len = f.length.map_or(String::from("size unknown"), size);
-            let t = if f.media.is_empty() { "binary data" } else { &f.media };
-            fail!(4, format!("{t} ({len}) is not text: not shown (curl -o FILE {} saves it)", f.url))
+            let t = if f.media.is_empty() {
+                "binary data"
+            } else {
+                &f.media
+            };
+            fail!(
+                4,
+                format!(
+                    "{t} ({len}) is not text: not shown (curl -o FILE {} saves it)",
+                    f.url
+                )
+            )
         }
         Outcome::Redirect(u) => {
             let _ = writeln!(io.out, "web: redirected to {u}");

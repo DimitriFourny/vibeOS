@@ -13,3 +13,4 @@ vibe-rt = { workspace = true }
 vibe-http = { workspace = true }
 vibe-json = { workspace = true }
 vibe-agent = { workspace = true }
+web = { path = "../web" }
