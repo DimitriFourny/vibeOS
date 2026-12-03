@@ -64,6 +64,8 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
+#[cfg(feature = "selftest")]
+use core::sync::atomic::AtomicI64;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::mm::addr::{PhysAddr, VirtAddr};
@@ -156,6 +158,10 @@ fn kind_of(layout: &Layout) -> Kind {
 struct Mag {
     head: AtomicUsize,
     len: AtomicU32,
+    /// Self-test builds: objects of this class allocated minus freed on this CPU (summed over
+    /// the CPUs by [`objects_in_use`], so a failed leak check names the classes that moved).
+    #[cfg(feature = "selftest")]
+    net: AtomicI64,
 }
 
 /// One CPU's caches (a field of `percpu::PerCpu`). Atomics with `Relaxed` loads and stores
@@ -175,6 +181,8 @@ impl CpuCache {
                 Mag {
                     head: AtomicUsize::new(0),
                     len: AtomicU32::new(0),
+                    #[cfg(feature = "selftest")]
+                    net: AtomicI64::new(0),
                 }
             }; CLASSES],
             alloc_bytes: AtomicU64::new(0),
@@ -495,6 +503,9 @@ fn alloc_small(c: usize) -> *mut u8 {
         chain
     };
     bump(&cache.alloc_bytes, SIZES[c] as usize);
+    #[cfg(feature = "selftest")]
+    m.net
+        .store(m.net.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     // SAFETY: the object leaves the heap now; it is ours.
     #[cfg(feature = "selftest")]
     unsafe {
@@ -534,6 +545,9 @@ unsafe fn free_small(c: usize, obj: usize) {
     m.head.store(obj, Ordering::Relaxed);
     let len = m.len.load(Ordering::Relaxed) + 1;
     bump(&cache.free_bytes, SIZES[c] as usize);
+    #[cfg(feature = "selftest")]
+    m.net
+        .store(m.net.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
     if (len as usize) <= cap(c) {
         m.len.store(len, Ordering::Relaxed);
         return;
@@ -696,6 +710,19 @@ pub fn drain_this_cpu() {
             }
         }
     }
+}
+
+/// Self-tests: slab objects in use per class (allocated minus freed, all CPUs), with the
+/// class sizes. Read without stopping the other CPUs: exact once the system is quiet.
+#[cfg(feature = "selftest")]
+pub fn objects_in_use() -> [(u16, i64); CLASSES] {
+    let mut n = [0i64; CLASSES];
+    for cpu in percpu::CPUS.iter() {
+        for (t, m) in n.iter_mut().zip(cpu.heap.mags.iter()) {
+            *t += m.net.load(Ordering::Relaxed);
+        }
+    }
+    core::array::from_fn(|c| (SIZES[c], n[c]))
 }
 
 /// Self-tests: would a free of `p` as a page-sized object be accepted? The checks

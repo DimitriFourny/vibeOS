@@ -220,7 +220,35 @@ pub fn drain_all_cpus() {
 pub fn settled_free_bytes() -> usize {
     crate::sched::sleep(core::time::Duration::from_millis(2));
     drain_all_cpus();
+    *HEAP_BASELINE.lock() = crate::mm::heap::objects_in_use();
     free_bytes_exact()
+}
+
+/// Heap objects per class at the last [`settled_free_bytes`]: a failed [`expect_free_back`]
+/// names the classes that moved since its baseline.
+#[cfg(feature = "selftest")]
+static HEAP_BASELINE: crate::sync::SpinLock<[(u16, i64); crate::mm::heap::CLASSES]> =
+    crate::sync::SpinLock::new([(0, 0); crate::mm::heap::CLASSES]);
+
+/// The heap classes whose object counts differ between two snapshots (` 160B:+1`...).
+#[cfg(feature = "selftest")]
+struct Moved<'a>(&'a [(u16, i64)], &'a [(u16, i64)]);
+
+#[cfg(feature = "selftest")]
+impl core::fmt::Display for Moved<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let mut any = false;
+        for (&(size, a), &(_, b)) in self.0.iter().zip(self.1) {
+            if a != b {
+                write!(f, " {size}B:{:+}", b - a)?;
+                any = true;
+            }
+        }
+        if !any {
+            f.write_str(" none (the difference is not in slab objects)")?;
+        }
+        Ok(())
+    }
 }
 
 /// Waits (up to ~100 ms, settling between tries) for [`free_bytes_exact`] to come back within
@@ -228,6 +256,7 @@ pub fn settled_free_bytes() -> usize {
 /// if it does not: memory leaked, or freed twice.
 #[cfg(feature = "selftest")]
 pub fn expect_free_back(base: usize, slack: usize, what: &str) {
+    let classes = *HEAP_BASELINE.lock();
     let mut now = free_bytes_exact();
     for _ in 0..30 {
         if now.abs_diff(base) <= slack {
@@ -236,8 +265,9 @@ pub fn expect_free_back(base: usize, slack: usize, what: &str) {
         now = settled_free_bytes();
     }
     panic!(
-        "{what}: free memory {base} -> {now} bytes ({} bytes off, {slack} allowed)",
-        now as isize - base as isize
+        "{what}: free memory {base} -> {now} bytes ({} bytes off, {slack} allowed); heap objects moved since the baseline:{}",
+        now as isize - base as isize,
+        Moved(&classes, &crate::mm::heap::objects_in_use())
     );
 }
 
