@@ -553,22 +553,41 @@ fn port_after_a_skip() {
         };
         (port, r)
     };
-    for round in 0..3 {
+    let mut round = 0;
+    let mut busy = 0;
+    while round < 3 {
         let (z, r) = once();
         check!(r.is_ok(), "round {round}: Z: {:?}", r);
         if z == u16::MAX {
             continue;
         }
-        let hold = vibe_rt::net::TcpListener::bind(vibe_rt::net::SocketAddr::v4(
+        let hold = match vibe_rt::net::TcpListener::bind(vibe_rt::net::SocketAddr::v4(
             vibe_rt::net::Ipv4Addr::UNSPECIFIED,
             z + 1,
-        ));
-        check!(
-            hold.is_ok(),
-            "round {round}: holding {}: {:?}",
-            z + 1,
-            hold.err()
-        );
+        )) {
+            Ok(h) => h,
+            Err(e) => {
+                // Another socket may hold the port after Z's (one in TIME-WAIT, an orphan
+                // finishing its close, another program's): A skips it just the same, but it
+                // can be freed before A connects. Such a round proves nothing: take another
+                // Z. A port refused with no socket on it would be a leak.
+                let owners = port_owners(z + 1);
+                check!(
+                    e == vibe_rt::Error::ADDR_IN_USE
+                        && owners.as_ref().is_ok_and(|o| !o.is_empty())
+                        && busy < 3,
+                    "round {round}: holding {}: {e:?}, held by: {owners:?}",
+                    z + 1
+                );
+                println!(
+                    "  port {} after Z's already held:{}",
+                    z + 1,
+                    owners.unwrap_or_default().join("")
+                );
+                busy += 1;
+                continue;
+            }
+        };
         let (a, r) = once();
         check!(r.is_ok() && a != z + 1, "round {round}: A on {a}: {:?}", r);
         // Time for A's last ACK: the guest frees A (and its port).
@@ -580,7 +599,34 @@ fn port_after_a_skip() {
             r
         );
         drop(hold);
+        round += 1;
     }
+}
+
+/// The stack's TCP sockets on local port `port` (every process, orphans included).
+fn port_owners(port: u16) -> vibe_rt::Result<Vec<String>> {
+    Ok(net::sockets()?
+        .iter()
+        .filter(|s| s.kind == vibe_rt::abi::net::KIND_STREAM)
+        .filter(|s| net::SocketAddr::from_abi(&s.local).is_some_and(|a| a.port == port))
+        .map(|s| alloc::format!(" [{}]", socket_line(s)))
+        .collect())
+}
+
+fn socket_line(s: &vibe_rt::abi::NetSocket) -> String {
+    let addr =
+        |a| net::SocketAddr::from_abi(a).map_or(String::from("-"), |x| alloc::format!("{x}"));
+    alloc::format!(
+        "#{:08x} {} {} -> {} pid {} flags {:#x} age {} ms timer {} ms",
+        s.id,
+        net::tcp_state_name(s.state),
+        addr(&s.local),
+        addr(&s.peer),
+        s.pid,
+        s.flags,
+        s.age_ns / 1_000_000,
+        s.timer_ns / 1_000_000,
+    )
 }
 
 /// A port of the plain network test servers (`nettest=HTTP,TCPECHO,UDPECHO,DNS`).
