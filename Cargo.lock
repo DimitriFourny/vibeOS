@@ -58,6 +58,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cut"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
+name = "diff"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
 name = "editor"
 version = "0.1.0"
 dependencies = [
@@ -110,6 +126,7 @@ name = "grep"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
+ "vibe-text",
 ]
 
 [[package]]
@@ -174,10 +191,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "patch"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
 name = "ping"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
+]
+
+[[package]]
+name = "sed"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
 ]
 
 [[package]]
@@ -198,6 +231,14 @@ name = "sh"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
+]
+
+[[package]]
+name = "sort"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
 ]
 
 [[package]]
@@ -255,10 +296,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tr"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
+]
+
+[[package]]
 name = "true"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
+]
+
+[[package]]
+name = "uniq"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+ "vibe-text",
 ]
 
 [[package]]
@@ -385,6 +442,10 @@ version = "0.1.0"
 dependencies = [
  "vibe-gfx",
 ]
+
+[[package]]
+name = "vibe-text"
+version = "0.1.0"
 
 [[package]]
 name = "vibe-tls"

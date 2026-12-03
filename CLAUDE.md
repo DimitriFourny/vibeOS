@@ -72,19 +72,14 @@ libs/app/      vibe-app      GUI app glue: compositor connection, window buffers
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
                              files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
                              ifconfig, host, cksum), text tools (grep, head, tail, wc, find, env, true,
-                             false), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
-                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and
-                             installed as /bin/<name> in the system image
-                             false, sort, uniq, cut, tr, sed, diff, patch), agent (the coding/operations
-                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and
-                             installed as /bin/<name> in the system image
+                             false, sort, uniq, cut, tr, sed, diff, patch), archives (gzip, gunzip, zcat, tar, unzip),
+                             agent (the coding/operations agent), sshd (the SSH server), tests, gfxdemo; every crate
+                             here is built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `agent`, `crypto`, `ssh`, `tls`,
-`flate`, `archive`)
-never make syscalls: OS glue feeds them events and time.
-`text`) never make syscalls: OS glue feeds them events and time.
+`flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -285,9 +280,19 @@ userspace).
   functions, subshells, command substitution, here-documents, `2>`, field splitting. On the serial console
   the shell runs a second shell in a session, so Ctrl-C (byte 0x03) follows the same rule as in the GUI
   terminal; `TERM=dumb` keeps the output plain text.
-- **Tools**: `grep TEXT` (fixed strings; `-i -n -v -r -l`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`),
-  `find` (`-name PATTERN`, `-type f|d`), `env`, `true`, `false`; files as arguments, or the input stream.
-  Archives: `gzip [-d -c -k -f -t -n -v -q -1..-9] [FILE...]` (`FILE` <-> `FILE.gz`, input removed unless
+- **Tools**: `grep TEXT` (fixed strings by default; `-E` extended / `-G` basic regex, `-F`, `-e PAT` (repeatable),
+  `-i -n -v -r -l -c -q -o -w -x`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`), `find` (`-name PATTERN`, `-type
+  f|d`), `env`, `true`, `false`, `sort` (`-r -n -f -b -u -s -t SEP` `-k N[.C][bfnr][,M[.C][bfnr]]`, stable, input
+  up to 64 MiB), `uniq` (`-c -d -u -i`), `cut` (`-b/-c/-f LIST -d DELIM -s --complement`), `tr` (`-c -d -s`,
+  ranges, `[:class:]`, `\n \t \NNN`; input stream only), `sed` (`-n -E/-r -i[SUFFIX] -e -f`; basic regex without
+  `-E`; commands `s y p d q Q a i c = n {}` `#`, addresses N, `$`, `/re/[I]`, ranges, `0,/re/`, `addr,+N`, `!`; `s`
+  flags `g p i/I N`; no hold space, branches, `N/P/D`, `r/w`), `diff` (unified, `-U N -q -r`, files up to 32 MiB,
+  exit 0 same / 1 different / 2 trouble), `patch` (`-p N -R --dry-run -i FILE [FILE]`; unified diffs, several
+  files, exact context then offset search, no fuzz; refuses absolute and `..` names after `-p`, no `-p`: the base
+  name; each file written whole and atomically or not at all, no `.rej`; exit 1 a file failed, 2 trouble); files as
+  arguments, or the input stream. Regex syntax (`vibe_text::regex`): leftmost-longest, linear time, no
+  back-references, counted repeats up to 1000.
+- **Archives**: `gzip [-d -c -k -f -t -n -v -q -1..-9] [FILE...]` (`FILE` <-> `FILE.gz`, input removed unless
   `-k`/`-c`, an existing output kept unless `-f`; no file: the streams), `gunzip` (= `gzip -d`), `zcat`
   (= `gzip -dc`); multi-member files decode as one, zero padding after the last member is skipped, other
   trailing bytes are a warning after all the data (status 2). `tar -c|-x|-t [-z] [-v] [-f FILE] [-C DIR]
@@ -304,30 +309,6 @@ userspace).
   central directory 16 MiB (read whole; entry count checked against it), zip entries inflated to at most
   their declared size + 1 byte; overlapping zip entries refuse the archive. No compression output to a
   terminal check (a pipe and a terminal are both channels).
-- **Tools**: `grep TEXT` (fixed strings by default; `-E` extended / `-G` basic regex, `-F`, `-e PAT`
-  (repeatable), `-i -n -v -r -l -c -q -o -w -x`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`), `find`
-  (`-name PATTERN`, `-type f|d`), `env`, `true`, `false`, `sort` (`-r -n -f -b -u -s -t SEP`
-  `-k N[.C][bfnr][,M[.C][bfnr]]`, stable, input up to 64 MiB), `uniq` (`-c -d -u -i`), `cut` (`-b/-c/-f LIST -d DELIM -s --complement`), `tr`
-  (`-c -d -s`, ranges, `[:class:]`, `\n \t \NNN`; input stream only), `sed` (`-n -E/-r -i[SUFFIX] -e -f`;
-  basic regex without `-E`; commands `s y p d q Q a i c = n {}` `#`, addresses N, `$`, `/re/[I]`, ranges,
-  `0,/re/`, `addr,+N`, `!`; `s` flags `g p i/I N`; no hold space, branches, `N/P/D`, `r/w`), `diff` (unified,
-  `-U N -q -r`, files up to 32 MiB, exit 0 same / 1 different / 2 trouble), `patch` (`-p N -R --dry-run -i FILE
-  [FILE]`; unified diffs, several files, exact context then offset search, no fuzz; refuses absolute and `..`
-  names after `-p`, no `-p`: the base name; each file written whole and atomically or not at all, no `.rej`;
-  exit 1 a file failed, 2 trouble); files as arguments, or the input stream. Regex syntax (`vibe_text::regex`):
-  leftmost-longest, linear time, no back-references, counted repeats up to 1000.
-- **Tools**: `grep TEXT` (fixed strings by default; `-E` extended / `-G` basic regex, `-F`, `-e PAT` (repeatable),
-  `-i -n -v -r -l -c -q -o -w -x`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`), `find` (`-name PATTERN`, `-type
-  f|d`), `env`, `true`, `false`, `sort` (`-r -n -f -b -u -s -t SEP` `-k N[.C][bfnr][,M[.C][bfnr]]`, stable, input
-  up to 64 MiB), `uniq` (`-c -d -u -i`), `cut` (`-b/-c/-f LIST -d DELIM -s --complement`), `tr` (`-c -d -s`,
-  ranges, `[:class:]`, `\n \t \NNN`; input stream only), `sed` (`-n -E/-r -i[SUFFIX] -e -f`; basic regex without
-  `-E`; commands `s y p d q Q a i c = n {}` `#`, addresses N, `$`, `/re/[I]`, ranges, `0,/re/`, `addr,+N`, `!`; `s`
-  flags `g p i/I N`; no hold space, branches, `N/P/D`, `r/w`), `diff` (unified, `-U N -q -r`, files up to 32 MiB,
-  exit 0 same / 1 different / 2 trouble), `patch` (`-p N -R --dry-run -i FILE [FILE]`; unified diffs, several
-  files, exact context then offset search, no fuzz; refuses absolute and `..` names after `-p`, no `-p`: the base
-  name; each file written whole and atomically or not at all, no `.rej`; exit 1 a file failed, 2 trouble); files as
-  arguments, or the input stream. Regex syntax (`vibe_text::regex`): leftmost-longest, linear time, no
-  back-references, counted repeats up to 1000.
 - **Remote shell** (`/bin/sshd` on the pure `vibe-ssh`, whose docs hold the threat model): off by default;
   enabled by `/data/etc/sshd.conf` (`enabled = yes`, `port = 22`) or the boot argument `sshd=on|off|PORT`
   (defaults < file < command line; init starts it). One suite only: `curve25519-sha256`, `ssh-ed25519`,
@@ -405,13 +386,11 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-agent, vibe-crypto, vibe-ssh, vibe-tls,
-                             # vibe-flate, vibe-archive; `-p sh` the shell's parser and patterns, `-p vibe-rt` the
+                             # vibe-flate, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns, `-p vibe-rt` the
                              # runtime's pure parts: paths, environment encoding, line editor; `-p gzip`, `-p tar`,
                              # `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed
 cargo test -p vibe-archive --release -- --ignored    # + 1M mutations, host bsdtar/GNU tar both ways, zip, python3 zip64
-                             # vibe-text; `-p sh` the shell's parser and patterns, `-p vibe-rt` the runtime's pure
-                             # parts: paths, environment encoding, line editor)
 cargo test -p vibe-crypto --release -- --ignored     # + RFC 7748's 10^6 iterations, python3/ssh-keygen/sshd interop
 cargo test -p vibe-ssh --release -- --ignored        # + the host's OpenSSH client against the library (MiBs, re-keys)
 cargo test -p vibe-tls --release -- --ignored --test-threads 1   # + openssl s_server on 127.0.0.1 (each suite and
