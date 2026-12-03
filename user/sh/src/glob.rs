@@ -1,8 +1,16 @@
-//! Filename patterns: `*` (any run of characters), `?` (one character), `\c` (`c` itself).
-//! No `[...]` classes, no `**`. A pattern component never matches across `/`, and a leading
-//! `.` must be matched literally (`*` does not list hidden files).
+//! Patterns: `*` (any run of characters), `?` (one character), `[...]` (one character of a
+//! class: `[abc]`, `[a-z]`, `[!x]` or `[^x]` for "not", `[[:digit:]]` and the other POSIX
+//! names), `\c` (`c` itself). A `[` without its `]` is an ordinary character. No `**`.
 //!
-//! Pure: the directory listing is a callback, so it is tested on the host.
+//! Filename expansion ([`expand`]): a pattern component never matches across `/`, and a
+//! leading `.` must be matched literally (`*` does not list hidden files). The same patterns
+//! serve `case` ([`matches_name`]) and the `${NAME#pattern}` family ([`prefix`], [`suffix`]),
+//! which have no such rule.
+//!
+//! Pure: the directory listing is a callback, so it is tested on the host. Matching is linear
+//! in practice ([`matches_name`]: one backtrack point) or `O(text × pattern)` at worst
+//! ([`prefix`], [`suffix`]: a set of pattern positions advanced one character at a time), never
+//! exponential.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,6 +20,152 @@ pub type ListDir<'a> = dyn FnMut(&str) -> Option<Vec<(String, bool)>> + 'a;
 
 /// Most names one pattern expands to (more would not fit a command line anyway).
 pub const MATCHES_MAX: usize = 4096;
+
+#[derive(Clone, Debug)]
+enum Tok {
+    Star,
+    Any,
+    Char(char),
+    Class { not: bool, items: Vec<Item> },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Item {
+    One(char),
+    Range(char, char),
+    Named(fn(char) -> bool),
+}
+
+impl Tok {
+    /// Whether this one-character token takes `c`.
+    fn takes(&self, c: char) -> bool {
+        match self {
+            Tok::Star => true,
+            Tok::Any => true,
+            Tok::Char(x) => *x == c,
+            Tok::Class { not, items } => {
+                let hit = items.iter().any(|i| match *i {
+                    Item::One(x) => x == c,
+                    Item::Range(a, b) => a <= c && c <= b,
+                    Item::Named(f) => f(c),
+                });
+                hit != *not
+            }
+        }
+    }
+}
+
+fn named(name: &str) -> Option<fn(char) -> bool> {
+    Some(match name {
+        "alpha" => |c: char| c.is_ascii_alphabetic(),
+        "digit" => |c: char| c.is_ascii_digit(),
+        "alnum" => |c: char| c.is_ascii_alphanumeric(),
+        "upper" => |c: char| c.is_ascii_uppercase(),
+        "lower" => |c: char| c.is_ascii_lowercase(),
+        "space" => |c: char| c.is_ascii_whitespace() || c == '\x0b',
+        "blank" => |c: char| c == ' ' || c == '\t',
+        "punct" => |c: char| c.is_ascii_punctuation(),
+        "xdigit" => |c: char| c.is_ascii_hexdigit(),
+        "cntrl" => |c: char| c.is_ascii_control(),
+        "print" => |c: char| (' '..='~').contains(&c),
+        "graph" => |c: char| c.is_ascii_graphic(),
+        _ => return None,
+    })
+}
+
+/// A bracket expression starting at `p[i]` (the `[`): the class and the index after its `]`,
+/// or `None` when it is not one (no closing `]`: the `[` is an ordinary character).
+fn class(p: &[char], i: usize) -> Option<(Tok, usize)> {
+    let mut j = i + 1;
+    let not = matches!(p.get(j), Some('!' | '^'));
+    if not {
+        j += 1;
+    }
+    let mut items = Vec::new();
+    let start = j;
+    loop {
+        let c = *p.get(j)?;
+        if c == ']' && j > start {
+            return Some((Tok::Class { not, items }, j + 1));
+        }
+        if c == '[' && p.get(j + 1) == Some(&':') {
+            // `[:name:]`
+            let rest = &p[j + 2..];
+            if let Some(k) = rest.windows(2).position(|w| w == [':', ']']) {
+                let name: String = rest[..k].iter().collect();
+                if let Some(f) = named(&name) {
+                    items.push(Item::Named(f));
+                    j += 2 + k + 2;
+                    continue;
+                }
+            }
+        }
+        let lo = if c == '\\' {
+            j += 1;
+            *p.get(j)?
+        } else {
+            c
+        };
+        j += 1;
+        if p.get(j) == Some(&'-') && p.get(j + 1).is_some_and(|&c| c != ']') {
+            let mut hi = p[j + 1];
+            j += 2;
+            if hi == '\\' {
+                hi = *p.get(j)?;
+                j += 1;
+            }
+            items.push(Item::Range(lo, hi));
+        } else {
+            items.push(Item::One(lo));
+        }
+    }
+}
+
+fn compile(pat: &str) -> Vec<Tok> {
+    let p: Vec<char> = pat.chars().collect();
+    let mut out = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                if !matches!(out.last(), Some(Tok::Star)) {
+                    out.push(Tok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                out.push(Tok::Any);
+                i += 1;
+            }
+            '[' => match class(&p, i) {
+                Some((t, next)) => {
+                    out.push(t);
+                    i = next;
+                }
+                None => {
+                    out.push(Tok::Char('['));
+                    i += 1;
+                }
+            },
+            '\\' => {
+                match p.get(i + 1) {
+                    Some(&c) => out.push(Tok::Char(c)),
+                    // A dangling escape matches nothing.
+                    None => out.push(Tok::Class {
+                        not: false,
+                        items: Vec::new(),
+                    }),
+                }
+                i += 2;
+            }
+            c => {
+                out.push(Tok::Char(c));
+                i += 1;
+            }
+        }
+    }
+    out
+}
 
 /// True if `name` matches `pat`, a leading `.` of `name` only matched by a literal `.`
 /// (filename expansion's rule: `*` does not list hidden files).
@@ -23,31 +177,24 @@ pub fn matches(pat: &str, name: &str) -> bool {
 }
 
 /// True if `name` matches `pat`, with no special case for a leading `.` (what `find -name`
-/// does). Iterative, linear in practice: one backtrack point.
+/// and `case` do). Iterative, linear in practice: one backtrack point.
 pub fn matches_name(pat: &str, name: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
+    matches_toks(&compile(pat), name)
+}
+
+fn matches_toks(p: &[Tok], name: &str) -> bool {
     let n: Vec<char> = name.chars().collect();
     let (mut pi, mut ni) = (0, 0);
     // Where the last `*` was, and the name position it currently covers up to.
     let mut star: Option<(usize, usize)> = None;
     while ni < n.len() {
         match p.get(pi) {
-            Some('*') => {
+            Some(Tok::Star) => {
                 star = Some((pi, ni));
                 pi += 1;
                 continue;
             }
-            Some('?') => {
-                pi += 1;
-                ni += 1;
-                continue;
-            }
-            Some('\\') if p.get(pi + 1) == Some(&n[ni]) => {
-                pi += 2;
-                ni += 1;
-                continue;
-            }
-            Some(&c) if c != '\\' && c == n[ni] => {
+            Some(t) if t.takes(n[ni]) => {
                 pi += 1;
                 ni += 1;
                 continue;
@@ -63,21 +210,103 @@ pub fn matches_name(pat: &str, name: &str) -> bool {
             None => return false,
         }
     }
-    while p.get(pi) == Some(&'*') {
+    while matches!(p.get(pi), Some(Tok::Star)) {
         pi += 1;
     }
     pi == p.len()
 }
 
-/// The pattern has wildcards (unescaped `*` or `?`).
+/// The positions of `p` reachable from `set` through `*` (which may match nothing).
+fn close(p: &[Tok], set: &mut [bool]) {
+    for i in 0..p.len() {
+        if set[i] && matches!(p[i], Tok::Star) {
+            set[i + 1] = true;
+        }
+    }
+}
+
+/// Feeds `chars` to the pattern `p` and calls `hit(k)` after every `k` characters (from 0)
+/// at which the pattern matches them all; stops when `hit` returns `true` or nothing can
+/// match any more.
+fn scan(p: &[Tok], chars: impl Iterator<Item = char>, hit: &mut dyn FnMut(usize) -> bool) {
+    let m = p.len();
+    let mut set = alloc::vec![false; m + 1];
+    let mut next = alloc::vec![false; m + 1];
+    set[0] = true;
+    close(p, &mut set);
+    if set[m] && hit(0) {
+        return;
+    }
+    for (k, c) in chars.enumerate() {
+        next.iter_mut().for_each(|b| *b = false);
+        let mut any = false;
+        for i in 0..m {
+            if !set[i] {
+                continue;
+            }
+            match &p[i] {
+                Tok::Star => {
+                    next[i] = true;
+                    any = true;
+                }
+                t if t.takes(c) => {
+                    next[i + 1] = true;
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        core::mem::swap(&mut set, &mut next);
+        if !any {
+            return;
+        }
+        close(p, &mut set);
+        if set[m] && hit(k + 1) {
+            return;
+        }
+    }
+}
+
+/// The byte length of the shortest (or longest) prefix of `s` that `pat` matches.
+pub fn prefix(pat: &str, s: &str, longest: bool) -> Option<usize> {
+    let p = compile(pat);
+    let mut found = None;
+    scan(&p, s.chars(), &mut |k| {
+        found = Some(k);
+        !longest
+    });
+    // Characters to bytes.
+    found.map(|k| s.char_indices().nth(k).map_or(s.len(), |(i, _)| i))
+}
+
+/// The byte offset where the shortest (or longest) suffix of `s` that `pat` matches starts.
+pub fn suffix(pat: &str, s: &str, longest: bool) -> Option<usize> {
+    let mut p = compile(pat);
+    p.reverse();
+    let mut found = None;
+    scan(&p, s.chars().rev(), &mut |k| {
+        found = Some(k);
+        !longest
+    });
+    found.map(|k| {
+        if k == 0 {
+            s.len()
+        } else {
+            s.char_indices().rev().nth(k - 1).map_or(0, |(i, _)| i)
+        }
+    })
+}
+
+/// The pattern has wildcards: an unescaped `*` or `?`, or a `[` that opens a class.
 pub fn has_wildcards(pat: &str) -> bool {
-    let mut esc = false;
-    for c in pat.chars() {
-        match (esc, c) {
-            (true, _) => esc = false,
-            (false, '\\') => esc = true,
-            (false, '*' | '?') => return true,
-            _ => {}
+    let p: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '\\' => i += 2,
+            '*' | '?' => return true,
+            '[' if class(&p, i).is_some() => return true,
+            _ => i += 1,
         }
     }
     false
@@ -102,11 +331,7 @@ pub fn unescape(pat: &str) -> String {
 /// sorted, written as the pattern was (relative stays relative). `list(dir)` returns the
 /// entries of the absolute directory `dir` as `(name, is_dir)`, or `None` if it cannot be
 /// read. An empty result means nothing matched (the caller keeps the word).
-pub fn expand(
-    pat: &str,
-    cwd: &str,
-    list: &mut ListDir,
-) -> Vec<String> {
+pub fn expand(pat: &str, cwd: &str, list: &mut ListDir) -> Vec<String> {
     let absolute = pat.starts_with('/');
     let comps: Vec<&str> = pat.split('/').filter(|c| !c.is_empty()).collect();
     let trailing_slash = pat.ends_with('/') && !comps.is_empty();
@@ -123,6 +348,8 @@ pub fn expand(
         let want_dir = !last || trailing_slash;
         let literal = !has_wildcards(comp);
         wild |= !literal;
+        let toks = compile(comp);
+        let hidden_ok = comp.starts_with('.') || comp.starts_with("\\.");
         let mut next = Vec::new();
         for (shown, dir) in &cur {
             // Before the first wildcard nothing needs listing; after it, a literal name
@@ -146,7 +373,7 @@ pub fn expand(
             for (name, is_dir) in ents {
                 let hit = match &lit {
                     Some(l) => *l == name,
-                    None => matches(comp, &name),
+                    None => (hidden_ok || !name.starts_with('.')) && matches_toks(&toks, &name),
                 };
                 if hit && (is_dir || !want_dir) {
                     if next.len() >= MATCHES_MAX {

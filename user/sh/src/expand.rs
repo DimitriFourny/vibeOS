@@ -1,0 +1,424 @@
+//! Word expansion: parameters, `$?`, positional parameters, `${...}` forms, command
+//! substitution, arithmetic, and the one splitting rule.
+//!
+//! **Splitting.** Variables and parameters are never split: `$x` is one word whatever it
+//! holds, and an unquoted one that is empty (or unset) vanishes. `$@` makes one word per
+//! argument. An **unquoted** `$(...)` is split into words at spaces, tabs and newlines (runs of
+//! them; none at the ends), so `for f in $(find . -name '*.rs')` sees each name;
+//! `"$(...)"` is one word. Text next to a split substitution joins its first and last word
+//! (`a$(echo 'b c')d` is `ab`, `cd`). Output that is empty or only blanks makes no word. A
+//! substitution's trailing newlines are removed first (quoted or not). Where one word is needed
+//! (an assignment, a redirection, `case`), nothing is split.
+//!
+//! **Patterns.** Only text written unquoted in the command is a filename pattern (`*`, `?`,
+//! `[...]`): what a variable, a parameter or a substitution produces never is, quoted or not.
+//! The same holds for the patterns of `case` and `${NAME#pattern}`.
+//!
+//! **Errors** ([`ExpError`]): `${NAME:?}`, arithmetic, a substitution that failed, an
+//! assignment the shell refuses. The shell stops the command (and a script).
+//!
+//! Pure: variables, assignments and running substitutions go through [`Env`], which the
+//! shell implements (and the tests fake).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::glob;
+use crate::syntax::{List, Param, ParamName, ParamOp, Part, Word};
+
+/// Why an expansion failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpError {
+    /// A message for the user.
+    Msg(String),
+    /// Stopped without a message (Ctrl-C, or an error already reported).
+    Abort,
+}
+
+impl ExpError {
+    pub fn msg(m: &str) -> ExpError {
+        ExpError::Msg(String::from(m))
+    }
+}
+
+/// What expansion needs from the shell.
+pub trait Env {
+    /// A variable's value.
+    fn var(&mut self, name: &str) -> Option<&str>;
+    /// `${NAME:=word}` and arithmetic assignments.
+    fn set_var(&mut self, name: &str, value: &str) -> Result<(), ExpError>;
+    /// `$?`.
+    fn status(&self) -> i32;
+    /// `$0` then the arguments.
+    fn params(&self) -> &[String];
+    /// `$$`.
+    fn pid(&self) -> u64 {
+        0
+    }
+    /// `$!`.
+    fn last_job(&self) -> Option<u64> {
+        None
+    }
+    /// Runs a command substitution: its output, whole (trailing newlines are removed here).
+    fn subst(&mut self, body: &List) -> Result<String, ExpError>;
+}
+
+/// A word after expansion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Expanded {
+    pub text: String,
+    /// Set when the word holds an unquoted `*`, `?` or `[...]` (see [`crate::glob`]): the text
+    /// with everything else escaped by `\`.
+    pub pattern: Option<String>,
+    /// Nothing quoted and it expanded to nothing (an unset `$X`): no word at all.
+    pub vanishes: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// One word (`$@` joined, nothing split).
+    One,
+    /// Command arguments: `$@` and unquoted substitutions make several words.
+    Fields,
+    /// A pattern (`case`, `${x#...}`): the pattern text is always wanted.
+    Pattern,
+}
+
+/// One word being built.
+#[derive(Default)]
+struct B {
+    text: String,
+    /// Byte ranges of `text` written unquoted in the command (where `*?[` are special).
+    active: Vec<(usize, usize)>,
+    /// An active range may hold a wildcard.
+    glob: bool,
+    quoted: bool,
+}
+
+impl B {
+    fn lit(&mut self, t: &str, quoted: bool) {
+        self.quoted |= quoted;
+        if quoted {
+            self.text.push_str(t);
+            return;
+        }
+        let s = self.text.len();
+        self.text.push_str(t);
+        self.active.push((s, self.text.len()));
+        self.glob |= t.contains(['*', '?']) || t.find('[').is_some_and(|i| t[i..].contains(']'));
+    }
+
+    /// A value is never a pattern.
+    fn value(&mut self, v: &str, quoted: bool) {
+        self.quoted |= quoted;
+        self.text.push_str(v);
+    }
+
+    fn number(&mut self, n: i64) {
+        push_i64(&mut self.text, n);
+    }
+
+    fn joined(&mut self, args: &[String], quoted: bool) {
+        self.quoted |= quoted;
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                self.text.push(' ');
+            }
+            self.text.push_str(a);
+        }
+    }
+
+    fn pattern(&self) -> String {
+        let mut p = String::with_capacity(self.text.len() + 4);
+        let mut at = 0;
+        let escape = |s: &str, p: &mut String| {
+            for c in s.chars() {
+                if matches!(c, '*' | '?' | '\\' | '[') {
+                    p.push('\\');
+                }
+                p.push(c);
+            }
+        };
+        for &(s, e) in &self.active {
+            escape(&self.text[at..s], &mut p);
+            for c in self.text[s..e].chars() {
+                if c == '\\' {
+                    p.push('\\');
+                }
+                p.push(c);
+            }
+            at = e;
+        }
+        escape(&self.text[at..], &mut p);
+        p
+    }
+
+    fn finish(self, mode: Mode) -> Expanded {
+        let pattern = match mode {
+            Mode::Pattern => Some(self.pattern()),
+            _ if self.glob => Some(self.pattern()).filter(|p| glob::has_wildcards(p)),
+            _ => None,
+        };
+        Expanded {
+            vanishes: !self.quoted && self.text.is_empty(),
+            pattern,
+            text: self.text,
+        }
+    }
+}
+
+/// `n` in decimal (no formatting machinery: this is on the shell's hot path).
+pub fn push_i64(s: &mut String, n: i64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut v = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        s.push('-');
+    }
+    for &b in &buf[i..] {
+        s.push(b as char);
+    }
+}
+
+/// Expands `w` into one word.
+pub fn expand_word(w: &Word, env: &mut dyn Env) -> Result<Expanded, ExpError> {
+    let mut out = Vec::new();
+    let mut b = B::default();
+    parts(&mut b, &w.parts, env, Mode::One, &mut out)?;
+    Ok(b.finish(Mode::One))
+}
+
+/// Expands `w` as command arguments: pushes zero or more words to `out` (vanishing ones
+/// included; the caller drops them).
+pub fn expand_fields(w: &Word, env: &mut dyn Env, out: &mut Vec<Expanded>) -> Result<(), ExpError> {
+    let mut b = B::default();
+    parts(&mut b, &w.parts, env, Mode::Fields, out)?;
+    out.push(b.finish(Mode::Fields));
+    Ok(())
+}
+
+/// Expands `w` as a pattern (for [`crate::glob`]): quoted text and values escaped.
+pub fn expand_pattern(w: &Word, env: &mut dyn Env) -> Result<String, ExpError> {
+    let mut out = Vec::new();
+    let mut b = B::default();
+    parts(&mut b, &w.parts, env, Mode::Pattern, &mut out)?;
+    Ok(b.pattern())
+}
+
+fn parts(
+    b: &mut B,
+    ps: &[Part],
+    env: &mut dyn Env,
+    mode: Mode,
+    out: &mut Vec<Expanded>,
+) -> Result<(), ExpError> {
+    for p in ps {
+        match p {
+            Part::Lit { text, quoted } => b.lit(text, *quoted),
+            Part::Var { name, quoted } => {
+                let v = env.var(name).unwrap_or("");
+                b.value(v, *quoted);
+            }
+            Part::Status => b.number(env.status() as i64),
+            Part::Arg { n, quoted } => {
+                b.value(env.params().get(*n).map_or("", String::as_str), *quoted);
+            }
+            Part::ArgCount => b.number(env.params().len().saturating_sub(1) as i64),
+            Part::Args if mode == Mode::Fields => {
+                let params = env.params();
+                let args = params.get(1..).unwrap_or_default();
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(core::mem::take(b).finish(mode));
+                    }
+                    // Present even when empty: "exactly as given".
+                    b.value(a, true);
+                }
+            }
+            Part::Args => b.joined(env.params().get(1..).unwrap_or_default(), false),
+            Part::ArgsJoined { quoted } => {
+                b.joined(env.params().get(1..).unwrap_or_default(), *quoted)
+            }
+            Part::Pid => b.number(env.pid() as i64),
+            Part::LastJob => match env.last_job() {
+                Some(p) => b.number(p as i64),
+                None => b.value("", false),
+            },
+            Part::Param(p) => param(b, p, env, mode, out)?,
+            Part::Subst { body, quoted } => {
+                let mut t = env.subst(body)?;
+                while t.ends_with('\n') {
+                    t.pop();
+                }
+                if !*quoted && mode == Mode::Fields {
+                    split(b, &t, mode, out);
+                } else {
+                    b.value(&t, *quoted);
+                }
+            }
+            Part::Arith { expr, .. } => {
+                let n = expr.eval(env)?;
+                b.number(n);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An unquoted substitution's text as words: blanks separate, the first piece joins what
+/// came before, the last what comes after.
+fn split(b: &mut B, t: &str, mode: Mode, out: &mut Vec<Expanded>) {
+    for (i, piece) in t.split([' ', '\t', '\n']).enumerate() {
+        if i > 0 {
+            let w = core::mem::take(b).finish(mode);
+            if !w.vanishes {
+                out.push(w);
+            }
+        }
+        if !piece.is_empty() {
+            b.value(piece, false);
+        }
+    }
+}
+
+fn param(
+    b: &mut B,
+    p: &Param,
+    env: &mut dyn Env,
+    mode: Mode,
+    out: &mut Vec<Expanded>,
+) -> Result<(), ExpError> {
+    let val: Option<String> = match &p.name {
+        ParamName::Var(n) => env.var(n).map(String::from),
+        ParamName::Arg(n) => env.params().get(*n).cloned(),
+    };
+    let set = val.as_deref().is_some_and(|v| !v.is_empty());
+    let v = val.as_deref().unwrap_or("");
+    match p.op {
+        ParamOp::Length => b.number(v.chars().count() as i64),
+        ParamOp::Default | ParamOp::Alternate => {
+            b.quoted |= p.quoted;
+            let use_word = (p.op == ParamOp::Default) != set;
+            match (p.op, use_word) {
+                (_, true) => parts(b, &p.word.parts, env, mode, out)?,
+                (ParamOp::Default, false) => b.value(v, p.quoted),
+                _ => {}
+            }
+        }
+        ParamOp::Assign => {
+            if set {
+                b.value(v, p.quoted);
+            } else {
+                let w = expand_word(&p.word, env)?.text;
+                match &p.name {
+                    ParamName::Var(n) => env.set_var(n, &w)?,
+                    ParamName::Arg(n) => {
+                        return Err(ExpError::Msg(format!("${n}: cannot assign this way")));
+                    }
+                }
+                b.value(&w, p.quoted);
+            }
+        }
+        ParamOp::Error => {
+            if set {
+                b.value(v, p.quoted);
+            } else {
+                let m = expand_word(&p.word, env)?.text;
+                let name = match &p.name {
+                    ParamName::Var(n) => n.clone(),
+                    ParamName::Arg(n) => format!("{n}"),
+                };
+                let m = if m.is_empty() {
+                    String::from("parameter is empty or not set")
+                } else {
+                    m
+                };
+                return Err(ExpError::Msg(format!("{name}: {m}")));
+            }
+        }
+        ParamOp::Prefix { longest } => {
+            let pat = expand_pattern(&p.word, env)?;
+            let cut = glob::prefix(&pat, v, longest).unwrap_or(0);
+            b.value(&v[cut..], p.quoted);
+        }
+        ParamOp::Suffix { longest } => {
+            let pat = expand_pattern(&p.word, env)?;
+            let cut = glob::suffix(&pat, v, longest).unwrap_or(v.len());
+            b.value(&v[..cut], p.quoted);
+        }
+    }
+    Ok(())
+}
+
+/// The environment of the old closure-based API: no substitutions, no assignments.
+struct Simple<'a> {
+    look: &'a mut dyn FnMut(&str) -> Option<String>,
+    status: i32,
+    params: &'a [String],
+    tmp: Option<String>,
+}
+
+impl Env for Simple<'_> {
+    fn var(&mut self, name: &str) -> Option<&str> {
+        self.tmp = (self.look)(name);
+        self.tmp.as_deref()
+    }
+    fn set_var(&mut self, _: &str, _: &str) -> Result<(), ExpError> {
+        Ok(())
+    }
+    fn status(&self) -> i32 {
+        self.status
+    }
+    fn params(&self) -> &[String] {
+        self.params
+    }
+    fn subst(&mut self, _: &List) -> Result<String, ExpError> {
+        Ok(String::new())
+    }
+}
+
+impl Word {
+    /// Expands variables (`lookup`), `$?` (`status`) and the positional parameters
+    /// (`params`: `$0` first) into one word; substitutions are empty. See [`expand_word`].
+    pub fn expand(
+        &self,
+        lookup: &mut dyn FnMut(&str) -> Option<String>,
+        status: i32,
+        params: &[String],
+    ) -> Expanded {
+        let mut env = Simple {
+            look: lookup,
+            status,
+            params,
+            tmp: None,
+        };
+        expand_word(self, &mut env).unwrap_or_default()
+    }
+
+    /// Like [`Word::expand`], but `$@` makes one word per argument: pushes zero or more
+    /// words to `out` (vanishing ones included; the caller drops them).
+    pub fn fields(
+        &self,
+        lookup: &mut dyn FnMut(&str) -> Option<String>,
+        status: i32,
+        params: &[String],
+        out: &mut Vec<Expanded>,
+    ) {
+        let mut env = Simple {
+            look: lookup,
+            status,
+            params,
+            tmp: None,
+        };
+        let _ = expand_fields(self, &mut env, out);
+    }
+}

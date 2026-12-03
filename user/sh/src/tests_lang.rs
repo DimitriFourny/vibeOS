@@ -1,0 +1,740 @@
+//! Host tests of the scripting language: `cargo test -p sh`. One table per feature.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use std::format;
+
+use crate::expand::{Env, ExpError, Expanded, expand_fields, expand_pattern, expand_word};
+use crate::syntax::*;
+use crate::{arith, cond, glob, printf, read};
+
+/// Variables, parameters, and substitutions that run `echo` and `printf` (nested ones
+/// too): enough to see expansion and splitting.
+struct Fake {
+    vars: Vec<(String, String)>,
+    params: Vec<String>,
+    ran: usize,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let v = |k: &str, x: &str| (String::from(k), String::from(x));
+        Fake {
+            vars: alloc::vec![
+                v("X", "x"),
+                v("E", ""),
+                v("SP", "a b"),
+                v("STAR", "*"),
+                v("PATH_", "/usr/local/lib/file.tar.gz"),
+                v("N", "41"),
+                v("BAD", "4x"),
+            ],
+            params: ["sh", "one", "two words", ""]
+                .iter()
+                .map(|s| String::from(*s))
+                .collect(),
+            ran: 0,
+        }
+    }
+
+    fn get(&self, k: &str) -> Option<&str> {
+        self.vars
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl Env for Fake {
+    fn var(&mut self, name: &str) -> Option<&str> {
+        self.vars
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn set_var(&mut self, name: &str, value: &str) -> Result<(), ExpError> {
+        match self.vars.iter_mut().find(|(n, _)| n == name) {
+            Some(e) => e.1 = String::from(value),
+            None => self.vars.push((String::from(name), String::from(value))),
+        }
+        Ok(())
+    }
+    fn status(&self) -> i32 {
+        7
+    }
+    fn params(&self) -> &[String] {
+        &self.params
+    }
+    fn subst(&mut self, body: &List) -> Result<String, ExpError> {
+        self.ran += 1;
+        let mut out = String::new();
+        for a in body {
+            let c = &a.first.commands[0];
+            let mut f = Vec::new();
+            for w in &c.words {
+                expand_fields(w, self, &mut f)?;
+            }
+            let argv: Vec<String> = f.into_iter().filter(|e| !e.vanishes).map(|e| e.text).collect();
+            match argv.first().map(String::as_str) {
+                Some("echo") => {
+                    out.push_str(&argv[1..].join(" "));
+                    out.push('\n');
+                }
+                Some("printf") => {
+                    let a: Vec<&str> = argv[2..].iter().map(String::as_str).collect();
+                    let mut o = Vec::new();
+                    printf::printf(&argv[1], &a, &mut o);
+                    out.push_str(&String::from_utf8_lossy(&o));
+                }
+                Some("fail") => return Err(ExpError::msg("failed")),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn one_cmd(text: &str) -> Command {
+    let l = parse(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+    l[0].first.commands[0].clone()
+}
+
+/// The words of `text` (a simple command) as arguments.
+fn args(text: &str) -> Vec<String> {
+    let mut env = Fake::new();
+    args_in(text, &mut env)
+}
+
+fn args_in(text: &str, env: &mut Fake) -> Vec<String> {
+    let c = one_cmd(text);
+    let mut out = Vec::new();
+    for w in &c.words {
+        expand_fields(w, env, &mut out).unwrap();
+    }
+    out.into_iter()
+        .filter(|e| !e.vanishes)
+        .map(|e| e.text)
+        .collect()
+}
+
+/// `text` is `echo WORD`: the word expanded as one word.
+fn word1(text: &str) -> Result<Expanded, ExpError> {
+    let c = one_cmd(text);
+    expand_word(&c.words[1], &mut Fake::new())
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| String::from(*x)).collect()
+}
+
+// ---- parsing ---------------------------------------------------------------------------
+
+#[test]
+fn compound_commands_parse() {
+    let kind = |t: &str| -> Kind {
+        let c = one_cmd(t);
+        c.compound.expect("compound").kind
+    };
+    match kind("if a; then b; elif c; then d; else e; fi") {
+        Kind::If { arms, otherwise } => {
+            assert_eq!(arms.len(), 2);
+            assert!(otherwise.is_some());
+        }
+        k => panic!("{k:?}"),
+    }
+    match kind("if a\nthen\n  b\nfi") {
+        Kind::If { arms, otherwise } => {
+            assert_eq!(arms.len(), 1);
+            assert!(otherwise.is_none());
+        }
+        k => panic!("{k:?}"),
+    }
+    assert!(matches!(
+        kind("while a; do b; done"),
+        Kind::Loop { until: false, .. }
+    ));
+    assert!(matches!(
+        kind("until a\ndo b\ndone"),
+        Kind::Loop { until: true, .. }
+    ));
+    match kind("for f in a 'b c' $X; do echo $f; done") {
+        Kind::For { name, words, body } => {
+            assert_eq!(name, "f");
+            assert_eq!(words.unwrap().len(), 3);
+            assert_eq!(body.len(), 1);
+        }
+        k => panic!("{k:?}"),
+    }
+    for t in ["for f; do :; done", "for f do :; done", "for f\ndo :; done"] {
+        assert!(
+            matches!(kind(t), Kind::For { words: None, .. }),
+            "{t}"
+        );
+    }
+    assert!(matches!(
+        kind("for f\nin a b\ndo :; done"),
+        Kind::For { words: Some(_), .. }
+    ));
+    match kind("case $x in a|b) echo ab;; (c) ;; *) echo other\nesac") {
+        Kind::Case { arms, .. } => {
+            assert_eq!(arms.len(), 3);
+            assert_eq!(arms[0].patterns.len(), 2);
+            assert!(arms[1].body.is_empty());
+        }
+        k => panic!("{k:?}"),
+    }
+    assert!(matches!(kind("case x in\nesac"), Kind::Case { .. }));
+    assert!(matches!(kind("{ a; b; }"), Kind::Group(l) if l.len() == 2));
+    match kind("f() { echo hi; }") {
+        Kind::Function(f) => {
+            assert_eq!(f.name, "f");
+            assert!(f.body.compound.is_some());
+        }
+        k => panic!("{k:?}"),
+    }
+    match kind("my-func ()\n{\n echo\n} > out") {
+        Kind::Function(f) => {
+            assert_eq!(f.name, "my-func");
+            assert_eq!(f.body.redirs.len(), 1);
+        }
+        k => panic!("{k:?}"),
+    }
+    // Redirections and pipes apply to the whole compound command.
+    let l = parse("while read l; do echo $l; done < in | sort").unwrap();
+    assert_eq!(l[0].first.commands.len(), 2);
+    assert_eq!(l[0].first.commands[0].redirs.len(), 1);
+    // `!`, nesting.
+    let l = parse("! a | b && ! { c; }").unwrap();
+    assert!(l[0].first.bang && l[0].rest[0].1.bang);
+    let l = parse("for a in 1; do for b in 2; do if x; then y; fi; done; done").unwrap();
+    assert_eq!(l.len(), 1);
+    // A compound command's source text.
+    let c = one_cmd("  while a; do b; done >f");
+    assert_eq!(c.compound.unwrap().src.as_str(), "while a; do b; done >f");
+    // Lines.
+    let l = parse("a\n\nif x\nthen y\nfi\n  z").unwrap();
+    let lines: Vec<u32> = l.iter().map(|a| a.first.commands[0].line).collect();
+    assert_eq!(lines, [1, 3, 6]);
+}
+
+#[test]
+fn keywords_are_words_elsewhere() {
+    assert_eq!(
+        args("echo if then else fi do done case esac in { } ! for while"),
+        s(&[
+            "echo", "if", "then", "else", "fi", "do", "done", "case", "esac", "in", "{", "}", "!",
+            "for", "while"
+        ])
+    );
+    // Quoted keywords are words even where a command starts.
+    assert_eq!(args("'if' x"), s(&["if", "x"]));
+    // `}` ends a group only where a command could start.
+    assert_eq!(parse("{ echo } ; }").unwrap().len(), 1);
+    // A command named like a keyword in a pipeline position is a word.
+    assert!(parse("echo a | in").is_ok());
+    assert_eq!(args("[ a = b ]"), s(&["[", "a", "=", "b", "]"]));
+}
+
+#[test]
+fn syntax_errors_name_what_was_expected() {
+    for (t, e, incomplete) in [
+        ("if a; then b", Error::Expected("'fi'", "end of input"), true),
+        ("if a; b; fi", Error::Expected("'then'", "'fi'"), false),
+        ("if a; then fi", Error::Expected("a command", "'fi'"), false),
+        ("while a; do b", Error::Expected("'done'", "end of input"), true),
+        ("while a; b; done", Error::Expected("'do'", "'done'"), false),
+        ("for 1 in a; do b; done", Error::Expected("a variable name after 'for'", "a word"), false),
+        ("for x in a b", Error::Expected("';' or newline", "end of input"), true),
+        ("case x in a) b;; c", Error::Expected("')'", "end of input"), true),
+        ("case x a) b;; esac", Error::Expected("'in'", "a word"), false),
+        ("{ a; ", Error::Expected("'}'", "end of input"), true),
+        ("{ a }", Error::Expected("'}'", "end of input"), true),
+        ("fi", Error::Unexpected("'fi'"), false),
+        ("a; done", Error::Unexpected("'done'"), false),
+        ("echo )", Error::Unexpected("')'"), false),
+        ("(a)", Error::Subshell, false),
+        ("a && (b)", Error::Subshell, false),
+        ("f() echo", Error::Expected("'{' (a function body)", "a word"), false),
+        ("echo $(a", Error::Expected("')'", "end of input"), true),
+        ("echo $((1 +", Error::Arith("missing '))'"), true),
+        ("echo $((1 + ))", Error::Arith("expected a number, a name or '('"), false),
+        ("echo $((09))", Error::Arith("invalid number"), false),
+        ("echo $(( (1 ))", Error::Arith("missing '))'"), true),
+        ("echo ${x:-a", Error::BadSubstitution, true),
+        ("echo `a", Error::UnterminatedQuote, true),
+        ("cat <<EOF\nabc", Error::HereDoc, true),
+        ("a |", Error::Missing("|"), true),
+        ("a &&", Error::Missing("&&"), true),
+        ("a | | b", Error::Missing("|"), false),
+        ("! ;", Error::Expected("a command after '!'", "';'"), false),
+        ("echo 'x", Error::UnterminatedQuote, true),
+        ("x=(1 2)", Error::Unexpected("'('"), false),
+    ] {
+        let r = parse_script(t);
+        let err = r.as_ref().err().copied();
+        assert_eq!(err.map(|e| e.error), Some(e), "{t:?}");
+        assert_eq!(err.map(|e| e.incomplete), Some(incomplete), "{t:?}");
+        assert!(!format!("{e}").is_empty());
+    }
+    // The line of the error.
+    assert_eq!(parse_script("a\nb\nif x; then\n").unwrap_err().line, 4);
+    assert_eq!(parse_script("a\n  fi\nb").unwrap_err().line, 2);
+}
+
+#[test]
+fn nesting_is_bounded() {
+    let deep = |n: usize| "{ ".repeat(n) + "a" + &"; }".repeat(n);
+    assert!(parse(&deep(DEPTH_MAX - 1)).is_ok());
+    assert_eq!(parse(&deep(DEPTH_MAX + 1)), Err(Error::TooDeep));
+    let subst = |n: usize| "echo ".to_string() + &"$(".repeat(n) + &")".repeat(n);
+    assert!(parse(&subst(DEPTH_MAX - 1)).is_ok());
+    assert_eq!(parse(&subst(DEPTH_MAX + 1)), Err(Error::TooDeep));
+    let par = |n: usize| "echo $((".to_string() + &"(".repeat(n) + "1" + &")".repeat(n) + "))";
+    assert!(parse(&par(DEPTH_MAX - 2)).is_ok());
+    assert_eq!(parse(&par(DEPTH_MAX + 1)), Err(Error::TooDeep));
+    assert_eq!(
+        parse(&("echo $((".to_string() + &"- ".repeat(100_000) + "1))")),
+        Err(Error::TooDeep)
+    );
+    assert_eq!(
+        parse(&("echo ${x:-".to_string() + &"${x:-".repeat(1000) + &"}".repeat(1001))),
+        Err(Error::TooDeep)
+    );
+    // Hostile soup with the new syntax: errors, never panics.
+    let alphabet: Vec<char> = "ab $(){}|&;<>'\"\\#\n*=1`!?:-+%[]ifdoneca".chars().collect();
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    for _ in 0..30_000 {
+        let mut t = String::new();
+        for _ in 0..(x % 48) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            t.push(alphabet[(x % alphabet.len() as u64) as usize]);
+        }
+        let _ = parse_script(&t);
+        let _ = history_line(&t);
+    }
+}
+
+#[test]
+fn here_documents() {
+    let l = parse("cat <<EOF\nhello $X\n  `echo hi` \\$X\nEOF\necho after").unwrap();
+    assert_eq!(l.len(), 2);
+    let r = &l[0].first.commands[0].redirs[0];
+    assert_eq!(r.kind, RedirKind::Here);
+    let body = r.here.as_ref().unwrap().get().unwrap();
+    let mut env = Fake::new();
+    assert_eq!(
+        expand_word(body, &mut env).unwrap().text,
+        "hello x\n  hi $X\n"
+    );
+    // Quoted end word: literal; `<<-` strips leading tabs; two on one line.
+    let l = parse("a <<'E' ; b <<-\"F\"\n$X `x`\nE\n\t\tline\n\tF\n").unwrap();
+    let body = |i: usize| {
+        let r = &l[i].first.commands[0].redirs[0];
+        expand_word(r.here.as_ref().unwrap().get().unwrap(), &mut Fake::new())
+            .unwrap()
+            .text
+    };
+    assert_eq!(body(0), "$X `x`\n");
+    assert_eq!(body(1), "line\n");
+    // In a loop, at the end of the text without a newline, empty.
+    assert!(parse("while read l; do echo $l; done <<E\na\nb\nE").is_ok());
+    let l = parse("cat <<E\nE").unwrap();
+    let r = &l[0].first.commands[0].redirs[0];
+    assert_eq!(
+        expand_word(r.here.as_ref().unwrap().get().unwrap(), &mut Fake::new()).unwrap(),
+        Expanded {
+            text: String::new(),
+            pattern: None,
+            vanishes: false
+        }
+    );
+}
+
+#[test]
+fn history_lines() {
+    for (t, want) in [
+        ("echo a", "echo a"),
+        ("for x in a b\ndo\n  echo $x\ndone", "for x in a b; do echo $x; done"),
+        ("if a\nthen b\nelse c\nfi", "if a; then b; else c; fi"),
+        (
+            "while read l # comment\ndo echo \"$l\"\ndone",
+            "while read l; do echo \"$l\"; done",
+        ),
+        ("a &&\nb |\nc", "a && b | c"),
+        ("f() {\n echo\n}", "f() { echo; }"),
+        ("case $x in\na) b;;\nesac", "case $x in a) b;; esac"),
+        ("echo 'multi\nline'", "echo 'multi\nline'"),
+        ("cat <<E\nx\nE", "cat <<E\nx\nE"),
+    ] {
+        assert_eq!(history_line(t), want, "{t:?}");
+    }
+}
+
+// ---- expansion -------------------------------------------------------------------------
+
+#[test]
+fn parameter_forms() {
+    for (t, want) in [
+        ("echo ${X:-d} ${E:-d} ${U:-d} ${U:-} ", &["echo", "x", "d", "d"][..]),
+        ("echo ${X:+alt} [${E:+alt}] [${U:+alt}]", &["echo", "alt", "[]", "[]"]),
+        ("echo ${#X} ${#SP} ${#U} ${#1} ${#2}", &["echo", "1", "3", "0", "3", "9"]),
+        ("echo ${PATH_#*/} ${PATH_##*/}", &["echo", "usr/local/lib/file.tar.gz", "file.tar.gz"]),
+        ("echo ${PATH_%.*} ${PATH_%%.*}", &["echo", "/usr/local/lib/file.tar", "/usr/local/lib/file"]),
+        ("echo ${PATH_#/usr} ${PATH_%gz} ${PATH_#nope}", &["echo", "/local/lib/file.tar.gz", "/usr/local/lib/file.tar.", "/usr/local/lib/file.tar.gz"]),
+        ("echo ${PATH_#'/usr'*} ${PATH_##*[/.]}", &["echo", "/local/lib/file.tar.gz", "gz"]),
+        // A quoted `*` in the pattern is literal; a value is never a pattern.
+        ("echo ${STAR#'*'}x ${PATH_#$STAR}", &["echo", "x", "/usr/local/lib/file.tar.gz"]),
+        ("echo ${1:-d} ${3:-d} ${9:-d}", &["echo", "one", "d", "d"]),
+        // The default word: quoting, expansions, not split, may hold blanks.
+        ("echo ${U:-a b} \"${U:-$SP c}\" ${U:-'q d'}", &["echo", "a b", "a b c", "q d"]),
+        ("echo ${U:-$(echo s1 s2)}", &["echo", "s1", "s2"]),
+        ("echo \"${U:-$(echo s1 s2)}\"", &["echo", "s1 s2"]),
+    ] {
+        assert_eq!(args(t), s(want), "{t:?}");
+    }
+    // `${NAME:=word}` assigns.
+    let mut env = Fake::new();
+    assert_eq!(args_in("echo ${NEW:=v} ${X:=w}", &mut env), s(&["echo", "v", "x"]));
+    assert_eq!(env.get("NEW"), Some("v"));
+    assert_eq!(env.get("X"), Some("x"));
+    // `${NAME:?message}`: an error when unset or empty.
+    assert_eq!(
+        word1("echo ${U:?is required}"),
+        Err(ExpError::msg("U: is required"))
+    );
+    assert_eq!(
+        word1("echo ${E:?}"),
+        Err(ExpError::msg("E: parameter is empty or not set"))
+    );
+    assert_eq!(word1("echo ${X:?no}").unwrap().text, "x");
+    assert!(word1("echo ${3:=x}").is_err());
+    // Long values: linear-time matching (a quadratic one would take minutes here).
+    let mut env = Fake::new();
+    env.vars.push((String::from("L"), "ab".repeat(200_000)));
+    assert_eq!(args_in("echo ${L%%b*}", &mut env), s(&["echo", "a"]));
+    assert_eq!(args_in("echo ${#L}", &mut env), s(&["echo", "400000"]));
+}
+
+#[test]
+fn splitting_rule() {
+    for (t, want) in [
+        // Variables are never split, unquoted or not.
+        ("echo $SP \"$SP\"", &["echo", "a b", "a b"][..]),
+        // An unquoted substitution is split at blanks (runs, ends trimmed); quoted it is one.
+        ("echo $(echo a  b)", &["echo", "a", "b"]),
+        ("echo $(printf ' a\\tb\\n\\nc ')", &["echo", "a", "b", "c"]),
+        ("echo \"$(printf ' a\\tb\\n')\"", &["echo", " a\tb"]),
+        // Trailing newlines go, quoted or not; inner ones stay when quoted.
+        ("echo \"$(printf 'a\\n\\nb\\n\\n\\n')\"", &["echo", "a\n\nb"]),
+        // Empty output, or only blanks: no word unquoted, an empty one quoted.
+        ("echo $(printf '') x", &["echo", "x"]),
+        ("echo $(printf ' \\n\\t ') x", &["echo", "x"]),
+        ("echo \"$(printf '')\" x", &["echo", "", "x"]),
+        ("echo \"$(printf '\\n\\n')\" x", &["echo", "", "x"]),
+        // Text around joins the first and last words.
+        ("echo a$(echo 'b c')d", &["echo", "ab", "cd"]),
+        ("echo a$(printf ' b ')d", &["echo", "a", "b", "d"]),
+        ("echo a$(printf '')d", &["echo", "ad"]),
+        // Never a pattern, even with `*` in it or next to it.
+        ("echo $(echo '*') $(echo a)*", &["echo", "*", "a*"]),
+        // Nested.
+        ("echo $(echo $(echo 'x  y') z)", &["echo", "x", "y", "z"]),
+        ("echo \"$(echo \"$(echo 'x  y')\")\"", &["echo", "x  y"]),
+        ("echo `echo b1 b2`", &["echo", "b1", "b2"]),
+        ("echo \"`echo 'b1  b2'`\"", &["echo", "b1  b2"]),
+        // A variable holding blanks, substituted: split (it is the substitution's output).
+        ("echo $(echo $SP)", &["echo", "a", "b"]),
+        // Arithmetic is one word.
+        ("echo $((1+2))x", &["echo", "3x"]),
+    ] {
+        assert_eq!(args(t), s(want), "{t:?}");
+    }
+    // Where one word is needed (assignments, redirections), nothing is split.
+    let c = one_cmd("A=$(echo a  b) cmd > $(echo f g)");
+    let mut env = Fake::new();
+    assert_eq!(expand_word(&c.assigns[0].1, &mut env).unwrap().text, "a b");
+    assert_eq!(
+        expand_word(&c.redirs[0].target, &mut env).unwrap().text,
+        "f g"
+    );
+    // Patterns come only from what was typed unquoted.
+    let c = one_cmd("echo *.rs $(echo x)*.rs \"$(echo '*')\" $STAR [ab]x [ a[");
+    let mut out = Vec::new();
+    for w in &c.words {
+        expand_fields(w, &mut Fake::new(), &mut out).unwrap();
+    }
+    let p: Vec<Option<&str>> = out.iter().map(|e| e.pattern.as_deref()).collect();
+    assert_eq!(
+        p,
+        [
+            None,
+            Some("*.rs"),
+            Some("x*.rs"),
+            None,
+            None,
+            Some("[ab]x"),
+            None,
+            None
+        ]
+    );
+    // A failing substitution is an error of the word.
+    assert_eq!(word1("echo $(fail)"), Err(ExpError::msg("failed")));
+}
+
+#[test]
+fn arithmetic() {
+    for (t, want) in [
+        ("1 + 2 * 3", 7),
+        ("(1 + 2) * 3", 9),
+        ("7 / 2", 3),
+        ("-7 / 2", -3),
+        ("-7 % 3", -1),
+        ("2 ** 10", 1024),
+        ("2 ** 3 ** 2", 512),
+        ("-2 ** 2", 4),
+        ("1 << 4 | 1", 17),
+        ("0xff & ~0xf", 0xf0),
+        ("6 ^ 3", 5),
+        ("010 + 0x10", 24),
+        ("!0 + !5", 1),
+        ("3 > 2 && 2 >= 2 && 1 < 2 && 1 <= 1 && 1 == 1 && 1 != 2", 1),
+        ("0 || 0", 0),
+        ("5 ? 10 : 20", 10),
+        ("0 ? 10 : 1 ? 20 : 30", 20),
+        ("N + 1", 42),
+        ("$N * 2", 82),
+        ("${N} - ${#X}", 40),
+        ("$(echo 5) + 1", 6),
+        ("U + 1", 1),
+        ("E + 1", 1),
+        ("9223372036854775807 + 1", i64::MIN),
+        ("-9223372036854775807 - 2", i64::MAX),
+        ("0x8000000000000000", i64::MIN),
+        ("1 << 64", 1),
+        ("1, 2, 3", 3),
+        ("", 0),
+        ("  \n 4 \n ", 4),
+    ] {
+        let text = format!("echo $(({t}))");
+        let got = word1(&text).map(|e| e.text);
+        assert_eq!(got, Ok(want.to_string()), "{t:?}");
+    }
+    // Assignments, increments, short-circuits.
+    let mut env = Fake::new();
+    let run = |t: &str, env: &mut Fake| args_in(&format!("echo $(({t}))"), env)[1].clone();
+    assert_eq!(run("i = 5", &mut env), "5");
+    assert_eq!(run("i += 2", &mut env), "7");
+    assert_eq!(run("i++", &mut env), "7");
+    assert_eq!(run("i", &mut env), "8");
+    assert_eq!(run("--i", &mut env), "7");
+    assert_eq!(run("i *= 3, i <<= 1", &mut env), "42");
+    assert_eq!(run("j = k = 3", &mut env), "3");
+    assert_eq!(env.get("k"), Some("3"));
+    assert_eq!(run("0 && (z = 1)", &mut env), "0");
+    assert_eq!(run("1 || (z = 1)", &mut env), "1");
+    assert_eq!(run("1 ? 2 : (z = 1)", &mut env), "2");
+    assert_eq!(env.get("z"), None);
+    assert_eq!(run("z = 3, z %= 2", &mut env), "1");
+    // Errors.
+    for (t, e) in [
+        ("1 / 0", "arithmetic: division by zero"),
+        ("1 % 0", "arithmetic: division by zero"),
+        ("2 ** -1", "arithmetic: negative exponent"),
+        ("BAD + 1", "BAD: not a number: '4x'"),
+        ("SP", "SP: not a number: 'a b'"),
+        ("$SP", "arithmetic: not a number: 'a b'"),
+    ] {
+        assert_eq!(
+            word1(&format!("echo $(({t}))")),
+            Err(ExpError::msg(e)),
+            "{t:?}"
+        );
+    }
+    assert_eq!(arith::value_number(" -12 "), Some(-12));
+    assert_eq!(arith::value_number("1 2"), None);
+    assert_eq!(arith::parse_number("99999999999999999999"), None);
+}
+
+#[test]
+fn test_expressions() {
+    let mut stat = |p: &str| match p {
+        "/d" => Some((true, 3)),
+        "/f" => Some((false, 10)),
+        "/empty" => Some((false, 0)),
+        _ => None,
+    };
+    for (a, want) in [
+        (&[][..], Ok(false)),
+        (&["x"], Ok(true)),
+        (&[""], Ok(false)),
+        (&["-n"], Ok(true)),
+        (&["="], Ok(true)),
+        (&["-z", ""], Ok(true)),
+        (&["-n", ""], Ok(false)),
+        (&["!", ""], Ok(true)),
+        (&["a", "=", "a"], Ok(true)),
+        (&["a", "==", "b"], Ok(false)),
+        (&["a", "!=", "b"], Ok(true)),
+        (&["a", "<", "b"], Ok(true)),
+        (&["10", "-lt", "9"], Ok(false)),
+        (&[" 10 ", "-ge", "-3"], Ok(true)),
+        (&["1", "-eq", "1", "-a", "2", "-ne", "2"], Ok(false)),
+        (&["1", "-eq", "1", "-o", "2", "-ne", "2"], Ok(true)),
+        (&["!", "a", "=", "b"], Ok(true)),
+        (&["(", "x", ")"], Ok(true)),
+        (&["(", "-z", "x", ")"], Ok(false)),
+        (&["-d", "/d"], Ok(true)),
+        (&["-f", "/d"], Ok(false)),
+        (&["-f", "/f"], Ok(true)),
+        (&["-e", "/nope"], Ok(false)),
+        (&["-s", "/f"], Ok(true)),
+        (&["-s", "/empty"], Ok(false)),
+        (&["!", "-e", "/nope", "-a", "(", "-d", "/d", "-o", "-f", "/d", ")"], Ok(true)),
+        (&["-z", "", "-a", "!", "-n", ""], Ok(true)),
+        (&["a", "-lt", "1"], Err("a: integer expected")),
+        (&["-q", "x"], Err("-q: unary operator expected")),
+        (&["a", "b", "c"], Err("b: binary operator expected")),
+        (&["(", "a", "-a", "b"], Err("')' expected")),
+        (&["a", "-a", "b", "c", "d"], Err("c: unexpected argument")),
+    ] {
+        assert_eq!(
+            cond::test(a, &mut stat),
+            want.map_err(String::from),
+            "{a:?}"
+        );
+    }
+    let many: Vec<&str> = core::iter::repeat_n("!", 100_001).chain(["x"]).collect();
+    assert_eq!(cond::test(&many, &mut stat), Ok(false));
+    let deep: Vec<&str> = core::iter::repeat_n("(", 1000).collect();
+    assert!(cond::test(&deep, &mut stat).is_err());
+}
+
+#[test]
+fn printf_formats() {
+    let p = |f: &str, a: &[&str]| {
+        let mut o = Vec::new();
+        let e = printf::printf(f, a, &mut o);
+        (String::from_utf8(o).unwrap(), e)
+    };
+    for (f, a, want) in [
+        ("%s\\n", &["a"][..], "a\n"),
+        ("%s-%s\\n", &["a", "b", "c"], "a-b\nc-\n"),
+        ("[%5s][%-5s][%.2s]", &["ab", "cd", "xyz"], "[   ab][cd   ][xy]"),
+        ("%d %i %+d % d", &["42", "-7", "3", "4"], "42 -7 +3  4"),
+        ("%05d|%-4d|%4d|%.3d", &["-42", "7", "7", "7"], "-0042|7   |   7|007"),
+        ("%x %X %o %#x %#o", &["255", "255", "8", "255", "8"], "ff FF 10 0xff 010"),
+        ("%u", &["-1"], "18446744073709551615"),
+        ("%c%c", &["hello", "\u{e9}t\u{e9}"], "h\u{e9}"),
+        ("%d %d", &["0x10", "'A"], "16 65"),
+        ("100%%\\t\\\\\\x41\\101\\e", &[], "100%\t\\AA\x1b"),
+        ("%b|%s", &["a\\tb\\0101", "a\\tb"], "a\tbA|a\\tb"),
+        ("%b%s", &["x\\cy", "never"], "x"),
+        ("%*d|%-*s|", &["4", "1", "3", "a"], "   1|a  |"),
+        ("no args %s %d.", &[], "no args  0."),
+        ("plain", &["extra"], "plain"),
+    ] {
+        assert_eq!(p(f, a), (String::from(want), None), "{f:?} {a:?}");
+    }
+    assert_eq!(
+        p("%d|", &["12abc", "x"]),
+        (
+            String::from("12|0|"),
+            Some(String::from("printf: 12abc: not a number"))
+        )
+    );
+    assert!(p("%d", &["99999999999999999999"]).1.is_some());
+    assert!(p("%q", &[]).1.is_some());
+}
+
+#[test]
+fn read_fields() {
+    for (line, n, raw, ifs, want) in [
+        ("  a  b   c  ", 3, false, None, &["a", "b", "c"][..]),
+        ("  a  b   c  ", 2, false, None, &["a", "b   c"]),
+        ("a b c", 1, false, None, &["a b c"]),
+        ("a", 3, false, None, &["a", "", ""]),
+        ("", 2, false, None, &["", ""]),
+        ("a\\ b c", 2, false, None, &["a b", "c"]),
+        ("a\\ b c", 2, true, None, &["a\\", "b c"]),
+        ("x::y", 3, false, Some(":"), &["x", "", "y"]),
+        ("x : y:z", 2, false, Some(": "), &["x", "y:z"]),
+        ("  keep  ", 1, false, Some(""), &["  keep  "]),
+        ("a,b,c", 2, false, Some(","), &["a", "b,c"]),
+    ] {
+        assert_eq!(
+            read::fields(line, n, raw, ifs),
+            s(want),
+            "{line:?} {n} {ifs:?}"
+        );
+    }
+    assert!(read::continues("abc\\"));
+    assert!(!read::continues("abc\\\\"));
+    assert!(!read::continues("abc"));
+}
+
+#[test]
+fn pattern_classes_and_removal() {
+    let m = glob::matches_name;
+    for (p, t, want) in [
+        ("[abc]", "b", true),
+        ("[abc]", "d", false),
+        ("[a-c]x", "bx", true),
+        ("[!a-c]", "d", true),
+        ("[^a-c]", "a", false),
+        ("[[:digit:]][[:alpha:]]", "1z", true),
+        ("[[:upper:]]", "a", false),
+        ("[]]", "]", true),
+        ("[!]]", "a", true),
+        ("[a-]", "-", true),
+        ("x[", "x[", true),
+        ("[ab", "[ab", true),
+        ("\\[a]", "[a]", true),
+        ("*.[ch]", "main.c", true),
+        ("*.[ch]", "main.o", false),
+        ("[\\]]", "]", true),
+    ] {
+        assert_eq!(m(p, t), want, "{p:?} {t:?}");
+    }
+    assert!(glob::has_wildcards("[ab]"));
+    assert!(!glob::has_wildcards("[ab"));
+    assert!(!glob::has_wildcards("\\[ab]"));
+    assert!(!glob::has_wildcards("["));
+    for (p, t, short, long) in [
+        ("*/", "a/b/c", Some(2), Some(4)),
+        ("a", "abc", Some(1), Some(1)),
+        ("x", "abc", None, None),
+        ("*", "abc", Some(0), Some(3)),
+        ("", "abc", Some(0), Some(0)),
+        ("?", "\u{e9}t\u{e9}", Some(2), Some(2)),
+    ] {
+        assert_eq!(glob::prefix(p, t, false), short, "#{p:?} {t:?}");
+        assert_eq!(glob::prefix(p, t, true), long, "##{p:?} {t:?}");
+    }
+    for (p, t, short, long) in [
+        (".*", "a.b.c", Some(3), Some(1)),
+        ("c", "abc", Some(2), Some(2)),
+        ("x", "abc", None, None),
+        ("*", "abc", Some(3), Some(0)),
+        ("?", "a\u{e9}", Some(1), Some(1)),
+    ] {
+        assert_eq!(glob::suffix(p, t, false), short, "%{p:?} {t:?}");
+        assert_eq!(glob::suffix(p, t, true), long, "%%{p:?} {t:?}");
+    }
+    let mut env = Fake::new();
+    let c = one_cmd("echo 'a*'[xy]$X");
+    assert_eq!(expand_pattern(&c.words[1], &mut env).unwrap(), "a\\*[xy]x");
+}
+
+#[test]
+fn substitutions_run_once_per_expansion() {
+    let l = parse("echo $(echo a) \"$(echo b)\" ${U:-$(echo c)} ${X:-$(echo d)}").unwrap();
+    let mut env = Fake::new();
+    let mut out = Vec::new();
+    for w in &l[0].first.commands[0].words {
+        expand_fields(w, &mut env, &mut out).unwrap();
+    }
+    // The default word of a set variable is not expanded.
+    assert_eq!(env.ran, 3);
+}
