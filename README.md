@@ -21,7 +21,7 @@ Measured on the release build, QEMU with HVF on Apple Silicon, 1 CPU, 512 MiB of
 
 | | |
 |---|---|
-| Kernel image | 730 KiB |
+| Kernel image | 739 KiB |
 | Whole system image (42 programs, fonts, CA roots) | 10.8 MiB |
 | Kernel entry to the first desktop frame on screen | 10 ms |
 | RAM in use, idle desktop | 11 MiB |
@@ -106,7 +106,7 @@ cargo xtask fstest    # persistence across reboots and power cuts
 cargo test -p vibe-gfx    # host unit tests of a pure library (same for the others)
 ```
 
-There are about 1,000 host unit tests, 130 kernel self-tests, a userspace suite that runs in
+There are about 1,000 host unit tests, 150 kernel self-tests, a userspace suite that runs in
 the guest and end-to-end tests that drive the desktop with injected mouse and keyboard input
 and compare pixels. All of it is hermetic: the network tests talk to small servers that the
 build tool starts on the host's loopback address, and nothing reaches the Internet.
