@@ -76,7 +76,8 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and
                              installed as /bin/<name> in the system image
                              false, sort, uniq, cut, tr, sed, diff, patch), agent (the coding/operations
-                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and installed as /bin/<name> in the system image
+                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and
+                             installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
@@ -305,8 +306,8 @@ userspace).
   terminal check (a pipe and a terminal are both channels).
 - **Tools**: `grep TEXT` (fixed strings by default; `-E` extended / `-G` basic regex, `-F`, `-e PAT`
   (repeatable), `-i -n -v -r -l -c -q -o -w -x`), `head`/`tail` (`-n N`), `wc` (`-l -w -c`), `find`
-  (`-name PATTERN`, `-type f|d`), `env`, `true`, `false`, `sort` (`-r -n -f -b -u -s -t SEP -k N[.C][bfnr][,M[.C][bfnr]]`,
-  stable, input up to 64 MiB), `uniq` (`-c -d -u -i`), `cut` (`-b/-c/-f LIST -d DELIM -s --complement`), `tr`
+  (`-name PATTERN`, `-type f|d`), `env`, `true`, `false`, `sort` (`-r -n -f -b -u -s -t SEP`
+  `-k N[.C][bfnr][,M[.C][bfnr]]`, stable, input up to 64 MiB), `uniq` (`-c -d -u -i`), `cut` (`-b/-c/-f LIST -d DELIM -s --complement`), `tr`
   (`-c -d -s`, ranges, `[:class:]`, `\n \t \NNN`; input stream only), `sed` (`-n -E/-r -i[SUFFIX] -e -f`;
   basic regex without `-E`; commands `s y p d q Q a i c = n {}` `#`, addresses N, `$`, `/re/[I]`, ranges,
   `0,/re/`, `addr,+N`, `!`; `s` flags `g p i/I N`; no hold space, branches, `N/P/D`, `r/w`), `diff` (unified,
