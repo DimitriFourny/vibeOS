@@ -69,53 +69,54 @@ fn parse_set(s: &[u8], second: bool) -> Result<Vec<Elem>, &'static str> {
         Ok(u)
     };
     while i < s.len() {
-        if s[i] == b'[' {
-            if let Some(rest) = s.get(i + 1..) {
-                if rest.first() == Some(&b':') {
-                    if let Some(end) = rest.windows(2).position(|w| w == b":]") {
-                        let name = &rest[1..end];
-                        let n = Named::parse(name).ok_or("invalid character class")?;
-                        out.push(Elem::Class(n));
-                        i += end + 3;
-                        continue;
-                    }
-                } else if rest.first() == Some(&b'=') {
-                    if let Some(end) = rest.windows(2).position(|w| w == b"=]") {
-                        let body = &rest[1..end];
-                        if body.is_empty() {
-                            return Err("empty [= =]");
-                        }
-                        let (u, n) = utf8::decode(body, 0);
-                        if n != body.len() {
-                            return Err("[= =] takes one character");
-                        }
-                        out.push(Elem::Range(u, u));
-                        i += end + 3;
-                        continue;
-                    }
-                } else if second && !rest.is_empty() {
-                    // `[c*]` / `[c*n]`
-                    let mut j = i + 1;
-                    let c = unit(&mut j)?;
-                    if s.get(j) == Some(&b'*')
-                        && let Some(close) = s[j + 1..].iter().position(|&b| b == b']')
-                    {
-                        let digits = &s[j + 1..j + 1 + close];
-                        let n = if digits.is_empty() {
-                            0
-                        } else {
-                            let txt = core::str::from_utf8(digits).map_err(|_| "bad repeat")?;
-                            let radix = if txt.starts_with('0') { 8 } else { 10 };
-                            usize::from_str_radix(txt, radix).map_err(|_| "bad repeat count")?
-                        };
-                        if n > MAX_EXPANDED {
-                            return Err("repeat count too large");
-                        }
-                        out.push(Elem::Repeat(c, n));
-                        i = j + 2 + close;
-                        continue;
-                    }
+        let rest = &s[i + 1..];
+        let first = rest.first().copied();
+        if s[i] == b'['
+            && first == Some(b':')
+            && let Some(end) = rest.windows(2).position(|w| w == b":]")
+        {
+            let n = Named::parse(&rest[1..end]).ok_or("invalid character class")?;
+            out.push(Elem::Class(n));
+            i += end + 3;
+            continue;
+        }
+        if s[i] == b'['
+            && first == Some(b'=')
+            && let Some(end) = rest.windows(2).position(|w| w == b"=]")
+        {
+            let body = &rest[1..end];
+            if body.is_empty() {
+                return Err("empty [= =]");
+            }
+            let (u, n) = utf8::decode(body, 0);
+            if n != body.len() {
+                return Err("[= =] takes one character");
+            }
+            out.push(Elem::Range(u, u));
+            i += end + 3;
+            continue;
+        }
+        if s[i] == b'[' && second && !rest.is_empty() {
+            // `[c*]` / `[c*n]`
+            let mut j = i + 1;
+            let c = unit(&mut j)?;
+            if s.get(j) == Some(&b'*')
+                && let Some(close) = s[j + 1..].iter().position(|&b| b == b']')
+            {
+                let digits = &s[j + 1..j + 1 + close];
+                let n = if digits.is_empty() {
+                    0
+                } else {
+                    let txt = core::str::from_utf8(digits).map_err(|_| "bad repeat")?;
+                    let radix = if txt.starts_with('0') { 8 } else { 10 };
+                    usize::from_str_radix(txt, radix).map_err(|_| "bad repeat count")?
+                };
+                if n > MAX_EXPANDED {
+                    return Err("repeat count too large");
                 }
+                out.push(Elem::Repeat(c, n));
+                i = j + 2 + close;
+                continue;
             }
         }
         let lo = unit(&mut i)?;
@@ -317,9 +318,7 @@ impl Tr {
                     0xE0..=0xEF => 3,
                     _ => 4,
                 };
-                if data.len() - i < need
-                    && data[i + 1..].iter().all(|&b| b & 0xC0 == 0x80)
-                {
+                if data.len() - i < need && data[i + 1..].iter().all(|&b| b & 0xC0 == 0x80) {
                     self.pending.extend_from_slice(&data[i..]);
                     return;
                 }
@@ -382,31 +381,68 @@ mod tests {
 
     #[test]
     fn translate() {
-        assert_eq!(run("a-z", Some("A-Z"), false, false, false, b"hello, World"), b"HELLO, WORLD");
-        assert_eq!(run("[:lower:]", Some("[:upper:]"), false, false, false, b"abc1"), b"ABC1");
-        assert_eq!(run("abc", Some("x"), false, false, false, b"aabbcd"), b"xxxxxd");
+        assert_eq!(
+            run("a-z", Some("A-Z"), false, false, false, b"hello, World"),
+            b"HELLO, WORLD"
+        );
+        assert_eq!(
+            run("[:lower:]", Some("[:upper:]"), false, false, false, b"abc1"),
+            b"ABC1"
+        );
+        assert_eq!(
+            run("abc", Some("x"), false, false, false, b"aabbcd"),
+            b"xxxxxd"
+        );
         assert_eq!(run("abc", Some("xy"), false, false, false, b"abc"), b"xyy");
         assert_eq!(run("aa", Some("xy"), false, false, false, b"a"), b"y");
-        assert_eq!(run("é", Some("e"), false, false, false, "café".as_bytes()), b"cafe");
-        assert_eq!(run("a-c", Some("[x*]"), false, false, false, b"abcd"), b"xxxd");
-        assert_eq!(run("a-d", Some("[x*2]y"), false, false, false, b"abcd"), b"xxyy");
-        assert_eq!(run("\\n", Some(" "), false, false, false, b"a\nb\n"), b"a b ");
+        assert_eq!(
+            run("é", Some("e"), false, false, false, "café".as_bytes()),
+            b"cafe"
+        );
+        assert_eq!(
+            run("a-c", Some("[x*]"), false, false, false, b"abcd"),
+            b"xxxd"
+        );
+        assert_eq!(
+            run("a-d", Some("[x*2]y"), false, false, false, b"abcd"),
+            b"xxyy"
+        );
+        assert_eq!(
+            run("\\n", Some(" "), false, false, false, b"a\nb\n"),
+            b"a b "
+        );
         assert_eq!(run("\\101", Some("b"), false, false, false, b"AB"), b"bB");
     }
 
     #[test]
     fn delete_squeeze_complement() {
         assert_eq!(run("0-9", None, false, true, false, b"a1b22c"), b"abc");
-        assert_eq!(run("[:digit:]", None, true, true, false, b"a1b22c\n"), b"122");
+        assert_eq!(
+            run("[:digit:]", None, true, true, false, b"a1b22c\n"),
+            b"122"
+        );
         assert_eq!(run(" ", None, false, false, true, b"a   b  c"), b"a b c");
         assert_eq!(
-            run("[:alpha:]", Some("\\n"), true, false, true, b"one, two;  three"),
+            run(
+                "[:alpha:]",
+                Some("\\n"),
+                true,
+                false,
+                true,
+                b"one, two;  three"
+            ),
             b"one\ntwo\nthree"
         );
         assert_eq!(run("a", Some("b"), false, true, true, b"abbbcbb"), b"bcb");
-        assert_eq!(run("\\200-\\377", None, false, true, false, b"a\xFFb\x80"), b"ab");
+        assert_eq!(
+            run("\\200-\\377", None, false, true, false, b"a\xFFb\x80"),
+            b"ab"
+        );
         // Valid UTF-8 is untouched by raw-byte sets; invalid bytes pass through.
-        assert_eq!(run("x", Some("y"), false, false, false, b"\xC3\xA9\xFFx"), b"\xC3\xA9\xFFy");
+        assert_eq!(
+            run("x", Some("y"), false, false, false, b"\xC3\xA9\xFFx"),
+            b"\xC3\xA9\xFFy"
+        );
         assert_eq!(run("x", Some("y"), false, false, false, b"\xC3"), b"\xC3");
     }
 

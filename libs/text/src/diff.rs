@@ -167,7 +167,7 @@ impl Myers<'_> {
                 self.work += (x - x0) as u64 + 1;
                 vf[i] = x;
                 let c = delta - k;
-                if odd && c >= -(d - 1) && c <= d - 1 && x + vb[(off + c) as usize] >= n {
+                if odd && c > -d && c < d && x + vb[(off + c) as usize] >= n {
                     return Some((a0 + x0 as usize, b0 + y0 as usize));
                 }
                 k += 2;
@@ -351,14 +351,26 @@ mod tests {
 
     fn ud(a: &str, b: &str) -> String {
         let mut out = Vec::new();
-        unified(b"a", b"b", a.as_bytes(), b.as_bytes(), 3, MAX_WORK, &mut out).unwrap();
+        unified(
+            b"a",
+            b"b",
+            a.as_bytes(),
+            b.as_bytes(),
+            3,
+            MAX_WORK,
+            &mut out,
+        )
+        .unwrap();
         String::from_utf8(out).unwrap()
     }
 
     #[test]
     fn unified_shape() {
         assert_eq!(ud("x\n", "x\n"), "");
-        assert_eq!(ud("a\nb\nc\n", "a\nB\nc\n"), "--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
+        assert_eq!(
+            ud("a\nb\nc\n", "a\nB\nc\n"),
+            "--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"
+        );
         assert_eq!(ud("", "new\n"), "--- a\n+++ b\n@@ -0,0 +1 @@\n+new\n");
         assert_eq!(ud("old\n", ""), "--- a\n+++ b\n@@ -1 +0,0 @@\n-old\n");
         assert_eq!(
@@ -367,10 +379,15 @@ mod tests {
         );
         // Two hunks when changes are more than 6 lines apart; one when 6.
         let a: String = (1..=20).map(|i| std::format!("{i}\n")).collect();
-        let b = a.replacen("\n2\n", "\ntwo\n", 1).replace("\n18\n", "\neighteen\n");
+        let b = a
+            .replacen("\n2\n", "\ntwo\n", 1)
+            .replace("\n18\n", "\neighteen\n");
         let d = ud(&a, &b);
         assert_eq!(d.matches("@@ -").count(), 2, "{d}");
-        assert!(d.contains("@@ -1,5 +1,5 @@\n 1\n-2\n+two\n 3\n 4\n 5\n"), "{d}");
+        assert!(
+            d.contains("@@ -1,5 +1,5 @@\n 1\n-2\n+two\n 3\n 4\n 5\n"),
+            "{d}"
+        );
         assert!(d.contains("@@ -15,6 +15,6 @@\n"), "{d}");
         let b = a.replace("\n2\n", "\ntwo\n").replace("\n9\n", "\nnine\n");
         assert_eq!(ud(&a, &b).matches("@@ -").count(), 1);
@@ -385,8 +402,12 @@ mod tests {
         assert_eq!(cost, 5); // the paper's example: D = 5
         assert!(!d.approximate);
         // Completely different big inputs with a tiny cap: whole replacement, flagged.
-        let x: Vec<std::vec::Vec<u8>> = (0..1000).map(|i| std::format!("x{i}\n").into_bytes()).collect();
-        let y: Vec<std::vec::Vec<u8>> = (0..1000).map(|i| std::format!("y{i}\n").into_bytes()).collect();
+        let x: Vec<std::vec::Vec<u8>> = (0..1000)
+            .map(|i| std::format!("x{i}\n").into_bytes())
+            .collect();
+        let y: Vec<std::vec::Vec<u8>> = (0..1000)
+            .map(|i| std::format!("y{i}\n").into_bytes())
+            .collect();
         let mut xa: Vec<&[u8]> = x.iter().map(|v| &v[..]).collect();
         let mut ya: Vec<&[u8]> = y.iter().map(|v| &v[..]).collect();
         xa.insert(500, b"same\n");

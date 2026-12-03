@@ -262,8 +262,6 @@ fn add_set(set: &mut [bool; 256], s: &Set, icase: bool, ok: &mut bool) {
     }
     if non_ascii {
         // Any lead byte: case variants and class members can start with any of them.
-        for b in 0xC2..=0xF4 {
-            set[b] = true;
-        }
+        set[0xC2..=0xF4].fill(true);
     }
 }

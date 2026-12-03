@@ -99,7 +99,11 @@ impl fmt::Display for Error {
             ErrorKind::TooManyGroups => "too many groups",
             ErrorKind::Backreference => "back-references (\\1) are not supported",
             ErrorKind::UnknownEscape(c) => {
-                return write!(f, "unknown escape \\{} at offset {}", c as char, self.offset);
+                return write!(
+                    f,
+                    "unknown escape \\{} at offset {}",
+                    c as char, self.offset
+                );
             }
             ErrorKind::TrailingBackslash => "trailing backslash",
         };
@@ -254,8 +258,19 @@ pub fn escape(lit: &[u8], basic: bool) -> Vec<u8> {
         } else {
             matches!(
                 b,
-                b'.' | b'[' | b']' | b'\\' | b'*' | b'^' | b'$' | b'(' | b')' | b'|' | b'+'
-                    | b'?' | b'{' | b'}'
+                b'.' | b'['
+                    | b']'
+                    | b'\\'
+                    | b'*'
+                    | b'^'
+                    | b'$'
+                    | b'('
+                    | b')'
+                    | b'|'
+                    | b'+'
+                    | b'?'
+                    | b'{'
+                    | b'}'
             )
         };
         if special {

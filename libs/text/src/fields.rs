@@ -140,7 +140,10 @@ pub fn cut_fields(
 
 fn find(h: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.len() == 1 {
-        return h[from..].iter().position(|&b| b == needle[0]).map(|i| i + from);
+        return h[from..]
+            .iter()
+            .position(|&b| b == needle[0])
+            .map(|i| i + from);
     }
     h.get(from..)?
         .windows(needle.len())
@@ -195,7 +198,9 @@ impl Key {
         const BAD: &str = "invalid key: want N[.C][bfnr][,M[.C][bfnr]]";
         let mut flags = Flags::default();
         let mut pos = |t: &str, start: bool| -> Result<(usize, usize), &'static str> {
-            let digits = t.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(t.len());
+            let digits = t
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(t.len());
             for c in t[digits..].chars() {
                 if !flags.set(c) {
                     return Err(BAD);
@@ -380,7 +385,11 @@ pub fn numeric(a: &[u8], b: &[u8]) -> Ordering {
     let (na, ia, fa) = number(a);
     let (nb, ib, fb) = number(b);
     if na != nb {
-        return if na { Ordering::Less } else { Ordering::Greater };
+        return if na {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
     }
     let mag = ia
         .len()
@@ -428,8 +437,14 @@ mod tests {
     fn fields() {
         let f = |line: &str, d: &str, l: &str, s: bool| -> Option<std::string::String> {
             let mut out = Vec::new();
-            cut_fields(line.as_bytes(), d.as_bytes(), &List::parse(l).unwrap(), s, &mut out)
-                .then(|| std::string::String::from_utf8(out).unwrap())
+            cut_fields(
+                line.as_bytes(),
+                d.as_bytes(),
+                &List::parse(l).unwrap(),
+                s,
+                &mut out,
+            )
+            .then(|| std::string::String::from_utf8(out).unwrap())
         };
         assert_eq!(f("a:b:c:d", ":", "1,3", false).as_deref(), Some("a:c"));
         assert_eq!(f("a:b:c:d", ":", "3-", false).as_deref(), Some("c:d"));
@@ -456,7 +471,10 @@ mod tests {
         let mut s = SortSpec::default();
         s.global.numeric = true;
         assert_eq!(
-            sorted(&s, &["10", "9", "-1", "x", "1.5", "-2.5", "0010", " 3", "-0"]),
+            sorted(
+                &s,
+                &["10", "9", "-1", "x", "1.5", "-2.5", "0010", " 3", "-0"]
+            ),
             ["-2.5", "-1", "x", "-0", "1.5", " 3", "9", "10", "0010"]
         );
         s.global.reverse = true;
@@ -483,7 +501,10 @@ mod tests {
             keys: vec![Key::parse("1.2,1.2").unwrap(), Key::parse("1r").unwrap()],
             ..SortSpec::default()
         };
-        assert_eq!(sorted(&s, &["ab", "ba", "cb", "da"]), ["da", "ba", "cb", "ab"]);
+        assert_eq!(
+            sorted(&s, &["ab", "ba", "cb", "da"]),
+            ["da", "ba", "cb", "ab"]
+        );
         for bad in ["0", "1.0", "x", "1,2q", ""] {
             assert!(Key::parse(bad).is_err(), "{bad}");
         }

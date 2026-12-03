@@ -68,7 +68,9 @@ enum Piece {
 
 #[derive(Debug)]
 enum Cmd {
-    Block { end: usize },
+    Block {
+        end: usize,
+    },
     BlockEnd,
     Subst {
         re: ReRef,
@@ -124,9 +126,9 @@ impl Script {
 
     /// Whether some address is `$` (the input must then look one line ahead).
     pub fn needs_last(&self) -> bool {
-        self.items.iter().any(|i| {
-            matches!(i.a1, Some(Addr::Last)) || matches!(i.a2, Some(Addr::Last))
-        })
+        self.items
+            .iter()
+            .any(|i| matches!(i.a1, Some(Addr::Last)) || matches!(i.a2, Some(Addr::Last)))
     }
 }
 
@@ -290,7 +292,9 @@ impl Parser<'_> {
             self.skip_blanks();
             match self.peek() {
                 None | Some(b';' | b'\n' | b'}' | b'#' | b'\r') => {}
-                Some(_) => return self.err(format!("extra characters after command `{}'", c as char)),
+                Some(_) => {
+                    return self.err(format!("extra characters after command `{}'", c as char));
+                }
             }
         }
         Ok(())
@@ -516,7 +520,8 @@ impl Parser<'_> {
                         b'n' | b'\n' => lit.push(b'\n'),
                         b't' => lit.push(b'\t'),
                         b'U' | b'L' | b'u' | b'l' | b'E' => {
-                            return self.err("case conversion (\\U \\L \\u \\l \\E) is not supported");
+                            return self
+                                .err("case conversion (\\U \\L \\u \\l \\E) is not supported");
                         }
                         _ => lit.push(n),
                     }
@@ -556,7 +561,9 @@ impl Parser<'_> {
         if let ReRef::Own(k) = re
             && max_ref > self.regexes[k].groups()
         {
-            return self.err(format!("invalid reference \\{max_ref} on `s' command's RHS"));
+            return self.err(format!(
+                "invalid reference \\{max_ref} on `s' command's RHS"
+            ));
         }
         Ok(Cmd::Subst {
             re,
@@ -817,10 +824,13 @@ impl<'s> Exec<'s> {
                         Addr::Zero => false,
                     };
                     if stays {
-                        self.active[k] = (true, self.line.saturating_add(match a2 {
-                            Addr::Rel(n) => n,
-                            _ => 0,
-                        }));
+                        self.active[k] = (
+                            true,
+                            self.line.saturating_add(match a2 {
+                                Addr::Rel(n) => n,
+                                _ => 0,
+                            }),
+                        );
                     }
                     true
                 } else {

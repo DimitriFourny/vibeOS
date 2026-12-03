@@ -359,7 +359,11 @@ pub fn apply(
         } else {
             (h.old_start, h.old_len)
         };
-        let base = if len == 0 { start } else { start.saturating_sub(1) } as isize;
+        let base = if len == 0 {
+            start
+        } else {
+            start.saturating_sub(1)
+        } as isize;
         let expected = base + delta;
         let pos = match find(&file, &old, expected, cursor, &mut budget) {
             Ok(Some(p)) => p,
@@ -526,7 +530,7 @@ mod tests {
     fn roundtrips_over_generated_edits() {
         let mut r = Rng(0x1234_5678_9ABC_DEF1);
         for i in 0..3000 {
-            let a = random_text(&mut r, (i % 40) as usize);
+            let a = random_text(&mut r, i % 40);
             let b = edit(&mut r, &a);
             roundtrip(&a, &b, [3, 0, 1][i % 3]);
         }
@@ -534,7 +538,9 @@ mod tests {
 
     #[test]
     fn offsets_and_failures() {
-        let a: Vec<u8> = (1..=30).flat_map(|i| std::format!("line {i}\n").into_bytes()).collect();
+        let a: Vec<u8> = (1..=30)
+            .flat_map(|i| std::format!("line {i}\n").into_bytes())
+            .collect();
         let b = String::from_utf8(a.clone())
             .unwrap()
             .replace("line 20\n", "line twenty\n")
@@ -558,7 +564,9 @@ mod tests {
             }
         );
         // Context changed: fails.
-        let other = String::from_utf8(a.clone()).unwrap().replace("line 19\n", "LINE\n");
+        let other = String::from_utf8(a.clone())
+            .unwrap()
+            .replace("line 19\n", "LINE\n");
         assert!(matches!(
             apply(other.as_bytes(), &ps[0].hunks, false),
             Err(ApplyError::Failed {
@@ -585,10 +593,22 @@ mod tests {
         let (out, _) = apply(b"a\n\nb\n", &ps[0].hunks, false).unwrap();
         assert_eq!(out, b"a\n\nc\n");
         for (bad, msg) in [
-            (&b"@@ -1 +1 @@\n-a\n+b\n"[..], "hunk without ---/+++ file header"),
-            (b"--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n", "hunk ends early (truncated patch?)"),
-            (b"--- a\n+++ b\n@@ -1 +1 @@\n-a\n-b\n+c\n", "hunk longer than its @@ header says"),
-            (b"--- a\n+++ b\n@@ -1 +1 @@\n*a\n", "unexpected line inside a hunk"),
+            (
+                &b"@@ -1 +1 @@\n-a\n+b\n"[..],
+                "hunk without ---/+++ file header",
+            ),
+            (
+                b"--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n",
+                "hunk ends early (truncated patch?)",
+            ),
+            (
+                b"--- a\n+++ b\n@@ -1 +1 @@\n-a\n-b\n+c\n",
+                "hunk longer than its @@ header says",
+            ),
+            (
+                b"--- a\n+++ b\n@@ -1 +1 @@\n*a\n",
+                "unexpected line inside a hunk",
+            ),
             (b"--- a\n+++ b\nno hunk\n", "file header without hunks"),
         ] {
             assert_eq!(parse(bad).unwrap_err().msg, msg);
@@ -603,7 +623,10 @@ mod tests {
         assert_eq!(target_path(b"a/b/c.txt", None).unwrap(), "c.txt");
         assert_eq!(target_path(b"a//b/./c", Some(1)).unwrap(), "b/c");
         assert_eq!(target_path(b"x", Some(0)).unwrap(), "x");
-        assert_eq!(target_path(b"/etc/passwd", Some(0)), Err(PathError::Absolute));
+        assert_eq!(
+            target_path(b"/etc/passwd", Some(0)),
+            Err(PathError::Absolute)
+        );
         assert_eq!(target_path(b"/etc/passwd", Some(1)).unwrap(), "etc/passwd");
         assert_eq!(target_path(b"a/../../x", Some(1)), Err(PathError::DotDot));
         assert_eq!(target_path(b"../x", Some(0)), Err(PathError::DotDot));

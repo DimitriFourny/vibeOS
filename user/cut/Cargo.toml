@@ -1,0 +1,13 @@
+[package]
+name = "cut"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cut"
+test = false
+bench = false
+
+[dependencies]
+vibe-rt = { workspace = true }
+vibe-text = { workspace = true }

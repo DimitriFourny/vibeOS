@@ -137,7 +137,10 @@ fn basic_syntax() {
 
 #[test]
 fn case_insensitive() {
-    assert_eq!(found(&icase("hello"), "Say HeLLo").as_deref(), Some("HeLLo"));
+    assert_eq!(
+        found(&icase("hello"), "Say HeLLo").as_deref(),
+        Some("HeLLo")
+    );
     assert_eq!(found(&icase("[a-c]+"), "xABCd").as_deref(), Some("ABC"));
     assert_eq!(found(&icase("[^a]+"), "AAbB").as_deref(), Some("bB"));
     assert_eq!(found(&icase("ÉTÉ"), "un été").as_deref(), Some("été"));
@@ -164,7 +167,10 @@ fn captures() {
     let re = ere("(a)(b)(c)");
     let mut c = Captures::new(1);
     assert!(re.captures_at(b"abc", 0, &mut c));
-    assert_eq!((c.get(0), c.get(1), c.get(2)), (Some(0..3), Some(0..1), None));
+    assert_eq!(
+        (c.get(0), c.get(1), c.get(2)),
+        (Some(0..3), Some(0..1), None)
+    );
     // find_at sees what is before the start.
     let re = ere("^a");
     assert_eq!(re.find_at(b"aa", 1), None);
@@ -210,7 +216,10 @@ fn errors() {
         }
     }
     let deep = format!("{}a{}", "(".repeat(500), ")".repeat(500));
-    assert_eq!(Regex::new(&deep).err().map(|e| e.kind), Some(ErrorKind::TooDeep));
+    assert_eq!(
+        Regex::new(&deep).err().map(|e| e.kind),
+        Some(ErrorKind::TooDeep)
+    );
     let r = Regex::with_options(
         b"\\(a",
         Options {
@@ -226,8 +235,22 @@ fn errors() {
 
 #[test]
 fn invalid_utf8_never_panics() {
-    let pats: &[&[u8]] = &[b"\xFF+", b"[\xFF-\xFF]", b".", b"[^a]", b"\xC3", b"\\w", b"\\b"];
-    let hays: &[&[u8]] = &[b"\xFF\xFE", b"\xC3", b"a\xC3\xA9\xE2\x82", b"\xF0\x9F\x98", b""];
+    let pats: &[&[u8]] = &[
+        b"\xFF+",
+        b"[\xFF-\xFF]",
+        b".",
+        b"[^a]",
+        b"\xC3",
+        b"\\w",
+        b"\\b",
+    ];
+    let hays: &[&[u8]] = &[
+        b"\xFF\xFE",
+        b"\xC3",
+        b"a\xC3\xA9\xE2\x82",
+        b"\xF0\x9F\x98",
+        b"",
+    ];
     for p in pats {
         let re = Regex::with_options(p, Options::default()).unwrap();
         for h in hays {
@@ -335,7 +358,13 @@ impl Rng {
     }
 }
 
-const LITS: &[u32] = &['a' as u32, 'b' as u32, 'é' as u32, utf8::INVALID + 0xFF, ' ' as u32];
+const LITS: &[u32] = &[
+    'a' as u32,
+    'b' as u32,
+    'é' as u32,
+    utf8::INVALID + 0xFF,
+    ' ' as u32,
+];
 
 fn gen_atom(r: &mut Rng, depth: u32, groups: &mut usize) -> O {
     match r.below(if depth > 2 { 4 } else { 6 }) {
@@ -376,7 +405,11 @@ fn gen_item(r: &mut Rng, depth: u32, groups: &mut usize) -> O {
 }
 
 fn gen_alt(r: &mut Rng, depth: u32, groups: &mut usize) -> O {
-    let n = if depth > 2 { 1 } else { 1 + r.below(3) as usize };
+    let n = if depth > 2 {
+        1
+    } else {
+        1 + r.below(3) as usize
+    };
     let mut alts = Vec::new();
     for _ in 0..n {
         let k = r.below(4) as usize;
@@ -455,7 +488,13 @@ fn m(o: &O, h: &[u8], pos: usize, caps: &mut Caps, k: K) -> bool {
     }) {
         return true;
     }
-    let here = || if pos < h.len() { utf8::decode(h, pos) } else { (utf8::NONE, 0) };
+    let here = || {
+        if pos < h.len() {
+            utf8::decode(h, pos)
+        } else {
+            (utf8::NONE, 0)
+        }
+    };
     match o {
         O::Empty => k(pos, caps),
         O::Lit(u) => {
@@ -496,14 +535,27 @@ fn m(o: &O, h: &[u8], pos: usize, caps: &mut Caps, k: K) -> bool {
 fn cat(v: &[O], h: &[u8], pos: usize, caps: &mut Caps, k: K) -> bool {
     match v.split_first() {
         None => k(pos, caps),
-        Some((x, rest)) => m(x, h, pos, caps, &mut |p, c: &mut Caps| cat(rest, h, p, c, &mut *k)),
+        Some((x, rest)) => m(x, h, pos, caps, &mut |p, c: &mut Caps| {
+            cat(rest, h, p, c, &mut *k)
+        }),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rep(x: &O, i: u32, min: u32, max: Option<u32>, h: &[u8], pos: usize, caps: &mut Caps, k: K) -> bool {
+fn rep(
+    x: &O,
+    i: u32,
+    min: u32,
+    max: Option<u32>,
+    h: &[u8],
+    pos: usize,
+    caps: &mut Caps,
+    k: K,
+) -> bool {
     if i < min {
-        return m(x, h, pos, caps, &mut |p, c: &mut Caps| rep(x, i + 1, min, max, h, p, c, &mut *k));
+        return m(x, h, pos, caps, &mut |p, c: &mut Caps| {
+            rep(x, i + 1, min, max, h, p, c, &mut *k)
+        });
     }
     if max == Some(i) {
         return k(pos, caps);
@@ -620,15 +672,10 @@ fn differential_against_backtracking() {
             assert_eq!(re.is_match(&h[..]), want0.is_some(), "{}", ctx());
             let Some(w) = want else { continue };
             assert_eq!(c.get(0), w[0].map(|(s, e)| s..e), "{}", ctx());
-            assert_eq!(
-                re.find_at(&h, start),
-                w[0].map(|(s, e)| s..e),
-                "{}",
-                ctx()
-            );
+            assert_eq!(re.find_at(&h, start), w[0].map(|(s, e)| s..e), "{}", ctx());
             if caps_ok {
-                for g in 1..=groups {
-                    assert_eq!(c.get(g), w[g].map(|(s, e)| s..e), "group {g}: {}", ctx());
+                for (g, wg) in w.iter().enumerate().skip(1) {
+                    assert_eq!(c.get(g), wg.map(|(s, e)| s..e), "group {g}: {}", ctx());
                 }
                 with_caps += 1;
             }
@@ -639,6 +686,7 @@ fn differential_against_backtracking() {
         checked > 5000 && with_caps > 3000 && skipped < checked / 50,
         "{checked} {with_caps} {skipped}"
     );
-    std::eprintln!("differential: {checked} cases, {with_caps} with groups compared, {skipped} skipped");
+    std::eprintln!(
+        "differential: {checked} cases, {with_caps} with groups compared, {skipped} skipped"
+    );
 }
-

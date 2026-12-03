@@ -69,7 +69,11 @@ pub fn before(s: &[u8], i: usize) -> u32 {
         }
     }
     let b = s[i - 1];
-    if b < 0x80 { b as u32 } else { INVALID + b as u32 }
+    if b < 0x80 {
+        b as u32
+    } else {
+        INVALID + b as u32
+    }
 }
 
 /// Appends the bytes of a unit.

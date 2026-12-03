@@ -123,12 +123,21 @@ fn commands() {
     assert_eq!(sed("p", "a\n"), "a\na\n");
     assert_eq!(sed_n("p", "a\n"), "a\n");
     assert_eq!(sed("2q", NUMS), "1\n2\n");
-    assert_eq!(run_opts("2q5", NUMS, false, false), ("1\n2\n".into(), Status::Quit(5)));
-    assert_eq!(run_opts("2Q", NUMS, false, false), ("1\n".into(), Status::Quit(0)));
+    assert_eq!(
+        run_opts("2q5", NUMS, false, false),
+        ("1\n2\n".into(), Status::Quit(5))
+    );
+    assert_eq!(
+        run_opts("2Q", NUMS, false, false),
+        ("1\n".into(), Status::Quit(0))
+    );
     assert_eq!(sed("2a hello", "1\n2\n3\n"), "1\n2\nhello\n3\n");
     assert_eq!(sed("2i\\\nhello", "1\n2\n"), "1\nhello\n2\n");
     assert_eq!(sed("$a\\\nend\\\nmore", "1\n"), "1\nend\nmore\n");
-    assert_eq!(sed("1i  spaced; not a command", "x\n"), "spaced; not a command\nx\n");
+    assert_eq!(
+        sed("1i  spaced; not a command", "x\n"),
+        "spaced; not a command\nx\n"
+    );
     assert_eq!(sed("2c\\\nTWO", "1\n2\n3\n"), "1\nTWO\n3\n");
     assert_eq!(sed("2,3c X", NUMS), "1\nX\n4\n5\n");
     assert_eq!(sed("2,3!c X", NUMS), "X\n2\n3\nX\nX\n");
@@ -160,17 +169,26 @@ fn missing_final_newline() {
 fn parse_errors() {
     assert_eq!(err("s/a/b"), "unterminated `s' command");
     assert_eq!(err("s/a/b/x"), "unknown option to `s'");
-    assert_eq!(err("s/a/\\1/"), "invalid reference \\1 on `s' command's RHS");
+    assert_eq!(
+        err("s/a/\\1/"),
+        "invalid reference \\1 on `s' command's RHS"
+    );
     assert_eq!(err("k"), "unknown command: `k'");
     assert_eq!(err("h"), "command `h' is not supported");
     assert_eq!(err("{p"), "unmatched `{'");
     assert_eq!(err("p}"), "unexpected `}'");
     assert_eq!(err("pq"), "extra characters after command `p'");
-    assert_eq!(err("y/ab/c/"), "strings for `y' command are different lengths");
+    assert_eq!(
+        err("y/ab/c/"),
+        "strings for `y' command are different lengths"
+    );
     assert_eq!(err("0p"), "invalid usage of line address 0");
     assert_eq!(err("1,2q"), "command only uses one address: `q'");
     assert_eq!(err("//p"), "no previous regular expression");
-    assert_eq!(err("s/a/\\U&/"), "case conversion (\\U \\L \\u \\l \\E) is not supported");
+    assert_eq!(
+        err("s/a/\\U&/"),
+        "case conversion (\\U \\L \\u \\l \\E) is not supported"
+    );
     assert!(err("/a\\{1001\\}/p").starts_with("bad regex: repetition count"));
     assert_eq!(err("a"), "expected text after `a', `i' or `c'");
     assert_eq!(err("1"), "missing command");
@@ -188,7 +206,9 @@ fn hostile_input_is_bounded() {
     input.extend_from_slice(&line);
     input.push(b'\n');
     let mut out = Vec::new();
-    ex.run(&mut Text::new(&input), &mut |b: &[u8]| out.extend_from_slice(b));
+    ex.run(&mut Text::new(&input), &mut |b: &[u8]| {
+        out.extend_from_slice(b)
+    });
     assert_eq!(out.len(), input.len());
     assert_eq!(&out[20_000..20_001], b"x");
 }

@@ -10,3 +10,4 @@ bench = false
 
 [dependencies]
 vibe-rt = { workspace = true }
+vibe-text = { workspace = true }
