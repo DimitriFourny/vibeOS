@@ -1,7 +1,8 @@
 //! Console self-tests.
 
+use alloc::vec::Vec;
 use core::panic::Location;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use super::{ASYNC, QUEUED, TX_BUSY, write_bytes};
@@ -112,6 +113,7 @@ ktest!(
             late,
             n
         );
+        no_masked_writes();
     }
 );
 
@@ -285,6 +287,7 @@ ktest!(
             }
         }
         assert_eq!(super::stats().unreported, 0, "drops not reported");
+        no_masked_writes();
         assert!(
             within,
             "console lock sections up to {} us during a flood (a like section elsewhere: {} us), at best of 3",
@@ -360,14 +363,17 @@ ktest!(
             IRQ_FLOOD_LINES,
             best / 1000
         );
+        no_masked_writes();
     }
 );
 
 ktest!(
     fn a_kernel_line_wakes_the_idle_drain_thread() {
-        // A kernel line never wakes a thread itself: it unmasks the UART's transmit interrupt,
-        // latched since the last byte written, whose handler wakes the drain thread. If it was
-        // not latched (not QEMU's PL011), the drain thread would have to look every 20 ms.
+        // A kernel line in thread context with interrupts enabled wakes the sleeping drain
+        // thread itself. One logged with interrupts masked cannot: it unmasks the UART's
+        // transmit interrupt, latched since the last byte written, whose handler wakes the
+        // thread. If it was not latched (not QEMU's PL011), the thread would have to look every
+        // 20 ms.
         if !ASYNC.load(Ordering::Acquire) {
             crate::kprint!("  console output is synchronous here, skipped\n");
             return;
@@ -377,7 +383,12 @@ ktest!(
             // Let the drain thread go to sleep.
             crate::sched::sleep(Duration::from_millis(2));
             let t0 = Instant::now();
-            crate::info!("console-kick {i}");
+            if i % 2 == 0 {
+                crate::info!("console-kick {i}, interrupts enabled");
+            } else {
+                let _irq = crate::sync::IrqGuard::new();
+                crate::info!("console-kick {i}, interrupts masked");
+            }
             assert!(drained(100), "a kernel line stayed queued for 100 ms");
             let took = t0.elapsed();
             assert!(
@@ -391,5 +402,458 @@ ktest!(
             0,
             "the transmit interrupt was not latched"
         );
+        no_masked_writes();
     }
 );
+
+ktest!(
+    fn a_writer_waiting_to_queue_a_long_line_is_woken_once() {
+        // A userspace write whose next line does not fit waits for the ring to drain to the
+        // level that line needs, and is woken then, not at every burst on the way down.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        assert!(drained(5000), "console never drained");
+        // The ring cannot drain while this thread holds the transmitter.
+        HOLDING.store(false, Ordering::Release);
+        let (uart, buf, n) = hold(b"console-room: the transmitter held while the ring fills\n");
+        let writer = crate::sched::spawn("ktest-roomwriter", || {
+            let mut short = [b'.'; 64];
+            short[63] = b'\n';
+            for _ in 0..(super::USER_LIMIT - 2048) / 64 {
+                assert_eq!(write_bytes(&short), 64);
+            }
+            let mut long = alloc::vec![b'-'; 8192];
+            long[8191] = b'\n';
+            assert_eq!(write_bytes(&long), long.len());
+        })
+        .expect("spawn");
+        let t0 = Instant::now();
+        while super::ROOM_WAITERS.load(Ordering::Acquire) == 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "the writer never waited"
+            );
+            crate::sched::sleep(Duration::from_millis(1));
+        }
+        let before = super::ROOM_WAKES.load(Ordering::Relaxed);
+        uart.write_fifo(&buf[..n]);
+        TX_BUSY.store(false, Ordering::Release);
+        writer.join();
+        assert!(drained(5000), "console never drained");
+        let wakes = super::ROOM_WAKES.load(Ordering::Relaxed) - before;
+        crate::kprint!("  the writer was woken {wakes} time(s)\n");
+        assert!(wakes <= 3, "a waiting writer was woken {wakes} times");
+        no_masked_writes();
+    }
+);
+
+// ---- what reaches the data register ---------------------------------------------------------
+
+/// The last bytes written to the UART's data register (through `Pl011::write_fifo`).
+const TAP: usize = 8192;
+static TAP_BYTES: [AtomicU8; TAP] = [const { AtomicU8::new(0) }; TAP];
+static TAP_END: AtomicUsize = AtomicUsize::new(0);
+/// Data register writes made with interrupts masked (a console lock section included) once
+/// output is asynchronous: the design makes none, ever.
+static MASKED_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Called by `Pl011::write_fifo` with what it is about to write.
+pub(super) fn writing(b: &[u8]) {
+    if ASYNC.load(Ordering::Acquire) && !crate::arch::cpu::irqs_enabled() {
+        MASKED_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+    let at = TAP_END.fetch_add(b.len(), Ordering::AcqRel);
+    for (i, &c) in b.iter().enumerate() {
+        TAP_BYTES[(at + i) % TAP].store(c, Ordering::Relaxed);
+    }
+}
+
+/// What was written to the data register since [`TAP_END`] was `from` (at most [`TAP`] bytes).
+fn tapped(from: usize) -> Vec<u8> {
+    let end = TAP_END.load(Ordering::Acquire);
+    (from.max(end.saturating_sub(TAP))..end)
+        .map(|i| TAP_BYTES[i % TAP].load(Ordering::Relaxed))
+        .collect()
+}
+
+fn occurrences(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// `line` (ending in a newline) as the UART receives it.
+fn on_the_wire(line: &[u8]) -> Vec<u8> {
+    let mut v = line[..line.len() - 1].to_vec();
+    v.extend_from_slice(b"\r\n");
+    v
+}
+
+fn no_masked_writes() {
+    assert_eq!(
+        MASKED_WRITES.load(Ordering::Relaxed),
+        0,
+        "the UART's data register was written with interrupts masked"
+    );
+}
+
+/// The console's state as the drain thread's wake-up depends on it.
+fn state() -> alloc::string::String {
+    let c = super::lock();
+    alloc::format!(
+        "queued {} drain_awake {} imsc {:#x} RIS.TX {:?} tx_busy {}",
+        c.len,
+        c.drain_awake,
+        c.imsc,
+        c.uart.map(|u| u.tx_irq_latched()),
+        TX_BUSY.load(Ordering::Relaxed)
+    )
+}
+
+// ---- synchronous output ---------------------------------------------------------------------
+
+static SYNC_STOP: AtomicBool = AtomicBool::new(false);
+static SYNC_ARMED: AtomicBool = AtomicBool::new(false);
+static SYNC_PROGRESS: AtomicUsize = AtomicUsize::new(0);
+static SYNC_FINISHED: AtomicBool = AtomicBool::new(false);
+static SYNC_LOCK: crate::sync::SpinLock<u32> = crate::sync::SpinLock::new(0);
+const SYNC_LINES: usize = 400;
+
+/// Timer callback (IRQ context), every 300 us until stopped.
+fn sync_irq_line(_: usize) {
+    crate::info!("console-sync: a line from a timer interrupt");
+    SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+    if SYNC_STOP.load(Ordering::Acquire) {
+        SYNC_ARMED.store(false, Ordering::Release);
+    } else {
+        timer::add(
+            Instant::now() + Duration::from_micros(300),
+            TimerAction::Call(sync_irq_line, 0),
+        );
+    }
+}
+
+/// Panics if the phase does not move on for 5 s (on another CPU than the one that is stuck:
+/// with one CPU, the hang is the failure).
+fn sync_watchdog(not_on: usize) -> Option<crate::sched::JoinHandle> {
+    let cpu = percpu::online_cpus()
+        .map(|c| c.id())
+        .find(|&c| c != not_on)?;
+    SYNC_FINISHED.store(false, Ordering::Release);
+    let h = crate::sched::spawn_on(cpu, "ktest-syncdog", || {
+        let mut last = (usize::MAX, Instant::now());
+        while !SYNC_FINISHED.load(Ordering::Acquire) {
+            crate::sched::sleep(Duration::from_millis(20));
+            let p = SYNC_PROGRESS.load(Ordering::Relaxed);
+            if p != last.0 {
+                last = (p, Instant::now());
+            } else if last.1.elapsed() > Duration::from_secs(5) {
+                panic!(
+                    "synchronous console output stuck for 5 s (a line waits for the transmitter its own CPU holds): {}",
+                    state()
+                );
+            }
+        }
+    })
+    .expect("spawn");
+    Some(h)
+}
+
+/// Runs `phase` with output synchronous (as before the drain thread starts, or for good if it
+/// could not), its threads on CPU `cpu`, under [`sync_watchdog`]; then checks that everything
+/// went out and drops were reported.
+fn synchronously(phase: fn(usize)) {
+    let cpu = percpu::online_cpus().next().unwrap().id();
+    assert!(drained(5000), "console never drained");
+    ASYNC.store(false, Ordering::Release);
+    SYNC_PROGRESS.store(0, Ordering::Relaxed);
+    let dog = sync_watchdog(cpu);
+    phase(cpu);
+    SYNC_FINISHED.store(true, Ordering::Release);
+    if let Some(d) = dog {
+        d.join();
+    }
+    crate::info!("console-sync: done");
+    assert!(drained(5000), "synchronous output left lines queued");
+    let unreported = super::stats().unreported;
+    ASYNC.store(true, Ordering::Release);
+    assert_eq!(unreported, 0, "drops not reported");
+}
+
+// Before the drain thread runs (or for good, if it could not start), lines are written out by
+// whoever queues them. A line that finds the transmitter taken must not wait for it: its holder
+// may be the thread this line's interrupt handler interrupted, a thread it preempted while
+// holding a spinlock, or its own CPU further up the stack (the watchdog's report of a long
+// section, from inside a console call). Each on one CPU, output made synchronous for the test.
+
+ktest!(
+    fn synchronous_line_while_this_cpu_holds_the_transmitter() {
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        synchronously(|cpu| {
+            crate::sched::spawn_on(cpu, "ktest-sync", || {
+                let _irq = crate::sync::IrqGuard::new();
+                let mut buf = [0; super::FIFO_DEPTH];
+                let claim = {
+                    let mut c = super::lock();
+                    c.push(
+                        b"console-sync: queued, then its first burst taken\n",
+                        super::TX_RING,
+                    );
+                    c.claim(&mut buf, false)
+                };
+                let super::Claim::Got(uart, n) = claim else {
+                    panic!("the transmitter was not free")
+                };
+                crate::info!("console-sync: logged while this CPU holds the transmitter");
+                SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+                super::write_held(uart, &mut buf, n);
+            })
+            .expect("spawn")
+            .join();
+        });
+    }
+);
+
+ktest!(
+    fn synchronous_lines_from_an_interrupt_handler_and_its_thread() {
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        synchronously(|cpu| {
+            crate::sched::spawn_on(cpu, "ktest-sync", || {
+                SYNC_STOP.store(false, Ordering::Release);
+                SYNC_ARMED.store(true, Ordering::Release);
+                timer::add(
+                    Instant::now() + Duration::from_micros(300),
+                    TimerAction::Call(sync_irq_line, 0),
+                );
+                for i in 0..SYNC_LINES {
+                    crate::info!("console-sync: thread line {i}, interrupts enabled");
+                    SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+                }
+                SYNC_STOP.store(true, Ordering::Release);
+                while SYNC_ARMED.load(Ordering::Acquire) {
+                    crate::sched::sleep(Duration::from_millis(1));
+                }
+            })
+            .expect("spawn")
+            .join();
+        });
+    }
+);
+
+ktest!(
+    fn synchronous_lines_from_threads_one_holding_a_spinlock() {
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        synchronously(|cpu| {
+            let locked = crate::sched::spawn_on(cpu, "ktest-sync-locked", || {
+                for i in 0..SYNC_LINES {
+                    let mut g = SYNC_LOCK.lock();
+                    *g += 1;
+                    crate::info!("console-sync: line {i} logged with a spinlock held");
+                    SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .expect("spawn");
+            let plain = crate::sched::spawn_on(cpu, "ktest-sync-plain", || {
+                for i in 0..SYNC_LINES {
+                    crate::info!("console-sync: line {i} logged with interrupts enabled");
+                    SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .expect("spawn");
+            locked.join();
+            plain.join();
+        });
+    }
+);
+
+// ---- the drain thread's wake-up -------------------------------------------------------------
+
+ktest!(
+    fn a_late_transmit_interrupt_does_not_stop_output() {
+        // A kernel line logged with interrupts masked kicks the sleeping drain thread through
+        // the UART's transmit interrupt. Replays an interleaving: the drain thread was on its
+        // way to sleep, finds the line and writes it itself, sleeps; only then is the
+        // interrupt delivered (held back here at the interrupt controller; delivery to another
+        // vCPU takes time). The next line must still wake the thread.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        let Some(intid) = crate::fs::console::uart_intid() else {
+            crate::kprint!("  no UART interrupt, skipped\n");
+            return;
+        };
+        assert!(drained(5000), "console never drained");
+        crate::sched::sleep(Duration::from_millis(5));
+        crate::irq::disable(intid);
+        {
+            let _irq = crate::sync::IrqGuard::new();
+            crate::info!("console-late: line A");
+        }
+        super::DRAIN.wake_all();
+        let a = drained(1000);
+        crate::sched::sleep(Duration::from_millis(5));
+        let before = state();
+        crate::irq::enable(intid);
+        crate::sched::sleep(Duration::from_millis(5));
+        let after = state();
+        {
+            let _irq = crate::sync::IrqGuard::new();
+            crate::info!("console-late: line B");
+        }
+        let b = drained(500);
+        assert!(a, "line A stayed queued");
+        assert!(
+            b,
+            "line B stayed queued for 500 ms (before the interrupt: {before}; after it: {after}; now: {})",
+            state()
+        );
+        no_masked_writes();
+    }
+);
+
+// ---- flush and the transmitter's holder -----------------------------------------------------
+
+static HOLDING: AtomicBool = AtomicBool::new(false);
+static HELD: crate::sync::SpinLock<([u8; super::FIFO_DEPTH], usize)> =
+    crate::sync::SpinLock::new(([0; super::FIFO_DEPTH], 0));
+
+/// Queues `line` and claims the transmitter with its first burst (kept in [`HELD`]).
+fn hold(line: &[u8]) -> (super::Pl011, [u8; super::FIFO_DEPTH], usize) {
+    let mut buf = [0; super::FIFO_DEPTH];
+    let claim = {
+        let mut c = super::lock();
+        c.push(line, super::TX_RING);
+        c.claim(&mut buf, false)
+    };
+    let super::Claim::Got(uart, n) = claim else {
+        panic!("the transmitter was not free")
+    };
+    *HELD.lock() = (buf, n);
+    HOLDING.store(true, Ordering::Release);
+    (uart, buf, n)
+}
+
+fn held() -> Vec<u8> {
+    let h = HELD.lock();
+    h.0[..h.1].to_vec()
+}
+
+const LIVE: &[u8] = b"console-hold: a live holder's line 0123456789abcdefghijklmnopqrstuvwxyz\n";
+const STOPPED: &[u8] =
+    b"console-hold: a stopped holder's line 0123456789abcdefghijklmnopqrstuvwxyz\n";
+
+ktest!(
+    fn flush_waits_for_a_live_holder() {
+        // A holder of the transmitter whose data register write takes long (the host's end of
+        // the serial line full) is alive: a flush (power off) waits for it. Taking its burst
+        // and sending it again would put those bytes out twice, in the middle of later output.
+        let cpus: Vec<usize> = percpu::online_cpus().map(|c| c.id()).collect();
+        if !ASYNC.load(Ordering::Acquire) || cpus.len() < 2 {
+            crate::kprint!("  needs asynchronous output and 2 CPUs, skipped\n");
+            return;
+        }
+        assert!(drained(5000), "console never drained");
+        let from = TAP_END.load(Ordering::Acquire);
+        HOLDING.store(false, Ordering::Release);
+        let holder = crate::sched::spawn_on(cpus[1], "ktest-holder", || {
+            let (uart, buf, n) = hold(LIVE);
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_millis(150) {
+                core::hint::spin_loop();
+            }
+            uart.write_fifo(&buf[..n]);
+            TX_BUSY.store(false, Ordering::Release);
+        })
+        .expect("spawn");
+        while !HOLDING.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let t0 = Instant::now();
+        super::flush();
+        let took = t0.elapsed();
+        holder.join();
+        end_flush();
+        let out = tapped(from);
+        let burst = held();
+        assert_eq!(
+            occurrences(&out, &burst),
+            1,
+            "the holder's burst {:?} went out {} times (the flush took {} us)",
+            core::str::from_utf8(&burst),
+            occurrences(&out, &burst),
+            took.as_micros()
+        );
+        assert_eq!(
+            occurrences(&out, &on_the_wire(LIVE)),
+            1,
+            "the line went out cut"
+        );
+        no_masked_writes();
+    }
+);
+
+ktest!(
+    fn a_flush_gives_a_stopped_holder_a_second_and_a_panic_takes_its_burst() {
+        // A holder that never releases the transmitter (a CPU stopped by a panic elsewhere,
+        // simulated: the thread exits holding it). A plain flush waits for it, bounded, and
+        // never takes its burst; the panic path's flush takes it after a moment and sends it
+        // again (it may never have been written), then the rest.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        assert!(drained(5000), "console never drained");
+        let from = TAP_END.load(Ordering::Acquire);
+        crate::sched::spawn("ktest-stopped", || {
+            hold(STOPPED);
+        })
+        .expect("spawn")
+        .join();
+        let burst = held();
+        let t0 = Instant::now();
+        super::flush();
+        let plain = t0.elapsed();
+        let stolen = occurrences(&tapped(from), &burst);
+        let t0 = Instant::now();
+        super::flush_inner(true);
+        let panicking = t0.elapsed();
+        end_flush();
+        let out = tapped(from);
+        crate::kprint!(
+            "  plain flush gave up after {} ms, the panic flush took {} us\n",
+            plain.as_millis(),
+            panicking.as_micros()
+        );
+        assert_eq!(
+            stolen, 0,
+            "a plain flush took the transmitter from its holder"
+        );
+        assert!(
+            plain >= Duration::from_millis(900) && plain < Duration::from_secs(3),
+            "a plain flush waited {} ms for a stopped holder",
+            plain.as_millis()
+        );
+        assert_eq!(
+            occurrences(&out, &on_the_wire(STOPPED)),
+            1,
+            "the stopped holder's line did not go out whole, once"
+        );
+        no_masked_writes();
+    }
+);
+
+/// Lets the drain thread run again after a test's flush.
+fn end_flush() {
+    super::FLUSHING.store(false, Ordering::Release);
+    super::DRAIN.wake_all();
+}

@@ -12,27 +12,33 @@
 //! accesses, whatever is queued and however many CPUs log at once:
 //! * All output goes through one ring ([`TX_RING`] bytes), in the order it was queued. A kernel
 //!   line is formatted first with the lock not held (up to [`LINE_BUF`] bytes; longer ones are
-//!   formatted into the ring), then its header and text are copied in whole under the lock
-//!   (lines from different CPUs never interleave); userspace bytes are copied into it.
+//!   measured there and formatted into the ring), then its header and text are copied in whole
+//!   under the lock (lines from different CPUs never interleave); userspace bytes are copied in.
 //! * The *transmitter* (the right to write the data register, [`TX_BUSY`]) is claimed under
 //!   the lock together with one FIFO burst taken off the ring; the claimant writes the burst with
 //!   the lock released and interrupts as it had them. Claimants: the `console-tx` thread
 //!   (interrupts enabled), a kernel line in thread context that found the ring full, [`flush`],
-//!   early boot.
+//!   and before the thread runs, whoever queues output.
+//! * **Nothing waits for the transmitter with interrupts masked or in interrupt context**, in
+//!   any mode: its holder may be the thread this CPU interrupted, a thread this one preempted,
+//!   or this CPU further up the stack. Only thread context with interrupts enabled waits for it,
+//!   giving up the CPU; the panic path, where the other CPUs are stopped, takes it.
 //! * Userspace output ([`write_bytes`]) blocks while the ring is full (back-pressure); it may
 //!   use only [`USER_LIMIT`] bytes of it, the rest is kept for kernel lines.
-//! * Kernel lines never block, sleep or wake a thread themselves. When the drain thread sleeps,
-//!   a line unmasks the UART's transmit interrupt, whose handler wakes it (interrupt handlers
-//!   run with no lock held on their CPU, so that is safe even for a line logged under a
-//!   run-queue lock). The interrupt is latched already: QEMU's PL011 latches it on every byte
-//!   written, the drain thread clears it only on its way to writing more, and before it sleeps
-//!   it checks that it is latched.
+//! * Kernel lines never block or sleep. A line in thread context with interrupts enabled wakes
+//!   the drain thread itself if it sleeps; one logged with interrupts masked (under a run-queue
+//!   lock, say) unmasks the UART's transmit interrupt instead, whose handler wakes it (interrupt
+//!   handlers run with no lock held on their CPU). See [`tx_irq`] for why that interrupt always
+//!   comes.
 //! * A kernel line that does not fit: in thread context with interrupts enabled, its caller
 //!   writes bursts itself until it fits (interrupts enabled in between); with interrupts masked
 //!   (interrupt handlers, spinlocks held) it is dropped and counted, and the count is reported
 //!   in the output, in order, as soon as there is room.
-//! * Early boot (no thread nor UART interrupt yet) writes each line out before returning; power
-//!   off, reset and panics write out what is queued ([`flush`]).
+//! * Before the drain thread runs (early boot, or for good if it cannot start), output is
+//!   *synchronous*: whoever queues output takes the transmitter if it is free and writes out the
+//!   whole ring ([`write_out`]); if it is taken, its holder writes the new output too (a holder
+//!   gives the transmitter up only under the lock, on finding the ring empty).
+//! * Power off, reset and panics write out what is queued ([`flush`]).
 
 pub mod pl011;
 #[cfg(feature = "selftest")]
@@ -101,11 +107,22 @@ static ROOM: WaitQueue = WaitQueue::new();
 static FLUSHING: AtomicBool = AtomicBool::new(false);
 /// A flush could not get the console lock (a CPU died holding it): later ones do not wait again.
 static FLUSH_GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// The panic path ran: the other CPUs are stopped, a later flush may take the transmitter.
+static PANICKING: AtomicBool = AtomicBool::new(false);
+/// How long a flush waits for the transmitter's holder (thread context, interrupts enabled),
+/// counted from the last burst written: then it gives up the rest of the output rather than
+/// hang the power off on a holder that does not come back.
+const HOLDER_WAIT_NS: u64 = 1_000_000_000;
+/// In a panic, how long before the transmitter is taken from its holder (stopped with its CPU).
+const PANIC_STEAL_NS: u64 = 2_000_000;
 /// The drain thread gives up the CPU after draining this long without a break (it is
 /// CPU-bound while the ring holds data: every UART register write is a VM exit), so a
 /// flood delays other threads on its CPU by about this much, whatever the scheduling policy.
 const DRAIN_YIELD_NS: u64 = 1_000_000;
 static ROOM_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// The fill level the waiting writers need (the highest any of them waits for): the drain
+/// thread wakes them only once the ring is down to it.
+static ROOM_LEVEL: AtomicUsize = AtomicUsize::new(0);
 
 /// The UART and the transmit ring (bytes not yet written to the UART).
 struct Console {
@@ -120,7 +137,8 @@ struct Console {
     inflight: [u8; FIFO_DEPTH],
     inflight_n: usize,
     /// The drain thread will look at the ring again before it sleeps; else whoever queues
-    /// output wakes it (kernel lines through the transmit interrupt).
+    /// output wakes it ([`Console::kick`], [`Console::wake_drain`]). Set false only by the drain
+    /// thread, under the lock, having seen the transmit interrupt latched.
     drain_awake: bool,
     /// The UART's interrupt mask, as last written.
     imsc: u32,
@@ -237,7 +255,7 @@ impl Console {
     }
 
     /// The drain thread is asleep: wake it through the transmit interrupt (latched: unmasking
-    /// it interrupts at once; see the module documentation).
+    /// it interrupts at once; see [`tx_irq`]). For callers that cannot wake a thread.
     fn kick(&mut self) {
         if self.drain_awake {
             return;
@@ -247,6 +265,12 @@ impl Console {
             self.imsc |= INT_TX;
             uart.set_imsc(self.imsc);
         }
+    }
+
+    /// Whether the drain thread is asleep and the caller must wake it (`DRAIN`, once the lock is
+    /// released): it is counted awake from now on.
+    fn wake_drain(&mut self) -> bool {
+        !core::mem::replace(&mut self.drain_awake, true)
     }
 
     /// Takes one FIFO burst off the ring into `out` (LF -> CRLF); returns its length.
@@ -280,8 +304,8 @@ impl Console {
 
     /// Claims the transmitter with one burst, unless the ring is empty or (`steal` aside) the
     /// transmitter is taken. With no UART, the ring is discarded. Stealing the transmitter
-    /// sends its holder's burst again first (bytes it wrote already come out twice: better than
-    /// losing those a stopped CPU held).
+    /// (the panic path only) sends its holder's burst again first (bytes it wrote already come
+    /// out twice: better than losing those a stopped CPU held).
     fn claim(&mut self, out: &mut [u8; FIFO_DEPTH], steal: bool) -> Claim {
         let busy = TX_BUSY.load(Ordering::Acquire);
         if busy
@@ -301,19 +325,33 @@ impl Console {
         if self.idle() {
             return Claim::Idle;
         }
-        let Some(uart) = self.uart else {
-            self.stats.sent += self.len as u64;
-            self.head = (self.head + self.len) % TX_RING;
-            self.len = 0;
-            self.pending_lf = false;
-            QUEUED.store(0, Ordering::Release);
-            return Claim::Idle;
-        };
         TX_BUSY.store(true, Ordering::Relaxed);
+        match self.next_burst(out) {
+            Some((uart, n)) => Claim::Got(uart, n),
+            None => Claim::Idle,
+        }
+    }
+
+    /// The transmitter's holder takes its next burst. On finding the ring empty it gives the
+    /// transmitter up, here under the lock, so output queued while it held it was left to it
+    /// ([`write_out`]) and is in this ring. With no UART, the ring is discarded.
+    fn next_burst(&mut self, out: &mut [u8; FIFO_DEPTH]) -> Option<(Pl011, usize)> {
+        let uart = match self.uart {
+            Some(u) if !self.idle() => u,
+            _ => {
+                self.stats.sent += self.len as u64;
+                self.head = (self.head + self.len) % TX_RING;
+                self.len = 0;
+                self.pending_lf = false;
+                QUEUED.store(0, Ordering::Release);
+                TX_BUSY.store(false, Ordering::Release);
+                return None;
+            }
+        };
         let n = self.take_burst(out);
         self.inflight = *out;
         self.inflight_n = n;
-        Claim::Got(uart, n)
+        Some((uart, n))
     }
 }
 
@@ -326,37 +364,85 @@ enum Claim {
     Got(Pl011, usize),
 }
 
-/// Writes a claimed burst (polling for FIFO room: early boot, [`flush`], an overflowing line)
-/// and releases the transmitter.
+/// Writes a claimed burst, polling for FIFO room (early boot, [`flush`], an overflowing line;
+/// QEMU's FIFO is never busy). The caller then releases the transmitter or goes on with it.
 fn send_polled(uart: Pl011, b: &[u8]) {
     while !uart.tx_empty() {
         core::hint::spin_loop();
     }
     uart.write_fifo(b);
-    TX_BUSY.store(false, Ordering::Release);
 }
 
-/// Writes one burst if there is output and the transmitter is free (polling the FIFO);
-/// else waits for the transmitter, giving up the CPU if `may_yield`. Returns `false` once the
-/// ring is empty.
-fn transmit_burst(may_yield: bool) -> bool {
+/// Gives up the CPU if there is a scheduler to give it to (a holder of the transmitter may be a
+/// thread this one preempted).
+fn pause() {
+    if crate::sched::is_started() {
+        yield_cpu();
+    }
+    core::hint::spin_loop();
+}
+
+/// Asynchronous output, thread context with interrupts enabled (only): writes one burst if
+/// there is output and the transmitter is free; else waits for the transmitter, giving up the
+/// CPU. Returns `false` once the ring is empty.
+fn transmit_burst() -> bool {
     let mut buf = [0; FIFO_DEPTH];
     let claim = lock().claim(&mut buf, false);
     match claim {
         Claim::Idle => false,
         Claim::Busy => {
-            // Its holder may be a thread this one preempted.
             while TX_BUSY.load(Ordering::Acquire) {
-                if may_yield {
-                    yield_cpu();
-                }
-                core::hint::spin_loop();
+                pause();
             }
             true
         }
         Claim::Got(uart, n) => {
             send_polled(uart, &buf[..n]);
+            TX_BUSY.store(false, Ordering::Release);
             true
+        }
+    }
+}
+
+/// Synchronous output (no drain thread): unless the transmitter is taken, takes it and writes
+/// out everything queued, the line just queued included ([`write_held`]). If it is taken, the
+/// output is left to its holder, which writes until it finds the ring empty: this never waits.
+/// Interrupts as the caller has them (early boot: masked or not, as before the drain thread).
+fn write_out(mut c: Held) {
+    let mut buf = [0; FIFO_DEPTH];
+    if let Claim::Got(uart, n) = c.claim(&mut buf, false) {
+        drop(c);
+        write_held(uart, &mut buf, n);
+    }
+}
+
+/// Writes the claimed burst in `buf`, then the rest of the ring a burst at a time, the lock
+/// taken only to take each, until [`Console::next_burst`] finds it empty and releases the
+/// transmitter.
+#[inline(never)]
+fn write_held(uart: Pl011, buf: &mut [u8; FIFO_DEPTH], n: usize) {
+    let mut next = Some((uart, n));
+    while let Some((uart, n)) = next {
+        send_polled(uart, &buf[..n]);
+        next = lock().next_burst(buf);
+    }
+}
+
+/// Thread context, interrupts enabled (no spinlock held): makes room for `need` bytes.
+/// Asynchronous output: writes bursts itself (with the drain thread: whoever has the
+/// transmitter), interrupts enabled in between. Synchronous: returns once the transmitter is
+/// free (the caller then writes the ring out), waiting for its holder meanwhile.
+#[cold]
+#[inline(never)]
+fn make_room(need: usize, sync: bool) {
+    while QUEUED.load(Ordering::Acquire) + need > TX_RING {
+        if sync {
+            if !TX_BUSY.load(Ordering::Acquire) {
+                return;
+            }
+            pause();
+        } else if !transmit_burst() {
+            return;
         }
     }
 }
@@ -400,7 +486,8 @@ fn first_line(b: &[u8]) -> usize {
 enum Body<'a> {
     /// Formatted already, newline included.
     Text(&'a [u8]),
-    /// To be formatted under the lock (too long for a [`LineBuf`]); a newline follows.
+    /// To be formatted under the lock (too long for a [`LineBuf`]); a newline follows. Its
+    /// length was measured: the caller made room for it first.
     Fmt(fmt::Arguments<'a>),
 }
 
@@ -410,20 +497,21 @@ const LINE_BUF: usize = 256;
 const HEADER_MAX: usize = 32;
 
 /// A kernel line's body, formatted with the lock not held (the lock is held only to copy it).
+/// A longer one is measured: `len` counts on past the buffer, `n` stops at what it holds.
 struct LineBuf {
     b: [u8; LINE_BUF],
     n: usize,
+    len: usize,
 }
 
 impl Write for LineBuf {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let s = s.as_bytes();
-        let end = self.n + s.len();
-        if end > LINE_BUF {
-            return Err(fmt::Error);
+        self.len += s.len();
+        if self.len <= LINE_BUF {
+            self.b[self.n..self.len].copy_from_slice(s);
+            self.n = self.len;
         }
-        self.b[self.n..end].copy_from_slice(s);
-        self.n = end;
         Ok(())
     }
 }
@@ -591,10 +679,13 @@ pub fn early_init(fdt: Option<&Fdt>) {
 /// it returns, so no output can hit the old mapping after it disappears.
 pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {
     let mut c = lock();
-    // A transmitter writes through the old mapping with the lock released.
-    while TX_BUSY.load(Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
+    // A holder of the transmitter writes through the old mapping with the lock released. There
+    // is none: this runs once, on the boot CPU before any other CPU, interrupt or thread, and a
+    // synchronous holder finishes before it returns.
+    assert!(
+        !TX_BUSY.load(Ordering::Acquire),
+        "console: the transmitter is held across the page-table switch"
+    );
     switch();
     RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
     c.uart = Some(Pl011::new(regs));
@@ -629,49 +720,53 @@ fn header(w: &mut impl Write, level: Level) -> fmt::Result {
 
 /// Queues a kernel line (see the module documentation for what happens when it does not fit).
 fn emit(level: Option<Level>, args: fmt::Arguments) {
-    // Interrupts enabled: thread context with no spinlock held, so this caller may write bursts
-    // itself while the ring is full (with interrupts enabled in between).
+    // Interrupts enabled: thread context with no spinlock held, so this caller may wake the
+    // drain thread, and write bursts itself while the ring is full (with interrupts enabled in
+    // between).
     let may_wait = cpu::irqs_enabled();
     // The body is formatted first, with the lock not held; the header under it, so timestamps
     // follow the order of the lines.
     let mut text = LineBuf {
         b: [0; LINE_BUF],
         n: 0,
+        len: 0,
     };
-    let short = text.write_fmt(args).is_ok() && (level.is_none() || text.write_str("\n").is_ok());
-    let (body, need) = if short {
+    let _ = text.write_fmt(args);
+    if level.is_some() {
+        let _ = text.write_str("\n");
+    }
+    let (body, need) = if text.len <= LINE_BUF {
         (Body::Text(&text.b[..text.n]), HEADER_MAX + text.n)
     } else {
-        (Body::Fmt(args), TX_RING)
+        (Body::Fmt(args), (HEADER_MAX + text.len).min(TX_RING))
     };
     loop {
         let mut c = lock();
         c.report_dropped();
         let sync = !ASYNC.load(Ordering::Acquire);
         if c.try_line(level, body) {
-            if !sync {
-                c.kick();
-            }
-            drop(c);
             if sync {
-                while transmit_burst(false) {}
+                write_out(c);
+            } else if !may_wait {
+                c.kick();
+            } else if c.wake_drain() {
+                drop(c);
+                DRAIN.wake_all();
             }
             return;
         }
-        if !sync && !may_wait {
+        if sync && !TX_BUSY.load(Ordering::Acquire) {
+            // Writes the whole ring out: the line fits next time round.
+            write_out(c);
+            continue;
+        }
+        if !may_wait {
             c.dropped += 1;
             c.stats.dropped += 1;
             return;
         }
         drop(c);
-        // Write bursts until there is room (a long line: until the ring is empty); the lock is
-        // taken again only then.
-        loop {
-            let sent = transmit_burst(!sync);
-            if !sent || QUEUED.load(Ordering::Acquire) + need <= TX_RING {
-                break;
-            }
-        }
+        make_room(need, sync);
     }
 }
 
@@ -689,27 +784,27 @@ pub fn write_raw(args: fmt::Arguments) {
 }
 
 /// Writes raw bytes (userspace console output: arbitrary, possibly non-UTF-8 data). Thread
-/// context: once output is asynchronous, blocks while the ring is full; gives up early (and
-/// returns how much it queued) if the calling process is being killed.
+/// context: blocks while the ring is full; gives up early (and returns how much it queued) if
+/// the calling process is being killed.
 pub fn write_bytes(b: &[u8]) -> usize {
-    if !ASYNC.load(Ordering::Acquire) {
-        // Early boot: written out before returning.
-        let mut done = 0;
-        while done < b.len() {
-            done += lock().push(&b[done..], TX_RING);
-            while transmit_burst(false) {}
-        }
-        return b.len();
-    }
     let mut done = 0;
     while done < b.len() {
-        let (n, wake) = {
-            let mut c = lock();
-            let n = c.push(&b[done..], USER_LIMIT);
-            let wake = n > 0 && !c.drain_awake;
-            c.drain_awake |= wake;
-            (n, wake)
-        };
+        let mut c = lock();
+        if !ASYNC.load(Ordering::Acquire) {
+            let n = c.push(&b[done..], TX_RING);
+            write_out(c);
+            done += n;
+            if n == 0 {
+                if crate::proc::current_should_stop() {
+                    break;
+                }
+                make_room(first_line(&b[done..]).min(TX_RING), true);
+            }
+            continue;
+        }
+        let n = c.push(&b[done..], USER_LIMIT);
+        let wake = n > 0 && c.wake_drain();
+        drop(c);
         if wake {
             DRAIN.wake_all();
         }
@@ -724,12 +819,19 @@ pub fn write_bytes(b: &[u8]) -> usize {
             let want = first_line(rest)
                 .max(rest.len().min(USER_LIMIT / 4))
                 .min(USER_LIMIT);
-            ROOM_WAITERS.fetch_add(1, Ordering::AcqRel);
+            let level = USER_LIMIT - want;
+            // Sequentially consistent with the drain thread's fence: it sees this waiter, or
+            // this waiter sees the room it made.
+            ROOM_WAITERS.fetch_add(1, Ordering::SeqCst);
+            ROOM_LEVEL.fetch_max(level, Ordering::SeqCst);
             ROOM.wait_until(|| {
-                QUEUED.load(Ordering::Acquire) + want <= USER_LIMIT
-                    || crate::proc::current_should_stop()
+                QUEUED.load(Ordering::SeqCst) <= level || crate::proc::current_should_stop()
             });
-            ROOM_WAITERS.fetch_sub(1, Ordering::AcqRel);
+            // The last waiter out resets the level. A writer that registered meanwhile may lose
+            // its level: it is then woken when the ring is empty, later than it could have been.
+            if ROOM_WAITERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                ROOM_LEVEL.store(0, Ordering::SeqCst);
+            }
         }
     }
     done
@@ -793,7 +895,9 @@ fn drain_thread() {
         let mut since = crate::time::now_ns();
         loop {
             if FLUSHING.load(Ordering::Acquire) {
-                break;
+                // A flush writes the output now: for good (power off), or until a test ends it.
+                DRAIN.wait_until(|| !FLUSHING.load(Ordering::Acquire));
+                continue;
             }
             if crate::time::now_ns().saturating_sub(since) >= DRAIN_YIELD_NS {
                 yield_cpu();
@@ -832,30 +936,50 @@ fn drain_thread() {
                     continue;
                 }
             }
-            if ROOM_WAITERS.load(Ordering::Acquire) != 0
-                && QUEUED.load(Ordering::Acquire) <= USER_LIMIT * 3 / 4
+            // Pairs with the writers' sequentially consistent registration.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if ROOM_WAITERS.load(Ordering::Relaxed) != 0
+                && QUEUED.load(Ordering::Relaxed) <= ROOM_LEVEL.load(Ordering::Relaxed)
             {
-                ROOM.wake_all();
+                wake_writers();
             }
         }
-        if ROOM_WAITERS.load(Ordering::Acquire) != 0 {
-            ROOM.wake_all();
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if ROOM_WAITERS.load(Ordering::Relaxed) != 0 {
+            wake_writers();
         }
-        DRAIN.wait_until(|| {
-            QUEUED.load(Ordering::Acquire) != 0 && !FLUSHING.load(Ordering::Acquire)
-        });
+        DRAIN.wait_until(|| QUEUED.load(Ordering::Acquire) != 0);
     }
 }
 
+/// Times the drain thread woke the writers waiting for room (self-tests).
+#[cfg(feature = "selftest")]
+static ROOM_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn wake_writers() {
+    #[cfg(feature = "selftest")]
+    ROOM_WAKES.fetch_add(1, Ordering::Relaxed);
+    ROOM.wake_all();
+}
+
 /// UART interrupt, transmit side (IRQ context): the FIFO has room again, or a kernel line
-/// kicked the drain thread.
+/// kicked the drain thread. Masks the interrupt and wakes the thread; it does not clear it.
+///
+/// Invariant: while `drain_awake` is false (the thread asleep, or past its last look at the
+/// ring), the transmit interrupt is latched (RIS.TX), so a kick, which unmasks it, interrupts
+/// at once. The thread sets `drain_awake` false only under the lock, having read RIS.TX set;
+/// the only code that clears RIS.TX is [`wait_for_room`], which the thread runs while awake
+/// (and which leaves it to look at the ring again before it sleeps). Clearing it here broke
+/// that: a kick's interrupt delivered late, after the thread had written the line, slept again
+/// and been counted asleep, cleared the latch, so the next kick raised nothing and the thread
+/// was counted awake while asleep: output stopped for good. A late interrupt is now harmless:
+/// it wakes the thread, which finds nothing to do (wake-ups are sticky, conditions re-checked).
 pub fn tx_irq() {
     let mut c = lock();
     let Some(uart) = c.uart else { return };
     if c.imsc & INT_TX == 0 || !uart.tx_irq_pending() {
         return;
     }
-    uart.clear_tx_irq();
     c.imsc &= !INT_TX;
     uart.set_imsc(c.imsc);
     drop(c);
@@ -875,19 +999,32 @@ pub fn start_async() {
 /// Writes everything queued (power off, reset): the drain thread stops for good. A burst at a
 /// time, the lock held only to take it, interrupts as the caller had them.
 pub fn flush() {
-    flush_inner(false);
+    flush_inner(PANICKING.load(Ordering::Acquire));
 }
 
 /// [`flush`]. Gives up if the console lock cannot be had for 500 ms (a CPU died holding it, or
-/// this CPU panicked inside a console call). Takes the transmitter from a holder that does not
-/// release it in time (in a panic, the other CPUs are stopped: 2 ms). Writes at most what was
-/// queued plus a ring's worth, so output that keeps coming cannot hold up the power off.
+/// this CPU panicked inside a console call). Writes at most what was queued plus a ring's worth,
+/// so output that keeps coming cannot hold up the power off.
+///
+/// The transmitter's holder: in a panic the other CPUs are stopped and a holder among them is
+/// not coming back, so after [`PANIC_STEAL_NS`] its burst is taken and sent again. Otherwise the
+/// holder is alive, only slow (a data register write the host holds up): taking its burst would
+/// put those bytes out twice, in the middle of later output. A flush waits for it, giving up the
+/// CPU, for up to [`HOLDER_WAIT_NS`] since the last burst, then gives up the rest of the output
+/// (a holder that never comes back must not hang the power off); with interrupts masked it does
+/// not wait at all (the holder may be the thread this CPU interrupted). Callers today flush in
+/// thread context with interrupts enabled (power off, reset, the self-test runner) or panic.
 fn flush_inner(panicking: bool) {
     if FLUSH_GAVE_UP.load(Ordering::Acquire) {
         return;
     }
     FLUSHING.store(true, Ordering::Release);
-    let steal_after = if panicking { 2_000_000 } else { 100_000_000 };
+    let may_wait = cpu::irqs_enabled();
+    let holder_wait = match (panicking, may_wait) {
+        (true, _) => u64::MAX,
+        (false, true) => HOLDER_WAIT_NS,
+        (false, false) => 0,
+    };
     let mut buf = [0; FIFO_DEPTH];
     let mut budget = None;
     let mut since = crate::time::now_ns();
@@ -895,31 +1032,40 @@ fn flush_inner(panicking: bool) {
     let mut attempts = 0u32;
     loop {
         let waited = crate::time::now_ns().saturating_sub(since);
-        let claim = match try_lock() {
-            Some(mut c) => {
-                let left = *budget.get_or_insert(c.len + TX_RING);
-                if left == 0 {
-                    return;
-                }
-                let before = c.len;
-                let claim = c.claim(&mut buf, waited >= steal_after || attempts >= 10_000_000);
-                budget = Some(left.saturating_sub(before - c.len));
-                claim
-            }
-            None if waited >= 500_000_000 || attempts >= 100_000_000 => {
+        let Some(mut c) = try_lock() else {
+            if waited >= 500_000_000 || attempts >= 100_000_000 {
                 FLUSH_GAVE_UP.store(true, Ordering::Release);
                 return;
             }
-            None => Claim::Busy,
+            attempts += 1;
+            core::hint::spin_loop();
+            continue;
         };
+        let left = *budget.get_or_insert(c.len + TX_RING);
+        if left == 0 {
+            return;
+        }
+        let before = c.len;
+        let steal = panicking && (waited >= PANIC_STEAL_NS || attempts >= 10_000_000);
+        let claim = c.claim(&mut buf, steal);
+        budget = Some(left.saturating_sub(before - c.len));
+        drop(c);
         match claim {
             Claim::Idle => return,
             Claim::Busy => {
+                if waited >= holder_wait || (!panicking && attempts >= 10_000_000) {
+                    return;
+                }
                 attempts += 1;
-                core::hint::spin_loop();
+                if may_wait && !panicking {
+                    pause();
+                } else {
+                    core::hint::spin_loop();
+                }
             }
             Claim::Got(uart, n) => {
                 send_polled(uart, &buf[..n]);
+                TX_BUSY.store(false, Ordering::Release);
                 since = crate::time::now_ns();
                 attempts = 0;
             }
@@ -965,6 +1111,7 @@ pub fn stats() -> Stats {
 pub fn panic_write(args: fmt::Arguments) {
     static FLUSHED: AtomicBool = AtomicBool::new(false);
     if !FLUSHED.swap(true, Ordering::AcqRel) {
+        PANICKING.store(true, Ordering::Release);
         flush_inner(true);
     }
     let base = RAW_BASE.load(Ordering::Acquire);

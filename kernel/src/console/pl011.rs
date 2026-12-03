@@ -108,6 +108,8 @@ impl Pl011 {
     /// waits until the writes are complete: the next burst may come from another CPU.
     pub fn write_fifo(&self, b: &[u8]) {
         debug_assert!(b.len() <= FIFO_DEPTH);
+        #[cfg(feature = "selftest")]
+        super::tests::writing(b);
         for &c in b {
             self.regs.write32(DR, c as u32);
         }

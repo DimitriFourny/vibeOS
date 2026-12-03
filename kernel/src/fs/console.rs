@@ -25,6 +25,9 @@ pub struct Console {
 }
 
 static CONSOLE: Once<Arc<Console>> = Once::new();
+/// The UART's interrupt, once registered (self-tests hold it back at the interrupt controller).
+#[cfg(feature = "selftest")]
+static INTID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 
 impl Console {
     /// Non-blocking read: `SHOULD_WAIT` if no input is buffered.
@@ -118,9 +121,18 @@ pub fn init() {
         );
         return;
     }
+    #[cfg(feature = "selftest")]
+    INTID.store(spec.intid, core::sync::atomic::Ordering::Relaxed);
     crate::console::rx_enable();
     // With the interrupt available, output can be drained by a thread that sleeps on it.
     crate::console::start_async();
+}
+
+/// Self-tests: the UART's interrupt, if registered.
+#[cfg(feature = "selftest")]
+pub fn uart_intid() -> Option<u32> {
+    let i = INTID.load(core::sync::atomic::Ordering::Relaxed);
+    (i != u32::MAX).then_some(i)
 }
 
 /// The console object, if console input is available.
