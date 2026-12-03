@@ -755,20 +755,21 @@ const STOPPED: &[u8] =
 ktest!(
     fn flush_waits_for_a_live_holder() {
         // A holder of the transmitter whose data register write takes long (the host's end of
-        // the serial line full) is alive: a flush (power off) waits for it. Taking its burst
-        // and sending it again would put those bytes out twice, in the middle of later output.
-        let cpus: Vec<usize> = percpu::online_cpus().map(|c| c.id()).collect();
-        if !ASYNC.load(Ordering::Acquire) || cpus.len() < 2 {
-            crate::kprint!("  needs asynchronous output and 2 CPUs, skipped\n");
+        // the serial line full, its reader stopped for a while) is alive: a flush (power off)
+        // waits for it, and then writes everything out. Taking its burst and sending it again
+        // would put those bytes out twice, in the middle of later output; giving up would lose
+        // the end of the output (the test runner's verdict, say).
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
             return;
         }
         assert!(drained(5000), "console never drained");
         let from = TAP_END.load(Ordering::Acquire);
         HOLDING.store(false, Ordering::Release);
-        let holder = crate::sched::spawn_on(cpus[1], "ktest-holder", || {
+        let holder = crate::sched::spawn("ktest-holder", || {
             let (uart, buf, n) = hold(LIVE);
             let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_millis(150) {
+            while t0.elapsed() < Duration::from_millis(1500) {
                 core::hint::spin_loop();
             }
             uart.write_fifo(&buf[..n]);
@@ -776,15 +777,25 @@ ktest!(
         })
         .expect("spawn");
         while !HOLDING.load(Ordering::Acquire) {
-            core::hint::spin_loop();
+            crate::sched::sleep(Duration::from_millis(1));
         }
         let t0 = Instant::now();
         super::flush();
         let took = t0.elapsed();
+        let left = (
+            QUEUED.load(Ordering::Acquire),
+            TX_BUSY.load(Ordering::Acquire),
+        );
         holder.join();
         end_flush();
         let out = tapped(from);
         let burst = held();
+        assert_eq!(
+            left,
+            (0, false),
+            "the flush returned after {} ms with output queued or the transmitter held",
+            took.as_millis()
+        );
         assert_eq!(
             occurrences(&out, &burst),
             1,
@@ -797,6 +808,65 @@ ktest!(
             occurrences(&out, &on_the_wire(LIVE)),
             1,
             "the line went out cut"
+        );
+        no_masked_writes();
+    }
+);
+
+const SLOW: &[u8] =
+    b"console-hold: a slow holder's line, one burst at a time 0123456789abcdefghijklmnopqrstuvwxyz\n";
+
+ktest!(
+    fn a_flush_waits_for_a_holder_that_makes_progress() {
+        // The wait for the holder counts from its last progress (a burst taken off the ring),
+        // not from the flush's start: a holder whose every write is slow gets the time it
+        // needs, however long the whole takes.
+        if !ASYNC.load(Ordering::Acquire) {
+            crate::kprint!("  console output is synchronous here, skipped\n");
+            return;
+        }
+        assert!(drained(5000), "console never drained");
+        let from = TAP_END.load(Ordering::Acquire);
+        HOLDING.store(false, Ordering::Release);
+        let holder = crate::sched::spawn("ktest-slowholder", || {
+            let (uart, mut buf, mut n) = hold(SLOW);
+            loop {
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(150) {
+                    core::hint::spin_loop();
+                }
+                uart.write_fifo(&buf[..n]);
+                match super::lock().next_burst(&mut buf) {
+                    Some((_, k)) => n = k,
+                    None => break,
+                }
+            }
+        })
+        .expect("spawn");
+        while !HOLDING.load(Ordering::Acquire) {
+            crate::sched::sleep(Duration::from_millis(1));
+        }
+        set_holder_wait(400_000_000);
+        let t0 = Instant::now();
+        super::flush();
+        let took = t0.elapsed();
+        set_holder_wait(0);
+        let left = (
+            QUEUED.load(Ordering::Acquire),
+            TX_BUSY.load(Ordering::Acquire),
+        );
+        holder.join();
+        end_flush();
+        assert_eq!(
+            left,
+            (0, false),
+            "the flush gave up on a holder making progress after {} ms",
+            took.as_millis()
+        );
+        assert_eq!(
+            occurrences(&tapped(from), &on_the_wire(SLOW)),
+            1,
+            "the slow holder's line did not go out whole, once"
         );
         no_masked_writes();
     }
@@ -820,9 +890,12 @@ ktest!(
         .expect("spawn")
         .join();
         let burst = held();
+        // A second instead of the real wait (tens of seconds).
+        set_holder_wait(1_000_000_000);
         let t0 = Instant::now();
         super::flush();
         let plain = t0.elapsed();
+        set_holder_wait(0);
         let stolen = occurrences(&tapped(from), &burst);
         let t0 = Instant::now();
         super::flush_inner(true);
@@ -851,6 +924,11 @@ ktest!(
         no_masked_writes();
     }
 );
+
+/// How long a plain flush waits for the transmitter's holder (0: the real wait).
+fn set_holder_wait(ns: u64) {
+    super::HOLDER_WAIT_TEST.store(ns, Ordering::Relaxed);
+}
 
 /// Lets the drain thread run again after a test's flush.
 fn end_flush() {

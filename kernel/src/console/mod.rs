@@ -38,7 +38,9 @@
 //!   *synchronous*: whoever queues output takes the transmitter if it is free and writes out the
 //!   whole ring ([`write_out`]); if it is taken, its holder writes the new output too (a holder
 //!   gives the transmitter up only under the lock, on finding the ring empty).
-//! * Power off, reset and panics write out what is queued ([`flush`]).
+//! * Power off, reset and panics write out what is queued ([`flush`]). Outside a panic a flush
+//!   waits up to [`HOLDER_WAIT_NS`] (30 s) for a holder of the transmitter that makes no
+//!   progress (a host not reading the serial line), so the output keeps its last lines.
 
 pub mod pl011;
 #[cfg(feature = "selftest")]
@@ -109,10 +111,16 @@ static FLUSHING: AtomicBool = AtomicBool::new(false);
 static FLUSH_GAVE_UP: AtomicBool = AtomicBool::new(false);
 /// The panic path ran: the other CPUs are stopped, a later flush may take the transmitter.
 static PANICKING: AtomicBool = AtomicBool::new(false);
-/// How long a flush waits for the transmitter's holder (thread context, interrupts enabled),
-/// counted from the last burst written: then it gives up the rest of the output rather than
-/// hang the power off on a holder that does not come back.
-const HOLDER_WAIT_NS: u64 = 1_000_000_000;
+/// How long a flush outside a panic waits for the transmitter's holder while it makes no
+/// progress (no burst taken off the ring): then it gives up the rest of the output rather than
+/// hang the power off on a holder that does not come back. A live holder is stuck that long
+/// only in a data register write the host holds up (its end of the serial line full: a
+/// terminal paused, a reader descheduled or stopped for seconds), so the bound is far above
+/// that: the output then still ends with the last lines (a test runner's verdict).
+const HOLDER_WAIT_NS: u64 = 30_000_000_000;
+/// Self-tests: replaces [`HOLDER_WAIT_NS`] when not 0.
+#[cfg(feature = "selftest")]
+static HOLDER_WAIT_TEST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// In a panic, how long before the transmitter is taken from its holder (stopped with its CPU).
 const PANIC_STEAL_NS: u64 = 2_000_000;
 /// The drain thread gives up the CPU after draining this long without a break (it is
@@ -1003,37 +1011,46 @@ pub fn flush() {
 }
 
 /// [`flush`]. Gives up if the console lock cannot be had for 500 ms (a CPU died holding it, or
-/// this CPU panicked inside a console call). Writes at most what was queued plus a ring's worth,
-/// so output that keeps coming cannot hold up the power off.
+/// this CPU panicked inside a console call). Writes at most what was queued plus a ring's worth
+/// (counting what any transmitter takes off the ring meanwhile), so output that keeps coming
+/// cannot hold up the power off.
 ///
 /// The transmitter's holder: in a panic the other CPUs are stopped and a holder among them is
 /// not coming back, so after [`PANIC_STEAL_NS`] its burst is taken and sent again. Otherwise the
 /// holder is alive, only slow (a data register write the host holds up): taking its burst would
 /// put those bytes out twice, in the middle of later output. A flush waits for it, giving up the
-/// CPU, for up to [`HOLDER_WAIT_NS`] since the last burst, then gives up the rest of the output
-/// (a holder that never comes back must not hang the power off); with interrupts masked it does
-/// not wait at all (the holder may be the thread this CPU interrupted). Callers today flush in
-/// thread context with interrupts enabled (power off, reset, the self-test runner) or panic.
+/// CPU, for up to [`HOLDER_WAIT_NS`] without progress, then gives up the rest of the output. So
+/// the power off cannot hang on the console: a holder that never comes back costs that wait
+/// once, one that makes progress writes at most the budget above; only a data register write of
+/// the flush's own that the host never completes blocks it, and that vCPU is then the host's.
+/// Outside a panic, a flush runs in thread context with interrupts enabled (power off, reset,
+/// the self-test runner): with interrupts masked it could not wait for a holder this CPU
+/// interrupted.
 fn flush_inner(panicking: bool) {
     if FLUSH_GAVE_UP.load(Ordering::Acquire) {
         return;
     }
+    assert!(
+        panicking || cpu::irqs_enabled(),
+        "console: flush with interrupts masked outside a panic"
+    );
     FLUSHING.store(true, Ordering::Release);
-    let may_wait = cpu::irqs_enabled();
-    let holder_wait = match (panicking, may_wait) {
-        (true, _) => u64::MAX,
-        (false, true) => HOLDER_WAIT_NS,
-        (false, false) => 0,
+    let holder_wait = if panicking {
+        u64::MAX
+    } else {
+        holder_wait_ns()
     };
+    // Before the clock is set up, time does not move: attempts bound the waits instead.
+    let clockless = crate::time::frequency() == 0;
     let mut buf = [0; FIFO_DEPTH];
-    let mut budget = None;
+    let mut end = None;
+    let mut seen = u64::MAX;
     let mut since = crate::time::now_ns();
-    // Attempts bound the waits before the clock is set up.
     let mut attempts = 0u32;
     loop {
         let waited = crate::time::now_ns().saturating_sub(since);
         let Some(mut c) = try_lock() else {
-            if waited >= 500_000_000 || attempts >= 100_000_000 {
+            if waited >= 500_000_000 || (clockless && attempts >= 100_000_000) {
                 FLUSH_GAVE_UP.store(true, Ordering::Release);
                 return;
             }
@@ -1041,26 +1058,31 @@ fn flush_inner(panicking: bool) {
             core::hint::spin_loop();
             continue;
         };
-        let left = *budget.get_or_insert(c.len + TX_RING);
-        if left == 0 {
+        let end = *end.get_or_insert(c.stats.sent + (c.len + TX_RING) as u64);
+        if c.stats.sent >= end {
             return;
         }
-        let before = c.len;
-        let steal = panicking && (waited >= PANIC_STEAL_NS || attempts >= 10_000_000);
+        if c.stats.sent != seen {
+            // The holder (or this flush) took a burst off the ring: it is making progress.
+            since = crate::time::now_ns();
+            attempts = 0;
+        }
+        let steal =
+            panicking && (waited >= PANIC_STEAL_NS || (clockless && attempts >= 10_000_000));
         let claim = c.claim(&mut buf, steal);
-        budget = Some(left.saturating_sub(before - c.len));
+        seen = c.stats.sent;
         drop(c);
         match claim {
             Claim::Idle => return,
             Claim::Busy => {
-                if waited >= holder_wait || (!panicking && attempts >= 10_000_000) {
+                if waited >= holder_wait || (clockless && attempts >= 10_000_000) {
                     return;
                 }
                 attempts += 1;
-                if may_wait && !panicking {
-                    pause();
-                } else {
+                if panicking {
                     core::hint::spin_loop();
+                } else {
+                    pause();
                 }
             }
             Claim::Got(uart, n) => {
@@ -1071,6 +1093,14 @@ fn flush_inner(panicking: bool) {
             }
         }
     }
+}
+
+fn holder_wait_ns() -> u64 {
+    #[cfg(feature = "selftest")]
+    if let ns @ 1.. = HOLDER_WAIT_TEST.load(Ordering::Relaxed) {
+        return ns;
+    }
+    HOLDER_WAIT_NS
 }
 
 /// Enables UART receive interrupts.
