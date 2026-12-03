@@ -578,6 +578,117 @@ ktest!(
     }
 );
 
+static ABA_STARTED: AtomicUsize = AtomicUsize::new(0);
+static ABA_DONE: AtomicUsize = AtomicUsize::new(0);
+
+/// A writer of `writes` 8 KiB lines (each needs the ring down to 4095 bytes).
+fn aba_writer(writes: usize) -> crate::sched::JoinHandle {
+    crate::sched::spawn("ktest-abawriter", move || {
+        let mut line = alloc::vec![b'x'; 8192];
+        line.push(b'\n');
+        for _ in 0..writes {
+            ABA_STARTED.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(write_bytes(&line), line.len());
+            ABA_DONE.fetch_add(1, Ordering::AcqRel);
+        }
+    })
+    .expect("spawn")
+}
+
+fn wait_for(what: &str, ms: u64, mut cond: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !cond() {
+        assert!(
+            t0.elapsed() < Duration::from_millis(ms),
+            "waited {ms} ms for {what}: {}",
+            state()
+        );
+        crate::sched::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The drain thread is held between its look at the armed level and its clearing of it (a
+/// preemption there). Meanwhile the first writer in line finds the room there without being
+/// woken (its condition held when it looked, or a spurious wake-up), queues its line and
+/// leaves, and the same level is armed again: by the same writer for its next line
+/// (`writers` 1), or by the next writer in line (`writers` 2). The drain thread's late
+/// clearing must not leave that writer asleep with no level armed: the ring empties and
+/// nothing would wake it, nor anyone behind it, ever.
+fn the_level_survives_a_late_clearing(writers: usize) {
+    if !ASYNC.load(Ordering::Acquire) {
+        crate::kprint!("  console output is synchronous here, skipped\n");
+        return;
+    }
+    assert!(drained(5000), "console never drained");
+    let total = 2;
+    ABA_STARTED.store(0, Ordering::Release);
+    ABA_DONE.store(0, Ordering::Release);
+    HOLDING.store(false, Ordering::Release);
+    let (uart, buf, n) = hold(b"console-aba: the transmitter held while the ring fills\n");
+    let mut filler = [b'.'; 64];
+    filler[63] = b'\n';
+    while super::lock().push(&filler, super::USER_LIMIT) != 0 {}
+    let mut threads = alloc::vec![aba_writer(if writers == 1 { 2 } else { 1 })];
+    wait_for("the first writer to wait for room", 5000, || {
+        waiting_level().is_some()
+    });
+    if writers == 2 {
+        threads.push(aba_writer(1));
+        wait_for("the second writer to line up", 5000, || {
+            ABA_STARTED.load(Ordering::Acquire) == 2
+        });
+        crate::sched::sleep(Duration::from_millis(5));
+    }
+    super::ROOM_PARK.store(1, Ordering::Release);
+    uart.write_fifo(&buf[..n]);
+    TX_BUSY.store(false, Ordering::Release);
+    // The ring was filled behind the drain thread's back.
+    let wake = super::lock().wake_drain();
+    if wake {
+        super::DRAIN.wake_all();
+    }
+    wait_for("the drain thread to reach the clearing", 5000, || {
+        super::ROOM_PARK.load(Ordering::Acquire) == 2
+    });
+    super::ROOM.wake_all();
+    wait_for("the first line", 2000, || {
+        ABA_DONE.load(Ordering::Acquire) >= 1
+    });
+    // The first writer's level may still be armed: wait for the next write to queue on `ROOM`
+    // (it arms as it does), then for it to go to sleep.
+    wait_for("the level armed again", 2000, || {
+        ABA_STARTED.load(Ordering::Acquire) == total && super::ROOM.has_waiters()
+    });
+    crate::sched::sleep(Duration::from_millis(5));
+    super::ROOM_PARK.store(0, Ordering::Release);
+    let t0 = Instant::now();
+    while ABA_DONE.load(Ordering::Acquire) < total {
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "the writer waiting for room was never woken (level {:?}): {}",
+            waiting_level(),
+            state()
+        );
+        crate::sched::sleep(Duration::from_millis(1));
+    }
+    for t in threads {
+        t.join();
+    }
+    assert!(drained(5000), "console never drained");
+}
+
+ktest!(
+    fn a_late_clearing_does_not_strand_a_writer_that_armed_again() {
+        the_level_survives_a_late_clearing(1);
+    }
+);
+
+ktest!(
+    fn a_late_clearing_does_not_strand_the_next_writer_in_line() {
+        the_level_survives_a_late_clearing(2);
+    }
+);
+
 // ---- what reaches the data register ---------------------------------------------------------
 
 /// The last bytes written to the UART's data register (through `Pl011::write_fifo`).
@@ -1210,7 +1321,7 @@ fn set_holder_wait(ns: u64) {
 
 /// The fill level the writer waiting for room waits for, if one does.
 fn waiting_level() -> Option<usize> {
-    super::ROOM_LEVEL.load(Ordering::Acquire).checked_sub(1)
+    ((super::ROOM_LEVEL.load(Ordering::Acquire) & super::LEVEL_MASK) as usize).checked_sub(1)
 }
 
 /// Wake-ups of writers waiting for room so far.

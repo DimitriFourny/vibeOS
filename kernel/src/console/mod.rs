@@ -25,7 +25,7 @@
 //!   giving up the CPU; the panic path, where the other CPUs are stopped, takes it.
 //! * Userspace output ([`write_bytes`]) blocks while the ring is full (back-pressure); it may
 //!   use only [`USER_LIMIT`] bytes of it, the rest is kept for kernel lines. Writers that find
-//!   no room are served first come, first served, each woken a bounded number of times.
+//!   no room are served first come, first served (see *Userspace writers* below).
 //! * Kernel lines never block or sleep. A line in thread context with interrupts enabled wakes
 //!   the drain thread itself if it sleeps; one logged with interrupts masked (under a run-queue
 //!   lock, say) unmasks the UART's transmit interrupt instead, whose handler wakes it (interrupt
@@ -52,6 +52,49 @@
 //! * Power off, reset and panics write out what is queued ([`flush`]). Outside a panic a flush
 //!   waits up to [`HOLDER_WAIT_NS`] (30 s) for a holder of the transmitter that makes no
 //!   progress (a host not reading the serial line), so the output keeps its last lines.
+//!
+//! # Userspace writers
+//! Writers that find no room take a ticket and line up: the first in line (the *head*) waits
+//! on [`ROOM`] for the ring to come down to the fill level it needs, the others on [`LINE`] for
+//! their turn ([`ROOM_TURN`]). The head *arms* its level in [`ROOM_LEVEL`] and the drain thread,
+//! after every burst it writes out and before it sleeps ([`room_made`]), wakes it and clears
+//! the word once the ring is down to that level. The invariant:
+//!
+//! **A head asleep on [`ROOM`] has its level armed (or a wake-up on its way), and an armed
+//! level is followed by a wake-up once the ring is down to it.**
+//! * The head arms its level inside its wait's condition, which [`WaitQueue::wait_until`]
+//!   evaluates after queueing the thread and again after every wake-up: the last thing it does
+//!   before sleeping is arm, then look at [`QUEUED`]. The word is cleared only by the head
+//!   itself as it leaves the line (it does not sleep any more), or by the drain thread's
+//!   compare-and-swap, which is followed by a wake-up of [`ROOM`]: the head was queued before
+//!   it armed, so that wake-up reaches it (wake-ups are sticky) and it arms again.
+//! * Every arming has a new generation in the word's upper bits, so the drain thread's
+//!   compare-and-swap clears only the arming it looked at. Without it, a drain thread preempted
+//!   between its look and its compare-and-swap cleared a later arming of the same level (the
+//!   head arming again after filling the ring, or the next head after the first left) and
+//!   woke no one who needed it: the head slept with nothing armed, the line behind it for good.
+//!   Either defence alone suffices (with the generation the late clearing fails; with the
+//!   arming in the condition it still wakes the head, which arms again); both are kept.
+//! * The arming and the head's look at [`QUEUED`] are sequentially consistent, as is the drain
+//!   thread's fence between the room it made and its look at the word: for every burst, either
+//!   the drain thread sees the latest arming (it wakes the head if the ring is down to the
+//!   level; a compare-and-swap that fails met a newer arming, whose head looked later), or that
+//!   head sees the room the burst made (it does not sleep). The drain thread sleeps only with the
+//!   ring empty, after a last look.
+//! * A woken head that finds too little room (kernel lines took it meanwhile) arms and sleeps
+//!   again; a wake-up for an arming the head has since replaced is only spurious.
+//!
+//! A writer leaves the line when its call returns (done, or killed). Its departure is recorded
+//! at once if it is at most 64 places from the front ([`Console::room_gone`]), and the turn
+//! skips it; a killed writer further back waits for its turn before [`write_bytes`] returns
+//! (it queues nothing; each writer ahead holds the turn for one call).
+//!
+//! Each turn wakes every writer waiting on [`LINE`] (`N` writers in line: `N²` wake-ups in all).
+//! Waking only the next in line would need to know which thread holds which ticket: tickets are
+//! taken under the console lock and threads queue on [`LINE`] after it is released, so its order
+//! is not the tickets' order and [`WaitQueue::wake_one`] could wake the wrong writer and lose the
+//! turn. The writers blocked on the console at once are few, and a woken one only reads
+//! [`ROOM_TURN`] before sleeping again, so the line keeps `wake_all`.
 
 pub mod pl011;
 #[cfg(feature = "selftest")]
@@ -144,9 +187,17 @@ const PANIC_STEAL_NS: u64 = 2_000_000;
 /// CPU-bound while the ring holds data: every UART register write is a VM exit), so a
 /// flood delays other threads on its CPU by about this much, whatever the scheduling policy.
 const DRAIN_YIELD_NS: u64 = 1_000_000;
-/// The fill level the first writer in line waits for, plus one (0: none waits): the drain
-/// thread wakes it once the ring is down to it, and clears it.
-static ROOM_LEVEL: AtomicUsize = AtomicUsize::new(0);
+/// What the first writer in line waits for (0: nothing armed): the fill level plus one in the
+/// low [`LEVEL_BITS`], above them the arming's generation ([`ROOM_ARMS`]). The drain thread
+/// wakes the writer once the ring is down to the level, and clears the word; the generation
+/// makes a clearing that comes late (the drain thread preempted between its look and its
+/// compare-and-swap) fail on a level armed again since, even at the same fill level.
+static ROOM_LEVEL: AtomicU64 = AtomicU64::new(0);
+const LEVEL_BITS: u32 = 16;
+const LEVEL_MASK: u64 = (1 << LEVEL_BITS) - 1;
+const _: () = assert!(USER_LIMIT < LEVEL_MASK as usize);
+/// Armings so far: each one's generation.
+static ROOM_ARMS: AtomicU64 = AtomicU64::new(0);
 /// Mirror of [`Console::room_serving`]: whose turn it is.
 static ROOM_TURN: AtomicU64 = AtomicU64::new(0);
 
@@ -661,8 +712,8 @@ impl Write for LineBuf {
 /// The console lock. Taking and releasing it are not inlined: a dozen call sites, none hot
 /// enough to pay for copies of the lock's code (a release may reschedule). Self-test builds
 /// also measure how long each section keeps it, waiting for it included
-/// ([`take_longest_section`]): the console's own share of the time IRQs are masked, which the
-/// tests bound.
+/// (`take_longest_section`, self-tests): the console's own share of the time IRQs are
+/// masked, which the tests bound.
 #[inline(never)]
 #[cfg_attr(feature = "selftest", track_caller)]
 fn lock() -> Held {
@@ -980,10 +1031,11 @@ pub fn write_bytes(b: &[u8]) -> usize {
             continue;
         }
         let level = USER_LIMIT - room_wanted(&b[done..]);
-        // Sequentially consistent with the drain thread's fence: it sees the level, or this
-        // writer sees the room it made.
-        ROOM_LEVEL.store(level + 1, Ordering::SeqCst);
+        // The level is armed (afresh) every time the condition is evaluated, which `wait_until`
+        // does after queueing this thread on `ROOM` and after every wake-up: whatever cleared
+        // it last, this writer never sleeps with it unarmed.
         ROOM.wait_until(|| {
+            arm_level(level);
             QUEUED.load(Ordering::SeqCst) <= level || crate::proc::current_should_stop()
         });
     }
@@ -991,6 +1043,15 @@ pub fn write_bytes(b: &[u8]) -> usize {
         leave_line(t);
     }
     done
+}
+
+/// Arms `level` for the drain thread, with a new generation. Sequentially consistent with the
+/// drain thread's fence ([`room_made`]): it sees this arming, or the writer's next look at
+/// [`QUEUED`] sees the room it made.
+fn arm_level(level: usize) {
+    let generation = ROOM_ARMS.fetch_add(1, Ordering::Relaxed) + 1;
+    let armed = (generation << LEVEL_BITS) | (level as u64 + 1);
+    ROOM_LEVEL.store(armed, Ordering::SeqCst);
 }
 
 /// How much room the first writer in line waits for, `rest` being what it has left to write:
@@ -1139,13 +1200,37 @@ fn room_made() {
     // Pairs with the writer's sequentially consistent store of its level.
     core::sync::atomic::fence(Ordering::SeqCst);
     let armed = ROOM_LEVEL.load(Ordering::Relaxed);
-    if armed != 0
-        && QUEUED.load(Ordering::Relaxed) < armed
+    let wanted = (armed & LEVEL_MASK) as usize;
+    if wanted != 0
+        && QUEUED.load(Ordering::Relaxed) < wanted
+        && {
+            #[cfg(feature = "selftest")]
+            park_before_clearing();
+            true
+        }
         && ROOM_LEVEL
             .compare_exchange(armed, 0, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
         wake_writers(&ROOM);
+    }
+}
+
+/// Self-tests: holds the drain thread in [`room_made`] between its look at the level and its
+/// clearing of it, as a preemption there would: 1 = park at the next clearing, 2 = parked,
+/// anything else = go on.
+#[cfg(feature = "selftest")]
+static ROOM_PARK: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(feature = "selftest")]
+fn park_before_clearing() {
+    if ROOM_PARK
+        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        while ROOM_PARK.load(Ordering::Acquire) == 2 {
+            yield_cpu();
+        }
     }
 }
 
