@@ -258,6 +258,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-archive"
+version = "0.1.0"
+dependencies = [
+ "vibe-flate",
+]
+
+[[package]]
 name = "vibe-crypto"
 version = "0.1.0"
 dependencies = [
@@ -273,6 +280,10 @@ dependencies = [
 
 [[package]]
 name = "vibe-fdt"
+version = "0.1.0"
+
+[[package]]
+name = "vibe-flate"
 version = "0.1.0"
 
 [[package]]

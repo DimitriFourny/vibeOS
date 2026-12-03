@@ -1,0 +1,10 @@
+[package]
+name = "vibe-flate"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]

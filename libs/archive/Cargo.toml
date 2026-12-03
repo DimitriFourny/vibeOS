@@ -1,0 +1,11 @@
+[package]
+name = "vibe-archive"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+vibe-flate = { workspace = true }
