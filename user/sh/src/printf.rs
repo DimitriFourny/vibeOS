@@ -12,6 +12,8 @@
 //! * Escapes in the format: `\\ \a \b \e \f \n \r \t \v \" \'`, `\NNN` (octal, 1 to 3 digits),
 //!   `\xHH` (1 or 2 hex digits).
 //! * The format is reused while arguments remain; missing arguments are empty strings / 0.
+//! * Bounds: widths and precisions above 4096 count as 4096; the output stops with an error
+//!   past [`OUT_MAX`] (16 MiB).
 //! * Numbers: decimal, `0x` hex, leading-`0` octal, a sign, or `'c` (the code of `c`). An
 //!   argument that is not a number prints as the number its valid start spells (0 if none)
 //!   and makes the status 1, with a message.
@@ -20,14 +22,30 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Most bytes one `printf` produces.
+pub const OUT_MAX: usize = 16 << 20;
+
 /// Formats into `out`; returns the first error message (the status is then 1).
 pub fn printf(format: &str, args: &[&str], out: &mut Vec<u8>) -> Option<String> {
     let mut err = None;
     let mut i = 0;
+    let base = out.len();
     loop {
         let start = i;
-        if !once(format.as_bytes(), args, &mut i, out, &mut err) {
-            // `\c`: stop.
+        let more = once(
+            format.as_bytes(),
+            args,
+            &mut i,
+            out,
+            &mut err,
+            base + OUT_MAX,
+        );
+        if out.len() > base + OUT_MAX {
+            out.truncate(base + OUT_MAX);
+            return Some(String::from("printf: output longer than 16 MiB"));
+        }
+        if !more {
+            // `\c` (or the bound): stop.
             break;
         }
         // Reuse the format only while it takes arguments.
@@ -45,6 +63,7 @@ fn once(
     ai: &mut usize,
     out: &mut Vec<u8>,
     err: &mut Option<String>,
+    max: usize,
 ) -> bool {
     let next_arg = |ai: &mut usize| -> Option<&str> {
         let a = args.get(*ai).copied();
@@ -55,6 +74,9 @@ fn once(
     };
     let mut k = 0;
     while k < f.len() {
+        if out.len() > max {
+            return false;
+        }
         match f[k] {
             b'\\' => {
                 k += 1;

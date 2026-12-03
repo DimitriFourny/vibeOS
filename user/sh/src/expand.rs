@@ -32,6 +32,9 @@ use crate::syntax::{Anchor, List, Param, ParamName, ParamOp, Part, Word};
 pub enum ExpError {
     /// A message for the user.
     Msg(String),
+    /// An arithmetic error (a value that is not a number, division by zero...): it ends the
+    /// script in `$((...))` like [`ExpError::Msg`], but only fails `((...))` and `[[ ]]`.
+    Arith(String),
     /// Stopped without a message (Ctrl-C, or an error already reported).
     Abort,
 }
@@ -93,6 +96,14 @@ enum Mode {
     Pattern,
 }
 
+/// Most bytes one command's words may expand to (all its words together): a short script
+/// must not be able to ask for gigabytes (`echo $x$x$x...` with a large `x`).
+pub const EXPAND_MAX: usize = 16 << 20;
+
+fn too_long() -> ExpError {
+    ExpError::Msg(format!("expansion longer than {} MiB", EXPAND_MAX >> 20))
+}
+
 /// One word being built.
 #[derive(Default)]
 struct B {
@@ -102,10 +113,40 @@ struct B {
     /// An active range may hold a wildcard.
     glob: bool,
     quoted: bool,
+    /// Bytes made so far by this expansion (all its words), and whether that passed
+    /// [`EXPAND_MAX`] (then nothing more is added and the expansion fails).
+    total: usize,
+    over: bool,
 }
 
 impl B {
+    /// Whether `n` more bytes may be added (counted when they may).
+    fn room(&mut self, n: usize) -> bool {
+        match self.total.checked_add(n).filter(|&t| t <= EXPAND_MAX) {
+            Some(t) => {
+                self.total = t;
+                true
+            }
+            None => {
+                self.over = true;
+                false
+            }
+        }
+    }
+
+    /// The word so far, finished; the next one starts empty (the count goes on).
+    fn split_off(&mut self, mode: Mode) -> Expanded {
+        let (total, over) = (self.total, self.over);
+        let w = core::mem::take(self).finish(mode);
+        self.total = total;
+        self.over = over;
+        w
+    }
+
     fn lit(&mut self, t: &str, quoted: bool) {
+        if !self.room(t.len()) {
+            return;
+        }
         self.quoted |= quoted;
         if quoted {
             self.text.push_str(t);
@@ -120,15 +161,25 @@ impl B {
     /// A value is never a pattern.
     fn value(&mut self, v: &str, quoted: bool) {
         self.quoted |= quoted;
-        self.text.push_str(v);
+        if self.room(v.len()) {
+            self.text.push_str(v);
+        }
     }
 
     fn number(&mut self, n: i64) {
-        push_i64(&mut self.text, n);
+        if self.room(20) {
+            push_i64(&mut self.text, n);
+        }
     }
 
     fn joined(&mut self, args: &[String], quoted: bool) {
         self.quoted |= quoted;
+        let n = args
+            .iter()
+            .fold(0usize, |s, a| s.saturating_add(a.len() + 1));
+        if !self.room(n) {
+            return;
+        }
         for (i, a) in args.iter().enumerate() {
             if i > 0 {
                 self.text.push(' ');
@@ -202,14 +253,35 @@ pub fn expand_word(w: &Word, env: &mut dyn Env) -> Result<Expanded, ExpError> {
     let mut out = Vec::new();
     let mut b = B::default();
     parts(&mut b, &w.parts, env, Mode::One, &mut out)?;
+    if b.over {
+        return Err(too_long());
+    }
     Ok(b.finish(Mode::One))
 }
 
 /// Expands `w` as command arguments: pushes zero or more words to `out` (vanishing ones
 /// included; the caller drops them).
 pub fn expand_fields(w: &Word, env: &mut dyn Env, out: &mut Vec<Expanded>) -> Result<(), ExpError> {
-    let mut b = B::default();
+    expand_fields_in(w, env, out, &mut 0)
+}
+
+/// [`expand_fields`] for one of a command's words: `used` counts the bytes its words made
+/// so far, against [`EXPAND_MAX`].
+pub fn expand_fields_in(
+    w: &Word,
+    env: &mut dyn Env,
+    out: &mut Vec<Expanded>,
+    used: &mut usize,
+) -> Result<(), ExpError> {
+    let mut b = B {
+        total: *used,
+        ..B::default()
+    };
     parts(&mut b, &w.parts, env, Mode::Fields, out)?;
+    if b.over {
+        return Err(too_long());
+    }
+    *used = b.total;
     out.push(b.finish(Mode::Fields));
     Ok(())
 }
@@ -219,6 +291,9 @@ pub fn expand_pattern(w: &Word, env: &mut dyn Env) -> Result<String, ExpError> {
     let mut out = Vec::new();
     let mut b = B::default();
     parts(&mut b, &w.parts, env, Mode::Pattern, &mut out)?;
+    if b.over {
+        return Err(too_long());
+    }
     Ok(b.pattern())
 }
 
@@ -252,7 +327,7 @@ fn parts(
                 let args = params.get(1..).unwrap_or_default();
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
-                        out.push(core::mem::take(b).finish(mode));
+                        out.push(b.split_off(mode));
                     }
                     // Quoted, present even when empty: "exactly as given"; unquoted, an
                     // empty one vanishes like an empty variable.
@@ -298,7 +373,7 @@ fn parts(
 fn split(b: &mut B, t: &str, mode: Mode, out: &mut Vec<Expanded>) {
     for (i, piece) in t.split([' ', '\t', '\n']).enumerate() {
         if i > 0 {
-            let w = core::mem::take(b).finish(mode);
+            let w = b.split_off(mode);
             if !w.vanishes {
                 out.push(w);
             }
@@ -418,7 +493,7 @@ fn transform(v: &str, p: &Param, env: &mut dyn Env) -> Result<String, ExpError> 
         ParamOp::Replace { all, anchor } => {
             let pat = expand_pattern(&p.word, env)?;
             let rep = expand_word(&p.rep, env)?.text;
-            replace(v, &pat, &rep, all, anchor)
+            try_replace(v, &pat, &rep, all, anchor).ok_or_else(too_long)?
         }
         ParamOp::Case { upper, all } => {
             let mut t = String::with_capacity(v.len());
@@ -518,9 +593,10 @@ fn all_param(
     if mode == Mode::Fields && !joined {
         for (i, a) in list.iter().enumerate() {
             if i > 0 {
-                out.push(core::mem::take(b).finish(mode));
+                out.push(b.split_off(mode));
             }
-            b.value(a, true);
+            // Like `$@`: quoted, every element is a word; unquoted, an empty one vanishes.
+            b.value(a, p.quoted);
         }
     } else {
         b.joined(&list, p.quoted);
@@ -550,10 +626,16 @@ pub fn slice(v: &str, off: i64, len: Option<i64>) -> &str {
 /// `${v/pat/rep}` and its forms: the longest match at the leftmost place (every place when
 /// `all`); an empty match replaces nothing.
 pub fn replace(v: &str, pat: &str, rep: &str, all: bool, anchor: Anchor) -> String {
+    try_replace(v, pat, rep, all, anchor).unwrap_or_default()
+}
+
+/// [`replace`], `None` when the result would pass [`EXPAND_MAX`] (`${x//?/$y}` with large
+/// values multiplies them).
+pub fn try_replace(v: &str, pat: &str, rep: &str, all: bool, anchor: Anchor) -> Option<String> {
     if pat.is_empty() {
-        return String::from(v);
+        return Some(String::from(v));
     }
-    match anchor {
+    Some(match anchor {
         Anchor::Start => match glob::prefix(pat, v, true) {
             Some(n) if n > 0 => [rep, &v[n..]].concat(),
             _ => String::from(v),
@@ -564,6 +646,14 @@ pub fn replace(v: &str, pat: &str, rep: &str, all: bool, anchor: Anchor) -> Stri
         },
         Anchor::Any if !glob::has_wildcards(pat) => {
             let lit = glob::unescape(pat);
+            let n = if all { v.matches(&lit).count() } else { 1 };
+            if rep.len() > lit.len()
+                && n.saturating_mul(rep.len() - lit.len())
+                    .saturating_add(v.len())
+                    > EXPAND_MAX
+            {
+                return None;
+            }
             if all {
                 v.replace(&lit, rep)
             } else {
@@ -575,6 +665,9 @@ pub fn replace(v: &str, pat: &str, rep: &str, all: bool, anchor: Anchor) -> Stri
             let mut out = String::with_capacity(v.len());
             let mut i = 0;
             while let Some((a, b)) = p.find(v, i) {
+                if out.len() + (a - i) + rep.len() > EXPAND_MAX {
+                    return None;
+                }
                 out.push_str(&v[i..a]);
                 out.push_str(rep);
                 i = b;
@@ -585,7 +678,7 @@ pub fn replace(v: &str, pat: &str, rep: &str, all: bool, anchor: Anchor) -> Stri
             out.push_str(&v[i..]);
             out
         }
-    }
+    })
 }
 
 /// The environment of the old closure-based API: no substitutions, no assignments.

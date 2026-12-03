@@ -73,6 +73,10 @@ pub static TESTS: &[Test] = &[
         f: review_fixes,
     },
     Test {
+        name: "shlang::bounds",
+        f: bounds,
+    },
+    Test {
         name: "shlang::long_inputs",
         f: long_inputs,
     },
@@ -114,6 +118,101 @@ fn sh(line: &str) -> Capture {
 
 fn text(c: &Capture) -> &str {
     core::str::from_utf8(&c.output).unwrap_or("<not utf-8>")
+}
+
+/// The third review: limits that end in a message (never in an allocation failure), and what
+/// came with them.
+fn bounds() {
+    table(&[
+        // Brace sequences at the ends of `i64`.
+        (
+            "echo {9223372036854775806..9223372036854775807} {0..9223372036854775807..9223372036854775807} {-9223372036854775808..-9223372036854775807}",
+            "9223372036854775806 9223372036854775807 0 9223372036854775807 -9223372036854775808 -9223372036854775807\n",
+            0,
+        ),
+        // A variable holds at most 4 MiB: doubling it ends with a message, the script goes on.
+        (
+            "x=aaaaaaaaaaaaaaaa; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do x+=$x; done; echo ${#x}",
+            "sh: x: value longer than 4 MiB\n4194304\n",
+            0,
+        ),
+        (
+            "printf -v y '%4000d' $(seq 1 1100); echo st=$? ${#y}",
+            "printf: -v y: value longer than 4 MiB\nst=1 0\n",
+            0,
+        ),
+        // printf: widths stop at 4096, the output at 16 MiB.
+        (
+            "printf '%999999999d|%.999999999f' 1 1 | wc -c",
+            "   8195\n",
+            0,
+        ),
+        // Arithmetic errors fail `[[ ]]` and `(( ))` (status 1), not the script; in `$(( ))`
+        // they end it, as in bash.
+        (
+            "a=12a; if [[ $a -eq 1 ]]; then echo y; else echo n $?; fi; (( 1/0 )); echo st=$?; for ((i=0; i<1/0; i++)); do :; done; echo st=$?",
+            "sh: [[: not a number: '12a'\nn 1\nsh: arithmetic: division by zero\nst=1\nsh: arithmetic: division by zero\nst=1\n",
+            0,
+        ),
+        (
+            "echo $((1/0)); echo after",
+            "sh: arithmetic: division by zero\n",
+            1,
+        ),
+        ("echo $((0x)) $((0x + 1))", "0 1\n", 0),
+        ("exit abc", "exit: abc: numeric argument required\n", 255),
+        (
+            "f() { return x; echo no; }; f; echo st=$?",
+            "return: x: numeric argument required\nst=255\n",
+            0,
+        ),
+        (". /dev/null; echo st=$?", "st=0\n", 0),
+        // Tilde in assignment-like arguments and in `${u:-~}`.
+        (
+            "export P=~/bin:~/x; echo $P a=~ \"b=~\"; f() { local v=~; echo $v; }; f; echo ${u:-~} ${u:-~/y} \"${u:-~}\"",
+            "/data/bin:/data/x a=/data b=~\n/data\n/data /data/y ~\n",
+            0,
+        ),
+        // The defaults are variables once touched.
+        (
+            "HOME+=/x; echo $HOME; unset HOME; echo ${HOME-unset}; cd; echo st=$?",
+            "/data/x\nunset\ncd: HOME not set\nst=1\n",
+            0,
+        ),
+        (
+            "x=$(unset USER; echo ${USER-u}); echo $x $USER; unset PWD; echo ${PWD-u}; cd /bin; echo $PWD",
+            "u vibe\nu\n/bin\n",
+            0,
+        ),
+        // Unquoted `${@:2}` and `${@:-w}` drop empty arguments, as `$@` does.
+        (
+            "set -- a '' b ''; printf '<%s>' ${@:2} ${@:-w}; echo",
+            "<b><a><b>\n",
+            0,
+        ),
+    ]);
+    expect_start(
+        "case a in a) echo 1;& b) echo 2;; esac",
+        "sh: case's ;& and ;;& (fall through, test the next patterns) are not supported",
+        2,
+    );
+    let c = sh("time sleep 0.2; echo st=$?");
+    let t = text(&c);
+    check!(
+        t.starts_with("\nreal\t0m0.") && t.ends_with("s\nst=0\n") && c.code == 0,
+        "time: {t:?}"
+    );
+    // Brace expansion is bounded in bytes too, at parse time (also in a branch never taken).
+    let a = "A".repeat(200);
+    let bomb = format!(
+        "if false; then : {}; fi; echo ran",
+        format!("{{{a},b}}").repeat(14)
+    );
+    expect_start(
+        &bomb,
+        "sh: brace expansion makes more than 8 MiB of words in one script",
+        2,
+    );
 }
 
 /// Runs each `(script, output, status)`; every mismatch is printed before the test fails.
@@ -1339,6 +1438,20 @@ fn ctrl_c_pipelines() {
     until(&mut s, &mut acc, "^C\n");
     s.send(format!("echo st=$?; cat {d}/out; echo end\r").as_bytes());
     until(&mut s, &mut acc, "st=130\nend\n");
+    // Output that is not the shell's own and not written yet when the Ctrl-C comes is
+    // dropped, not written after it (`out.rs`, `flush_out`): the file holds whole 32 KiB
+    // buffers (`echo x` adds 2 bytes; a Ctrl-C right at a buffer's end passes anyway).
+    s.send(format!("while :; do echo x; done > {d}/file\r").as_bytes());
+    vibe_rt::time::sleep(Duration::from_millis(300));
+    s.interrupt();
+    until(&mut s, &mut acc, "^C\n");
+    s.send(b"echo st=$?\r");
+    until(&mut s, &mut acc, "st=130\n");
+    let n = fs::metadata(&format!("{d}/file")).map_or(0, |m| m.size);
+    check!(
+        n > 0 && n.is_multiple_of(32 << 10),
+        "{n} bytes: written after the Ctrl-C"
+    );
     s.close_input();
     check_eq!(s.wait().unwrap(), 0);
     let _ = fs::remove_dir_all(&d);

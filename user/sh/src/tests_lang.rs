@@ -630,10 +630,24 @@ fn arithmetic() {
     ] {
         assert_eq!(
             word1(&format!("echo $(({t}))")),
-            Err(ExpError::msg(e)),
+            Err(ExpError::Arith(String::from(e))),
             "{t:?}"
         );
     }
+    assert_eq!(
+        arith::eval_text(&mut Fake::new(), "12a", "[["),
+        Err(ExpError::Arith(String::from("[[: not a number: '12a'")))
+    );
+    // A bare `0x` is 0; an unbound variable under `set -u` is not an arithmetic error.
+    assert_eq!(word1("echo $((0x))").unwrap().text, "0");
+    assert_eq!(word1("echo $((0x + 2))").unwrap().text, "2");
+    let mut strict = Fake::new();
+    strict.strict = true;
+    let c = one_cmd("echo $((nope + 1))");
+    assert_eq!(
+        expand_word(&c.words[1], &mut strict),
+        Err(ExpError::msg("nope: unbound variable"))
+    );
     assert_eq!(arith::value_number(" -12 "), Some(-12));
     assert_eq!(arith::value_number("1 2"), None);
     assert_eq!(arith::parse_number("99999999999999999999"), None);
@@ -966,9 +980,20 @@ fn bash_parameter_forms() {
         ("echo \"${a[@]}\"", NO_ARRAYS),
         ("echo ${!x}", NO_INDIRECT),
         ("[[ $a =~ ^x ]]", NO_REGEX),
+        ("case a in a) echo 1;& b) echo 2;; esac", NO_FALLTHROUGH),
+        ("case a in a) echo 1;;& *) echo 2;; esac", NO_FALLTHROUGH),
+        ("if false; then case a in a) :;& esac; fi", NO_FALLTHROUGH),
     ] {
         assert_eq!(parse(t), Err(Error::Unsupported(e)), "{t:?}");
     }
+    // `time PIPELINE` (a keyword at the start of a pipeline only).
+    let l = parse("time ! a | b && time c; echo time").unwrap();
+    assert!(l[0].first.time && l[0].first.bang && l[0].first.commands.len() == 2);
+    assert!(l[0].rest[0].1.time);
+    assert!(!l[1].first.time);
+    assert_eq!(args("echo time"), s(&["echo", "time"]));
+    assert!(parse("time").is_err());
+    assert!(parse("time;").is_err());
     assert_eq!(parse("echo ${X:1:2:3}"), Err(Error::BadSubstitution));
     assert_eq!(parse("echo ${X^x}"), Err(Error::BadSubstitution));
     // Helpers.
@@ -1278,6 +1303,27 @@ fn brace_and_tilde_expansion() {
             "echo ~ ~/x a~ \"~\" '~' ~x",
             &["echo", "/h", "/h/x", "a~", "~", "~", "~x"],
         ),
+        // Arguments that look like assignments (`export`, `local`), as bash outside POSIX
+        // mode; quoted, or not a name before `=`: as written.
+        (
+            "export P=~/bin:~/x:~ v=~ w+=~ x='~' y=\"~\" 1a=~ =~ a=b~ $X=~",
+            &[
+                "export",
+                "P=/h/bin:/h/x:/h",
+                "v=/h",
+                "w+=/h",
+                "x=~",
+                "y=~",
+                "1a=~",
+                "=~",
+                "a=b~",
+                "x=~",
+            ],
+        ),
+        (
+            "echo ${E:-~} ${E:-~/z} \"${E:-~}\" ${X:+~} ${E:=~}x",
+            &["echo", "/h", "/h/z", "~", "/h", "/hx"],
+        ),
     ] {
         let mut env = Fake::new();
         env.vars.push((String::from("HOME"), String::from("/h")));
@@ -1291,7 +1337,67 @@ fn brace_and_tilde_expansion() {
         expand_word(&c.assigns[0].1, &mut env).unwrap().text,
         "/h/a:/h/b:c~"
     );
-    // Bounded, with a clear error.
+    // Sequences at the ends of `i64` (no overflow past the last one) and their signs.
+    for (t, want) in [
+        (
+            "echo {9223372036854775806..9223372036854775807}",
+            &["echo", "9223372036854775806", "9223372036854775807"][..],
+        ),
+        (
+            "echo {0..9223372036854775807..9223372036854775807}",
+            &["echo", "0", "9223372036854775807"],
+        ),
+        (
+            "echo {-9223372036854775808..-9223372036854775807}",
+            &["echo", "-9223372036854775808", "-9223372036854775807"],
+        ),
+        (
+            "echo {9223372036854775807..-9223372036854775808..9223372036854775807}",
+            &["echo", "9223372036854775807", "0", "-9223372036854775807"],
+        ),
+        (
+            "echo {-3..3..-2} {-05..5..5}",
+            &["echo", "-3", "-1", "1", "3", "-05", "000", "005"],
+        ),
+    ] {
+        assert_eq!(args(t), s(want), "{t:?}");
+    }
+    // Bounded, with a clear error: words, and bytes (`{A,b}` fourteen times with a 200-character
+    // `A` would be 23 MB; refused before it is made, quickly, also in a branch never taken;
+    // twelve times is 5 MB, made in runs of 8 bytes instead of 50 bytes a character).
+    for t in [
+        "echo {-9223372036854775808..9223372036854775807}",
+        "echo {9223372036854775807..-9223372036854775808}",
+        "echo {-9223372036854775808..9223372036854775807..1}",
+    ] {
+        assert_eq!(parse(t), Err(Error::Unsupported(BRACE_TOO_MANY)), "{t}");
+    }
+    let a = "A".repeat(200);
+    let bomb = |n| {
+        std::format!(
+            "if false; then : {}; fi",
+            std::format!("{{{a},b}}").repeat(n)
+        )
+    };
+    let t = std::time::Instant::now();
+    assert_eq!(
+        parse(&bomb(14)).map(|_| ()),
+        Err(Error::Unsupported(BRACE_TOO_BIG))
+    );
+    assert!(parse(&bomb(12)).is_ok());
+    assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+    let wide = std::format!("echo {{{}1..65536}}", "0".repeat(200));
+    assert_eq!(
+        parse(&wide).map(|_| ()),
+        Err(Error::Unsupported(BRACE_TOO_BIG))
+    );
+    // The budget is the script's: many words that each fit add up.
+    let many = "echo {1..60000}\n".repeat(10);
+    assert_eq!(
+        parse(&many).map(|_| ()),
+        Err(Error::Unsupported(BRACE_TOO_BIG))
+    );
+    assert!(parse(&"echo {1..60000}\n".repeat(2)).is_ok());
     assert!(matches!(
         parse("echo {1..70000}"),
         Err(Error::Unsupported(_))
@@ -1302,4 +1408,60 @@ fn brace_and_tilde_expansion() {
         ),
         Err(Error::Unsupported(_))
     ));
+}
+
+#[test]
+fn expansions_are_bounded() {
+    use crate::expand::{EXPAND_MAX, expand_fields_in, try_replace};
+    let mut env = Fake::new();
+    let mb = "x".repeat(1 << 20);
+    env.set_var("M", &mb).unwrap();
+    // 16 copies fit, 17 do not: in one word, across words, quoted or not.
+    let fits = format!("echo {}", "$M".repeat(16));
+    assert_eq!(args_in(&fits, &mut env)[1].len(), EXPAND_MAX);
+    for text in [
+        format!("echo {}", "$M".repeat(17)),
+        format!("echo \"{}\"", "$M".repeat(17)),
+        format!("echo {}", "$M ".repeat(17)),
+        String::from("echo ${M//?/$M}"),
+    ] {
+        let c = one_cmd(&text);
+        let mut out = Vec::new();
+        let mut used = 0;
+        let r = c
+            .words
+            .iter()
+            .try_for_each(|w| expand_fields_in(w, &mut env, &mut out, &mut used));
+        match r {
+            Err(ExpError::Msg(m)) => assert!(m.contains("longer than 16 MiB"), "{m}"),
+            _ => panic!("{text:.40}: not refused"),
+        }
+    }
+    let one = expand_word(&one_cmd("echo ${M//?/$M}").words[1], &mut env);
+    assert!(one.is_err());
+    // The replacement is refused before it is built.
+    let t = std::time::Instant::now();
+    assert!(try_replace(&mb, "x", &mb, true, Anchor::Any).is_none());
+    assert!(try_replace(&mb, "?", &mb, true, Anchor::Any).is_none());
+    assert!(t.elapsed().as_millis() < 2000);
+    assert_eq!(
+        try_replace("abc", "b", "XY", true, Anchor::Any).as_deref(),
+        Some("aXYc")
+    );
+    // printf: widths and precisions stop at 4096, the output at 16 MiB.
+    let mut o = Vec::new();
+    assert_eq!(printf::printf("%999999999d", &["1"], &mut o), None);
+    assert_eq!(o.len(), 4096);
+    o.clear();
+    assert_eq!(printf::printf("%.999999999f", &["1"], &mut o), None);
+    assert_eq!(o.len(), 4098);
+    o.clear();
+    let many = alloc::vec!["1"; 5000];
+    let e = printf::printf("%4000d", &many, &mut o);
+    assert_eq!(e.as_deref(), Some("printf: output longer than 16 MiB"));
+    assert_eq!(o.len(), printf::OUT_MAX);
+    o.clear();
+    let f = "%4000d".repeat(5000);
+    assert!(printf::printf(&f, &[], &mut o).is_some());
+    assert_eq!(o.len(), printf::OUT_MAX);
 }

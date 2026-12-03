@@ -178,6 +178,7 @@ impl Shell {
                             alloc::rc::Rc::make_mut(&mut self.funcs).remove(*a);
                         } else {
                             self.vars.unset(a);
+                            self.gone |= crate::shell::default_bit(a);
                         }
                     }
                 }
@@ -246,7 +247,7 @@ impl Shell {
             let name = match name.strip_suffix('+') {
                 Some(n) if value.is_some() => {
                     if let Some(v) = &mut value {
-                        v.insert_str(0, self.vars.get(n).unwrap_or(""));
+                        v.insert_str(0, sh::expand::Env::var(self, n).unwrap_or(""));
                     }
                     n
                 }
@@ -263,8 +264,8 @@ impl Shell {
             {
                 value = sh::expand::Env::var(self, name).map(String::from);
             }
-            if self.vars.export(name, value.as_deref()).is_err() {
-                err!(self, "export: {}: invalid value\n", name);
+            if let Err(why) = self.vars.export(name, value.as_deref()) {
+                err!(self, "export: {}: {}\n", name, why);
             }
         }
     }

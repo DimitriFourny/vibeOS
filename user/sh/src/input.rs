@@ -170,12 +170,13 @@ impl Shell {
         }
     }
 
-    /// `read`'s line: without `raw`, a `\` ending a line joins the next one.
+    /// `read`'s line: without `raw`, a `\` ending a line joins the next one, up to
+    /// [`LINE_MAX`] bytes in all (the rest is the next line).
     pub fn read_line(&mut self, raw: bool) -> Option<(String, bool)> {
         let mut acc = String::new();
         loop {
             let (l, end) = self.input_line()?;
-            if !raw && !end && read::continues(&l) {
+            if !raw && !end && read::continues(&l) && acc.len() + l.len() < LINE_MAX {
                 acc.push_str(&l[..l.len() - 1]);
                 continue;
             }

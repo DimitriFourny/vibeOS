@@ -281,7 +281,8 @@ userspace).
   error, status 1).
   **Language**: `;`, `&`, newlines, `#` comments, `&&`, `||`, `!`, `a | b` (at most 16 stages), `{ ...; }`,
   `if/elif/else/fi`, `while`/`until ...; do ...; done`, `for NAME [in WORDS]; do`, `for ((i=0; i<n; i++))`,
-  `case WORD in PAT|PAT) ...;; esac` (`*`, `?`, `[a-z]`/`[!x]` classes), `((expr))` (status 0 if not zero),
+  `case WORD in PAT|PAT) ...;; esac` (`*`, `?`, `[a-z]`/`[!x]` classes; `;&`/`;;&` refused), `((expr))`
+  (status 0 if not zero), `time PIPELINE` (then `real 0mS.MMMs` on its own line, as bash; no user/sys),
   `[[ expr ]]` (`test`'s operators plus `&&` `||` `!` `( )`, `==`/`!=` with a pattern on the right,
   `-eq`... comparing arithmetic expressions (empty is 0, a name is a variable; `[`/`test` stay strict); words
   are expanded only when needed (`&&`/`||` skip the rest); no splitting, no `=~`), `name() { ...; }` /
@@ -295,32 +296,39 @@ userspace).
   accepted for compatibility and do nothing; `&>FILE` is `>FILE`, `1>`/`0<` are `>`/`<`; any other stream
   number or `N>&M` is a syntax error naming it.
   **Expansion**: first, when parsed, brace expansion (`a{b,c}d`, nested; `{1..10}`, `{05..1..2}`, `{a..e}`;
-  not in quotes, `{x}`/`{}` literal; at most 65536 words) and `~`/`~/x` (`$HOME`; at a word's start, and
-  after `=`/`:` in an assignment). `$NAME`, `${NAME}`, `$?` (also right after a `$(...)` in the same
+  not in quotes, `{x}`/`{}` literal; any `i64` ends; at most 65536 words per word and 8 MiB of words per
+  script, counted before anything is made) and `~`/`~/x` (`$HOME`; at a word's start, in `${N:-~}` and its
+  kind unquoted, and after `=`/`:` in an assignment or an argument that looks like one, `export P=~/b:~/c`,
+  as bash outside POSIX mode). `$NAME`, `${NAME}`, `$?` (also right after a `$(...)` in the same
   command), `$$`, `$!`, `$RANDOM`, `$LINENO`; unless set or inherited, `$HOME` (`/data`, else `/`), `$PWD`
   (the working directory), `$SHELL` (`/bin/sh`), `$USER` (`vibe`), `$TMPDIR` (`/data/tmp`, made when first
-  read) read as defaults (not exported: `export HOME` exports it); `cd` sets `OLDPWD` (and `PWD` once set),
-  `cd -` goes back. `${N:-w}`, `${N:=w}`, `${N:+w}`, `${N:?msg}` and the same without the colon (unset only),
+  read) read as defaults (not exported: `export HOME` exports it; `HOME+=x` appends to the default; `unset`
+  removes it until assigned, `unset HOME; cd` is `HOME not set`); `cd` sets `OLDPWD` (and `PWD` once set),
+  `cd -` goes back. No `FUNCNAME`. `${N:-w}`, `${N:=w}`, `${N:+w}`, `${N:?msg}` and the same without the colon (unset only),
   `${#N}`, `${N#p}` `##` `%` `%%`, `${N/p/r}` `//` `/#` `/%` (one pass, linear: `O(value × pattern)`),
-  `${N^^}` `${N,,}` `^` `,`, `${N:off[:len]}`; on `@`/`*` too (`${@:2}`, `${@:2:1}`, `${@:-w}`); `$'...'`
+  `${N^^}` `${N,,}` `^` `,`, `${N:off[:len]}`; on `@`/`*` too (`${@:2}`, `${@:2:1}`, `${@:-w}`; unquoted, an
+  empty argument vanishes as in `$@`); `$'...'`
   inside `"${N/p/r}"` is ANSI-C quoting (bash's extquote). `$(...)` and backquotes (nested; run inside the
   shell like a subshell — variables, `cd`, functions and options changed there stay there, `set -e`
   included: it applies inside; output at most 1 MiB, NULs and trailing newlines removed; `$(< FILE)` reads
   the file); `$((...))` (64-bit, wraps on overflow; division by zero is an error; `16#ff`, `2#1010`,
-  `10#$n`, bases 2..64; a variable whose value is not a number is evaluated as an expression, at most 32
-  levels deep; long operator chains are flat, never deep); `'...'`, `"..."`, `\`, `$'\n\t\xHH'`;
+  `10#$n`, bases 2..64, `0x` alone is 0; a variable whose value is not a number is evaluated as an
+  expression, at most 32 levels deep; long operator chains are flat, never deep; side effects run left to
+  right as written, so `i += i++` is not bash's value); `'...'`, `"..."`, `\`, `$'\n\t\xHH'`;
   `*`/`?`/`[...]` filename patterns. **The splitting rule** (deliberately not POSIX): a variable or
   parameter is never split nor a pattern (`$x` is one word; unquoted and empty, it vanishes); an unquoted
   `$(...)` is split at spaces, tabs and newlines, `"$(...)"` is one word; `$@`/`"$@"` give one word per
   argument (`$@`: an empty one vanishes); substituted text is never a pattern (in `case`, `[[ == ]]` and
   `${x#p}` too). `IFS` is used by `read` only.
   **Builtins** (run in the shell): `echo [-n] [-e]` (`-e`: `printf %b`'s escapes, `\c` ends the output),
-  `printf [-v NAME]` (also `%f %e %g` with C's rounding, `%q`, `%ld`-style length modifiers ignored),
+  `printf [-v NAME]` (also `%f %e %g` with C's rounding, `%q`, `%ld`-style length modifiers ignored; reading
+  a float is exact up to 15 significant digits and powers of ten up to 22, else within an ulp or two —
+  `core`'s exact parser would add 17 KiB; widths and precisions above 4096 count as 4096),
   `read [-r] [-p PROMPT] [NAME...]`
   (last name takes the rest; status 1 at the end of input), `test`/`[`, `true`, `false`, `:`, `set [-eux]
   [-o errexit|nounset|pipefail|xtrace] [-- args]`, `export`, `unset [-f|-v]` (a name that is no variable but
-  a function removes the function), `local`, `shift`, `exit`, `return` (statuses modulo 256), `break`,
-  `continue`, `.`/`source`, `wait [pid]`, `command -v`, `type`, `which`, `sleep N[smh]`, `seq`, `basename`,
+  a function removes the function), `local`, `shift`, `exit`, `return` (statuses modulo 256; not a number: 255 and a message), `break`,
+  `continue`, `.`/`source` (`. /dev/null` is empty), `wait [pid]`, `command -v`, `type`, `which`, `sleep N[smh]`, `seq`, `basename`,
   `dirname`, `mktemp [-d]` (in `$TMPDIR`), `tee [-a]`, `date [-u] [+FORMAT]`, the file
   commands (`ls cat cd pwd mkdir rm rmdir mv cp touch write df stat sync`), `jobs kill ps threads mem uptime
   uname history clear help poweroff reboot`. `declare`, `typeset`, `readonly`, `trap`, `eval`, `alias`,
@@ -341,12 +349,18 @@ userspace).
   every 32 commands or loop turns (no system call per command) and in every wait (`read`, `sleep`, a full
   output, programs); after it, output to a pipe or file that is being abandoned is dropped, never waited
   for (the shell's own output gets 2 s), the status is 130 and `^C` goes to the terminal once its output is
-  the shell's own again. Errors: syntax errors name what was expected
-  (nothing runs); in a script, multi-line `-c` text or a `. FILE`, messages start `NAME: line N:`;
-  expansion errors (`${N:?}`, arithmetic, `set -u`, a substitution too large) end a script with status 1.
-  Limits, each a clear error: 64 levels of syntactic nesting, 200 of function calls + substitutions + `.`
-  files (and a stack guard), 1 MiB of script (126), of `-c` text, of substitution output and of
-  here-document.
+  the shell's own again. Errors: syntax errors name what was expected; they are found when the text is
+  parsed, so nothing of a script runs, even when the error (a brace limit too) is in a branch never taken;
+  in a script, multi-line `-c` text or a `. FILE`, messages start `NAME: line N:`; expansion errors
+  (`${N:?}`, `$((1/0))`, `set -u`, a value too large) end a script with status 1 (as bash 3.2 does for
+  `$((...))`); an arithmetic error in `((...))`, `for ((...))` or `[[ ]]`'s `-eq`... only fails that
+  command (status 1, a message), so `if [[ $ans -eq 1 ]]` with bad input takes the `else` branch.
+  Limits, each a clear error (never an allocation failure): 64 levels of syntactic nesting, 200 of function
+  calls + substitutions + `.` files (and a stack guard), 1 MiB of script (126), of `-c` text, of
+  substitution output, of here-document and of a line `read` takes (continuations included; the rest is the
+  next line), 16 MiB of expanded words per command, 16 MiB of `printf` output, 4 MiB per variable and 64 MiB
+  for all of them (an assignment past it fails with a message, status 1). `${N//PATTERN/}` costs value
+  length × pattern length and a long literal pattern is not interruptible by Ctrl-C.
   Interactive: an unfinished construct continues on a `> ` prompt (Ctrl-C drops it) and the history keeps it
   as one line. Status: 127 not found, 126 cannot execute, 130 Ctrl-C, 128+n killed/crashed, 2 syntax or
   usage. On the serial console the shell runs a second shell in a session, so Ctrl-C (byte 0x03) follows the

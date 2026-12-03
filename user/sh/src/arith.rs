@@ -122,13 +122,17 @@ impl BinOp {
             BinOp::Sub => a.wrapping_sub(b),
             BinOp::Mul => a.wrapping_mul(b),
             BinOp::Div | BinOp::Rem if b == 0 => {
-                return Err(ExpError::msg("arithmetic: division by zero"));
+                return Err(ExpError::Arith(String::from(
+                    "arithmetic: division by zero",
+                )));
             }
             BinOp::Div => a.wrapping_div(b),
             BinOp::Rem => a.wrapping_rem(b),
             BinOp::Pow => {
                 if b < 0 {
-                    return Err(ExpError::msg("arithmetic: negative exponent"));
+                    return Err(ExpError::Arith(String::from(
+                        "arithmetic: negative exponent",
+                    )));
                 }
                 let (mut base, mut e, mut r) = (a, b as u64, 1i64);
                 while e > 0 {
@@ -168,6 +172,10 @@ pub fn parse_number(t: &str) -> Option<i64> {
     } else {
         (t, 10)
     };
+    // A bare `0x` is 0, as in bash.
+    if digits.is_empty() && radix == 16 {
+        return Some(0);
+    }
     if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
         return None;
     }
@@ -221,9 +229,9 @@ pub fn value_number(text: &str) -> Option<i64> {
 
 /// A value that is not a plain number, evaluated as an expression.
 fn value_expr(env: &mut dyn Env, text: &str, depth: u32, what: &str) -> Result<i64, ExpError> {
-    let bad = || ExpError::Msg(format!("{what}: not a number: '{text}'"));
+    let bad = || ExpError::Arith(format!("{what}: not a number: '{text}'"));
     if depth >= VALUE_DEPTH {
-        return Err(ExpError::Msg(format!(
+        return Err(ExpError::Arith(format!(
             "{what}: expression nested too deeply (at most {VALUE_DEPTH} levels)"
         )));
     }
@@ -276,7 +284,7 @@ impl Arith {
             Arith::Based(base, w) => {
                 let t = expand_word(w, env)?.text;
                 based(*base, t.trim()).ok_or_else(|| {
-                    ExpError::Msg(format!("arithmetic: not a base-{base} number: '{t}'"))
+                    ExpError::Arith(format!("arithmetic: not a base-{base} number: '{t}'"))
                 })?
             }
             Arith::Unary(op, e) => {

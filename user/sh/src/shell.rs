@@ -80,6 +80,9 @@ pub struct Shell {
     pub caret: bool,
     /// `$TMPDIR`'s default directory was created (on its first read).
     pub tmp_made: bool,
+    /// The defaults (`PWD`, `HOME`, `SHELL`, `USER`, `TMPDIR`: bits in [`default_bit`] order)
+    /// that `unset` removed: they then stay unset until assigned.
+    pub gone: u8,
     /// The running builtin's output is redirected (no colours).
     pub redirected: bool,
     /// `set -e`, `set -x`, `set -u`, `set -o pipefail`.
@@ -113,6 +116,18 @@ pub struct Shell {
     pub tick: u32,
     /// The stack pointer at start.
     pub stack_base: usize,
+}
+
+/// The bit of a variable that has a default in [`Shell::gone`] (0: none).
+pub fn default_bit(name: &str) -> u8 {
+    match name {
+        "PWD" => 1,
+        "HOME" => 2,
+        "SHELL" => 4,
+        "USER" => 8,
+        "TMPDIR" => 16,
+        _ => 0,
+    }
 }
 
 /// `$TMPDIR` unless set; also `mktemp`'s directory.
@@ -185,6 +200,7 @@ pub fn main() -> i32 {
         interrupted: false,
         caret: false,
         tmp_made: false,
+        gone: 0,
         redirected: false,
         errexit: false,
         xtrace: false,
@@ -240,6 +256,10 @@ pub fn main() -> i32 {
 /// A script file's text, or why not with the status it means: 127 not found, else 126 (cannot
 /// execute: a directory, too large, unreadable, not text).
 pub fn read_script(path: &str) -> Result<String, (i32, &'static str)> {
+    // The shell's own `/dev/null` (no such file in the system): empty.
+    if path == crate::exec::DEV_NULL {
+        return Ok(String::new());
+    }
     let cannot = |e: vibe_rt::Error| {
         (
             if e == vibe_rt::Error::NOT_FOUND {

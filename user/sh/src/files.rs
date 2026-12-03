@@ -136,7 +136,10 @@ impl Shell {
     /// `OLDPWD`, and `PWD` when it is a variable (else `$PWD` reads the directory).
     fn cd(&mut self, p: Option<&str>) {
         let target = match p {
-            None => String::from(sh::expand::Env::var(self, "HOME").unwrap_or("/")),
+            None => match sh::expand::Env::var(self, "HOME") {
+                Some(h) => String::from(h),
+                None => return err!(self, "cd: HOME not set\n"),
+            },
             Some("-") => match self.vars.get("OLDPWD") {
                 Some(o) => String::from(o),
                 None => return err!(self, "cd: OLDPWD not set\n"),
@@ -152,6 +155,8 @@ impl Shell {
                 if self.vars.get("PWD").is_some() {
                     let _ = self.vars.set("PWD", &now);
                 }
+                // An unset `PWD` comes back: `cd` sets it (as bash does).
+                self.gone &= !crate::shell::default_bit("PWD");
                 if p == Some("-") {
                     out!(self, "{}\n", now);
                 }

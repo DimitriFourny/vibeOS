@@ -15,7 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sh::expand::{ExpError, expand_fields, expand_word};
+use sh::expand::{ExpError, expand_word};
 use sh::glob;
 use sh::script::{self, Script};
 use sh::syntax::{self, AndOr, Command, Connector, Kind, ParseError, Pipeline, Redir, RedirKind};
@@ -135,7 +135,7 @@ impl Shell {
     /// An expansion failed: a message (unless already said), status 1, and everything
     /// stops (a script ends, like a POSIX shell's expansion errors).
     pub fn exp_fail(&mut self, e: ExpError) -> Flow {
-        if let ExpError::Msg(m) = e {
+        if let ExpError::Msg(m) | ExpError::Arith(m) = e {
             self.err_prefix(true);
             out!(self, "{}\n", m);
             self.status = 1;
@@ -195,6 +195,26 @@ impl Shell {
 
     /// Runs a pipeline in the foreground; sets `$?`.
     fn pipeline(&mut self, p: &Pipeline) -> Flow {
+        if !p.time {
+            return self.pipeline_untimed(p);
+        }
+        let start = vibe_rt::time::Instant::now();
+        let f = self.pipeline_untimed(p);
+        if !self.interrupted {
+            let ms = start.elapsed().as_millis();
+            // bash's format (real time only: there is no per-process CPU time to show).
+            out!(
+                self,
+                "\nreal\t{}m{}.{:03}s\n",
+                ms / 60_000,
+                ms / 1000 % 60,
+                ms % 1000
+            );
+        }
+        f
+    }
+
+    fn pipeline_untimed(&mut self, p: &Pipeline) -> Flow {
         self.quiet += p.bang as u32;
         let f = if p.commands.len() == 1 {
             self.command(&p.commands[0])
@@ -296,9 +316,9 @@ impl Shell {
                 Err(e) => return self.exp_fail(e),
             };
             let (k, v) = self.appended(k, v);
-            if self.vars.set(k, &v).is_err() {
+            if let Err(why) = self.vars.set(k, &v) {
                 self.err_prefix(true);
-                out!(self, "{}: invalid value\n", k);
+                out!(self, "{}: {}\n", k, why);
                 self.status = 1;
                 return Flow::Next;
             }
@@ -332,7 +352,8 @@ impl Shell {
     pub fn appended<'k>(&mut self, k: &'k str, v: String) -> (&'k str, String) {
         match k.strip_suffix('+') {
             Some(n) => {
-                let mut old = String::from(self.vars.get(n).unwrap_or(""));
+                // `HOME+=/x` appends to the default too.
+                let mut old = String::from(sh::expand::Env::var(self, n).unwrap_or(""));
                 old.push_str(&v);
                 (n, old)
             }
@@ -665,8 +686,9 @@ impl Shell {
     /// patterns.
     pub fn expand_args(&mut self, words: &[syntax::Word]) -> Result<Vec<String>, ExpError> {
         let mut fields = Vec::with_capacity(words.len());
+        let mut used = 0;
         for w in words {
-            expand_fields(w, self, &mut fields)?;
+            sh::expand::expand_fields_in(w, self, &mut fields, &mut used)?;
         }
         let mut argv = Vec::with_capacity(fields.len());
         for e in fields {

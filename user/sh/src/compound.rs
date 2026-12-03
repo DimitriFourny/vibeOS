@@ -40,6 +40,7 @@ struct Scope {
     frames: (usize, usize),
     status: i32,
     line: u32,
+    gone: u8,
 }
 
 impl Shell {
@@ -131,7 +132,7 @@ impl Shell {
                     self.status = (n == 0) as i32;
                     Flow::Next
                 }
-                Err(e) => self.exp_fail(e),
+                Err(e) => self.arith_fail(e),
             },
             Kind::ArithFor {
                 init,
@@ -160,7 +161,7 @@ impl Shell {
         if let Some(e) = init
             && let Err(e) = e.eval(self)
         {
-            return self.exp_fail(e);
+            return self.arith_fail(e);
         }
         let mut last = 0;
         loop {
@@ -171,7 +172,7 @@ impl Shell {
                 match c.eval(self) {
                     Ok(0) => break,
                     Ok(_) => {}
-                    Err(e) => return self.exp_fail(e),
+                    Err(e) => return self.arith_fail(e),
                 }
             }
             let f = self.list(body);
@@ -182,7 +183,7 @@ impl Shell {
             if let Some(e) = step
                 && let Err(e) = e.eval(self)
             {
-                return self.exp_fail(e);
+                return self.arith_fail(e);
             }
         }
         self.status = last;
@@ -203,7 +204,7 @@ impl Shell {
         };
         let r = cond::double(&ops, &mut t);
         if let Some(e) = t.failed {
-            return self.exp_fail(e);
+            return self.arith_fail(e);
         }
         match r {
             Ok(v) => self.status = !v as i32,
@@ -213,6 +214,20 @@ impl Shell {
             }
         }
         Flow::Next
+    }
+
+    /// An error in `((...))`, `for ((...))` or `[[ ]]`: an arithmetic one fails that command
+    /// (status 1, the script goes on, as in bash); any other ends the script.
+    fn arith_fail(&mut self, e: ExpError) -> Flow {
+        match e {
+            ExpError::Arith(m) => {
+                self.err_prefix(true);
+                out!(self, "{}\n", m);
+                self.status = 1;
+                Flow::Next
+            }
+            e => self.exp_fail(e),
+        }
     }
 
     /// One loop turn's flow: `Some(flow)` leaves the loop with it.
@@ -257,9 +272,9 @@ impl Shell {
             if self.poll() {
                 return self.stop();
             }
-            if self.vars.set(name, &it).is_err() {
+            if let Err(why) = self.vars.set(name, &it) {
                 self.err_prefix(true);
-                out!(self, "{}: invalid value\n", name);
+                out!(self, "{}: {}\n", name, why);
                 self.status = 1;
                 return Flow::Abort;
             }
@@ -378,8 +393,8 @@ impl Shell {
             }
             match value {
                 Some(v) => {
-                    if self.vars.set(n, &v).is_err() {
-                        err!(self, "local: {}: invalid value\n", n);
+                    if let Err(why) = self.vars.set(n, &v) {
+                        err!(self, "local: {}: {}\n", n, why);
                     }
                 }
                 None => self.vars.unset(n),
@@ -449,6 +464,7 @@ impl Shell {
             frames: (self.frames.len(), self.frames.last().map_or(0, Vec::len)),
             status: self.status,
             line: self.line,
+            gone: self.gone,
         }
     }
 
@@ -457,6 +473,7 @@ impl Shell {
             let _ = env::set_current_dir(&cwd);
         }
         self.vars.restore(s.vars);
+        self.gone = s.gone;
         self.funcs = s.funcs;
         self.params = s.params;
         self.errexit = s.errexit;
@@ -530,6 +547,7 @@ impl Shell {
             && a.rest.is_empty()
             && !a.background
             && !a.first.bang
+            && !a.first.time
             && let [c] = a.first.commands.as_slice()
             && c.compound.is_none()
             && c.words.is_empty()
@@ -594,7 +612,10 @@ impl Env for Shell {
             return self.vars.get(name);
         }
         // Special variables and defaults, unless set (computed when read: nothing at start-up,
-        // and never exported, so children see only what was set or inherited).
+        // and never exported, so children see only what was set or inherited) or unset.
+        if self.gone & crate::shell::default_bit(name) != 0 {
+            return None;
+        }
         self.special.clear();
         match name {
             "RANDOM" => {
@@ -625,7 +646,7 @@ impl Env for Shell {
     fn set_var(&mut self, name: &str, value: &str) -> Result<(), ExpError> {
         self.vars
             .set(name, value)
-            .map_err(|_| ExpError::Msg(format!("{name}: invalid value")))
+            .map_err(|why| ExpError::Msg(format!("{name}: {why}")))
     }
 
     fn status(&self) -> i32 {

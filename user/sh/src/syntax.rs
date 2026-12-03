@@ -332,6 +332,8 @@ pub struct Pipeline {
     pub commands: Vec<Command>,
     /// `! pipeline`: the status is negated.
     pub bang: bool,
+    /// `time pipeline`: the elapsed real time is printed after it.
+    pub time: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +425,10 @@ pub const NO_ARRAYS: &str = "arrays (NAME=(...), ${NAME[i]}) are not supported: 
 pub const NO_PROCESS_SUBST: &str = "process substitution <(...) and >(...) is not supported: \
      use a pipe (cmd | ...) or a temporary file (t=$(mktemp); cmd > $t; ...; rm $t)";
 pub const NO_INDIRECT: &str = "${!NAME} (indirection) is not supported";
+pub const NO_FALLTHROUGH: &str = "case's ;& and ;;& (fall through, test the next \
+     patterns) are not supported: end each arm with ;;, list several patterns in one arm \
+     (a|b)";
+
 pub const NO_REGEX: &str = "[[ ... =~ ... ]] (regular expressions) is not supported: use \
      == with a pattern (*, ?, [...]), case, or grep";
 
@@ -581,6 +587,7 @@ const KEYWORDS: &[(&str, &str)] = &[
     ("{", "'{'"),
     ("}", "'}'"),
     ("!", "'!'"),
+    ("time", "'time'"),
     ("in", "'in'"),
 ];
 
@@ -731,6 +738,8 @@ struct P<'a> {
     incomplete: bool,
     edits: Edits,
     apeek: Option<A>,
+    /// What brace expansion may still make in this text (see [`BRACE_BUDGET`]).
+    brace_budget: usize,
 }
 
 impl<'a> P<'a> {
@@ -748,6 +757,7 @@ impl<'a> P<'a> {
             incomplete: false,
             edits: Edits::default(),
             apeek: None,
+            brace_budget: BRACE_BUDGET,
         }
     }
 
@@ -843,6 +853,10 @@ impl<'a> P<'a> {
                 self.pos += 2;
                 return self.duplicate(c == b'>');
             }
+            (b';', Some(b';')) if self.byte_at(2) == Some(b'&') => {
+                return Err(Error::Unsupported(NO_FALLTHROUGH));
+            }
+            (b';', Some(b'&')) => return Err(Error::Unsupported(NO_FALLTHROUGH)),
             (b';', Some(b';')) => (Op::DSemi, 2),
             (b';', _) => (Op::Semi, 1),
             (b'>', Some(b'>')) => (Op::Append, 2),
@@ -1331,7 +1345,13 @@ impl<'a> P<'a> {
             ParamOp::Prefix { .. } | ParamOp::Suffix { .. } => {
                 param.word = self.brace_word(false)?;
             }
-            _ => param.word = self.brace_word(quoted)?,
+            _ => {
+                param.word = self.brace_word(quoted)?;
+                // `${u:-~/x}`: the word starts with a tilde as a word would (not quoted).
+                if !quoted {
+                    tilde(&mut param.word, false);
+                }
+            }
         }
         w.parts.push(Part::Param(Box::new(param)));
         Ok(())
@@ -1553,7 +1573,9 @@ impl<'a> P<'a> {
         }
         self.enter()?;
         let mut sub = P::new(&text, line, self.depth);
+        sub.brace_budget = self.brace_budget;
         let body = sub.program()?;
+        self.brace_budget = sub.brace_budget;
         self.leave();
         w.parts.push(Part::Subst {
             body: Rc::new(body),
@@ -1821,6 +1843,12 @@ impl<'a> P<'a> {
 
     fn pipeline(&mut self) -> Result<Pipeline, Error> {
         let mut p = Pipeline::default();
+        if self.keyword("time")? {
+            p.time = true;
+            if !self.starts_command()? {
+                return Err(self.expected("a command after 'time'"));
+            }
+        }
         if self.keyword("!")? {
             p.bang = true;
             // `! ! cmd`: each `!` negates again.
@@ -2183,8 +2211,8 @@ impl<'a> P<'a> {
 
     /// A command's word: `~` and brace expansion done.
     fn push_word(&mut self, words: &mut Vec<Word>, mut w: Word) -> Result<(), Error> {
-        tilde(&mut w, false);
-        braces(w, words)
+        arg_tilde(&mut w);
+        braces(w, words, &mut self.brace_budget)
     }
 
     /// `name ( ) compound`, after the name.
@@ -2592,23 +2620,63 @@ fn assignment(w: Word) -> Result<(String, Word), Word> {
 /// Most words one word's brace expansion makes.
 pub const BRACE_MAX: usize = 1 << 16;
 
+/// What brace expansion may make in one text (a script, a `-c` string, an interactive line):
+/// each word costs its length plus [`BRACE_WORD_COST`] (what the word itself takes). The words
+/// are made when the text is parsed and kept in its tree, so this bounds the memory a short text
+/// can demand (2.7 KB of `{A,b}` repeated would otherwise ask for gigabytes).
+pub const BRACE_BUDGET: usize = 8 << 20;
+const BRACE_WORD_COST: usize = 32;
+
 pub const BRACE_TOO_MANY: &str = "brace expansion makes more than 65536 words";
+pub const BRACE_TOO_BIG: &str = "brace expansion makes more than 8 MiB of words in one script";
 const BRACE_TOO_DEEP: &str = "brace expansion nested more than 64 levels deep";
 
 /// One piece of a word for brace expansion: a character written unquoted, or a part that
 /// is not (quoted text, an expansion), which braces never look into.
-#[derive(Clone)]
 enum It {
     C(char),
     P(Part),
+}
+
+/// A run of a made word: `it[a..b]`, or (`a >= EXTRA`) `extra[a - EXTRA..b - EXTRA]` (the text
+/// of sequences). Words are lists of runs, so making them costs 8 bytes per run, not a copy.
+#[derive(Clone, Copy)]
+struct Run {
+    a: u32,
+    b: u32,
+}
+
+const EXTRA: u32 = 1 << 31;
+
+/// A word being made: its runs and its length (bytes, an expansion counted as its weight).
+#[derive(Clone, Default)]
+struct Made {
+    runs: Vec<Run>,
+    len: usize,
+}
+
+impl Made {
+    fn push(&mut self, r: Run, len: usize) {
+        if r.a == r.b {
+            return;
+        }
+        self.len += len;
+        if let Some(last) = self.runs.last_mut()
+            && last.b == r.a
+        {
+            last.b = r.b;
+            return;
+        }
+        self.runs.push(r);
+    }
 }
 
 /// Brace expansion (bash's, done once at parse time, before every other expansion): `{a,b}`
 /// (alternatives, nested, with what comes before and after: `x{a,b{1,2}}y`) and `{N..M}`,
 /// `{N..M..STEP}`, `{a..e}` (sequences: numbers keep the width of a zero-padded end). Only
 /// unquoted braces count; `{}`, `{x}` and a brace without its pair stay as they are. Pushes
-/// the words `w` makes to `out`.
-fn braces(w: Word, out: &mut Vec<Word>) -> Result<(), Error> {
+/// the words `w` makes to `out`, taking their cost from `budget`.
+fn braces(w: Word, out: &mut Vec<Word>, budget: &mut usize) -> Result<(), Error> {
     let lit = |c: char| {
         w.parts
             .iter()
@@ -2628,38 +2696,68 @@ fn braces(w: Word, out: &mut Vec<Word>) -> Result<(), Error> {
             p => it.push(It::P(p)),
         }
     }
+    if it.len() >= EXTRA as usize {
+        return Err(Error::Unsupported(BRACE_TOO_BIG));
+    }
+    // Weights (prefix sums): a character its UTF-8 length, a part its text's or 16.
+    let mut at = Vec::with_capacity(it.len() + 1);
+    at.push(0usize);
+    for x in &it {
+        let w = match x {
+            It::C(c) => c.len_utf8(),
+            It::P(Part::Lit { text, .. }) => text.len().max(1),
+            It::P(_) => 16,
+        };
+        at.push(at.last().unwrap_or(&0) + w);
+    }
     // Each `{`'s matching `}` and its commas, in one pass.
-    let mut close = alloc::vec![usize::MAX; it.len()];
-    let mut commas: Vec<(usize, usize)> = Vec::new();
+    let mut close = alloc::vec![u32::MAX; it.len()];
+    let mut commas: Vec<(u32, u32)> = Vec::new();
     let mut stack = Vec::new();
     for (i, x) in it.iter().enumerate() {
         match x {
             It::C('{') => stack.push(i),
             It::C(',') => {
                 if let Some(&o) = stack.last() {
-                    commas.push((o, i));
+                    commas.push((o as u32, i as u32));
                 }
             }
             It::C('}') => {
                 if let Some(o) = stack.pop() {
-                    close[o] = i;
+                    close[o] = i as u32;
                 }
             }
             _ => {}
         }
     }
-    let b = Braces {
+    let mut b = Braces {
         it: &it,
+        at,
         close,
         commas,
+        extra: String::new(),
+        made: 0,
+        budget: *budget,
     };
-    let mut made = 0;
-    for r in b.expand(0, it.len(), 0, &mut made)? {
+    let words = b.expand(0, it.len() as u32, 0)?;
+    // What the words cost is checked as they are combined; this is the final account.
+    *budget = b.charge(&words, *budget)?;
+    out.reserve(words.len());
+    for m in words {
         let mut w = Word::default();
-        for x in r {
-            match x {
-                It::C(c) => w.push_char(c, false),
-                It::P(p) => w.parts.push(p),
+        for r in m.runs {
+            if r.a >= EXTRA {
+                w.push_str(
+                    &b.extra[(r.a - EXTRA) as usize..(r.b - EXTRA) as usize],
+                    false,
+                );
+                continue;
+            }
+            for x in &it[r.a as usize..r.b as usize] {
+                match x {
+                    It::C(c) => w.push_char(*c, false),
+                    It::P(p) => w.parts.push(p.clone()),
+                }
             }
         }
         out.push(w);
@@ -2669,92 +2767,139 @@ fn braces(w: Word, out: &mut Vec<Word>) -> Result<(), Error> {
 
 struct Braces<'a> {
     it: &'a [It],
-    close: Vec<usize>,
+    /// `at[i]`: the weight of `it[..i]`.
+    at: Vec<usize>,
+    close: Vec<u32>,
     /// (the `{`, a comma directly inside it), in order.
-    commas: Vec<(usize, usize)>,
+    commas: Vec<(u32, u32)>,
+    /// The text of the sequences' words.
+    extra: String,
+    /// Words made so far, intermediate ones included.
+    made: usize,
+    /// The script's budget when this word started.
+    budget: usize,
 }
 
 impl Braces<'_> {
+    fn run(&self, a: u32, b: u32) -> (Run, usize) {
+        (Run { a, b }, self.at[b as usize] - self.at[a as usize])
+    }
+
+    /// What `words` cost, taken from `budget`: what is left, or the error.
+    fn charge(&self, words: &[Made], budget: usize) -> Result<usize, Error> {
+        let cost = words
+            .iter()
+            .fold(0usize, |s, m| s.saturating_add(m.len + BRACE_WORD_COST));
+        budget
+            .checked_sub(cost)
+            .ok_or(Error::Unsupported(BRACE_TOO_BIG))
+    }
+
     /// The words `it[a..b]` makes.
-    fn expand(
-        &self,
-        a: usize,
-        b: usize,
-        depth: usize,
-        made: &mut usize,
-    ) -> Result<Vec<Vec<It>>, Error> {
+    fn expand(&mut self, a: u32, b: u32, depth: usize) -> Result<Vec<Made>, Error> {
         if depth > DEPTH_MAX {
             return Err(Error::Unsupported(BRACE_TOO_DEEP));
         }
-        let mut res: Vec<Vec<It>> = alloc::vec![Vec::new()];
+        let mut res: Vec<Made> = alloc::vec![Made::default()];
         let mut i = a;
+        // Start of the literal run not yet added to `res`.
+        let mut from = a;
         while i < b {
-            let end = self.close[i];
-            if matches!(self.it[i], It::C('{')) && end < b {
-                let alts = self.alternatives(i, end, depth, made)?;
-                if let Some(alts) = alts {
-                    let n = res.len().saturating_mul(alts.len());
-                    if n > BRACE_MAX {
-                        return Err(Error::Unsupported(BRACE_TOO_MANY));
-                    }
-                    let mut next = Vec::with_capacity(n);
-                    for r in &res {
-                        for alt in &alts {
-                            let mut x = r.clone();
-                            x.extend(alt.iter().cloned());
-                            next.push(x);
-                        }
-                    }
-                    *made = made.saturating_add(n);
-                    if *made > 4 * BRACE_MAX {
-                        return Err(Error::Unsupported(BRACE_TOO_MANY));
-                    }
-                    res = next;
-                    i = end + 1;
-                    continue;
+            let end = self.close[i as usize];
+            if matches!(self.it[i as usize], It::C('{'))
+                && end < b
+                && let Some(alts) = self.alternatives(i, end, depth)?
+            {
+                let (r, len) = self.run(from, i);
+                for m in res.iter_mut() {
+                    m.push(r, len);
                 }
-            }
-            for r in res.iter_mut() {
-                r.push(self.it[i].clone());
+                let n = res.len().saturating_mul(alts.len());
+                if n > BRACE_MAX {
+                    return Err(Error::Unsupported(BRACE_TOO_MANY));
+                }
+                // The bytes the product holds, checked before it is made.
+                let lens = |v: &[Made]| v.iter().fold(0usize, |s, m| s.saturating_add(m.len));
+                let bytes = lens(&res)
+                    .saturating_mul(alts.len())
+                    .saturating_add(lens(&alts).saturating_mul(res.len()))
+                    .saturating_add(n.saturating_mul(BRACE_WORD_COST));
+                if bytes > self.budget {
+                    return Err(Error::Unsupported(BRACE_TOO_BIG));
+                }
+                let mut next = Vec::with_capacity(n);
+                for r in &res {
+                    for alt in &alts {
+                        let mut x = r.clone();
+                        x.len += alt.len;
+                        for run in &alt.runs {
+                            x.push(*run, 0);
+                        }
+                        next.push(x);
+                    }
+                }
+                self.made = self.made.saturating_add(n);
+                if self.made > 4 * BRACE_MAX {
+                    return Err(Error::Unsupported(BRACE_TOO_MANY));
+                }
+                res = next;
+                i = end + 1;
+                from = i;
+                continue;
             }
             i += 1;
+        }
+        let (r, len) = self.run(from, b);
+        for m in res.iter_mut() {
+            m.push(r, len);
         }
         Ok(res)
     }
 
     /// What the braces at `o..=c` stand for: their alternatives (expanded) or their sequence;
     /// `None` when they are literal.
-    fn alternatives(
-        &self,
-        o: usize,
-        c: usize,
-        depth: usize,
-        made: &mut usize,
-    ) -> Result<Option<Vec<Vec<It>>>, Error> {
+    fn alternatives(&mut self, o: u32, c: u32, depth: usize) -> Result<Option<Vec<Made>>, Error> {
         let first = self.commas.partition_point(|&(x, _)| x < o);
-        let cs: Vec<usize> = self.commas[first..]
+        let cs: Vec<u32> = self.commas[first..]
             .iter()
             .take_while(|&&(x, _)| x == o)
             .map(|&(_, k)| k)
             .collect();
         if cs.is_empty() {
             let mut text = String::new();
-            for x in &self.it[o + 1..c] {
+            for x in &self.it[o as usize + 1..c as usize] {
                 match x {
                     It::C(ch) => text.push(*ch),
                     It::P(_) => return Ok(None),
                 }
             }
-            return Ok(sequence(&text)?.map(|v| {
-                v.into_iter()
-                    .map(|s| s.chars().map(It::C).collect())
-                    .collect()
-            }));
+            let Some(words) = sequence(&text, self.budget)? else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(words.len());
+            for wd in words {
+                let a = self.extra.len();
+                self.extra.push_str(&wd);
+                let b = self.extra.len();
+                if b >= EXTRA as usize {
+                    return Err(Error::Unsupported(BRACE_TOO_BIG));
+                }
+                let mut m = Made::default();
+                m.push(
+                    Run {
+                        a: EXTRA + a as u32,
+                        b: EXTRA + b as u32,
+                    },
+                    wd.len(),
+                );
+                out.push(m);
+            }
+            return Ok(Some(out));
         }
         let mut alts = Vec::new();
         let mut from = o + 1;
         for k in cs.into_iter().chain(core::iter::once(c)) {
-            alts.extend(self.expand(from, k, depth + 1, made)?);
+            alts.extend(self.expand(from, k, depth + 1)?);
             if alts.len() > BRACE_MAX {
                 return Err(Error::Unsupported(BRACE_TOO_MANY));
             }
@@ -2764,8 +2909,9 @@ impl Braces<'_> {
     }
 }
 
-/// `N..M[..STEP]` or `a..e[..STEP]`: the words; `None` when it is not a sequence.
-fn sequence(t: &str) -> Result<Option<Vec<String>>, Error> {
+/// `N..M[..STEP]` or `a..e[..STEP]`: the words; `None` when it is not a sequence. Any `i64`
+/// bounds and step work (the values are computed in `i128`); the words must fit in `budget`.
+fn sequence(t: &str, budget: usize) -> Result<Option<Vec<String>>, Error> {
     let f: Vec<&str> = t.split("..").collect();
     if !(2..=3).contains(&f.len()) {
         return Ok(None);
@@ -2796,7 +2942,8 @@ fn sequence(t: &str) -> Result<Option<Vec<String>>, Error> {
         (_, _, Some(a), Some(b)) => (a, b, true),
         _ => return Ok(None),
     };
-    let n = a.abs_diff(b) / step + 1;
+    // `{-9223372036854775808..9223372036854775807}`: the distance is `u64::MAX`.
+    let n = (a.abs_diff(b) / step).saturating_add(1);
     if n > BRACE_MAX as u64 {
         return Err(Error::Unsupported(BRACE_TOO_MANY));
     }
@@ -2810,15 +2957,25 @@ fn sequence(t: &str) -> Result<Option<Vec<String>>, Error> {
     } else {
         0
     };
+    // 20 bytes: the longest `i64`.
+    let each = width.max(20) + BRACE_WORD_COST;
+    if (n as usize).saturating_mul(each) > budget {
+        return Err(Error::Unsupported(BRACE_TOO_BIG));
+    }
     let mut out = Vec::with_capacity(n as usize);
-    let mut v = a;
-    for _ in 0..n {
+    let step = if a <= b {
+        step as i128
+    } else {
+        -(step as i128)
+    };
+    for k in 0..n as i128 {
+        let v = a as i128 + k * step;
         let mut s = String::new();
         if letters {
             s.push(v as u8 as char);
         } else {
-            let mut d = String::new();
-            crate::expand::push_i64(&mut d, v.unsigned_abs() as i64);
+            // Between the two `i64` ends: an `i64`.
+            let d = alloc::format!("{}", (v as i64).unsigned_abs());
             if v < 0 {
                 s.push('-');
             }
@@ -2827,13 +2984,61 @@ fn sequence(t: &str) -> Result<Option<Vec<String>>, Error> {
             s.push_str(&d);
         }
         out.push(s);
-        v = if a <= b {
-            v + step as i64
-        } else {
-            v - step as i64
-        };
     }
     Ok(Some(out))
+}
+
+/// A command's argument: `~` at its start, and in one that looks like an assignment
+/// (`export PATH=~/bin:~/x`, `echo a=~`) after the `=` and after each `:`, as bash does
+/// outside POSIX mode.
+fn arg_tilde(w: &mut Word) {
+    let eq = match w.parts.first() {
+        Some(Part::Lit {
+            text,
+            quoted: false,
+        }) => text.find('=').filter(|&i| {
+            let name = text[..i].strip_suffix('+').unwrap_or(&text[..i]);
+            valid_name(name)
+        }),
+        _ => None,
+    };
+    let has = w
+        .parts
+        .iter()
+        .any(|p| matches!(p, Part::Lit { text, quoted: false } if text.contains('~')));
+    let (Some(i), true) = (eq, has) else {
+        return tilde(w, false);
+    };
+    let Some(Part::Lit { text, .. }) = w.parts.first_mut() else {
+        return;
+    };
+    let rest = text.split_off(i + 1);
+    let mut value = Word {
+        parts: w.parts.split_off(1),
+    };
+    if !rest.is_empty() {
+        value.parts.insert(
+            0,
+            Part::Lit {
+                text: rest,
+                quoted: false,
+            },
+        );
+    }
+    tilde(&mut value, true);
+    // `NAME=` and what follows it stay one literal when no `~` was taken there.
+    if let (
+        Some(Part::Lit { text: name, .. }),
+        Some(Part::Lit {
+            text,
+            quoted: false,
+        }),
+    ) = (w.parts.first_mut(), value.parts.first())
+    {
+        name.push_str(text);
+        value.parts.remove(0);
+    }
+    w.parts.append(&mut value.parts);
 }
 
 /// Tilde expansion: a `~` at the start of the word, alone or before a `/`, is `$HOME`; in an

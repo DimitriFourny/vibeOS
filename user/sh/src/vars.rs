@@ -16,8 +16,25 @@ pub struct Var {
 
 pub type Table = Rc<BTreeMap<String, Var>>;
 
+/// Longest value a variable holds (`x+=$x` in a loop must end with this message, not with
+/// the memory gone).
+pub const VALUE_MAX: usize = 4 << 20;
+/// Most bytes all the variables of the current table hold together.
+pub const TOTAL_MAX: usize = 64 << 20;
+
+/// Why a value was refused.
+pub const TOO_LONG: &str = "value longer than 4 MiB";
+pub const TOO_MANY: &str = "the variables would hold more than 64 MiB";
+pub const INVALID: &str = "invalid value";
+
 pub struct Vars {
     t: Table,
+    /// What the values in `t` hold (bytes, names included).
+    bytes: usize,
+}
+
+fn size(t: &BTreeMap<String, Var>) -> usize {
+    t.iter().map(|(k, v)| k.len() + v.value.len()).sum()
 }
 
 impl Vars {
@@ -33,7 +50,11 @@ impl Vars {
                 },
             );
         }
-        Vars { t: Rc::new(m) }
+        let bytes = size(&m);
+        Vars {
+            t: Rc::new(m),
+            bytes,
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -48,15 +69,34 @@ impl Vars {
         self.t.iter()
     }
 
+    /// Whether replacing `name`'s value by `len` bytes keeps within the bounds.
+    fn room(&self, name: &str, len: usize) -> Result<(), &'static str> {
+        if len > VALUE_MAX {
+            return Err(TOO_LONG);
+        }
+        let old = self.t.get(name).map_or(0, |v| v.value.len() + name.len());
+        if self.bytes - old.min(self.bytes) + len + name.len() > TOTAL_MAX {
+            return Err(TOO_MANY);
+        }
+        Ok(())
+    }
+
+    fn account(&mut self, name: &str, new: Option<usize>) {
+        let old = self.t.get(name).map_or(0, |v| v.value.len() + name.len());
+        self.bytes = self.bytes.saturating_sub(old) + new.map_or(0, |n| n + name.len());
+    }
+
     /// `NAME=value`: an exported variable stays exported. Fails for a value the
-    /// environment refuses (a NUL byte).
-    pub fn set(&mut self, name: &str, value: &str) -> Result<(), ()> {
+    /// environment refuses (a NUL byte) or past the bounds ([`VALUE_MAX`], [`TOTAL_MAX`]).
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), &'static str> {
+        self.room(name, value.len())?;
+        if self.t.get(name).is_some_and(|v| v.exported) {
+            env::set_var(name, value).map_err(|_| INVALID)?;
+        }
+        self.account(name, Some(value.len()));
         let m = Rc::make_mut(&mut self.t);
         match m.get_mut(name) {
             Some(v) => {
-                if v.exported {
-                    env::set_var(name, value).map_err(|_| ())?;
-                }
                 v.value.clear();
                 v.value.push_str(value);
             }
@@ -75,12 +115,14 @@ impl Vars {
 
     /// `export NAME[=value]`. A name with no value that is not set stays unset (there is
     /// nothing to pass on).
-    pub fn export(&mut self, name: &str, value: Option<&str>) -> Result<(), ()> {
+    pub fn export(&mut self, name: &str, value: Option<&str>) -> Result<(), &'static str> {
         let cur = self.t.get(name).map(|v| v.value.clone());
         let Some(v) = value.map(String::from).or(cur) else {
             return Ok(());
         };
-        env::set_var(name, &v).map_err(|_| ())?;
+        self.room(name, v.len())?;
+        env::set_var(name, &v).map_err(|_| INVALID)?;
+        self.account(name, Some(v.len()));
         Rc::make_mut(&mut self.t).insert(
             String::from(name),
             Var {
@@ -92,6 +134,7 @@ impl Vars {
     }
 
     pub fn unset(&mut self, name: &str) {
+        self.account(name, None);
         if let Some(v) = self.t.get(name) {
             if v.exported {
                 env::remove_var(name);
@@ -106,6 +149,7 @@ impl Vars {
         let was_exported = self.t.get(name).is_some_and(|v| v.exported);
         match v {
             Some(v) => {
+                self.account(name, Some(v.value.len()));
                 if v.exported {
                     let _ = env::set_var(name, &v.value);
                 } else if was_exported {
@@ -136,6 +180,7 @@ impl Vars {
                 let _ = env::set_var(k, &v.value);
             }
         }
+        self.bytes = size(&saved);
         self.t = saved;
     }
 }

@@ -59,8 +59,10 @@ impl Shell {
                             n.unwrap_or(self.status)
                         }
                         None => {
-                            out!(self, "return: {}: not a number\n", args[0]);
-                            2
+                            // As bash: the function still returns, with 255.
+                            out!(self, "return: {}: numeric argument required\n", args[0]);
+                            flow = Flow::Return;
+                            255
                         }
                     }
                 }
@@ -100,9 +102,10 @@ impl Shell {
                         return Some(Flow::Exit(c));
                     }
                     None => {
-                        out!(self, "exit: {}: not a number\n", args[0]);
-                        self.builtin_status = Some(2);
-                        return Some(Flow::Exit(2));
+                        // As bash: the shell still exits, with 255.
+                        out!(self, "exit: {}: numeric argument required\n", args[0]);
+                        self.builtin_status = Some(255);
+                        return Some(Flow::Exit(255));
                     }
                 }
             }
@@ -173,8 +176,8 @@ impl Shell {
         let ifs = self.vars.get("IFS").map(String::from);
         let vals = read::fields(&line, names.len(), raw, ifs.as_deref());
         for (n, v) in names.iter().zip(vals) {
-            if self.vars.set(n, &v).is_err() {
-                out!(self, "read: {}: invalid value\n", n);
+            if let Err(why) = self.vars.set(n, &v) {
+                out!(self, "read: {}: {}\n", n, why);
                 return Some(2);
             }
         }
@@ -199,9 +202,13 @@ impl Shell {
             Some(n) => {
                 buf.retain(|&b| b != 0);
                 let v = String::from_utf8_lossy(&buf);
-                if !valid_name(n) || self.vars.set(n, &v).is_err() {
+                if !valid_name(n) {
                     out!(self, "printf: -v {}: not a valid name\n", n);
                     return 2;
+                }
+                if let Err(why) = self.vars.set(n, &v) {
+                    out!(self, "printf: -v {}: {}\n", n, why);
+                    return 1;
                 }
             }
             None => {
