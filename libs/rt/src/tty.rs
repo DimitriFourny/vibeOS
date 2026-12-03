@@ -6,7 +6,8 @@
 //!
 //! A program started "in a terminal" gets startup handles `0` = input stream, `1` = output
 //! stream (channels carrying bytes, see [`crate::io::Stream`]) and a **control channel**: the
-//! first startup handle after those two whose type is `CHANNEL` (normally index 2).
+//! first startup handle after those two whose type is `CHANNEL` (normally index 2), the
+//! declared error stream excepted ([`crate::process::take_stderr`]).
 //! [`Control::from_startup`] finds it. Each channel message is one notice; byte 0 is the op,
 //! integers are little-endian, unknown ops and extra trailing bytes are ignored (room to grow):
 //!
@@ -127,12 +128,15 @@ impl Control {
     }
 
     /// The control channel this process was started with, if any: the first untaken startup
-    /// handle from index 2 on whose type is `CHANNEL` (take the stream handles 0 and 1
-    /// before or after, it does not matter).
+    /// handle from index 2 on whose type is `CHANNEL`, not the declared error stream (take
+    /// the stream handles 0 and 1 before or after, it does not matter).
     pub fn from_startup() -> Option<Control> {
         let n = crate::process::startup_handle_count();
+        let err = crate::process::stderr_index();
         (2..n)
-            .find(|&i| crate::process::startup_handle_type(i) == Some(obj::CHANNEL))
+            .find(|&i| {
+                Some(i) != err && crate::process::startup_handle_type(i) == Some(obj::CHANNEL)
+            })
             .and_then(crate::process::take_startup_handle)
             .map(|h| Control::new(Channel::from_handle(h)))
     }

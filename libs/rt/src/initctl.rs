@@ -18,7 +18,8 @@
 //! **Finding it** ([`take_startup`]): the first startup handle that is a channel whose
 //! rights are exactly [`CAP_RIGHTS`]. Stream handles (0 = input, 1 = output) and tty control
 //! channels always carry `READ`, so they never match; handles 0 and 1 are not even looked at
-//! when either is a `READ`-capable channel (a program started with streams).
+//! when either is a `READ`-capable channel (a program started with streams), and the
+//! declared error stream ([`crate::process::take_stderr`]) never is.
 //!
 //! ## Protocol
 //!
@@ -360,8 +361,10 @@ fn take_with_rights(want: u32) -> Option<Handle> {
     } else {
         0
     };
+    let err = crate::process::stderr_index();
     (first..n).find_map(|i| {
-        (crate::start::startup_handle_type(i) == Some(obj::CHANNEL)
+        (Some(i) != err
+            && crate::start::startup_handle_type(i) == Some(obj::CHANNEL)
             && crate::start::startup_handle_rights(i) == Some(want))
         .then(|| crate::start::take_startup_handle(i))
         .flatten()

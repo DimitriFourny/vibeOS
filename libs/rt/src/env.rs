@@ -13,6 +13,18 @@
 //! An empty cwd element means "the default". Arguments, cwd and variables share the
 //! kernel's `limits::ARGS_MAX` (4 KiB); a spawn that does not fit fails with `INVALID`.
 //!
+//! The environment may end with **declarations** about this process's startup handles,
+//! behind a second marker element ([`DECL_MARK`], ASCII group separator alone; no cwd or
+//! variable can be that element: the cwd comes first, and a variable holds `=`):
+//!
+//! ```text
+//!   ... \0 KEY2=value2 \0 \x1d \0 stderr=3
+//! ```
+//!
+//! `stderr=N`: startup handle `N` is the error stream ([`crate::process::Command::stderr`],
+//! [`crate::process::take_stderr`]). Declarations belong to the process they were made
+//! for: they are never passed on to its children.
+//!
 //! The default working directory (none inherited) is `/data` when it exists, else `/`
 //! (the home of the shell and of the command-line tools). Relative paths given to
 //! [`crate::fs`] resolve against the working directory ([`absolute`] does it for other
@@ -32,6 +44,35 @@ use crate::sync::Mutex;
 /// The argument element that ends the arguments and starts the environment (ASCII record
 /// separator alone). `Command::spawn` refuses an argument equal to it.
 pub const MARK: &[u8] = b"\x1e";
+
+/// The element that ends the variables and starts the startup-handle declarations.
+pub const DECL_MARK: &[u8] = b"\x1d";
+
+/// Splits the environment part: `(cwd and variables, declarations)`.
+pub(crate) fn split_decls(env: &[u8]) -> (&[u8], &[u8]) {
+    let mut start = 0;
+    while start <= env.len() {
+        let end = env[start..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(env.len(), |i| start + i);
+        // The first element is the cwd (empty: the default), never the marker.
+        if start > 0 && &env[start..end] == DECL_MARK {
+            return (&env[..start - 1], env.get(end + 1..).unwrap_or(&[]));
+        }
+        start = end + 1;
+    }
+    (env, &[])
+}
+
+/// The startup handle index the declaration `name=N` this process got gives, if any.
+pub(crate) fn declared(name: &str) -> Option<usize> {
+    let decls = split_decls(inherited()?).1;
+    decls.split(|&b| b == 0).find_map(|d| {
+        let v = d.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+        core::str::from_utf8(v).ok()?.parse().ok()
+    })
+}
 
 struct Env {
     cwd: String,
@@ -81,7 +122,7 @@ fn parse(raw: Option<&[u8]>) -> Env {
         vars: Vec::new(),
     };
     if let Some(raw) = raw {
-        let mut it = raw.split(|&b| b == 0);
+        let mut it = split_decls(raw).0.split(|&b| b == 0);
         if let Some(c) = it.next().and_then(|c| core::str::from_utf8(c).ok())
             && c.starts_with('/')
         {
@@ -204,7 +245,7 @@ pub(crate) fn encode_for_child(c: &Changes, out: &mut Vec<u8>) {
                     out.push(0);
                     out.extend_from_slice(MARK);
                     out.push(0);
-                    out.extend_from_slice(raw);
+                    out.extend_from_slice(split_decls(raw).0);
                 }
                 return;
             }
@@ -227,6 +268,34 @@ pub(crate) fn encode_for_child(c: &Changes, out: &mut Vec<u8>) {
         None => cwd,
     };
     encode(&cwd, vars.iter().map(|(k, v)| (k, v)), out);
+}
+
+/// Appends the declaration `name=index` to a child's blob that [`encode_for_child`] filled
+/// (it never holds declarations; an empty environment first if it passed none: an empty cwd
+/// is the default).
+pub(crate) fn declare(out: &mut Vec<u8>, name: &str, index: usize) {
+    if split_blob(out).1.is_none() {
+        out.push(0);
+        out.extend_from_slice(MARK);
+        out.push(0);
+    }
+    out.push(0);
+    out.extend_from_slice(DECL_MARK);
+    out.push(0);
+    out.extend_from_slice(name.as_bytes());
+    out.push(b'=');
+    let mut b = [0u8; 20];
+    let mut n = index;
+    let mut i = b.len();
+    loop {
+        i -= 1;
+        b[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&b[i..]);
 }
 
 fn encode<'a>(cwd: &str, vars: impl Iterator<Item = (&'a String, &'a String)>, out: &mut Vec<u8>) {
@@ -270,6 +339,30 @@ mod tests {
             split_blob(b"p\0\x1e\0/\0\x1e"),
             (&b"p"[..], Some(&b"/\0\x1e"[..]))
         );
+    }
+
+    #[test]
+    fn declarations_are_read_and_never_passed_on() {
+        let mut out = Vec::from(&b"prog\0a"[..]);
+        declare(&mut out, "stderr", 3);
+        assert_eq!(out, b"prog\0a\0\x1e\0\0\x1d\0stderr=3");
+        let (args, env) = split_blob(&out);
+        assert_eq!(args, b"prog\0a");
+        let env = env.unwrap();
+        assert_eq!(split_decls(env), (&b""[..], &b"stderr=3"[..]));
+        let mut out = Vec::from(&b"p"[..]);
+        let (k, v) = (String::from("K"), String::from("v"));
+        encode("/tmp", [(&k, &v)].into_iter(), &mut out);
+        declare(&mut out, "stderr", 12);
+        let env = split_blob(&out).1.unwrap();
+        assert_eq!(split_decls(env), (&b"/tmp\0K=v"[..], &b"stderr=12"[..]));
+        let e = parse(Some(env));
+        assert_eq!(e.cwd, "/tmp");
+        assert_eq!(e.vars, vec![(k, v)]);
+        // The first element is the cwd, never the marker; a variable holds `=`.
+        assert_eq!(split_decls(b"\x1d\0K=v"), (&b"\x1d\0K=v"[..], &b""[..]));
+        assert_eq!(split_decls(b"/\0\x1d=1"), (&b"/\0\x1d=1"[..], &b""[..]));
+        assert_eq!(split_decls(b""), (&b""[..], &b""[..]));
     }
 
     #[test]
