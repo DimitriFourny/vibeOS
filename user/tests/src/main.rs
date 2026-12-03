@@ -41,6 +41,7 @@ mod t_soak;
 mod t_ssh;
 mod t_stress;
 mod t_term;
+mod t_text;
 mod t_tls;
 
 use alloc::vec::Vec;
@@ -239,6 +240,7 @@ static TESTS: &[&[Test]] = &[
     t_tls::TESTS,
     t_secrets::TESTS,
     t_archive::TESTS,
+    t_text::TESTS,
 ];
 
 fn main() -> i32 {
