@@ -88,21 +88,45 @@ fn build_cal_packet(addr: u32, cal: &[u8]) -> Vec<u8> {
     pkt
 }
 
-/// Sends a large Z2 blob in `N61_SPI_CHUNK` slices followed by `1a a1` ACK.
+/// Sends a Z2 blob in a single CS-low transaction followed by `1a a1` ACK.
+/// Keeping CS asserted across the whole HBPP blob is required by N61 Z2 ROM.
 fn send_blob_ack(data: &[u8]) -> bool {
-    let mut rx = vec![0u8; N61_SPI_CHUNK.min(data.len().max(2))];
-    for chunk in data.chunks(N61_SPI_CHUNK) {
-        if !spi::transfer(chunk, &mut rx[..chunk.len()]) {
-            return false;
-        }
-        sched::sleep(Duration::from_micros(250));
+    let mut rx = vec![0u8; data.len().max(2)];
+    if !spi::transfer(data, &mut rx[..data.len()]) {
+        return false;
     }
+    sched::sleep(Duration::from_millis(1));
     let mut ack_rx = [0u8; 2];
     if !spi::transfer(&ACK_BYTES, &mut ack_rx) {
         return false;
     }
-    sched::sleep(Duration::from_millis(1));
+    sched::sleep(Duration::from_millis(2));
     true
+}
+
+fn is_rom_word_valid(w: u16) -> bool {
+    matches!(w, 0x18e1 | 0x1aa1 | 0x1f01 | 0x4879 | 0x4969 | 0x4ad1 | 0x4bc1)
+}
+
+fn wait_rom_ready() -> bool {
+    let tx = [0u8; 16];
+    let mut rx = [0u8; 16];
+    for _ in 0..20 {
+        if spi::transfer(&tx, &mut rx) {
+            let w0 = u16::from_be_bytes([rx[0], rx[1]]);
+            let w1 = u16::from_be_bytes([rx[2], rx[3]]);
+            if is_rom_word_valid(w0) && is_rom_word_valid(w1) {
+                info!("apple-z2: ROM ready ({:#06x} {:#06x})", w0, w1);
+                return true;
+            }
+        }
+        sched::sleep(Duration::from_millis(10));
+    }
+    warn!(
+        "apple-z2: ROM readiness check timed out (last rx={:02x} {:02x} {:02x} {:02x})",
+        rx[0], rx[1], rx[2], rx[3]
+    );
+    false
 }
 
 fn enable_power_and_clock() {
@@ -255,6 +279,7 @@ pub fn init() {
     sched::sleep(Duration::from_millis(15));
 
     spi::set_speed_hz(500_000);
+    let _ = wait_rom_ready();
     if !upload_z2fw(&fw, cal_main, cal_prox) {
         warn!("apple-z2: firmware upload failed");
         return;
@@ -295,12 +320,13 @@ pub fn init() {
     let _ = sched::spawn("apple-z2", touch_thread);
 }
 
-/// Gen1 2-phase `0xeb` packet read with final-2-byte checksum framing.
+/// Gen1 2-phase `0xeb` packet read with N61 framing (`[0xeb, tag, 1, 0..., sum_lo, sum_hi]`).
 fn read_gen1_packet(tag: u8, out: &mut [u8]) -> Option<usize> {
     let mut hdr_tx = [0u8; 16];
     let mut hdr_rx = [0u8; 16];
     hdr_tx[0] = CMD_READ_INT_DATA;
     hdr_tx[1] = tag;
+    hdr_tx[2] = 1;
     let sum: u16 = hdr_tx[..14].iter().map(|&b| b as u16).sum();
     hdr_tx[14] = (sum & 0xff) as u8;
     hdr_tx[15] = (sum >> 8) as u8;
@@ -316,10 +342,11 @@ fn read_gen1_packet(tag: u8, out: &mut [u8]) -> Option<usize> {
         return None;
     }
 
-    let xfer_len = (payload_len + 6).min(out.len());
+    let xfer_len = (payload_len + 6).max(16).min(out.len());
     let mut tx = vec![0u8; xfer_len];
     tx[0] = CMD_READ_INT_DATA;
     tx[1] = tag;
+    tx[2] = 1;
     let dsum: u16 = tx[..xfer_len - 2].iter().map(|&b| b as u16).sum();
     tx[xfer_len - 2] = (dsum & 0xff) as u8;
     tx[xfer_len - 1] = (dsum >> 8) as u8;

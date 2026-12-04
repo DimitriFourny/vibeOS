@@ -122,7 +122,9 @@ pub fn transfer(tx: &[u8], rx: &mut [u8]) -> bool {
 
     let mut tx_i = 0usize;
     let mut rx_i = 0usize;
-    let deadline = time::now_ns() + 250_000_000; // 250 ms safety bound
+    // Scale timeout with transfer length (at 500 kHz, 65 KiB takes ~1.05 s).
+    let budget_ns = 250_000_000u64.saturating_add((len as u64).saturating_mul(40_000));
+    let deadline = time::now_ns() + budget_ns;
 
     while rx_i < len {
         let stat = r.read32(REG_FIFOSTAT);
