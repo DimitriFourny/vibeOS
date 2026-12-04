@@ -89,12 +89,13 @@ pub fn has_pan() -> bool {
 
 pub fn irq_save() -> u64 {
     let daif: u64;
-    // SAFETY: reading DAIF and masking IRQs (and FIQs on Apple AIC) has no memory effects.
     if fiq_enabled() {
+        // SAFETY: reading DAIF and masking IRQs and FIQs (Apple AIC) has no memory effects.
         unsafe {
             asm!("mrs {0}, daif", "msr daifset, #3", out(reg) daif, options(nostack, preserves_flags))
         };
     } else {
+        // SAFETY: reading DAIF and masking IRQs has no memory effects.
         unsafe {
             asm!("mrs {0}, daif", "msr daifset, #2", out(reg) daif, options(nostack, preserves_flags))
         };
@@ -128,20 +129,22 @@ pub fn irqs_enabled() -> bool {
 
 #[inline(always)]
 pub fn irq_enable() {
-    // SAFETY: unmasking IRQs (and FIQs on Apple AIC).
     if fiq_enabled() {
+        // SAFETY: unmasking IRQs and FIQs (Apple AIC: the timer is an FIQ).
         unsafe { asm!("msr daifclr, #3", options(nostack, preserves_flags)) };
     } else {
+        // SAFETY: unmasking IRQs.
         unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
     }
 }
 
 #[inline(always)]
 pub fn irq_disable() {
-    // SAFETY: masking IRQs (and FIQs on Apple AIC) is always safe.
     if fiq_enabled() {
+        // SAFETY: masking IRQs and FIQs is always safe.
         unsafe { asm!("msr daifset, #3", options(nostack, preserves_flags)) };
     } else {
+        // SAFETY: masking IRQs is always safe.
         unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
     }
 }

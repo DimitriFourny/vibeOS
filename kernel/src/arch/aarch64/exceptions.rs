@@ -396,7 +396,10 @@ extern "C" fn el1_irq(_tf: &mut TrapFrame) {
 #[unsafe(no_mangle)]
 extern "C" fn el1_fiq(tf: &mut TrapFrame) {
     if super::cpu::fiq_enabled() {
+        // The timer FIQ is an interrupt like any other for the scheduler's accounting.
+        crate::sched::irq_enter();
         crate::time::timer::handle_fiq();
+        crate::sched::irq_exit();
         crate::sched::preempt_from_irq();
     } else {
         exception_unexpected(tf, 6);
@@ -428,7 +431,10 @@ extern "C" fn el0_irq(tf: &mut TrapFrame) {
 #[unsafe(no_mangle)]
 extern "C" fn el0_fiq(tf: &mut TrapFrame) {
     if super::cpu::fiq_enabled() {
+        // The timer FIQ is an interrupt like any other for the scheduler's accounting.
+        crate::sched::irq_enter();
         crate::time::timer::handle_fiq();
+        crate::sched::irq_exit();
         crate::sched::preempt_from_irq();
         crate::proc::return_to_user_hook(tf);
     } else {

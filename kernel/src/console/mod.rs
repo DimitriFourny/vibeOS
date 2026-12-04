@@ -858,17 +858,33 @@ pub fn uart_from_dtb(fdt: &Fdt) -> Option<(usize, usize)> {
     Some((pa as usize, len as usize))
 }
 
+/// Apple SoCs have no PL011, and QEMU's fallback address is unrelated MMIO there.
+fn is_apple(fdt: &Fdt) -> bool {
+    fdt.find_compatible("apple,arm-platform").next().is_some()
+        || fdt.find_compatible("apple,aic").next().is_some()
+}
+
+/// The console UART: the device tree's, else QEMU virt's PL011 (a device tree that lost its
+/// `stdout-path`), except on Apple hardware, where no UART means no serial console.
+pub fn console_uart(fdt: &Fdt) -> Option<(usize, usize)> {
+    match uart_from_dtb(fdt) {
+        Some(u) => Some(u),
+        None if is_apple(fdt) => None,
+        None => Some((FALLBACK_UART_PA, 0x1000)),
+    }
+}
+
 /// Earliest console: through the boot device mapping, before the real page tables exist.
 pub fn early_init(fdt: Option<&Fdt>) {
     let pa = match fdt {
-        Some(fdt) => uart_from_dtb(fdt)
-            .map(|(pa, _)| pa)
-            .filter(|&pa| pa < EARLY_DEVICE_LIMIT),
+        Some(fdt) => match uart_from_dtb(fdt).map(|(pa, _)| pa) {
+            Some(pa) if pa < EARLY_DEVICE_LIMIT => Some(pa),
+            _ if is_apple(fdt) => None,
+            _ => Some(FALLBACK_UART_PA),
+        },
         None => Some(FALLBACK_UART_PA),
     };
     let Some(pa) = pa else {
-        // No PL011 UART described in the DTB (e.g. Apple Silicon / iPhone 6):
-        // do not touch the QEMU fallback MMIO address.
         return;
     };
     // SAFETY: the boot page tables map [0, 1 GiB) of physical space as device memory at

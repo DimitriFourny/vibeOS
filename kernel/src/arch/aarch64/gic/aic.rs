@@ -4,6 +4,8 @@
 //! On Apple Silicon, the ARM generic timer (`CNTV_*`) is delivered directly to the CPU's FIQ
 //! line rather than through AIC's hardware IRQ array; FIQs are handled in `exceptions::el{0,1}_fiq`.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::dtb::Node;
 use crate::mm::{self, mmio::MmioRegion};
 
@@ -25,6 +27,11 @@ const AIC_EVENT_TYPE_HW: u32 = 1;
 const AIC_EVENT_TYPE_IPI: u32 = 4;
 
 const SPI_BASE: u32 = 32;
+
+/// AIC v1 has a single "other" IPI per CPU and no payload, so the IPI kinds (`irq::Ipi`, intid
+/// 0..31) a CPU still has to handle are kept here: set before the send, taken at the ack.
+static PENDING_IPIS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+const IPI_STOP: u32 = 1;
 
 pub struct AppleAic {
     regs: MmioRegion,
@@ -72,7 +79,10 @@ impl AppleAic {
             AIC_EVENT_TYPE_HW if ev_num < self.nr_hw_irqs => SPI_BASE + ev_num,
             AIC_EVENT_TYPE_IPI => {
                 self.regs.write32(AIC_IPI_ACK, 1 << (ev_num & 31));
-                0 // Map IPI to Ipi::Reschedule (intid 0)
+                let cpu = crate::percpu::id() % PENDING_IPIS.len();
+                let kinds = PENDING_IPIS[cpu].swap(0, Ordering::AcqRel);
+                // Stop wins: a panicking CPU must halt the others. Anything else reschedules.
+                if kinds & (1 << IPI_STOP) != 0 { IPI_STOP } else { 0 }
             }
             _ => super::SPURIOUS,
         }
@@ -109,8 +119,11 @@ impl AppleAic {
         }
     }
 
-    pub fn send_sgi(&self, _intid: u32, cpu: usize) {
+    pub fn send_sgi(&self, intid: u32, cpu: usize) {
         if cpu < 32 {
+            if intid < 32 {
+                PENDING_IPIS[cpu].fetch_or(1 << intid, Ordering::AcqRel);
+            }
             self.regs.write32(AIC_IPI_SEND, 1u32 << cpu);
         }
     }

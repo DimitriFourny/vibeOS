@@ -133,16 +133,25 @@ pub fn prepare_remap(fdt: &Fdt) -> Option<usize> {
     let pa_aligned = pa & !(page_size - 1);
     let offset = pa - pa_aligned;
     let map_len = (len + offset).div_ceil(page_size) * page_size;
-    let va = crate::mm::vm::vmap_reserve(map_len)?;
-    crate::mm::kernel_space()
-        .map(
-            va,
-            crate::mm::PhysAddr::new(pa_aligned),
-            map_len,
-            crate::mm::MapFlags::RW | crate::mm::MapFlags::UNCACHED,
-        )
-        .ok()?;
-    Some(va.as_usize() + offset)
+    let mapped = crate::mm::vm::vmap_reserve(map_len).filter(|va| {
+        crate::mm::kernel_space()
+            .map(
+                *va,
+                crate::mm::PhysAddr::new(pa_aligned),
+                map_len,
+                crate::mm::MapFlags::RW | crate::mm::MapFlags::UNCACHED,
+            )
+            .is_ok()
+    });
+    match mapped {
+        Some(va) => Some(va.as_usize() + offset),
+        None => {
+            // `None` also means "in RAM, keep the direct map", which the final TTBR1 lacks for a
+            // carveout: stop drawing rather than fault on the next log line.
+            ACTIVE.store(false, Ordering::Release);
+            None
+        }
+    }
 }
 
 /// Switches `fbcon` to the new virtual address returned by [`prepare_remap`] right after TTBR1
@@ -233,9 +242,11 @@ impl FbCon {
                 }
             }
         }
-        let first_byte = self.va + (y0 * self.stride_px) * 4;
-        let bytes = GLYPH_H * self.stride_px * 4;
-        cpu::dcache_clean_poc(first_byte, bytes);
+        // Clean only the glyph's pixels: the whole row band is ~72 KiB per character, cleaned
+        // with interrupts masked (the console lock).
+        for py in y0..y0 + GLYPH_H {
+            cpu::dcache_clean_poc(self.va + (py * self.stride_px + x0) * 4, GLYPH_W * 4);
+        }
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) {
@@ -281,7 +292,7 @@ fn glyph_8x8(ch: u8) -> [u8; 8] {
     FONT_8X8[(ch - 0x20) as usize]
 }
 
-// Public-domain 8x8 basic Latin bitmap font (MSB = leftmost pixel).
+// Public-domain 8x8 basic Latin bitmap font (bit 0 = leftmost pixel, see `draw_char`).
 const FONT_8X8: [[u8; 8]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ' '
     [0x18, 0x3c, 0x3c, 0x18, 0x18, 0x00, 0x18, 0x00], // '!'

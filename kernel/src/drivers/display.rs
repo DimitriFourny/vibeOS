@@ -530,6 +530,11 @@ pub fn init() {
     }
     match get() {
         Some(d) => {
+            // The early fbcon draws into the firmware framebuffer; once another device owns the
+            // screen (virtio-gpu, ramfb) that memory is no longer shown, so stop drawing into it.
+            if d.name() != "simplefb" {
+                crate::console::fbcon::handover();
+            }
             let m = d.mode();
             info!(
                 "display: {} {}x{} (stride {}){}{}",

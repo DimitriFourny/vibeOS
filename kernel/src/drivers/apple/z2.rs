@@ -3,7 +3,7 @@
 //! Hardware sequence for iPhone 6 (`n61`, Apple A8 T7000):
 //! 1. Enable Chestnut analog HV rail (`I2C0 0x27` reg `0x05` bit 4) + 1 ms settle
 //! 2. Enable D2186 PMIC touch core rail (`I2C0 0x74` reg `0x0085` bit 1)
-//! 3. Enable PMGR touch clock (`0x2_0e01_e000`, 32.768 kHz)
+//! 3. Enable the PMGR touch clock (`apple,t7000-touch-clock` from `clocks`, 32.768 kHz)
 //! 4. Release active-low reset (`GPIO2`), verify ROM readiness over SPI2
 //! 5. Upload `Z2FW` v1 firmware (`/lib/firmware/apple/n61-fwstart.z2fw` from initrd)
 //!    including unit calibration packets built from `apple,z2-cal-blob` and
@@ -32,6 +32,7 @@ const ACK_BYTES: [u8; 2] = [0x1a, 0xa1];
 const CMD_READ_INT_DATA: u8 = 0xeb;
 const REPLY_INT_DATA: u8 = 0xe1;
 
+/// Fallbacks for a device tree without `interrupts-extended` / `reset-gpios`.
 const TOUCH_IRQ_GPIO: u32 = 3;
 const TOUCH_RESET_GPIO: u32 = 2;
 
@@ -138,13 +139,12 @@ fn wait_rom_ready() -> bool {
     false
 }
 
-fn enable_power_and_clock(reset_gpio: u32) {
+fn enable_power_and_clock(reset_gpio: u32, clk_pa: Option<u64>) {
     // Hold reset LOW (asserted) while powering rails and clock (`apple_z2_n61_power_on`).
     pinctrl::set_output(reset_gpio, false);
 
     i2c::log_state();
     // 1. Chestnut touch HV analog supply (I2C0 0x27 reg 0x05 bit 4), preserve bits 0..2.
-    // On n61 these reads still fail; iBoot leaves both rails on, so touch works regardless.
     match i2c::read_reg8(0x27, 0x05) {
         Some(v) => {
             let _ = i2c::write_reg8(0x27, 0x05, v | (1 << 4));
@@ -161,10 +161,14 @@ fn enable_power_and_clock(reset_gpio: u32) {
     }
     sched::sleep(Duration::from_millis(5));
 
-    // 3. PMGR T7000 touch 32.768 kHz clock at 0x2_0e01_e000:
+    // 3. PMGR T7000 touch 32.768 kHz clock:
     //    BIT(31) = DISABLE (must clear!), BIT(19) = ENABLE, BIT(18) = BUSY, bits 9:0 = divider.
     //    24 MHz / 32768 Hz = 732.
-    if let Ok(clk) = mm::ioremap(0x2_0e01_e000, 0x1000) {
+    let Some(clk_pa) = clk_pa else {
+        warn!("apple-z2: no touch clock in the device tree");
+        return;
+    };
+    if let Ok(clk) = mm::ioremap(clk_pa as usize, 0x1000) {
         const CLK_DISABLE: u32 = 1 << 31;
         const CLK_ENABLE: u32 = 1 << 19;
         const CLK_BUSY: u32 = 1 << 18;
@@ -268,6 +272,23 @@ fn upload_z2fw(fw: &[u8], cal_main: Option<&[u8]>, cal_prox: Option<&[u8]>) -> b
     true
 }
 
+/// Physical address of the touch clock gate: the `clocks` node's `reg` is an offset inside the
+/// PMGR block (`apple,t7000-touch-clock` under `power-management@...`).
+fn touch_clock_pa(node: &dtb::Node<'_>) -> Option<u64> {
+    let fdt = dtb::get();
+    let clk = fdt.find_phandle(node.prop_u32("clocks")?)?;
+    if !clk.is_compatible("apple,t7000-touch-clock") {
+        return None;
+    }
+    let (off, _) = clk.reg().next()?;
+    let pmgr = fdt
+        .find_compatible("apple,t7000-pmgr")
+        .next()
+        .or_else(|| fdt.find_compatible("apple,pmgr").next())?;
+    let (base, _) = pmgr.reg().next()?;
+    Some(base + off)
+}
+
 /// Initializes the iPhone 6 Z2 touchscreen after the VFS (`initrd`) is mounted.
 pub fn init() {
     if !pinctrl::available() || !spi::available() {
@@ -283,6 +304,12 @@ pub fn init() {
         .prop("reset-gpios")
         .and_then(|p| be32(p, 4))
         .unwrap_or(TOUCH_RESET_GPIO);
+    // `interrupts-extended = <&pinctrl GPIO FLAGS>`: the IRQ line is read as a GPIO.
+    let irq_gpio = node
+        .prop("interrupts-extended")
+        .and_then(|p| be32(p, 4))
+        .unwrap_or(TOUCH_IRQ_GPIO);
+    let clk_pa = touch_clock_pa(&node);
     let fw_name = node
         .prop_str("firmware-name")
         .unwrap_or("apple/n61-fwstart.z2fw");
@@ -307,8 +334,8 @@ pub fn init() {
         cal_prox.map_or(0, |b| b.len())
     );
 
-    enable_power_and_clock(reset_gpio);
-    pinctrl::set_input(TOUCH_IRQ_GPIO);
+    enable_power_and_clock(reset_gpio, clk_pa);
+    pinctrl::set_input(irq_gpio);
     spi::set_speed_hz(500_000);
     // `apple_z2_n61_info`: 1 ms chip-select setup, hold and inactive time on every transfer.
     spi::set_cs_delays_us(1000, 1000, 1000);
@@ -374,7 +401,7 @@ pub fn init() {
         sensor_max_x,
         sensor_min_y,
         sensor_max_y,
-        irq_gpio: TOUCH_IRQ_GPIO,
+        irq_gpio,
     });
     info!("apple-z2: touchscreen ready (dev {})", dev_id);
     let _ = sched::spawn("apple-z2", touch_thread);

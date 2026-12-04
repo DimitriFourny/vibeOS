@@ -296,7 +296,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     let kernel_ttbr = kpt.ttbr();
     vm::set_kernel_space(kpt);
 
-    let uart = crate::console::uart_from_dtb(fdt)
+    let uart = crate::console::console_uart(fdt)
         .map(|(upa, ulen)| vm::ioremap(upa, ulen.max(0x1000)).expect("mm: ioremap console"));
     let fb_va = crate::console::fbcon::prepare_remap(fdt);
     let empty = frame::alloc_zeroed_frame().expect("mm: no memory for empty TTBR0");

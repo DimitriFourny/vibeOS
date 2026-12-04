@@ -54,8 +54,9 @@ pub fn init(fdt: &Fdt) -> Result<&'static Gic, &'static str> {
         .iter()
         .find_map(|c| fdt.find_compatible(c).next())
     {
+        let aic = aic::AppleAic::new(&node)?;
         super::cpu::set_fiq_enabled(true);
-        Gic::AppleAic(aic::AppleAic::new(&node)?)
+        Gic::AppleAic(aic)
     } else {
         return Err("no supported interrupt controller in device tree");
     };
