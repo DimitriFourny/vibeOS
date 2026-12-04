@@ -1,7 +1,11 @@
 //! Apple A8 Synopsys DWC2 USB 2.0 Peripheral + CDC-ECM Ethernet gadget (`apple,t7000-dwc2`).
 //!
-//! Exposes a `NetDevice` (`usb0`) to `vibeOS`'s built-in `vibe-net` TCP/IP stack over the
-//! Lightning cable, allowing SSH, DHCP/static IP, curl, and web access from the host PC.
+//! Full Slave/PIO device-mode implementation in pure Rust:
+//! - EP0 control state machine (Device, Config, CDC-ECM Functional, String descriptors,
+//!   `SET_ADDRESS`, `SET_CONFIGURATION`, `SET_INTERFACE`, `SET_ETHERNET_PACKET_FILTER`)
+//! - EP1 IN (`0x81`) & EP1 OUT (`0x01`) Bulk Ethernet pipes bridged into `vibe-net`'s `usb0`
+//! - Exposes a standard CDC-ECM Ethernet adapter (`VID 0x05ac / PID 0x4145`) over Lightning
+//!   so Windows/WSL can connect via TCP/IP and SSH (`/bin/sshd`) and share internet.
 
 use alloc::collections::VecDeque;
 use alloc::vec;
@@ -11,20 +15,51 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::drivers::net::{self, NetDevice};
 use crate::mm::{self, mmio::MmioRegion};
 use crate::sync::{Once, SpinLock};
-use crate::{dtb, info, irq, warn};
+use crate::{dtb, info, irq, time, warn};
 
-// Synopsys DWC2 core global & device-mode register offsets
+// Synopsys DWC2 Core Global registers
 const GAHBCFG: usize = 0x008;
 const GUSBCFG: usize = 0x00c;
 const GRSTCTL: usize = 0x010;
 const GINTSTS: usize = 0x014;
 const GINTMSK: usize = 0x018;
+const GRXSTSP: usize = 0x020;
+const GRXFSIZ: usize = 0x024;
+const GNPTXFSIZ: usize = 0x028;
 const GSNPSID: usize = 0x040;
+const DIEPTXF1: usize = 0x104;
+const DIEPTXF2: usize = 0x108;
+
+// Device-mode registers
 const DCFG: usize = 0x800;
 const DCTL: usize = 0x804;
 const DSTS: usize = 0x808;
+const DIEPMSK: usize = 0x810;
+const DOEPMSK: usize = 0x814;
+const DAINT: usize = 0x818;
 const DAINTMSK: usize = 0x81c;
 
+// Per-endpoint register helpers
+const fn diepctl(ep: usize) -> usize { 0x900 + ep * 0x20 }
+const fn diepint(ep: usize) -> usize { 0x908 + ep * 0x20 }
+const fn dieptsiz(ep: usize) -> usize { 0x910 + ep * 0x20 }
+const fn dtxfsts(ep: usize) -> usize { 0x918 + ep * 0x20 }
+const fn doepctl(ep: usize) -> usize { 0xb00 + ep * 0x20 }
+const fn doepint(ep: usize) -> usize { 0xb08 + ep * 0x20 }
+const fn doeptsiz(ep: usize) -> usize { 0xb10 + ep * 0x20 }
+const fn ep_fifo(ep: usize) -> usize { 0x1000 + ep * 0x1000 }
+
+// Bit definitions
+const GAHBCFG_GLBLINTRMSK: u32 = 1 << 0;
+const GAHBCFG_DMAEN: u32 = 1 << 5;
+const GUSBCFG_FDMOD: u32 = 1 << 30;
+const GUSBCFG_FHMOD: u32 = 1 << 29;
+
+const GRSTCTL_RXFFLSH: u32 = 1 << 4;
+const GRSTCTL_TXFFLSH: u32 = 1 << 5;
+const GRSTCTL_TXFNUM_ALL: u32 = 0x10 << 6;
+
+const GINT_RXFLVL: u32 = 1 << 4;
 const GINT_USBRST: u32 = 1 << 12;
 const GINT_ENUMDONE: u32 = 1 << 13;
 const GINT_IEPINT: u32 = 1 << 18;
@@ -32,10 +67,109 @@ const GINT_OEPINT: u32 = 1 << 19;
 
 const DCTL_SFTDISCON: u32 = 1 << 1;
 
+const EPCTL_EPENA: u32 = 1 << 31;
+const EPCTL_SETD0PID: u32 = 1 << 28;
+const EPCTL_SNAK: u32 = 1 << 27;
+const EPCTL_CNAK: u32 = 1 << 26;
+const EPCTL_STALL: u32 = 1 << 21;
+const EPCTL_USBACTEP: u32 = 1 << 15;
+
+const EPINT_XFERCOMPL: u32 = 1 << 0;
+const EPINT_SETUP: u32 = 1 << 3;
+
+const PKTSTS_OUT_DATA: u32 = 2;
+const PKTSTS_OUT_DONE: u32 = 3;
+const PKTSTS_SETUP_DONE: u32 = 4;
+const PKTSTS_SETUP_DATA: u32 = 6;
+
 const MAX_FRAME: usize = 1536;
 const RX_RING_CAP: usize = 32;
 
+// ---------------------------------------------------------------------------------------------
+// USB 2.0 CDC-ECM Descriptors
+
+const DEV_DESC: [u8; 18] = [
+    18,         // bLength
+    0x01,       // bDescriptorType = DEVICE
+    0x00, 0x02, // bcdUSB = 2.00
+    0x02,       // bDeviceClass = CDC
+    0x00,       // bDeviceSubClass
+    0x00,       // bDeviceProtocol
+    64,         // bMaxPacketSize0
+    0xac, 0x05, // idVendor = 0x05ac (Apple)
+    0x45, 0x41, // idProduct = 0x4145 (vibeOS Ethernet)
+    0x00, 0x01, // bcdDevice = 1.00
+    1,          // iManufacturer
+    2,          // iProduct
+    3,          // iSerialNumber
+    1,          // bNumConfigurations
+];
+
+const DEV_QUAL_DESC: [u8; 10] = [
+    10, 0x06, 0x00, 0x02, 0x02, 0x00, 0x00, 64, 1, 0,
+];
+
+fn build_config_desc(bulk_mps: u16) -> [u8; 80] {
+    let mps_lo = (bulk_mps & 0xff) as u8;
+    let mps_hi = (bulk_mps >> 8) as u8;
+    [
+        // Configuration Descriptor (9)
+        9, 0x02, 80, 0, 2, 1, 0, 0xc0, 50,
+        // Interface 0: CDC Control / ECM (9)
+        9, 0x04, 0, 0, 1, 0x02, 0x06, 0x00, 0,
+        // CDC Header Functional Descriptor (5)
+        5, 0x24, 0x00, 0x10, 0x01,
+        // CDC Union Functional Descriptor (5): control=0, data=1
+        5, 0x24, 0x06, 0, 1,
+        // CDC Ethernet Networking Functional Descriptor (13): iMAC=4, maxSeg=1514
+        13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,
+        // Endpoint 2 IN (Interrupt, 16B) (7)
+        7, 0x05, 0x82, 0x03, 16, 0, 9,
+        // Interface 1, Alt 0: CDC Data (idle, 0 endpoints) (9)
+        9, 0x04, 1, 0, 0, 0x0a, 0x00, 0x00, 0,
+        // Interface 1, Alt 1: CDC Data (active, 2 bulk endpoints) (9)
+        9, 0x04, 1, 1, 2, 0x0a, 0x00, 0x00, 0,
+        // Endpoint 1 IN (Bulk) (7)
+        7, 0x05, 0x81, 0x02, mps_lo, mps_hi, 0,
+        // Endpoint 1 OUT (Bulk) (7)
+        7, 0x05, 0x01, 0x02, mps_lo, mps_hi, 0,
+    ]
+}
+
+fn build_string_desc(idx: u8) -> Option<Vec<u8>> {
+    if idx == 0 {
+        return Some(vec![4, 0x03, 0x09, 0x04]); // en-US
+    }
+    let s = match idx {
+        1 => "vibeOS",
+        2 => "vibeOS iPhone 6 Ethernet",
+        3 => "n61-vibeos-01",
+        4 => "026E36310002", // Host-side MAC address for CDC-ECM
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(2 + s.len() * 2);
+    out.push((2 + s.len() * 2) as u8);
+    out.push(0x03);
+    for b in s.bytes() {
+        out.push(b);
+        out.push(0);
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driver state
+
 struct Dwc2Inner {
+    bulk_mps: u16,
+    configured: bool,
+    alt_setting: u8,
+    setup_buf: [u8; 8],
+    ep0_tx: Vec<u8>,
+    ep0_tx_off: usize,
+    ep1_tx_busy: bool,
+    ep1_need_zlp: bool,
+    rx_accum: Vec<u8>,
     rx_queue: VecDeque<Vec<u8>>,
     tx_buf: Vec<u8>,
     tx_queued: VecDeque<Vec<u8>>,
@@ -52,6 +186,251 @@ pub struct AppleDwc2Net {
 static DWC2: Once<&'static AppleDwc2Net> = Once::new();
 
 impl AppleDwc2Net {
+    fn flush_fifos(&self) {
+        self.regs.write32(GRSTCTL, GRSTCTL_TXFFLSH | GRSTCTL_TXFNUM_ALL);
+        let d1 = time::now_ns() + 5_000_000;
+        while (self.regs.read32(GRSTCTL) & GRSTCTL_TXFFLSH) != 0 && time::now_ns() < d1 {
+            core::hint::spin_loop();
+        }
+        self.regs.write32(GRSTCTL, GRSTCTL_RXFFLSH);
+        let d2 = time::now_ns() + 5_000_000;
+        while (self.regs.read32(GRSTCTL) & GRSTCTL_RXFFLSH) != 0 && time::now_ns() < d2 {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn arm_ep0_out(&self) {
+        // SUPCNT=3 (bits 30:29), PKTCNT=1 (bit 19), XFERSIZE=64
+        self.regs.write32(doeptsiz(0), (3 << 29) | (1 << 19) | 64);
+        self.regs.write32(doepctl(0), EPCTL_EPENA | EPCTL_CNAK);
+    }
+
+    fn stall_ep0(&self) {
+        let v = self.regs.read32(diepctl(0));
+        self.regs.write32(diepctl(0), v | EPCTL_STALL);
+        self.arm_ep0_out();
+    }
+
+    fn write_fifo(&self, ep: usize, data: &[u8]) {
+        let port = ep_fifo(ep);
+        let mut i = 0;
+        while i < data.len() {
+            let mut w = 0u32;
+            for b in 0..4 {
+                if i + b < data.len() {
+                    w |= (data[i + b] as u32) << (b * 8);
+                }
+            }
+            self.regs.write32(port, w);
+            i += 4;
+        }
+    }
+
+    fn read_fifo(&self, dst: &mut Vec<u8>, bcnt: usize) {
+        let port = ep_fifo(0);
+        let mut rem = bcnt;
+        while rem > 0 {
+            let w = self.regs.read32(port);
+            let take = rem.min(4);
+            for b in 0..take {
+                dst.push(((w >> (b * 8)) & 0xff) as u8);
+            }
+            rem -= take;
+        }
+    }
+
+    fn discard_fifo(&self, bcnt: usize) {
+        let port = ep_fifo(0);
+        let words = bcnt.div_ceil(4);
+        for _ in 0..words {
+            let _ = self.regs.read32(port);
+        }
+    }
+
+    fn ep0_send_next(&self, inner: &mut Dwc2Inner) {
+        let rem = inner.ep0_tx.len().saturating_sub(inner.ep0_tx_off);
+        let chunk = rem.min(64);
+        self.regs.write32(dieptsiz(0), (1 << 19) | (chunk as u32));
+        // EP0 MPS = 0 (64 bytes), TXFNUM = 0
+        self.regs.write32(diepctl(0), EPCTL_EPENA | EPCTL_CNAK);
+        if chunk > 0 {
+            let slice = &inner.ep0_tx[inner.ep0_tx_off..inner.ep0_tx_off + chunk];
+            self.write_fifo(0, slice);
+            inner.ep0_tx_off += chunk;
+        }
+    }
+
+    fn ep0_send_zlp(&self, inner: &mut Dwc2Inner) {
+        inner.ep0_tx.clear();
+        inner.ep0_tx_off = 0;
+        self.regs.write32(dieptsiz(0), 1 << 19);
+        self.regs.write32(diepctl(0), EPCTL_EPENA | EPCTL_CNAK);
+    }
+
+    fn arm_ep1_out(&self, mps: u16) {
+        self.regs.write32(doeptsiz(1), (1 << 19) | (mps as u32));
+        let ctl = EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (2 << 18) | (mps as u32);
+        self.regs.write32(doepctl(1), ctl);
+    }
+
+    fn enable_data_eps(&self, inner: &mut Dwc2Inner) {
+        let mps = inner.bulk_mps;
+        // EP1 IN: Bulk (type 2), TXFNUM = 1, active, DATA0
+        self.regs.write32(
+            diepctl(1),
+            EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (1 << 22) | (2 << 18) | (mps as u32),
+        );
+        // EP2 IN: Interrupt (type 3), TXFNUM = 2, active, DATA0, MPS=16
+        self.regs.write32(
+            diepctl(2),
+            EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (2 << 22) | (3 << 18) | 16,
+        );
+        // EP1 OUT: Bulk (type 2), active, DATA0
+        self.regs.write32(
+            doepctl(1),
+            EPCTL_USBACTEP | EPCTL_SETD0PID | (2 << 18) | (mps as u32),
+        );
+        // Enable EP0 + EP1 IN/OUT interrupts
+        self.regs.write32(DAINTMSK, (1 << 0) | (1 << 1) | (1 << 16) | (1 << 17));
+        inner.ep1_tx_busy = false;
+        inner.ep1_need_zlp = false;
+        inner.rx_accum.clear();
+        self.arm_ep1_out(mps);
+    }
+
+    fn pump_ep1_tx(&self, inner: &mut Dwc2Inner) {
+        if inner.ep1_tx_busy || !self.link_up.load(Ordering::Acquire) {
+            return;
+        }
+        let mps = inner.bulk_mps as usize;
+        if inner.ep1_need_zlp {
+            inner.ep1_need_zlp = false;
+            inner.ep1_tx_busy = true;
+            self.regs.write32(dieptsiz(1), 1 << 19);
+            let ctl = EPCTL_EPENA
+                | EPCTL_CNAK
+                | EPCTL_USBACTEP
+                | (1 << 22)
+                | (2 << 18)
+                | (mps as u32);
+            self.regs.write32(diepctl(1), ctl);
+            return;
+        }
+        let Some(frame) = inner.tx_queued.pop_front() else {
+            return;
+        };
+        let len = frame.len();
+        if len == 0 || len > MAX_FRAME {
+            return;
+        }
+        // Check TX FIFO space (32-bit words) before writing.
+        let words = len.div_ceil(4) as u32;
+        if (self.regs.read32(dtxfsts(1)) & 0xffff) < words {
+            inner.tx_queued.push_front(frame);
+            return;
+        }
+        let pkts = len.div_ceil(mps).max(1) as u32;
+        inner.ep1_tx_busy = true;
+        inner.ep1_need_zlp = (len % mps) == 0;
+        self.regs.write32(dieptsiz(1), (pkts << 19) | (len as u32));
+        let ctl = EPCTL_EPENA
+            | EPCTL_CNAK
+            | EPCTL_USBACTEP
+            | (1 << 22)
+            | (2 << 18)
+            | (mps as u32);
+        self.regs.write32(diepctl(1), ctl);
+        self.write_fifo(1, &frame);
+    }
+
+    fn handle_setup(&self, inner: &mut Dwc2Inner) -> bool {
+        let s = inner.setup_buf;
+        let bm_req = s[0];
+        let b_req = s[1];
+        let w_val = u16::from_le_bytes([s[2], s[3]]);
+        let w_idx = u16::from_le_bytes([s[4], s[5]]);
+        let w_len = u16::from_le_bytes([s[6], s[7]]) as usize;
+        let mut wake_net = false;
+
+        match (bm_req & 0x60, b_req) {
+            // Standard requests
+            (0x00, 0x05) => {
+                // SET_ADDRESS
+                let addr = (w_val & 0x7f) as u32;
+                let dcfg = (self.regs.read32(DCFG) & !(0x7f << 4)) | (addr << 4);
+                self.regs.write32(DCFG, dcfg);
+                self.ep0_send_zlp(inner);
+            }
+            (0x00, 0x06) => {
+                // GET_DESCRIPTOR
+                let dtype = (w_val >> 8) as u8;
+                let didx = (w_val & 0xff) as u8;
+                let data: Option<Vec<u8>> = match dtype {
+                    0x01 => Some(DEV_DESC.to_vec()),
+                    0x02 => Some(build_config_desc(inner.bulk_mps).to_vec()),
+                    0x03 => build_string_desc(didx),
+                    0x06 => Some(DEV_QUAL_DESC.to_vec()),
+                    _ => None,
+                };
+                if let Some(mut v) = data {
+                    v.truncate(w_len);
+                    inner.ep0_tx = v;
+                    inner.ep0_tx_off = 0;
+                    self.ep0_send_next(inner);
+                } else {
+                    self.stall_ep0();
+                }
+            }
+            (0x00, 0x08) => {
+                // GET_CONFIGURATION
+                inner.ep0_tx = vec![u8::from(inner.configured)];
+                inner.ep0_tx_off = 0;
+                self.ep0_send_next(inner);
+            }
+            (0x00, 0x09) => {
+                // SET_CONFIGURATION
+                inner.configured = (w_val & 0xff) != 0;
+                if inner.configured {
+                    self.enable_data_eps(inner);
+                }
+                self.ep0_send_zlp(inner);
+            }
+            (0x00, 0x0a) => {
+                // GET_INTERFACE
+                inner.ep0_tx = vec![inner.alt_setting];
+                inner.ep0_tx_off = 0;
+                self.ep0_send_next(inner);
+            }
+            (0x00, 0x0b) => {
+                // SET_INTERFACE
+                if w_idx == 1 {
+                    inner.alt_setting = (w_val & 0xff) as u8;
+                    let up = inner.alt_setting == 1;
+                    if up {
+                        self.enable_data_eps(inner);
+                    }
+                    self.link_up.store(up, Ordering::Release);
+                    wake_net = true;
+                }
+                self.ep0_send_zlp(inner);
+            }
+            (0x00, 0x00) => {
+                // GET_STATUS
+                inner.ep0_tx = vec![0, 0];
+                inner.ep0_tx_off = 0;
+                self.ep0_send_next(inner);
+            }
+            // CDC Class requests (e.g. SET_ETHERNET_PACKET_FILTER 0x43)
+            (0x20, _) => {
+                self.ep0_send_zlp(inner);
+            }
+            _ => {
+                self.stall_ep0();
+            }
+        }
+        wake_net
+    }
+
     fn handle_irq(&self) {
         let sts = self.regs.read32(GINTSTS);
         let msk = self.regs.read32(GINTMSK);
@@ -59,21 +438,143 @@ impl AppleDwc2Net {
         if pending == 0 {
             return;
         }
-        if (pending & GINT_USBRST) != 0 {
-            // Clear device address on bus reset
-            let dcfg = self.regs.read32(DCFG) & !(0x7f << 4);
-            self.regs.write32(DCFG, dcfg);
-            self.regs.write32(GINTSTS, GINT_USBRST);
-            self.link_up.store(false, Ordering::Release);
+        let mut wake_net = false;
+
+        {
+            let mut inner = self.inner.lock();
+
+            if (pending & GINT_USBRST) != 0 {
+                let dcfg = self.regs.read32(DCFG) & !(0x7f << 4);
+                self.regs.write32(DCFG, dcfg);
+                self.flush_fifos();
+                inner.configured = false;
+                inner.alt_setting = 0;
+                inner.ep0_tx.clear();
+                inner.ep0_tx_off = 0;
+                inner.ep1_tx_busy = false;
+                inner.ep1_need_zlp = false;
+                inner.rx_accum.clear();
+                self.link_up.store(false, Ordering::Release);
+                self.regs.write32(DAINTMSK, (1 << 0) | (1 << 16));
+                self.regs.write32(DIEPMSK, EPINT_XFERCOMPL);
+                self.regs.write32(DOEPMSK, EPINT_XFERCOMPL | EPINT_SETUP);
+                self.arm_ep0_out();
+                self.regs.write32(GINTSTS, GINT_USBRST);
+                wake_net = true;
+            }
+
+            if (pending & GINT_ENUMDONE) != 0 {
+                let spd = (self.regs.read32(DSTS) >> 1) & 0x3;
+                inner.bulk_mps = if spd == 0 { 512 } else { 64 };
+                self.arm_ep0_out();
+                self.regs.write32(GINTSTS, GINT_ENUMDONE);
+            }
+
+            if (pending & GINT_RXFLVL) != 0 {
+                // Drain available RX FIFO status entries (bounded).
+                for _ in 0..32 {
+                    if (self.regs.read32(GINTSTS) & GINT_RXFLVL) == 0 {
+                        break;
+                    }
+                    let grx = self.regs.read32(GRXSTSP);
+                    let ep = (grx & 0xf) as usize;
+                    let bcnt = ((grx >> 4) & 0x7ff) as usize;
+                    let pktsts = (grx >> 17) & 0xf;
+                    match (ep, pktsts) {
+                        (0, PKTSTS_SETUP_DATA) if bcnt == 8 => {
+                            let w0 = self.regs.read32(ep_fifo(0)).to_le_bytes();
+                            let w1 = self.regs.read32(ep_fifo(0)).to_le_bytes();
+                            inner.setup_buf[..4].copy_from_slice(&w0);
+                            inner.setup_buf[4..].copy_from_slice(&w1);
+                        }
+                        (1, PKTSTS_OUT_DATA) => {
+                            if inner.rx_accum.len() + bcnt <= MAX_FRAME {
+                                self.read_fifo(&mut inner.rx_accum, bcnt);
+                            } else {
+                                self.discard_fifo(bcnt);
+                                inner.rx_accum.clear();
+                                self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if bcnt < inner.bulk_mps as usize {
+                                if inner.rx_accum.len() >= 14 {
+                                    if inner.rx_queue.len() < RX_RING_CAP {
+                                        let frame = core::mem::take(&mut inner.rx_accum);
+                                        inner.rx_queue.push_back(frame);
+                                        wake_net = true;
+                                    } else {
+                                        inner.rx_accum.clear();
+                                        self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    inner.rx_accum.clear();
+                                }
+                            }
+                        }
+                        (_, PKTSTS_OUT_DONE | PKTSTS_SETUP_DONE) => {}
+                        _ => {
+                            if bcnt > 0 {
+                                self.discard_fifo(bcnt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (pending & GINT_OEPINT) != 0 {
+                let daint = self.regs.read32(DAINT) >> 16;
+                if (daint & (1 << 0)) != 0 {
+                    let o0 = self.regs.read32(doepint(0));
+                    self.regs.write32(doepint(0), o0);
+                    if (o0 & EPINT_SETUP) != 0 {
+                        if self.handle_setup(&mut inner) {
+                            wake_net = true;
+                        }
+                    } else if (o0 & EPINT_XFERCOMPL) != 0 {
+                        self.arm_ep0_out();
+                    }
+                }
+                if (daint & (1 << 1)) != 0 {
+                    let o1 = self.regs.read32(doepint(1));
+                    self.regs.write32(doepint(1), o1);
+                    if (o1 & EPINT_XFERCOMPL) != 0 && self.link_up.load(Ordering::Acquire) {
+                        self.arm_ep1_out(inner.bulk_mps);
+                    }
+                }
+            }
+
+            if (pending & GINT_IEPINT) != 0 {
+                let daint = self.regs.read32(DAINT) & 0xffff;
+                if (daint & (1 << 0)) != 0 {
+                    let i0 = self.regs.read32(diepint(0));
+                    self.regs.write32(diepint(0), i0);
+                    if (i0 & EPINT_XFERCOMPL) != 0 {
+                        if inner.ep0_tx_off < inner.ep0_tx.len() {
+                            self.ep0_send_next(&mut inner);
+                        } else {
+                            self.arm_ep0_out();
+                        }
+                    }
+                }
+                if (daint & (1 << 1)) != 0 {
+                    let i1 = self.regs.read32(diepint(1));
+                    self.regs.write32(diepint(1), i1);
+                    if (i1 & EPINT_XFERCOMPL) != 0 {
+                        inner.ep1_tx_busy = false;
+                        self.pump_ep1_tx(&mut inner);
+                    }
+                }
+            }
+
+            // Clear any remaining writable interrupt bits.
+            let clearable = pending & !(GINT_RXFLVL | GINT_IEPINT | GINT_OEPINT);
+            if clearable != 0 {
+                self.regs.write32(GINTSTS, clearable);
+            }
         }
-        if (pending & GINT_ENUMDONE) != 0 {
-            let _speed = (self.regs.read32(DSTS) >> 1) & 0x3;
-            self.regs.write32(GINTSTS, GINT_ENUMDONE);
-            self.link_up.store(true, Ordering::Release);
+
+        if wake_net {
             net::wake();
         }
-        // Clear any other latched status bits we observed so the level IRQ deasserts
-        self.regs.write32(GINTSTS, pending);
     }
 }
 
@@ -125,11 +626,12 @@ impl NetDevice for AppleDwc2Net {
     }
 
     fn tx_flush(&self) {
-        // Transmit queue will drain once EP1 IN CDC-ECM bulk pipe is active.
         let mut inner = self.inner.lock();
         if !self.link_up.load(Ordering::Acquire) {
             inner.tx_queued.clear();
+            return;
         }
+        self.pump_ep1_tx(&mut inner);
     }
 
     fn rx_dropped(&self) -> u64 {
@@ -158,6 +660,9 @@ pub fn init() {
     if let Some(bus) = fdt.find_path("/soc/bus@20c000000") {
         super::pmgr::enable_node_power(&bus);
     }
+    if let Some(phy) = fdt.find_path("/soc/bus@20c000000/phy@20c000030") {
+        super::pmgr::enable_node_power(&phy);
+    }
     super::pmgr::enable_node_power(&node);
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x10000)) else {
         warn!("apple-dwc2: ioremap {:#x} failed", pa);
@@ -165,24 +670,42 @@ pub fn init() {
     };
 
     let snpsid = regs.read32(GSNPSID);
-    let _gusbcfg = regs.read32(GUSBCFG);
-    let _grstctl = regs.read32(GRSTCTL);
-    let _gahbcfg = regs.read32(GAHBCFG);
 
-    // Keep soft-disconnect clean until full EP0 descriptor state machine is armed;
-    // mask all interrupts before registering AIC IRQ line.
+    // 1. Soft-disconnect while reconfiguring device mode & FIFOs.
     regs.write32(GINTMSK, 0);
     regs.write32(DAINTMSK, 0);
-    regs.write32(GINTSTS, 0xffff_ffff);
     let dctl = regs.read32(DCTL);
     regs.write32(DCTL, dctl | DCTL_SFTDISCON);
 
+    // 2. Force Device Mode (preserving iBoot's PHY interface bits) and Slave/PIO mode.
+    let gusbcfg = (regs.read32(GUSBCFG) & !GUSBCFG_FHMOD) | GUSBCFG_FDMOD;
+    regs.write32(GUSBCFG, gusbcfg);
+    let gahbcfg = (regs.read32(GAHBCFG) & !GAHBCFG_DMAEN) | GAHBCFG_GLBLINTRMSK;
+    regs.write32(GAHBCFG, gahbcfg);
+
+    // 3. Configure High-Speed device mode and RX/TX FIFO partitioning (in 32-bit words).
+    let dcfg = (regs.read32(DCFG) & !0x7ff) | (1 << 2); // High Speed (0), NZSTSOUTHSHK
+    regs.write32(DCFG, dcfg);
+    regs.write32(GRXFSIZ, 512);
+    regs.write32(GNPTXFSIZ, (64 << 16) | 512);
+    regs.write32(DIEPTXF1, (512 << 16) | 576);
+    regs.write32(DIEPTXF2, (32 << 16) | 1088);
+
     let dev = crate::drivers::virtio::leak(AppleDwc2Net {
         regs,
-        mac: [0x02, 0x6e, 0x36, 0x31, 0x00, 0x01], // locally administered "n61" MAC
+        mac: [0x02, 0x6e, 0x36, 0x31, 0x00, 0x01], // device-side "n61" MAC
         link_up: AtomicBool::new(false),
         rx_dropped: AtomicU64::new(0),
         inner: SpinLock::new(Dwc2Inner {
+            bulk_mps: 512,
+            configured: false,
+            alt_setting: 0,
+            setup_buf: [0u8; 8],
+            ep0_tx: Vec::new(),
+            ep0_tx_off: 0,
+            ep1_tx_busy: false,
+            ep1_need_zlp: false,
+            rx_accum: Vec::with_capacity(MAX_FRAME),
             rx_queue: VecDeque::with_capacity(RX_RING_CAP),
             tx_buf: vec![0u8; MAX_FRAME],
             tx_queued: VecDeque::with_capacity(RX_RING_CAP),
@@ -190,13 +713,23 @@ pub fn init() {
     });
     let _ = DWC2.set(dev);
 
+    dev.flush_fifos();
+    regs.write32(GINTSTS, 0xffff_ffff);
+    regs.write32(
+        GINTMSK,
+        GINT_USBRST | GINT_ENUMDONE | GINT_RXFLVL | GINT_IEPINT | GINT_OEPINT,
+    );
+
     if let Some(spec) = node.interrupts().next() {
         let _ = irq::register_spec(spec, dwc2_irq, 0);
     }
 
+    // 4. Reconnect pull-up so host PC enumerates CDC-ECM Ethernet (`05ac:4145`).
+    regs.write32(DCTL, regs.read32(DCTL) & !DCTL_SFTDISCON);
+
     net::register(dev);
     info!(
-        "apple-dwc2: USB OTG at {:#x} (SNPSID {:#010x}), registered usb0",
+        "apple-dwc2: CDC-ECM Ethernet gadget active at {:#x} (SNPSID {:#010x}, usb0 05ac:4145)",
         pa, snpsid
     );
 }

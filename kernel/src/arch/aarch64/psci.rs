@@ -117,5 +117,6 @@ pub fn system_off() -> ! {
 pub fn system_reset() -> ! {
     crate::console::flush();
     let _ = call(SYSTEM_RESET, 0, 0, 0);
+    crate::drivers::apple::wdt::reboot();
     super::cpu::halt()
 }

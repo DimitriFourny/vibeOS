@@ -8,6 +8,7 @@ use crate::cursor::CursorKind;
 use crate::engine::{Engine, Grab};
 use crate::keymap::KeyEvent;
 use crate::look::dist2;
+use crate::phone::{PhoneHit, PhoneNavBtn};
 use crate::shell::{LauncherHit, Menu, MenuItem, PanelHit};
 use crate::window::{Ctl, Mode, Zone};
 use crate::HostAction;
@@ -16,6 +17,8 @@ use crate::HostAction;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShellTarget {
     Panel(PanelHit),
+    Phone(PhoneHit),
+    Osk(usize, usize),
     Launcher(LauncherHit),
     Menu(usize),
     Switcher(usize),
@@ -26,6 +29,8 @@ pub(crate) enum ShellTarget {
 pub(crate) enum Hit {
     Switcher(Option<usize>),
     Menu(Option<usize>),
+    Osk(Option<(usize, usize)>),
+    Phone(PhoneHit),
     Launcher(LauncherHit),
     Panel(PanelHit),
     Window(u32, Zone),
@@ -74,6 +79,28 @@ impl Engine {
         }
         if let Some(h) = self.menu.hit(p) {
             return Hit::Menu(h);
+        }
+        if self.phone_mode {
+            if self.osk.open && self.osk.rect.contains(p) {
+                return Hit::Osk(self.osk.hit(p));
+            }
+            if let Some(h) = self.phone.hit_bars(p) {
+                return Hit::Phone(h);
+            }
+            for w in self.wins.iter().rev() {
+                if !w.interactive() {
+                    continue;
+                }
+                if let Some(z) = w.hit(p, &self.look) {
+                    return Hit::Window(w.id, z);
+                }
+            }
+            if !self.has_visible_window()
+                && let Some(h) = self.phone.hit_home(p, self.apps.len())
+            {
+                return Hit::Phone(h);
+            }
+            return Hit::Desktop;
         }
         if self.launcher_active()
             && let Some(h) = self.launcher.hit(p) {
@@ -329,7 +356,35 @@ impl Engine {
             return;
         }
         match hit {
-            Hit::Switcher(_) | Hit::Menu(None) | Hit::Launcher(LauncherHit::Inside) | Hit::Desktop => {}
+            Hit::Switcher(_) | Hit::Menu(None) | Hit::Osk(None) | Hit::Launcher(LauncherHit::Inside) | Hit::Desktop => {}
+            Hit::Osk(Some((r, c))) => {
+                if left {
+                    self.osk.pressed = Some((r, c));
+                    self.osk.dirty = true;
+                    self.damage.add(self.osk.rect);
+                    self.grab = Grab::Shell(ShellTarget::Osk(r, c));
+                }
+            }
+            Hit::Phone(h) => {
+                if left {
+                    self.phone.pressed = Some(h);
+                    match h {
+                        PhoneHit::StatusMenu => {
+                            self.phone.status_dirty = true;
+                            self.damage.add(self.phone.status_rect);
+                        }
+                        PhoneHit::Nav(_) => {
+                            self.phone.nav_dirty = true;
+                            self.damage.add(self.phone.nav_rect);
+                        }
+                        PhoneHit::HomeApp(_) => {
+                            self.phone.home_dirty = true;
+                            self.damage.add(self.phone.home_rect);
+                        }
+                    }
+                    self.grab = Grab::Shell(ShellTarget::Phone(h));
+                }
+            }
             Hit::Menu(Some(i)) => self.grab = Grab::Shell(ShellTarget::Menu(i)),
             Hit::Launcher(h) => {
                 if left {
@@ -448,8 +503,30 @@ impl Engine {
                 if let Some(h) = self.panel.pressed.take() {
                     self.dirty_panel_item(h);
                 }
+                if let Some(ph) = self.phone.pressed.take() {
+                    match ph {
+                        PhoneHit::StatusMenu => {
+                            self.phone.status_dirty = true;
+                            self.damage.add(self.phone.status_rect);
+                        }
+                        PhoneHit::Nav(_) => {
+                            self.phone.nav_dirty = true;
+                            self.damage.add(self.phone.nav_rect);
+                        }
+                        PhoneHit::HomeApp(_) => {
+                            self.phone.home_dirty = true;
+                            self.damage.add(self.phone.home_rect);
+                        }
+                    }
+                }
+                if self.osk.pressed.take().is_some() {
+                    self.osk.dirty = true;
+                    self.damage.add(self.osk.rect);
+                }
                 let now_t = match self.hit(p) {
                     Hit::Panel(h) => Some(ShellTarget::Panel(h)),
+                    Hit::Phone(h) => Some(ShellTarget::Phone(h)),
+                    Hit::Osk(Some((r, c))) => Some(ShellTarget::Osk(r, c)),
                     Hit::Launcher(h) => Some(ShellTarget::Launcher(h)),
                     Hit::Menu(Some(i)) => Some(ShellTarget::Menu(i)),
                     Hit::Switcher(Some(k)) => Some(ShellTarget::Switcher(k)),
@@ -618,6 +695,62 @@ impl Engine {
                 self.switcher.sel = k;
                 self.close_switcher(true);
             }
+            ShellTarget::Phone(PhoneHit::StatusMenu) => {
+                if self.menu.open {
+                    self.close_menu();
+                } else {
+                    let sr = self.phone.status_rect;
+                    self.open_menu(Rect::new(sr.right() - self.look.px(44), sr.y, self.look.px(40), sr.h));
+                }
+            }
+            ShellTarget::Phone(PhoneHit::HomeApp(idx)) => {
+                if let Some(a) = self.apps.get(idx) {
+                    self.actions.push_back(HostAction::Launch { command: a.command.clone() });
+                }
+            }
+            ShellTarget::Phone(PhoneHit::Nav(PhoneNavBtn::Home)) => {
+                self.phone_go_home();
+            }
+            ShellTarget::Phone(PhoneHit::Nav(PhoneNavBtn::Apps)) => {
+                let open_wins: alloc::vec::Vec<u32> = self
+                    .wins
+                    .iter()
+                    .filter(|w| w.mapped && !w.dying)
+                    .map(|w| w.id)
+                    .collect();
+                if open_wins.len() > 1 {
+                    self.open_switcher();
+                } else if let Some(&id) = open_wins.first() {
+                    if self.idx(id).is_some_and(|i| self.wins[i].minimized) {
+                        self.activate(id);
+                    } else {
+                        self.phone_go_home();
+                    }
+                }
+            }
+            ShellTarget::Phone(PhoneHit::Nav(PhoneNavBtn::Keyboard)) => {
+                self.toggle_osk();
+            }
+            ShellTarget::Phone(PhoneHit::Nav(PhoneNavBtn::Action)) => {
+                if let Some(f) = self.focus.filter(|&id| self.idx(id).is_some_and(|i| !self.wins[i].minimized && !self.wins[i].dying)) {
+                    self.request_close(f);
+                } else if self.menu.open {
+                    self.close_menu();
+                } else {
+                    let nr = self.phone.nav_rect;
+                    self.open_menu(Rect::new(nr.right() - self.look.px(44), nr.y, self.look.px(40), nr.h));
+                }
+            }
+            ShellTarget::Osk(r, c) => {
+                if let Some((key, mods, text)) = self.osk.activate(r, c) {
+                    if let Some(i) = self.focus.and_then(|f| self.idx(f)) {
+                        let (cl, cid) = (self.wins[i].client, self.wins[i].cid);
+                        self.send(cl, Event::Key { window: cid, key, mods, state: KeyState::Pressed, text });
+                        self.send(cl, Event::Key { window: cid, key, mods, state: KeyState::Released, text: None });
+                    }
+                }
+                self.damage.add(self.osk.rect);
+            }
         }
     }
 
@@ -668,6 +801,23 @@ impl Engine {
     /// (host-side repeats of a held key are ignored).
     pub fn key(&mut self, now: u64, code: u16, pressed: bool) {
         self.now = self.now.max(now);
+        // Hardware buttons on iPhone 6 (gpio-keys):
+        // 0xac = KEY_HOMEPAGE (Home button) -> return to Phone Home Screen
+        // 0x71 = KEY_MUTE (Mute switch) -> toggle Dark / Light theme
+        if self.phone_mode && pressed {
+            match code {
+                0xac => {
+                    self.phone_go_home();
+                    return;
+                }
+                0x71 => {
+                    let d = !self.look.dark;
+                    self.change_setting(vibe_proto::Setting::Dark(d));
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(ev) = self.kbd.key(code, pressed, self.now) {
             self.key_event(ev);
         }

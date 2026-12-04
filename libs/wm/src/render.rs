@@ -9,6 +9,10 @@ use crate::engine::Engine;
 use crate::look::{
     ease_out, progress, subtract, Look, PANEL_RADIUS, SHADOW_BLUR_FOCUS, SHADOW_BLUR_IDLE, SHADOW_OFF_FOCUS, SHADOW_OFF_IDLE,
 };
+use crate::osk::{render_osk, Osk};
+use crate::phone::{
+    blit_surface, render_phone_home, render_phone_nav, render_phone_status, PhoneRenderState, PhoneShell,
+};
 use crate::shell::{
     blit_overlay, render_launcher, render_menu, render_panel, render_switcher, Launcher, Menu, MenuState, Panel, PanelState,
     Switcher, L_ANIM_MS,
@@ -32,6 +36,10 @@ struct Scene<'a> {
     wallpaper: &'a Surface<'static>,
     panel: &'a Panel,
     panel_hidden: bool,
+    phone_mode: bool,
+    phone: &'a PhoneShell,
+    show_phone_home: bool,
+    osk: &'a Osk,
     launcher: &'a Launcher,
     menu: &'a Menu,
     switcher: &'a Switcher,
@@ -143,6 +151,9 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
     c.set_clip(r);
     if start.is_none() {
         c.blit(&s.wallpaper.view(), r, r.origin(), BlitMode::Copy);
+        if s.phone_mode && s.show_phone_home && s.phone.home_rect.intersects(&r) {
+            blit_surface(c, &s.phone.home_cache, s.phone.home_rect.origin());
+        }
     }
     for w in &s.wins[start.unwrap_or(0)..] {
         if !w.drawn() {
@@ -163,7 +174,23 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
             c.fill_rounded_rect(sr, pxf(14.0), accent.fade(40));
             c.stroke_rounded_rect(sr, pxf(14.0), px(2) as f32, accent.fade(160));
         }
-    if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
+    if s.phone_mode {
+        if s.phone.status_rect.intersects(&r) {
+            blit_surface(c, &s.phone.status_cache, s.phone.status_rect.origin());
+        }
+        if s.osk.open && s.osk.rect.intersects(&r) {
+            blit_surface(c, &s.osk.cache, s.osk.rect.origin());
+        }
+        if s.phone.nav_rect.outset(reach).intersects(&r) {
+            let nr = s.phone.nav_rect;
+            c.draw_shadow(
+                ctx.shadows.get_for(pxf(18.0), px(14), nr.size()),
+                nr.translate(0, px(3)),
+                look.panel_shadow,
+            );
+            blit_surface(c, &s.phone.nav_cache, nr.origin());
+        }
+    } else if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
         let pr = s.panel.rect;
         let pr_rad = px(PANEL_RADIUS) as f32;
         c.draw_shadow(ctx.shadows.get_for(pr_rad, px(16), pr.size()), pr.translate(0, px(4)), look.panel_shadow);
@@ -263,7 +290,37 @@ impl Engine {
                 w.scaled = Some(sc);
             }
         }
-        if self.panel.dirty || !self.panel.part.is_empty() {
+        if self.phone_mode {
+            let active_title = self
+                .focus
+                .and_then(|id| self.idx(id))
+                .filter(|&i| !self.wins[i].minimized && !self.wins[i].dying)
+                .map(|i| self.wins[i].title.as_str());
+            let has_open_window = self.has_visible_window();
+            let window_count = self.wins.iter().filter(|w| w.mapped && !w.dying).count();
+            let st = PhoneRenderState {
+                apps: &self.apps,
+                active_title,
+                has_open_window,
+                window_count,
+                osk_open: self.osk.open,
+                menu_open: self.menu.open,
+                clock: self.clock_face,
+                status: self.status,
+            };
+            if self.phone.status_dirty {
+                render_phone_status(&mut self.phone, &st, &look, &mut self.glyphs, &mut self.icons);
+            }
+            if self.phone.nav_dirty {
+                render_phone_nav(&mut self.phone, &st, &look, &mut self.glyphs, &mut self.icons);
+            }
+            if !has_open_window && self.phone.home_dirty {
+                render_phone_home(&mut self.phone, &st, &look, &mut self.glyphs, &mut self.icons);
+            }
+            if self.osk.open && self.osk.dirty {
+                render_osk(&mut self.osk, &look, &mut self.glyphs);
+            }
+        } else if self.panel.dirty || !self.panel.part.is_empty() {
             let st = PanelState {
                 wins: &self.wins,
                 focus: self.focus,
@@ -292,12 +349,21 @@ impl Engine {
             return;
         }
         let panel_hidden = self.panel_hidden();
-        let cursor = if self.sw_cursor { self.cursor.map(|k| (self.cursors.get(k), self.pointer)) } else { None };
+        let show_phone_home = self.phone_mode && !self.has_visible_window();
+        let cursor = if self.sw_cursor && !self.phone_mode {
+            self.cursor.map(|k| (self.cursors.get(k), self.pointer))
+        } else {
+            None
+        };
         let scene = Scene {
             wins: &self.wins,
             wallpaper: &self.wallpaper,
             panel: &self.panel,
             panel_hidden,
+            phone_mode: self.phone_mode,
+            phone: &self.phone,
+            show_phone_home,
+            osk: &self.osk,
             launcher: &self.launcher,
             menu: &self.menu,
             switcher: &self.switcher,

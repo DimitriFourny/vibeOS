@@ -147,6 +147,8 @@ mod engine;
 mod input;
 pub mod keymap;
 mod look;
+mod osk;
+mod phone;
 pub mod prefs;
 mod render;
 mod shell;

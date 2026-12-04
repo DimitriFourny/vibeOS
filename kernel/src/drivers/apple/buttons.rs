@@ -97,6 +97,14 @@ fn poll_thread() {
             let pressed = if k.active_low { !high } else { high };
             if pressed != k.pressed {
                 k.pressed = pressed;
+                if pressed {
+                    match k.code {
+                        0x73 => super::backlight::step_brightness(260),  // KEY_VOLUMEUP
+                        0x72 => super::backlight::step_brightness(-260), // KEY_VOLUMEDOWN
+                        0x74 => super::backlight::toggle_sleep(),        // KEY_POWER
+                        _ => {}
+                    }
+                }
                 let val = if pressed { 1 } else { 0 };
                 let batch = [
                     InputEvent {

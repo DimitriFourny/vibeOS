@@ -11,6 +11,8 @@ use vibe_ui::{Fonts, IconCache, Scale};
 use crate::cursor::{CursorImage, CursorKind, CursorSet};
 use crate::keymap::{Keyboard, Layout};
 use crate::look::{wallpaper, Look};
+use crate::osk::Osk;
+use crate::phone::{PhoneShell, NAV_RESERVE, STATUS_BAR_H};
 use crate::shell::{ClockFace, Launcher, Menu, Panel, Switcher};
 use crate::window::{Ctl, Window};
 use crate::{AppEntry, ClientId, ClientMemory, Config, HostAction, Status};
@@ -116,6 +118,9 @@ pub struct Engine {
     pub(crate) launcher: Launcher,
     pub(crate) menu: Menu,
     pub(crate) switcher: Switcher,
+    pub(crate) phone_mode: bool,
+    pub(crate) phone: PhoneShell,
+    pub(crate) osk: Osk,
     pub(crate) clipboard: String,
 
     pub(crate) now: u64,
@@ -246,6 +251,9 @@ impl Engine {
             launcher: Launcher::new(),
             menu: Menu::new(),
             switcher: Switcher::new(),
+            phone_mode: screen.h > screen.w,
+            phone: PhoneShell::new(screen, scale),
+            osk: Osk::new(),
             clipboard: String::new(),
             now: 0,
             panel_was_hidden: false,
@@ -256,6 +264,7 @@ impl Engine {
             stats: Stats::default(),
         };
         e.launcher.place(e.panel.rect, scale);
+        e.osk.place(screen, scale);
         let apps = core::mem::take(&mut e.apps);
         e.launcher.filter(&apps);
         e.apps = apps;
@@ -271,9 +280,64 @@ impl Engine {
         self.screen
     }
 
-    /// The area windows maximize into (the screen minus the panel).
+    /// The area windows maximize into (the screen minus the panel, or status + nav + OSK in phone mode).
     pub fn work_area(&self) -> Rect {
-        Rect::new(0, 0, self.screen.w, self.screen.h - self.look.panel_reserve())
+        if self.phone_mode {
+            let top = self.look.px(STATUS_BAR_H);
+            let osk_h = if self.osk.open { self.osk.rect.h } else { 0 };
+            let bot = self.screen.h - self.look.px(NAV_RESERVE) - osk_h;
+            Rect::new(0, top, self.screen.w, (bot - top).max(1))
+        } else {
+            Rect::new(0, 0, self.screen.w, self.screen.h - self.look.panel_reserve())
+        }
+    }
+
+    pub(crate) fn has_visible_window(&self) -> bool {
+        self.wins.iter().any(|w| w.mapped && !w.minimized && !w.dying)
+    }
+
+    pub(crate) fn toggle_osk(&mut self) {
+        if !self.phone_mode {
+            return;
+        }
+        self.osk.open = !self.osk.open;
+        self.osk.pressed = None;
+        self.osk.dirty = true;
+        self.phone.nav_dirty = true;
+        // Refit maximized windows above the keyboard so input fields stay visible.
+        for i in 0..self.wins.len() {
+            if self.wins[i].mode == crate::Mode::Maximized && !self.wins[i].dying {
+                let f = self.work_area();
+                self.wins[i].frame = f;
+                self.wins[i].geo = None;
+                self.wins[i].title_dirty = true;
+                self.configure(i, true);
+            }
+        }
+        self.damage_all();
+    }
+
+    pub(crate) fn phone_go_home(&mut self) {
+        if self.menu.open {
+            self.close_menu();
+        }
+        if self.switcher.open {
+            self.close_switcher(false);
+        }
+        if self.osk.open {
+            self.toggle_osk();
+        }
+        let ids: Vec<u32> = self
+            .wins
+            .iter()
+            .filter(|w| w.mapped && !w.minimized && !w.dying && w.kind == vibe_proto::WindowKind::Normal)
+            .map(|w| w.id)
+            .collect();
+        for id in ids {
+            self.minimize(id);
+        }
+        self.phone.dirty_all();
+        self.damage_all();
     }
 
     /// The UI scale.
@@ -301,6 +365,8 @@ impl Engine {
         self.cursor_changed = true;
         self.panel.place(self.screen, scale);
         self.launcher.place(self.panel.rect, scale);
+        self.phone.place(self.screen, scale);
+        self.osk.place(self.screen, scale);
         self.launcher.dirty = true;
         self.menu.open = false;
         self.menu.dirty = true;
@@ -383,6 +449,7 @@ impl Engine {
             return;
         }
         self.screen = size;
+        self.phone_mode = size.h > size.w;
         self.wallpaper = wallpaper(size, self.look.dark);
         let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);
         if s != self.look.s {
@@ -391,6 +458,8 @@ impl Engine {
         }
         self.panel.place(size, self.look.s);
         self.launcher.place(self.panel.rect, self.look.s);
+        self.phone.place(size, self.look.s);
+        self.osk.place(size, self.look.s);
         self.launcher.dirty = true;
         self.menu.open = false;
         self.switcher.open = false;
@@ -434,6 +503,8 @@ impl Engine {
         self.launcher.dirty = true;
         self.menu.dirty = true;
         self.switcher.dirty = true;
+        self.phone.dirty_all();
+        self.osk.dirty = true;
         let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.greeted).map(|c| c.id).collect();
         for c in ids {
             self.send(c, Event::ThemeChanged { dark });
@@ -626,8 +697,12 @@ impl Engine {
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.apps = apps;
         self.launcher.filter(&self.apps);
+        self.phone.home_dirty = true;
         if self.launcher.open {
             self.damage.add(self.launcher.rect);
+        }
+        if self.phone_mode {
+            self.damage.add(self.phone.home_rect);
         }
     }
 
@@ -638,6 +713,10 @@ impl Engine {
         let pct = |u: u64, t: u64| u.min(t).saturating_mul(100).checked_div(t).unwrap_or(0);
         if old.cpu != s.cpu || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
             self.dirty_panel_item(crate::shell::PanelHit::Status);
+            if self.phone_mode {
+                self.phone.status_dirty = true;
+                self.damage.add(self.phone.status_rect);
+            }
         }
     }
 
@@ -695,6 +774,14 @@ impl Engine {
             self.clock_face = face;
             if self.show_clock {
                 self.dirty_panel_item(crate::shell::PanelHit::Clock);
+                if self.phone_mode {
+                    self.phone.status_dirty = true;
+                    self.phone.home_dirty = true;
+                    self.damage.add(self.phone.status_rect);
+                    if !self.has_visible_window() {
+                        self.damage.add(self.phone.home_rect);
+                    }
+                }
             }
         }
     }

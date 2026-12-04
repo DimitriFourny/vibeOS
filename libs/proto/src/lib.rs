@@ -166,15 +166,23 @@ pub const MAX_MODE_PIXELS: u32 = 3840 * 2160;
 /// Largest mode side accepted.
 pub const MAX_MODE_SIDE: u16 = 4096;
 
-/// True if `scale` (percent) is one of [`SCALES`] and leaves a logical screen of at least
-/// [`MIN_LOGICAL_W`] × [`MIN_LOGICAL_H`] on a `res` screen. 100 % is always allowed.
+/// True if `scale` (percent) is one of [`SCALES`] and leaves a usable logical screen on a
+/// `res` screen (`MIN_LOGICAL_W × MIN_LOGICAL_H` in landscape, or `360 × 600` in portrait
+/// phone mode). 100 % is always allowed.
 pub fn scale_allowed(res: Resolution, scale: u16) -> bool {
     if !SCALES.contains(&scale) {
         return false;
     }
-    scale == 100
-        || (res.width as u32 * 100 >= MIN_LOGICAL_W * scale as u32
-            && res.height as u32 * 100 >= MIN_LOGICAL_H * scale as u32)
+    if scale == 100 {
+        return true;
+    }
+    let (min_w, min_h) = if res.height > res.width {
+        (360u32, 600u32)
+    } else {
+        (MIN_LOGICAL_W, MIN_LOGICAL_H)
+    };
+    res.width as u32 * 100 >= min_w * scale as u32
+        && res.height as u32 * 100 >= min_h * scale as u32
 }
 
 /// The largest allowed scale at or below `scale` on a `res` screen (100 at worst).

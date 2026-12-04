@@ -716,7 +716,13 @@ impl Menu {
         let s = self.size();
         let m = scale.px(4);
         let x = (anchor.right() - s.w).clamp(m, (screen.w - s.w - m).max(m));
-        self.rect = Rect::new(x, anchor.y - scale.px(10) - s.h, s.w, s.h);
+        let above = anchor.y - scale.px(10) - s.h;
+        let y = if above >= m {
+            above
+        } else {
+            (anchor.bottom() + scale.px(8)).clamp(m, (screen.h - s.h - m).max(m))
+        };
+        self.rect = Rect::new(x, y, s.w, s.h);
     }
 
     pub fn hit(&self, p: Point) -> Option<Option<usize>> {

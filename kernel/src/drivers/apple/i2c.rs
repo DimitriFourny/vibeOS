@@ -61,6 +61,7 @@ struct I2cBus {
 }
 
 static I2C0: Once<I2cBus> = Once::new();
+static I2C1: Once<I2cBus> = Once::new();
 
 fn bus() -> Option<&'static I2cBus> {
     static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -71,25 +72,26 @@ fn bus() -> Option<&'static I2cBus> {
     b
 }
 
-pub fn init() {
+fn init_controller(path: &str, name: &str, fallback_compat: bool) -> Option<I2cBus> {
     let fdt = dtb::get();
-    let Some(node) = fdt.find_path("/soc/i2c@20a110000").or_else(|| {
-        fdt.find_compatible("apple,t7000-i2c")
-            .next()
-            .or_else(|| fdt.find_compatible("apple,i2c").next())
-    }) else {
-        warn!("apple-i2c: no I2C0 node");
-        return;
-    };
+    let node = fdt.find_path(path).or_else(|| {
+        if fallback_compat {
+            fdt.find_compatible("apple,t7000-i2c")
+                .next()
+                .or_else(|| fdt.find_compatible("apple,i2c").next())
+        } else {
+            None
+        }
+    })?;
     let Some((pa, len)) = node.reg().next() else {
-        warn!("apple-i2c: I2C0 has no reg");
-        return;
+        warn!("apple-i2c: {} has no reg", name);
+        return None;
     };
     super::pmgr::enable_node_power(&node);
     let pins = apply_pinmux(&node);
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x1000)) else {
-        warn!("apple-i2c: ioremap {:#x} failed", pa);
-        return;
+        warn!("apple-i2c: {} ioremap {:#x} failed", name, pa);
+        return None;
     };
     let rev = regs.read32(REG_REV);
     let clk_div = REF_HZ.div_ceil(16 * BUS_HZ) & CTL_CLK_M;
@@ -99,14 +101,29 @@ pub fn init() {
     }
     regs.write32(REG_IMASK, 0);
     regs.write32(REG_CTL, ctl);
-    let _ = I2C0.set(I2cBus {
+    info!("apple-i2c: {} at {:#x} rev {} ctl {:#x}", name, pa, rev, ctl);
+    Some(I2cBus {
         regs,
         ctl,
         rev,
         pins,
         lock: Mutex::new(()),
-    });
-    info!("apple-i2c: I2C0 at {:#x} rev {} ctl {:#x}", pa, rev, ctl);
+    })
+}
+
+pub fn init() {
+    if let Some(b0) = init_controller("/soc/i2c@20a110000", "I2C0", true) {
+        let _ = I2C0.set(b0);
+    } else {
+        warn!("apple-i2c: no I2C0 node");
+    }
+    if let Some(b1) = init_controller("/soc/i2c@20a111000", "I2C1", false) {
+        let _ = I2C1.set(b1);
+        // Probe SN2400 charger at 0x75 on I2C1 (read chip/status reg 0x00).
+        if let Some(v) = read_reg8_on(I2C1.get().unwrap(), 0x75, 0x00) {
+            info!("apple-i2c: I2C1 charger@75 online (reg0={:#04x})", v);
+        }
+    }
 }
 
 /// Applies `pinctrl-0`: each `pinmux` cell is `function << 16 | pin` (Apple pinctrl binding).
@@ -238,9 +255,7 @@ pub fn write(addr: u8, data: &[u8]) -> bool {
     }
 }
 
-/// Writes `tx` (a register address) without STOP, then a repeated START reads `rx.len()` bytes.
-pub fn write_read(addr: u8, tx: &[u8], rx: &mut [u8]) -> bool {
-    let Some(bus) = bus() else { return false };
+fn write_read_on(bus: &I2cBus, addr: u8, tx: &[u8], rx: &mut [u8]) -> bool {
     if tx.is_empty() || rx.is_empty() || rx.len() > 0xff {
         return false;
     }
@@ -266,6 +281,17 @@ pub fn write_read(addr: u8, tx: &[u8], rx: &mut [u8]) -> bool {
         *slot = (v & 0xff) as u8;
     }
     true
+}
+
+fn read_reg8_on(bus: &I2cBus, addr: u8, reg: u8) -> Option<u8> {
+    let mut b = [0u8; 1];
+    write_read_on(bus, addr, &[reg], &mut b).then_some(b[0])
+}
+
+/// Writes `tx` (a register address) without STOP, then a repeated START reads `rx.len()` bytes.
+pub fn write_read(addr: u8, tx: &[u8], rx: &mut [u8]) -> bool {
+    let Some(bus) = bus() else { return false };
+    write_read_on(bus, addr, tx, rx)
 }
 
 pub fn read_reg8(addr: u8, reg: u8) -> Option<u8> {
