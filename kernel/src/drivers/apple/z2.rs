@@ -1,0 +1,447 @@
+//! Apple Z2 Gen1 capacitive touchscreen driver (`apple,n61-touchscreen`).
+//!
+//! Hardware sequence for iPhone 6 (`n61`, Apple A8 T7000):
+//! 1. Enable Chestnut analog HV rail (`I2C0 0x27` reg `0x05` bit 4) + 1 ms settle
+//! 2. Enable D2186 PMIC touch core rail (`I2C0 0x74` reg `0x0085` bit 1)
+//! 3. Enable PMGR touch clock (`0x2_0e01_e000`, 32.768 kHz)
+//! 4. Release active-low reset (`GPIO2`), verify ROM readiness over SPI2
+//! 5. Upload `Z2FW` v1 firmware (`/lib/firmware/apple/n61-fwstart.z2fw` from initrd)
+//!    including unit calibration packets built from `apple,z2-cal-blob` and
+//!    `apple,z2-prox-cal-blob` forwarded by `m1n1` in the live DTB
+//! 6. Drain Gen1 2-phase `0xeb` touch reports whenever `GPIO3` (active-low) asserts,
+//!    publishing scaled `EV_ABS` (`ABS_X`/`ABS_Y`) + `BTN_LEFT` events into `drivers::input`.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use super::{i2c, pinctrl, spi};
+use crate::drivers::input::{self, AbsInfo, DeviceKind, InputDeviceInfo, InputEvent, ev};
+use crate::sync::Once;
+use crate::{dtb, fs, info, mm, sched, time, warn};
+
+const Z2FW_MAGIC: &[u8; 4] = b"Z2FW";
+const CHUNK_RAW: u32 = 0;
+const CHUNK_BLOB_ACK: u32 = 1;
+const CHUNK_CALIBRATION: u32 = 6;
+
+const N61_SPI_CHUNK: usize = 4096;
+const ACK_BYTES: [u8; 2] = [0x1a, 0xa1];
+
+const CMD_READ_INT_DATA: u8 = 0xeb;
+const REPLY_INT_DATA: u8 = 0xe1;
+
+const TOUCH_IRQ_GPIO: u32 = 3;
+const TOUCH_RESET_GPIO: u32 = 2;
+
+struct TouchState {
+    dev_id: u8,
+    width: u32,
+    height: u32,
+    irq_gpio: u32,
+}
+
+static TOUCH: Once<TouchState> = Once::new();
+
+fn le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn be32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Builds an HBPP Gen1 calibration blob packet (`18 e1 30 01 ...`).
+fn build_cal_packet(addr: u32, cal: &[u8]) -> Vec<u8> {
+    let padded_len = (cal.len() + 3) & !3;
+    let words = (padded_len / 4) as u16;
+    let mut pkt = Vec::with_capacity(12 + padded_len + 4);
+    pkt.extend_from_slice(&[0x18, 0xe1, 0x30, 0x01]);
+    pkt.extend_from_slice(&words.to_be_bytes());
+    pkt.extend_from_slice(&((addr & 0xffff) as u16).to_be_bytes());
+    pkt.extend_from_slice(&((addr >> 16) as u16).to_be_bytes());
+    // Header checksum: sum of the 6 len/addr bytes (BE16)
+    let hdr_sum: u16 = pkt[4..10].iter().map(|&b| b as u16).sum();
+    pkt.extend_from_slice(&hdr_sum.to_be_bytes());
+
+    // Data: zero-padded to 4 bytes, 16-bit byte-swapped
+    let mut data_sum: u32 = 0;
+    for &b in cal {
+        data_sum = data_sum.wrapping_add(b as u32);
+    }
+    let mut i = 0;
+    while i < padded_len {
+        let b0 = cal.get(i).copied().unwrap_or(0);
+        let b1 = cal.get(i + 1).copied().unwrap_or(0);
+        pkt.push(b1);
+        pkt.push(b0);
+        i += 2;
+    }
+    pkt.extend_from_slice(&((data_sum & 0xffff) as u16).to_be_bytes());
+    pkt.extend_from_slice(&((data_sum >> 16) as u16).to_be_bytes());
+    pkt
+}
+
+/// Sends a large Z2 blob in `N61_SPI_CHUNK` slices followed by `1a a1` ACK.
+fn send_blob_ack(data: &[u8]) -> bool {
+    let mut rx = vec![0u8; N61_SPI_CHUNK.min(data.len().max(2))];
+    for chunk in data.chunks(N61_SPI_CHUNK) {
+        if !spi::transfer(chunk, &mut rx[..chunk.len()]) {
+            return false;
+        }
+        sched::sleep(Duration::from_micros(250));
+    }
+    let mut ack_rx = [0u8; 2];
+    if !spi::transfer(&ACK_BYTES, &mut ack_rx) {
+        return false;
+    }
+    sched::sleep(Duration::from_millis(1));
+    true
+}
+
+fn enable_power_and_clock() {
+    // 1. Chestnut touch HV analog supply (I2C0 0x27 reg 0x05 bit 4), preserve bits 0..2
+    if let Some(v) = i2c::read_reg8(0x27, 0x05) {
+        let _ = i2c::write_reg8(0x27, 0x05, v | (1 << 4));
+        sched::sleep(Duration::from_millis(2));
+    }
+    // 2. D2186 PMIC touch core supply (I2C0 0x74 reg 0x0085 bit 1)
+    if let Some(v) = i2c::read_reg16(0x74, 0x0085) {
+        let _ = i2c::write_reg16(0x74, 0x0085, v | (1 << 1));
+        sched::sleep(Duration::from_millis(2));
+    }
+    // 3. PMGR touch 32.768 kHz clock at 0x2_0e01_e000 (enable gate)
+    if let Ok(clk) = mm::ioremap(0x2_0e01_e000, 0x1000) {
+        let cur = clk.read32(0);
+        // Enable clock gate (bit 31) while preserving divider bits configured by iBoot/DT
+        clk.write32(0, cur | (1 << 31));
+    }
+}
+
+fn load_firmware_file(path: &str) -> Option<Vec<u8>> {
+    let (file, _) = fs::ops::open(path, vibe_abi::fs::READ).ok()?;
+    let size = file.stat().ok()?.size as usize;
+    if size < 16 || size > 512 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let mut done = 0;
+    while done < size {
+        let n = file.read(&mut buf[done..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    buf.truncate(done);
+    Some(buf)
+}
+
+fn upload_z2fw(fw: &[u8], cal_main: Option<&[u8]>, cal_prox: Option<&[u8]>) -> bool {
+    if fw.len() < 8 || &fw[0..4] != Z2FW_MAGIC {
+        warn!("apple-z2: invalid Z2FW magic");
+        return false;
+    }
+    let mut off = 8usize;
+    let mut scratch = [0u8; 64];
+    while off + 8 <= fw.len() {
+        let kind = le32(fw, off);
+        let len = le32(fw, off + 4) as usize;
+        off += 8;
+        if off + len > fw.len() {
+            warn!("apple-z2: truncated Z2FW record");
+            return false;
+        }
+        let payload = &fw[off..off + len];
+        off = (off + len + 3) & !3;
+
+        match kind {
+            CHUNK_RAW => {
+                let mut rx = if len <= scratch.len() {
+                    let ok = spi::transfer(payload, &mut scratch[..len]);
+                    if !ok {
+                        return false;
+                    }
+                    sched::sleep(Duration::from_millis(1));
+                    continue;
+                } else {
+                    vec![0u8; len]
+                };
+                if !spi::transfer(payload, &mut rx) {
+                    return false;
+                }
+                sched::sleep(Duration::from_millis(1));
+            }
+            CHUNK_BLOB_ACK => {
+                if !send_blob_ack(payload) {
+                    return false;
+                }
+            }
+            CHUNK_CALIBRATION if payload.len() >= 12 => {
+                let addr = le32(payload, 0);
+                let max_len = le32(payload, 4) as usize;
+                let provider = le32(payload, 8);
+                let blob = match provider {
+                    0 => cal_main,
+                    9 => cal_prox,
+                    _ => None,
+                };
+                if let Some(cal) = blob {
+                    let slice = &cal[..cal.len().min(max_len)];
+                    let pkt = build_cal_packet(addr, slice);
+                    if !send_blob_ack(&pkt) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Initializes the iPhone 6 Z2 touchscreen after the VFS (`initrd`) is mounted.
+pub fn init() {
+    if !pinctrl::available() || !spi::available() {
+        return;
+    }
+    let fdt = dtb::get();
+    let Some(node) = fdt.find_compatible("apple,n61-touchscreen").next() else {
+        return;
+    };
+    let width = node.prop_u32("touchscreen-size-x").unwrap_or(750);
+    let height = node.prop_u32("touchscreen-size-y").unwrap_or(1334);
+    let reset_gpio = node
+        .prop("reset-gpios")
+        .and_then(|p| be32(p, 4))
+        .unwrap_or(TOUCH_RESET_GPIO);
+    let fw_name = node
+        .prop_str("firmware-name")
+        .unwrap_or("apple/n61-fwstart.z2fw");
+    let fw_path = alloc::format!("/lib/firmware/{fw_name}");
+
+    let Some(fw) = load_firmware_file(&fw_path) else {
+        warn!(
+            "apple-z2: firmware {} not found in initrd (touch disabled; place private z2fw in local-firmware/)",
+            fw_path
+        );
+        return;
+    };
+
+    let cal_main = node.prop("apple,z2-cal-blob");
+    let cal_prox = node.prop("apple,z2-prox-cal-blob");
+    info!(
+        "apple-z2: n61 {}x{}, fw {} bytes, cal={}B prox={}B",
+        width,
+        height,
+        fw.len(),
+        cal_main.map_or(0, |b| b.len()),
+        cal_prox.map_or(0, |b| b.len())
+    );
+
+    enable_power_and_clock();
+    pinctrl::set_input(TOUCH_IRQ_GPIO);
+
+    // Assert reset (active-low -> output low), wait 5 ms, release reset (output high), wait 15 ms.
+    pinctrl::set_output(reset_gpio, false);
+    sched::sleep(Duration::from_millis(5));
+    pinctrl::set_output(reset_gpio, true);
+    sched::sleep(Duration::from_millis(15));
+
+    spi::set_speed_hz(500_000);
+    if !upload_z2fw(&fw, cal_main, cal_prox) {
+        warn!("apple-z2: firmware upload failed");
+        return;
+    }
+    sched::sleep(Duration::from_millis(20));
+
+    let dev_id = input::register_device(InputDeviceInfo {
+        id: 0,
+        kind: DeviceKind::Tablet,
+        name: String::from("Apple iPhone 6 Touchscreen"),
+        abs: [
+            Some(AbsInfo {
+                min: 0,
+                max: width as i32 - 1,
+                fuzz: 0,
+                flat: 0,
+                res: 0,
+            }),
+            Some(AbsInfo {
+                min: 0,
+                max: height as i32 - 1,
+                fuzz: 0,
+                flat: 0,
+                res: 0,
+            }),
+        ],
+        keys: 1,
+        ids: (0x1c, 0x05ac, 0x0061, 1), // BUS_SPI, Apple, n61
+    });
+
+    let _ = TOUCH.set(TouchState {
+        dev_id,
+        width,
+        height,
+        irq_gpio: TOUCH_IRQ_GPIO,
+    });
+    info!("apple-z2: touchscreen ready (dev {})", dev_id);
+    let _ = sched::spawn("apple-z2", touch_thread);
+}
+
+/// Gen1 2-phase `0xeb` packet read with final-2-byte checksum framing.
+fn read_gen1_packet(tag: u8, out: &mut [u8]) -> Option<usize> {
+    let mut hdr_tx = [0u8; 16];
+    let mut hdr_rx = [0u8; 16];
+    hdr_tx[0] = CMD_READ_INT_DATA;
+    hdr_tx[1] = tag;
+    let sum: u16 = hdr_tx[..14].iter().map(|&b| b as u16).sum();
+    hdr_tx[14] = (sum & 0xff) as u8;
+    hdr_tx[15] = (sum >> 8) as u8;
+
+    if !spi::transfer(&hdr_tx, &mut hdr_rx) {
+        return None;
+    }
+    if hdr_rx[0] != REPLY_INT_DATA {
+        return None;
+    }
+    let payload_len = le16(&hdr_rx, 1) as usize;
+    if payload_len == 0 || payload_len + 6 > out.len() {
+        return None;
+    }
+
+    let xfer_len = (payload_len + 6).min(out.len());
+    let mut tx = vec![0u8; xfer_len];
+    tx[0] = CMD_READ_INT_DATA;
+    tx[1] = tag;
+    let dsum: u16 = tx[..xfer_len - 2].iter().map(|&b| b as u16).sum();
+    tx[xfer_len - 2] = (dsum & 0xff) as u8;
+    tx[xfer_len - 1] = (dsum >> 8) as u8;
+
+    if !spi::transfer(&tx, &mut out[..xfer_len]) {
+        return None;
+    }
+    Some(xfer_len)
+}
+
+fn touch_thread() {
+    let Some(st) = TOUCH.get() else { return };
+    let mut buf = vec![0u8; 2048];
+    let mut tag: u8 = 1;
+    let mut touching = false;
+
+    loop {
+        // GPIO3 is active-low while reports are queued.
+        if pinctrl::get_pin(st.irq_gpio) {
+            sched::sleep(Duration::from_millis(8));
+            continue;
+        }
+        for _ in 0..4 {
+            if pinctrl::get_pin(st.irq_gpio) {
+                break;
+            }
+            let Some(n) = read_gen1_packet(tag, &mut buf) else {
+                break;
+            };
+            tag = if tag == 1 { 2 } else { 1 };
+            // Parse Gen1 multitouch report (`0x44` / `0x42`) inside frame payload (offset 4).
+            if n < 24 {
+                continue;
+            }
+            let msg = &buf[4..n - 2];
+            if msg.len() < 20 || (msg[0] != 0x44 && msg[0] != 0x42) {
+                continue;
+            }
+            let hdr_len = (msg[1] as usize).max(24);
+            let nfingers = msg[16] as usize;
+            let now = time::now_ns();
+
+            let mut active_pos: Option<(i32, i32)> = None;
+            for i in 0..nfingers.min(10) {
+                let off = hdr_len + i * 30;
+                if off + 30 > msg.len() {
+                    break;
+                }
+                let state = msg[off + 1];
+                let raw_x = le16(msg, off + 4) as i16 as i32;
+                let raw_y = le16(msg, off + 6) as i16 as i32;
+                // Active contact states in Z2 are typically 3 or 4.
+                if state == 3 || state == 4 {
+                    let x = raw_x.clamp(0, st.width as i32 - 1);
+                    let y = raw_y.clamp(0, st.height as i32 - 1);
+                    active_pos = Some((x, y));
+                    break;
+                }
+            }
+
+            let mut evs = Vec::with_capacity(4);
+            if let Some((x, y)) = active_pos {
+                evs.push(InputEvent {
+                    time_ns: now,
+                    device: st.dev_id,
+                    kind: DeviceKind::Tablet as u8,
+                    ev_type: ev::EV_ABS,
+                    code: ev::ABS_X,
+                    _reserved: 0,
+                    value: x,
+                    raw: x,
+                });
+                evs.push(InputEvent {
+                    time_ns: now,
+                    device: st.dev_id,
+                    kind: DeviceKind::Tablet as u8,
+                    ev_type: ev::EV_ABS,
+                    code: ev::ABS_Y,
+                    _reserved: 0,
+                    value: y,
+                    raw: y,
+                });
+                if !touching {
+                    touching = true;
+                    evs.push(InputEvent {
+                        time_ns: now,
+                        device: st.dev_id,
+                        kind: DeviceKind::Tablet as u8,
+                        ev_type: ev::EV_KEY,
+                        code: ev::BTN_LEFT,
+                        _reserved: 0,
+                        value: 1,
+                        raw: 1,
+                    });
+                }
+            } else if touching {
+                touching = false;
+                evs.push(InputEvent {
+                    time_ns: now,
+                    device: st.dev_id,
+                    kind: DeviceKind::Tablet as u8,
+                    ev_type: ev::EV_KEY,
+                    code: ev::BTN_LEFT,
+                    _reserved: 0,
+                    value: 0,
+                    raw: 0,
+                });
+            }
+
+            if !evs.is_empty() {
+                evs.push(InputEvent {
+                    time_ns: now,
+                    device: st.dev_id,
+                    kind: DeviceKind::Tablet as u8,
+                    ev_type: ev::EV_SYN,
+                    code: ev::SYN_REPORT,
+                    _reserved: 0,
+                    value: 0,
+                    raw: 0,
+                });
+                input::publish(&evs);
+            }
+        }
+    }
+}

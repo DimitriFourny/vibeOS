@@ -41,12 +41,20 @@ pub static LATE_INIT: &[InitStage] = &[
         run: crate::drivers::rtc::init,
     },
     InitStage {
+        name: "apple",
+        run: crate::drivers::apple::init_early,
+    },
+    InitStage {
         name: "net",
         run: crate::net::init,
     },
     InitStage {
         name: "proc",
         run: crate::proc::init,
+    },
+    InitStage {
+        name: "apple-touch",
+        run: crate::drivers::apple::init_late,
     },
 ];
 

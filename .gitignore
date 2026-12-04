@@ -4,5 +4,6 @@
 *.ppm
 .DS_Store
 /.wt
+/local-firmware
 *.merge-conflict
 !/docs/screenshots/*.png

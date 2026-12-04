@@ -18,6 +18,7 @@
 //! then the `display` stage ([`display::init`]) picks a framebuffer fallback if virtio-gpu is
 //! absent.
 
+pub mod apple;
 pub mod block;
 pub mod display;
 pub mod entropy;
