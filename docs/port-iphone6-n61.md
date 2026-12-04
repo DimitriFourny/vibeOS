@@ -12,6 +12,7 @@ Public branch: `port/iphone6-n61` at `https://github.com/robcqm-bot/vibeOS`.
 - **Early framebuffer console (`kernel/src/console/fbcon.rs`)**: prints early kernel logs and panics directly to the `750×1334` `simple-framebuffer`, remapping across `TTBR1` for firmware carveouts, and handing off cleanly on the compositor's first `present()`.
 
 ### Phase 2 — Capacitive Touchscreen (`kernel/src/drivers/apple/`)
+- **Apple PMGR (`pmgr.rs`)**: DTB-driven power-domain controller (`power-management@20e000000`) enabling parent/child power states (`ps_sio`, `ps_i2c0`, `ps_spi2`, `ps_pinctrl`, `ps_usb*`) before peripheral MMIO access.
 - **Apple I2C0 (`i2c.rs`)**: PA Semi / Apple I2C master controlling the Chestnut touch HV regulator (`0x27` reg `0x05` bit 4) and D2186 PMIC touch core regulator (`0x74` reg `0x0085` bit 1).
 - **Apple T7000 SPI2 (`spi.rs`)**: PIO 8-bit Mode 0 controller (`CFG = 0x4018` -> `0x4038`, 500 kHz) with manual active-low Chip Select on GPIO185.
 - **Apple Z2 Gen1 Touchscreen (`z2.rs`)**: powers touch rails and PMGR 32.768 kHz clock (`0x2_0e01_e000`), resets via GPIO2, loads `/lib/firmware/apple/n61-fwstart.z2fw` from initrd (placed locally in gitignored `local-firmware/`), builds HBPP Gen1 calibration packets from `apple,z2-cal-blob` / `apple,z2-prox-cal-blob` in the live DTB, drains 2-phase `0xeb` touch reports on GPIO3, and publishes scaled `EV_ABS` (`ABS_X`/`ABS_Y`) + `BTN_LEFT` events into `drivers::input`.

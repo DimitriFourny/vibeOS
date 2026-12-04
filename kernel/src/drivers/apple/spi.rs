@@ -64,6 +64,7 @@ pub fn init() {
     let Some((pa, len)) = node.reg().next() else {
         return;
     };
+    super::pmgr::enable_node_power(&node);
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x4000)) else {
         warn!("apple-spi: ioremap {:#x} failed", pa);
         return;

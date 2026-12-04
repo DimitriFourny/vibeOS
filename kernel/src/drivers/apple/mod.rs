@@ -6,12 +6,14 @@ pub mod buttons;
 pub mod dwc2;
 pub mod i2c;
 pub mod pinctrl;
+pub mod pmgr;
 pub mod spi;
 pub mod z2;
 
 /// Early Apple hardware bring-up (before `net` and `proc`):
-/// GPIO/pinctrl, physical buttons, I2C0, SPI2, and USB DWC2 `usb0`.
+/// PMGR power domains, GPIO/pinctrl, physical buttons, I2C0, SPI2, and USB DWC2 `usb0`.
 pub fn init_early() {
+    pmgr::init();
     pinctrl::init();
     buttons::init();
     i2c::init();

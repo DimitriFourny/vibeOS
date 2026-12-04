@@ -155,6 +155,10 @@ pub fn init() {
     let Some((pa, len)) = node.reg().next() else {
         return;
     };
+    if let Some(bus) = fdt.find_path("/soc/bus@20c000000") {
+        super::pmgr::enable_node_power(&bus);
+    }
+    super::pmgr::enable_node_power(&node);
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x10000)) else {
         warn!("apple-dwc2: ioremap {:#x} failed", pa);
         return;
