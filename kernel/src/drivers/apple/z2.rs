@@ -108,15 +108,20 @@ fn send_blob_ack(data: &[u8]) -> bool {
     true
 }
 
+const N61_PREAMBLE: [u8; 2] = [0x19, 0xc1];
+const N61_CHECK: [u8; 16] = [
+    0x1a, 0xa1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
+    0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
+];
+
 fn is_rom_word_valid(w: u16) -> bool {
     matches!(w, 0x18e1 | 0x1aa1 | 0x1f01 | 0x4879 | 0x4969 | 0x4ad1 | 0x4bc1)
 }
 
 fn wait_rom_ready() -> bool {
-    let tx = [0u8; 16];
     let mut rx = [0u8; 16];
-    for _ in 0..20 {
-        if spi::transfer(&tx, &mut rx) {
+    for _ in 0..50 {
+        if spi::transfer(&N61_CHECK, &mut rx) {
             let w0 = u16::from_be_bytes([rx[0], rx[1]]);
             let w1 = u16::from_be_bytes([rx[2], rx[3]]);
             if is_rom_word_valid(w0) && is_rom_word_valid(w1) {
@@ -124,7 +129,7 @@ fn wait_rom_ready() -> bool {
                 return true;
             }
         }
-        sched::sleep(Duration::from_millis(10));
+        sched::sleep(Duration::from_millis(5));
     }
     warn!(
         "apple-z2: ROM readiness check timed out (last rx={:02x} {:02x} {:02x} {:02x})",
@@ -133,7 +138,10 @@ fn wait_rom_ready() -> bool {
     false
 }
 
-fn enable_power_and_clock() {
+fn enable_power_and_clock(reset_gpio: u32) {
+    // Hold reset LOW (asserted) while powering rails and clock (`apple_z2_n61_power_on`).
+    pinctrl::set_output(reset_gpio, false);
+
     // 1. Chestnut touch HV analog supply (I2C0 0x27 reg 0x05 bit 4), preserve bits 0..2
     if let Some(v) = i2c::read_reg8(0x27, 0x05) {
         let _ = i2c::write_reg8(0x27, 0x05, v | (1 << 4));
@@ -142,14 +150,15 @@ fn enable_power_and_clock() {
     // 2. D2186 PMIC touch core supply (I2C0 0x74 reg 0x0085 bit 1)
     if let Some(v) = i2c::read_reg16(0x74, 0x0085) {
         let _ = i2c::write_reg16(0x74, 0x0085, v | (1 << 1));
-        sched::sleep(Duration::from_millis(2));
     }
+    sched::sleep(Duration::from_millis(5));
+
     // 3. PMGR touch 32.768 kHz clock at 0x2_0e01_e000 (enable gate)
     if let Ok(clk) = mm::ioremap(0x2_0e01_e000, 0x1000) {
         let cur = clk.read32(0);
-        // Enable clock gate (bit 31) while preserving divider bits configured by iBoot/DT
         clk.write32(0, cur | (1 << 31));
     }
+    sched::sleep(Duration::from_millis(15));
 }
 
 fn load_firmware_file(path: &str) -> Option<Vec<u8>> {
@@ -273,16 +282,20 @@ pub fn init() {
         cal_prox.map_or(0, |b| b.len())
     );
 
-    enable_power_and_clock();
+    enable_power_and_clock(reset_gpio);
     pinctrl::set_input(TOUCH_IRQ_GPIO);
+    spi::set_speed_hz(500_000);
 
-    // Assert reset (active-low -> output low), wait 5 ms, release reset (output high), wait 15 ms.
-    pinctrl::set_output(reset_gpio, false);
-    sched::sleep(Duration::from_millis(5));
+    // Exact `apple_z2_n61_boot` pre-reset exchanges while reset is STILL held LOW:
+    let mut pre_rx = [0u8; 16];
+    let _ = spi::transfer(&N61_PREAMBLE, &mut pre_rx[..2]);
+    sched::sleep(Duration::from_millis(10));
+    let _ = spi::transfer(&N61_CHECK, &mut pre_rx);
+
+    // Release reset (output HIGH) and wait 15 ms before polling ROM readiness.
     pinctrl::set_output(reset_gpio, true);
     sched::sleep(Duration::from_millis(15));
 
-    spi::set_speed_hz(500_000);
     let _ = wait_rom_ready();
     if !upload_z2fw(&fw, cal_main, cal_prox) {
         warn!("apple-z2: firmware upload failed");
@@ -373,14 +386,16 @@ fn scale_coord(v: i32, min: i32, max: i32, out_max: i32) -> i32 {
     ((clamped * out_max as i64 + span / 2) / span).clamp(0, out_max as i64) as i32
 }
 
-/// Gen1 2-phase `0xeb` packet read with N61 framing (`[0xeb, tag, 1, 0..., sum_lo, sum_hi]`).
-fn read_gen1_packet(tag: u8, out: &mut [u8]) -> Option<usize> {
+/// Gen1 2-phase `0xeb` packet read matching `apple_z2_read_packet` for N61:
+/// - Phase 1 (header): 16 bytes `[0xeb, tag, 0, ..., sum_lo, sum_hi]` -> reply `[0xe1, len_lo, len_hi, ...]`
+/// - Phase 2 (data): `max(16, len + 5)` bytes `[0xeb, tag, 1, ..., sum_lo, sum_hi]` -> payload at `out[3..3+len]`
+/// Returns `Some((payload_len, queue_empty))`.
+fn read_gen1_packet(tag: u8, out: &mut [u8]) -> Option<(usize, bool)> {
     let mut hdr_tx = [0u8; 16];
     let mut hdr_rx = [0u8; 16];
     hdr_tx[0] = CMD_READ_INT_DATA;
     hdr_tx[1] = tag;
-    hdr_tx[2] = 1;
-    let sum: u16 = hdr_tx[..14].iter().map(|&b| b as u16).sum();
+    let sum: u16 = CMD_READ_INT_DATA as u16 + tag as u16;
     hdr_tx[14] = (sum & 0xff) as u8;
     hdr_tx[15] = (sum >> 8) as u8;
 
@@ -391,23 +406,26 @@ fn read_gen1_packet(tag: u8, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let payload_len = le16(&hdr_rx, 1) as usize;
-    if payload_len == 0 || payload_len + 6 > out.len() {
+    if payload_len == 0 {
+        return Some((0, true));
+    }
+    let wire_len = (payload_len + 5).max(16);
+    if wire_len > out.len() {
         return None;
     }
 
-    let xfer_len = (payload_len + 6).max(16).min(out.len());
-    let mut tx = vec![0u8; xfer_len];
+    let mut tx = vec![0u8; wire_len];
     tx[0] = CMD_READ_INT_DATA;
     tx[1] = tag;
     tx[2] = 1;
-    let dsum: u16 = tx[..xfer_len - 2].iter().map(|&b| b as u16).sum();
-    tx[xfer_len - 2] = (dsum & 0xff) as u8;
-    tx[xfer_len - 1] = (dsum >> 8) as u8;
+    let dsum: u16 = CMD_READ_INT_DATA as u16 + tag as u16 + 1;
+    tx[wire_len - 2] = (dsum & 0xff) as u8;
+    tx[wire_len - 1] = (dsum >> 8) as u8;
 
-    if !spi::transfer(&tx, &mut out[..xfer_len]) {
+    if !spi::transfer(&tx, &mut out[..wire_len]) {
         return None;
     }
-    Some(xfer_len)
+    Some((payload_len, false))
 }
 
 fn touch_thread() {
@@ -426,18 +444,17 @@ fn touch_thread() {
             if pinctrl::get_pin(st.irq_gpio) {
                 break;
             }
-            let Some(n) = read_gen1_packet(tag, &mut buf) else {
+            let Some((payload_len, empty)) = read_gen1_packet(tag, &mut buf) else {
                 break;
             };
             tag = if tag == 1 { 2 } else { 1 };
-            // Parse Gen1 multitouch report (`0x44` / `0x42`) inside frame payload (offset 4).
-            if n < 24 {
+            if empty || payload_len < 24 || 3 + payload_len > buf.len() {
+                if empty {
+                    break;
+                }
                 continue;
             }
-            let msg = &buf[4..n - 2];
-            if msg.len() < 24 || (msg[0] != 0x44 && msg[0] != 0x42) {
-                continue;
-            }
+            let msg = &buf[3..3 + payload_len];
             let nfingers = msg[16] as usize;
             let now = time::now_ns();
 
