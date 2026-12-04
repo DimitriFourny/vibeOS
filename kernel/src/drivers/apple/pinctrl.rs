@@ -2,8 +2,12 @@
 //!
 //! Each pin `n` has a 32-bit control register at `base + 4 * n`:
 //! - bit 0: `DATA` (output level / input state)
-//! - bits 3:1: `MODE` (`0` = input, `1` = output, `2..=6` = IRQ modes, `7` = disabled)
+//! - bits 3:1: `MODE` (`1` = output, `2..=6` = input with IRQ modes, `7` = input, IRQ off)
+//! - bits 6:5: `PERIPH` (peripheral function; `0` = GPIO)
 //! - bit 9: `INPUT_ENABLE`
+//!
+//! Matches Linux `pinctrl-apple-gpio.c`: direction changes also clear `PERIPH`, because iBoot may
+//! leave a pin muxed to a peripheral, where writes to `DATA` never reach the pad and reads are 0.
 
 use crate::dtb;
 use crate::mm::{self, mmio::MmioRegion};
@@ -12,8 +16,9 @@ use crate::{info, warn};
 
 const DATA_BIT: u32 = 1 << 0;
 const MODE_MASK: u32 = 0x7 << 1;
-const MODE_INPUT: u32 = 0 << 1;
 const MODE_OUTPUT: u32 = 1 << 1;
+const MODE_INPUT_IRQ_OFF: u32 = 7 << 1;
+const PERIPH_MASK: u32 = 0x3 << 5;
 const INPUT_ENABLE: u32 = 1 << 9;
 
 struct Pinctrl {
@@ -75,7 +80,9 @@ pub fn set_input(pin: u32) {
         return;
     }
     let _g = p.lock.lock();
-    let v = (p.regs.read32(off) & !MODE_MASK) | MODE_INPUT | INPUT_ENABLE;
+    let v = (p.regs.read32(off) & !(PERIPH_MASK | MODE_MASK | DATA_BIT))
+        | MODE_INPUT_IRQ_OFF
+        | INPUT_ENABLE;
     p.regs.write32(off, v);
 }
 
@@ -87,7 +94,7 @@ pub fn set_output(pin: u32, high: bool) {
         return;
     }
     let _g = p.lock.lock();
-    let mut v = (p.regs.read32(off) & !(MODE_MASK | DATA_BIT)) | MODE_OUTPUT;
+    let mut v = (p.regs.read32(off) & !(PERIPH_MASK | MODE_MASK | DATA_BIT)) | MODE_OUTPUT;
     if high {
         v |= DATA_BIT;
     }

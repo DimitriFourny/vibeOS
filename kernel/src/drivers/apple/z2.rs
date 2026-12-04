@@ -142,14 +142,21 @@ fn enable_power_and_clock(reset_gpio: u32) {
     // Hold reset LOW (asserted) while powering rails and clock (`apple_z2_n61_power_on`).
     pinctrl::set_output(reset_gpio, false);
 
-    // 1. Chestnut touch HV analog supply (I2C0 0x27 reg 0x05 bit 4), preserve bits 0..2
-    if let Some(v) = i2c::read_reg8(0x27, 0x05) {
-        let _ = i2c::write_reg8(0x27, 0x05, v | (1 << 4));
-        sched::sleep(Duration::from_millis(2));
+    // 1. Chestnut touch HV analog supply (I2C0 0x27 reg 0x05 bit 4), preserve bits 0..2.
+    // On n61 these reads still fail; iBoot leaves both rails on, so touch works regardless.
+    match i2c::read_reg8(0x27, 0x05) {
+        Some(v) => {
+            let _ = i2c::write_reg8(0x27, 0x05, v | (1 << 4));
+            sched::sleep(Duration::from_millis(2));
+        }
+        None => warn!("apple-z2: touch HV supply (i2c 0x27) not reachable"),
     }
     // 2. D2186 PMIC touch core supply (I2C0 0x74 reg 0x0085 bit 1)
-    if let Some(v) = i2c::read_reg16(0x74, 0x0085) {
-        let _ = i2c::write_reg16(0x74, 0x0085, v | (1 << 1));
+    match i2c::read_reg16(0x74, 0x0085) {
+        Some(v) => {
+            let _ = i2c::write_reg16(0x74, 0x0085, v | (1 << 1));
+        }
+        None => warn!("apple-z2: touch core supply (i2c 0x74) not reachable"),
     }
     sched::sleep(Duration::from_millis(5));
 
@@ -172,6 +179,8 @@ fn enable_power_and_clock(reset_gpio: u32) {
         while (clk.read32(0) & CLK_BUSY) != 0 && time::now_ns() < deadline {
             core::hint::spin_loop();
         }
+    } else {
+        warn!("apple-z2: touch clock ioremap failed");
     }
     sched::sleep(Duration::from_millis(15));
 }
@@ -179,7 +188,7 @@ fn enable_power_and_clock(reset_gpio: u32) {
 fn load_firmware_file(path: &str) -> Option<Vec<u8>> {
     let (file, _) = fs::ops::open(path, vibe_abi::fs::READ).ok()?;
     let size = file.stat().ok()?.size as usize;
-    if size < 16 || size > 512 * 1024 {
+    if !(16..=512 * 1024).contains(&size) {
         return None;
     }
     let mut buf = vec![0u8; size];
@@ -300,6 +309,8 @@ pub fn init() {
     enable_power_and_clock(reset_gpio);
     pinctrl::set_input(TOUCH_IRQ_GPIO);
     spi::set_speed_hz(500_000);
+    // `apple_z2_n61_info`: 1 ms chip-select setup, hold and inactive time on every transfer.
+    spi::set_cs_delays_us(1000, 1000, 1000);
 
     // Exact `apple_z2_n61_boot` pre-reset exchanges while reset is STILL held LOW:
     let mut pre_rx = [0u8; 16];
@@ -318,11 +329,13 @@ pub fn init() {
         warn!("apple-z2: firmware upload failed");
         return;
     }
-    sched::sleep(Duration::from_millis(25));
+    // `apple_z2_upload_firmware` (N61): 50 ms, then the report initialization below.
+    sched::sleep(Duration::from_millis(50));
 
-    // Query surface descriptor (report 0xd9, 16 bytes) for exact sensor bounds; fallback to n61 defaults.
-    let (sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y) =
-        query_surface_descriptor().unwrap_or((0, 5800, 0, 10400));
+    let Some((sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y)) = n61_init_reports() else {
+        warn!("apple-z2: report initialization failed (touch disabled)");
+        return;
+    };
     info!(
         "apple-z2: sensor bounds x={}..{} y={}..{}",
         sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y
@@ -366,88 +379,248 @@ pub fn init() {
     let _ = sched::spawn("apple-z2", touch_thread);
 }
 
-/// Queries report `0xd9` (16-byte surface descriptor) using N61 long-read framing (`0xe7`).
-fn query_surface_descriptor() -> Option<(i32, i32, i32, i32)> {
-    let size: u16 = 16;
-    let report: u8 = 0xd9;
-    let sum: u16 = 0xe7u16 + report as u16 + (size & 0xff) + (size >> 8);
-    let mut tx = [0u8; 21];
-    let mut rx = [0u8; 21];
-    tx[0] = 0xe7;
+// ---- Z2 command framing (OrchardLinux `apple_z2.c`, the N61 profile) ----
+
+const CMD_SIZE: usize = 16;
+const CMD_REPORT_INFO: u8 = 0xe3;
+const CMD_CTRL_WRITE_SHORT: u8 = 0xe4;
+const CMD_CTRL_READ_LONG: u8 = 0xe7;
+const CMD_LAST: u8 = 0xe1;
+const CMD_WAKE: u8 = 0xee;
+const REPORT_SURFACE: u8 = 0xd9;
+const SURFACE_DESCRIPTOR_SIZE: u16 = 16;
+/// N61 `z2_inter_packet_delay_us`: the pause after every command transfer.
+const INTER_PACKET: Duration = Duration::from_millis(1);
+
+const FINGERS_OFFSET: usize = 24;
+const NUM_FINGERS_OFFSET: usize = 16;
+const FINGER_SIZE: usize = 30;
+const TOUCH_STARTED: u8 = 3;
+const TOUCH_MOVED: u8 = 4;
+
+fn sum16(b: &[u8]) -> u16 {
+    b.iter().fold(0u16, |a, &x| a.wrapping_add(x as u16))
+}
+
+/// Little-endian byte sum of all but the last two bytes, stored in those two.
+fn put_checksum(buf: &mut [u8]) {
+    let n = buf.len();
+    let s = sum16(&buf[..n - 2]);
+    buf[n - 2..].copy_from_slice(&s.to_le_bytes());
+}
+
+fn checksum_ok(buf: &[u8]) -> bool {
+    let n = buf.len();
+    n >= 2 && le16(buf, n - 2) == sum16(&buf[..n - 2])
+}
+
+/// One checksummed 16-byte command transfer; returns the reply.
+fn cmd_xfer(mut tx: [u8; CMD_SIZE]) -> Option<[u8; CMD_SIZE]> {
+    put_checksum(&mut tx);
+    let mut rx = [0u8; CMD_SIZE];
+    let ok = spi::transfer(&tx, &mut rx);
+    sched::sleep(INTER_PACKET);
+    ok.then_some(rx)
+}
+
+fn z2_cmd(cmd: u8, report: u8) -> Option<[u8; CMD_SIZE]> {
+    let mut tx = [0u8; CMD_SIZE];
+    tx[0] = cmd;
     tx[1] = report;
-    tx[2] = 1;
-    tx[3] = (size & 0xff) as u8;
-    tx[4] = (size >> 8) as u8;
-    tx[19] = (sum & 0xff) as u8;
-    tx[20] = (sum >> 8) as u8;
+    cmd_xfer(tx)
+}
 
-    for _ in 0..5 {
-        if spi::transfer(&tx, &mut rx) && rx[0] == 0xe7 && rx[1] == report {
-            let d = &rx[3..19];
-            let min_x = le16(d, 8) as i16 as i32;
-            let min_y = le16(d, 10) as i16 as i32;
-            let max_x = le16(d, 12) as i16 as i32;
-            let max_y = le16(d, 14) as i16 as i32;
-            if max_x > min_x && max_y > min_y {
-                return Some((min_x, max_x, min_y, max_y));
-            }
-        }
-        sched::sleep(Duration::from_millis(10));
+/// `apple_z2_write_report_locked`: CTRL_WRITE_SHORT, then LAST.
+fn write_report(report: u8, data: &[u8]) -> bool {
+    if data.len() > 11 {
+        return false;
     }
-    None
+    let mut tx = [0u8; CMD_SIZE];
+    tx[0] = CMD_CTRL_WRITE_SHORT;
+    tx[1] = report;
+    tx[2] = data.len() as u8;
+    tx[3..3 + data.len()].copy_from_slice(data);
+    cmd_xfer(tx).is_some() && z2_cmd(CMD_LAST, 0).is_some()
 }
 
-fn scale_coord(v: i32, min: i32, max: i32, out_max: i32) -> i32 {
-    let span = (max - min).max(1) as i64;
-    let clamped = (v - min).clamp(0, max - min) as i64;
-    ((clamped * out_max as i64 + span / 2) / span).clamp(0, out_max as i64) as i32
+/// `apple_z2_read_report_info_locked`: REPORT_INFO twice; the second reply holds the answer.
+fn report_info(report: u8) -> Option<(u8, u16)> {
+    let _ = z2_cmd(CMD_REPORT_INFO, report)?;
+    let rx = z2_cmd(CMD_REPORT_INFO, report)?;
+    if rx[0] != CMD_REPORT_INFO || rx[1] != report || !checksum_ok(&rx) {
+        warn!("apple-z2: report {:02x} info: bad reply {:02x?}", report, &rx[..6]);
+        return None;
+    }
+    Some((rx[2], le16(&rx, 3)))
 }
 
-/// Gen1 2-phase `0xeb` packet read matching `apple_z2_read_packet` for N61:
-/// - Phase 1 (header): 16 bytes `[0xeb, tag, 0, ..., sum_lo, sum_hi]` -> reply `[0xe1, len_lo, len_hi, ...]`
-/// - Phase 2 (data): `max(16, len + 5)` bytes `[0xeb, tag, 1, ..., sum_lo, sum_hi]` -> payload at `out[3..3+len]`
-/// Returns `Some((payload_len, queue_empty))`.
-fn read_gen1_packet(tag: u8, out: &mut [u8]) -> Option<(usize, bool)> {
-    let mut hdr_tx = [0u8; 16];
-    let mut hdr_rx = [0u8; 16];
+/// `apple_z2_read_report_locked` for a long report: the CTRL_READ_LONG command, then the
+/// N61 data phase (`apple_z2_n61_long_read_request`, which keeps the phase-0 checksum).
+fn read_report_long(report: u8, len: u16) -> Option<Vec<u8>> {
+    let mut tx = [0u8; CMD_SIZE];
+    tx[0] = CMD_CTRL_READ_LONG;
+    tx[1] = report;
+    tx[3..5].copy_from_slice(&len.to_le_bytes());
+    let _ = cmd_xfer(tx)?;
+
+    let n = len as usize + 5;
+    let mut req = vec![0u8; n];
+    req[0] = CMD_CTRL_READ_LONG;
+    req[1] = report;
+    req[2] = 1;
+    req[3..5].copy_from_slice(&len.to_le_bytes());
+    let sum = (CMD_CTRL_READ_LONG as u16)
+        .wrapping_add(report as u16)
+        .wrapping_add(len & 0xff)
+        .wrapping_add(len >> 8);
+    req[n - 2..].copy_from_slice(&sum.to_le_bytes());
+    let mut rx = vec![0u8; n];
+    let ok = spi::transfer(&req, &mut rx);
+    sched::sleep(INTER_PACKET);
+    if !ok || rx[0] != CMD_CTRL_READ_LONG || rx[1] != report || rx[2] > 1 || !checksum_ok(&rx) {
+        warn!("apple-z2: report {:02x} read: bad reply {:02x?}", report, &rx[..6]);
+        return None;
+    }
+    Some(rx)
+}
+
+/// `apple_z2_n61_init_locked`: wake the firmware, read the surface descriptor, then the
+/// reports that start the touch stream. Returns the sensor bounds.
+fn n61_init_reports() -> Option<(i32, i32, i32, i32)> {
+    z2_cmd(CMD_WAKE, 0)?;
+    let (status, len) = report_info(REPORT_SURFACE)?;
+    if status != 0 || len != SURFACE_DESCRIPTOR_SIZE {
+        return None;
+    }
+    let rx = read_report_long(REPORT_SURFACE, len)?;
+    // `apple_z2_set_surface`: width, height (LE32), then min_x, min_y, max_x, max_y (LE16).
+    let d = &rx[3..3 + SURFACE_DESCRIPTOR_SIZE as usize];
+    let width = le32(d, 0);
+    let height = le32(d, 4);
+    let min_x = le16(d, 8) as i16 as i32;
+    let min_y = le16(d, 10) as i16 as i32;
+    let max_x = le16(d, 12) as i16 as i32;
+    let max_y = le16(d, 14) as i16 as i32;
+    if width == 0 || height == 0 || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let ok9d = write_report(0x9d, &[1, 0, 0, 0, 0, 0, 0, 0]);
+    let okbf = write_report(0xbf, &[0x9d, 0x81, 0x09, 0]);
+    let okaf = write_report(0xaf, &[0]);
+    (ok9d && okbf && okaf).then_some((min_x, max_x, min_y, max_y))
+}
+
+/// `apple_z2_scale_iphone7_coord`: sensor units to `0..=pixels`.
+fn scale_coord(v: i32, min: i32, max: i32, pixels: i32) -> i32 {
+    let num = (v - min) as i64;
+    let den = (max - min).max(1) as i64;
+    if num <= 0 {
+        0
+    } else if num >= den {
+        pixels
+    } else {
+        ((num * pixels as i64 + den / 2) / den) as i32
+    }
+}
+
+enum Packet {
+    /// The report queue is empty (the tag advances).
+    Empty,
+    /// A control reply or no data yet: not a frame, the tag stays.
+    NotAFrame,
+    /// A valid frame; its report is at `buf[5..5 + len]` (the tag advances).
+    Frame(usize),
+}
+
+/// `apple_z2_read_packet` for N61: a 16-byte header phase (`0xeb`, tag), then a data phase
+/// acknowledging the queued report, validated like `apple_z2_gen2_packet_valid`.
+fn read_packet(tag: u8, buf: &mut Vec<u8>) -> Option<Packet> {
+    let mut hdr_tx = [0u8; CMD_SIZE];
     hdr_tx[0] = CMD_READ_INT_DATA;
     hdr_tx[1] = tag;
-    let sum: u16 = CMD_READ_INT_DATA as u16 + tag as u16;
-    hdr_tx[14] = (sum & 0xff) as u8;
-    hdr_tx[15] = (sum >> 8) as u8;
-
-    if !spi::transfer(&hdr_tx, &mut hdr_rx) {
+    put_checksum(&mut hdr_tx);
+    let mut hdr = [0u8; CMD_SIZE];
+    let ok = spi::transfer(&hdr_tx, &mut hdr);
+    sched::sleep(INTER_PACKET);
+    if !ok || !checksum_ok(&hdr) {
         return None;
     }
-    if hdr_rx[0] != REPLY_INT_DATA {
-        return None;
+    if hdr[0] != REPLY_INT_DATA {
+        return Some(Packet::NotAFrame);
     }
-    let payload_len = le16(&hdr_rx, 1) as usize;
+    let payload_len = le16(&hdr, 1) as usize;
     if payload_len == 0 {
-        return Some((0, true));
+        return Some(Packet::Empty);
     }
     let wire_len = (payload_len + 5).max(16);
-    if wire_len > out.len() {
+    if wire_len > 8192 {
         return None;
     }
-
-    let mut tx = vec![0u8; wire_len];
-    tx[0] = CMD_READ_INT_DATA;
-    tx[1] = tag;
-    tx[2] = 1;
-    let dsum: u16 = CMD_READ_INT_DATA as u16 + tag as u16 + 1;
-    tx[wire_len - 2] = (dsum & 0xff) as u8;
-    tx[wire_len - 1] = (dsum >> 8) as u8;
-
-    if !spi::transfer(&tx, &mut out[..wire_len]) {
+    // `apple_z2_n61_interrupt_request`: phase 1 in the sum, the sum at the wire tail.
+    let mut req = vec![0u8; wire_len];
+    req[0] = CMD_READ_INT_DATA;
+    req[1] = tag;
+    req[2] = 1;
+    let sum = (CMD_READ_INT_DATA as u16) + tag as u16 + 1;
+    req[wire_len - 2..].copy_from_slice(&sum.to_le_bytes());
+    buf.clear();
+    buf.resize(wire_len, 0);
+    if !spi::transfer(&req, buf) {
         return None;
     }
-    Some((payload_len, false))
+    if buf[0] == 0 || (buf[0] == CMD_LAST && checksum_ok(&buf[..16])) {
+        return Some(Packet::NotAFrame);
+    }
+    // Frame: [0xea|0xeb, tag, len LE16, header check, payload (len - 2), payload sum LE16].
+    let plen = le16(buf, 2) as usize;
+    let hdr_sum = buf[..5].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    if hdr_sum != 0 || buf[0] & 0xfe != 0xea || buf[1] != tag || plen < 2 || plen + 5 > wire_len {
+        return Some(Packet::NotAFrame);
+    }
+    if le16(buf, 5 + plen - 2) != sum16(&buf[5..5 + plen - 2]) {
+        return Some(Packet::NotAFrame);
+    }
+    Some(Packet::Frame(plen - 2))
+}
+
+fn mk_ev(st: &TouchState, now: u64, ev_type: u16, code: u16, value: i32) -> InputEvent {
+    InputEvent {
+        time_ns: now,
+        device: st.dev_id,
+        kind: DeviceKind::Tablet as u8,
+        ev_type,
+        code,
+        _reserved: 0,
+        value,
+        raw: value,
+    }
+}
+
+/// First active contact of a report (`apple_z2_parse_touches`, N61 layout), in pixels.
+fn first_contact(st: &TouchState, msg: &[u8]) -> Option<(i32, i32)> {
+    if msg.len() <= NUM_FINGERS_OFFSET || msg.len() < FINGERS_OFFSET {
+        return None;
+    }
+    let nfingers = msg[NUM_FINGERS_OFFSET] as usize;
+    if nfingers > (msg.len() - FINGERS_OFFSET) / FINGER_SIZE {
+        return None;
+    }
+    (0..nfingers).find_map(|i| {
+        let f = &msg[FINGERS_OFFSET + i * FINGER_SIZE..];
+        if f[1] != TOUCH_STARTED && f[1] != TOUCH_MOVED {
+            return None;
+        }
+        let max_x = st.width as i32 - 1;
+        let max_y = st.height as i32 - 1;
+        let x = scale_coord(le16(f, 4) as i16 as i32, st.sensor_min_x, st.sensor_max_x, max_x);
+        let y = scale_coord(le16(f, 6) as i16 as i32, st.sensor_min_y, st.sensor_max_y, max_y);
+        Some((x, max_y - y))
+    })
 }
 
 fn touch_thread() {
     let Some(st) = TOUCH.get() else { return };
-    let mut buf = vec![0u8; 2048];
+    let mut buf = Vec::with_capacity(2048);
     let mut tag: u8 = 1;
     let mut touching = false;
 
@@ -458,103 +631,45 @@ fn touch_thread() {
             continue;
         }
         for _ in 0..4 {
-            if pinctrl::get_pin(st.irq_gpio) {
-                break;
-            }
-            let Some((payload_len, empty)) = read_gen1_packet(tag, &mut buf) else {
+            let Some(pkt) = read_packet(tag, &mut buf) else {
+                sched::sleep(Duration::from_millis(2));
                 break;
             };
+            let len = match pkt {
+                Packet::Empty => {
+                    tag = if tag == 1 { 2 } else { 1 };
+                    break;
+                }
+                Packet::NotAFrame => {
+                    sched::sleep(Duration::from_millis(2));
+                    break;
+                }
+                Packet::Frame(len) => len,
+            };
             tag = if tag == 1 { 2 } else { 1 };
-            if empty || payload_len < 24 || 3 + payload_len > buf.len() {
-                if empty {
-                    break;
-                }
-                continue;
-            }
-            let msg = &buf[3..3 + payload_len];
-            let nfingers = msg[16] as usize;
             let now = time::now_ns();
-
-            let mut active_pos: Option<(i32, i32)> = None;
-            for i in 0..nfingers.min(10) {
-                let off = 24 + i * 30;
-                if off + 30 > msg.len() {
-                    break;
-                }
-                let state = msg[off + 1];
-                let raw_x = le16(msg, off + 4) as i16 as i32;
-                let raw_y = le16(msg, off + 6) as i16 as i32;
-                // Active contact states in Z2: 3 (started) or 4 (moved).
-                if state == 3 || state == 4 {
-                    let x = scale_coord(raw_x, st.sensor_min_x, st.sensor_max_x, st.width as i32 - 1);
-                    let y_raw = scale_coord(raw_y, st.sensor_min_y, st.sensor_max_y, st.height as i32 - 1);
-                    let y = (st.height as i32 - 1) - y_raw;
-                    active_pos = Some((x, y));
-                    break;
-                }
-            }
-
             let mut evs = Vec::with_capacity(4);
-            if let Some((x, y)) = active_pos {
-                evs.push(InputEvent {
-                    time_ns: now,
-                    device: st.dev_id,
-                    kind: DeviceKind::Tablet as u8,
-                    ev_type: ev::EV_ABS,
-                    code: ev::ABS_X,
-                    _reserved: 0,
-                    value: x,
-                    raw: x,
-                });
-                evs.push(InputEvent {
-                    time_ns: now,
-                    device: st.dev_id,
-                    kind: DeviceKind::Tablet as u8,
-                    ev_type: ev::EV_ABS,
-                    code: ev::ABS_Y,
-                    _reserved: 0,
-                    value: y,
-                    raw: y,
-                });
-                if !touching {
-                    touching = true;
-                    evs.push(InputEvent {
-                        time_ns: now,
-                        device: st.dev_id,
-                        kind: DeviceKind::Tablet as u8,
-                        ev_type: ev::EV_KEY,
-                        code: ev::BTN_LEFT,
-                        _reserved: 0,
-                        value: 1,
-                        raw: 1,
-                    });
+            match first_contact(st, &buf[5..5 + len]) {
+                Some((x, y)) => {
+                    evs.push(mk_ev(st, now, ev::EV_ABS, ev::ABS_X, x));
+                    evs.push(mk_ev(st, now, ev::EV_ABS, ev::ABS_Y, y));
+                    if !touching {
+                        touching = true;
+                        evs.push(mk_ev(st, now, ev::EV_KEY, ev::BTN_LEFT, 1));
+                    }
                 }
-            } else if touching {
-                touching = false;
-                evs.push(InputEvent {
-                    time_ns: now,
-                    device: st.dev_id,
-                    kind: DeviceKind::Tablet as u8,
-                    ev_type: ev::EV_KEY,
-                    code: ev::BTN_LEFT,
-                    _reserved: 0,
-                    value: 0,
-                    raw: 0,
-                });
+                None if touching => {
+                    touching = false;
+                    evs.push(mk_ev(st, now, ev::EV_KEY, ev::BTN_LEFT, 0));
+                }
+                None => {}
             }
-
             if !evs.is_empty() {
-                evs.push(InputEvent {
-                    time_ns: now,
-                    device: st.dev_id,
-                    kind: DeviceKind::Tablet as u8,
-                    ev_type: ev::EV_SYN,
-                    code: ev::SYN_REPORT,
-                    _reserved: 0,
-                    value: 0,
-                    raw: 0,
-                });
+                evs.push(mk_ev(st, now, ev::EV_SYN, ev::SYN_REPORT, 0));
                 input::publish(&evs);
+            }
+            if pinctrl::get_pin(st.irq_gpio) {
+                break;
             }
         }
     }

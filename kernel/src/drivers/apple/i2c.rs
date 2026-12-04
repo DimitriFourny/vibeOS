@@ -2,32 +2,58 @@
 //!
 //! Used on iPhone 6 (`n61`) to enable the Chestnut touch HV regulator (`0x27` reg `0x05` bit 4)
 //! and the D2186 PMIC touch core regulator (`0x74` reg `0x0085` bit 1).
+//!
+//! Follows Linux `i2c-pasemi-core.c` / `i2c-pasemi-platform.c` (OrchardLinux 218ceb9c) for
+//! the T7000, which matches the generic `apple,i2c` entry: legacy CTL flags, the divider from
+//! the 24 MHz reference, polled completion. Bit positions come from there; an earlier version
+//! had START and READ swapped, so no transaction ever reached a device.
 
 use crate::mm::{self, mmio::MmioRegion};
-use crate::sync::{Once, SpinLock};
+use crate::sync::{Mutex, Once};
 use crate::{dtb, info, time, warn};
 
 const REG_MTXFIFO: usize = 0x00;
 const REG_MRXFIFO: usize = 0x04;
 const REG_SMSTA: usize = 0x14;
+const REG_IMASK: usize = 0x18;
 const REG_CTL: usize = 0x1c;
+const REG_REV: usize = 0x28;
 
-const MTXFIFO_READ: u32 = 1 << 8;
+const MTXFIFO_START: u32 = 1 << 8;
 const MTXFIFO_STOP: u32 = 1 << 9;
-const MTXFIFO_START: u32 = 1 << 10;
+const MTXFIFO_READ: u32 = 1 << 10;
 
-const MRXFIFO_EMPTY: u32 = 1 << 31;
+const MRXFIFO_EMPTY: u32 = 1 << 8;
 
-const SMSTA_MTN: u32 = 1 << 21;
+const SMSTA_XIP: u32 = 1 << 28;
 const SMSTA_XEN: u32 = 1 << 27;
+const SMSTA_JMD: u32 = 1 << 25;
+const SMSTA_JAM: u32 = 1 << 24;
+const SMSTA_MTO: u32 = 1 << 23;
+const SMSTA_MTA: u32 = 1 << 22;
+const SMSTA_MTN: u32 = 1 << 21;
+const SMSTA_MRNE: u32 = 1 << 19;
+const SMSTA_MTE: u32 = 1 << 16;
+const SMSTA_TOM: u32 = 1 << 6;
+const SMSTA_XFER_CLEAR: u32 = SMSTA_XEN | SMSTA_MTO | SMSTA_MTN | SMSTA_TOM;
 
-const CTL_MTR: u32 = 1 << 9;
-const CTL_MRR: u32 = 1 << 10;
 const CTL_EN: u32 = 1 << 11;
+/// `PASEMI_CTL_LEGACY_FLAGS`: bits 10:8 (the FIFO resets of the older integrations).
+const CTL_LEGACY_FLAGS: u32 = 0x7 << 8;
+const CTL_CLK_M: u32 = 0xff;
+
+/// `/clock-ref` (24 MHz) and the standard-mode bus rate.
+const REF_HZ: u32 = 24_000_000;
+const BUS_HZ: u32 = 100_000;
+
+/// The hardware's clock-stretching limit is 25 ms; Linux allows 100 ms.
+const TIMEOUT_NS: u64 = 100_000_000;
+const RX_DRAIN_MAX: usize = 256;
 
 struct I2cBus {
     regs: MmioRegion,
-    lock: SpinLock<()>,
+    ctl: u32,
+    lock: Mutex<()>,
 }
 
 static I2C0: Once<I2cBus> = Once::new();
@@ -49,77 +75,135 @@ pub fn init() {
         warn!("apple-i2c: ioremap {:#x} failed", pa);
         return;
     };
+    let rev = regs.read32(REG_REV);
+    let clk_div = REF_HZ.div_ceil(16 * BUS_HZ) & CTL_CLK_M;
+    let mut ctl = CTL_LEGACY_FLAGS | clk_div;
+    if rev >= 6 {
+        ctl |= CTL_EN;
+    }
+    regs.write32(REG_IMASK, 0);
+    regs.write32(REG_CTL, ctl);
     let _ = I2C0.set(I2cBus {
         regs,
-        lock: SpinLock::new(()),
+        ctl,
+        lock: Mutex::new(()),
     });
-    info!("apple-i2c: I2C0 mapped at {:#x}", pa);
+    info!("apple-i2c: I2C0 at {:#x} rev {} ctl {:#x}", pa, rev, ctl);
 }
 
-fn reset_fifos(r: MmioRegion) {
-    let ctl = r.read32(REG_CTL);
-    r.write32(REG_CTL, ctl | CTL_MTR | CTL_MRR | CTL_EN);
-    r.write32(REG_SMSTA, 0xffff_ffff);
+fn reset(bus: &I2cBus) {
+    bus.regs.write32(REG_CTL, bus.ctl);
 }
 
-fn wait_done(r: MmioRegion) -> bool {
-    let deadline = time::now_ns() + 20_000_000; // 20 ms
-    while time::now_ns() < deadline {
-        let sta = r.read32(REG_SMSTA);
-        if (sta & SMSTA_XEN) != 0 {
-            r.write32(REG_SMSTA, SMSTA_XEN);
-            return (sta & SMSTA_MTN) == 0;
+fn drain_rx(r: MmioRegion) {
+    for _ in 0..RX_DRAIN_MAX {
+        if r.read32(REG_MRXFIFO) & MRXFIFO_EMPTY != 0 {
+            break;
+        }
+    }
+}
+
+/// Polls `SMSTA` until `done(status)` or the timeout; returns the last status read.
+fn poll(r: MmioRegion, done: impl Fn(u32) -> bool) -> (bool, u32) {
+    let deadline = time::now_ns() + TIMEOUT_NS;
+    loop {
+        let s = r.read32(REG_SMSTA);
+        if done(s) {
+            return (true, s);
+        }
+        if time::now_ns() >= deadline {
+            return (false, s);
         }
         core::hint::spin_loop();
     }
+}
+
+/// `pasemi_begin_xfer` + `pasemi_smb_clear`.
+fn begin(bus: &I2cBus) -> bool {
+    let r = bus.regs;
+    r.write32(REG_CTL, bus.ctl);
+    r.write32(REG_SMSTA, SMSTA_XFER_CLEAR);
+    r.write32(REG_IMASK, 0);
+    let (idle, status) = poll(r, |s| s & (SMSTA_XIP | SMSTA_JAM) == 0);
+    if !idle {
+        warn!("apple-i2c: bus stuck, status {:#010x}", status);
+        return false;
+    }
+    let bad = SMSTA_MRNE | SMSTA_JMD | SMSTA_MTO | SMSTA_TOM | SMSTA_MTN | SMSTA_MTA;
+    if status & bad != 0 || status & SMSTA_MTE == 0 {
+        reset(bus);
+        if status & SMSTA_MRNE != 0 {
+            drain_rx(r);
+        }
+    }
+    r.write32(REG_SMSTA, status);
+    true
+}
+
+/// `pasemi_smb_waitready` (polled). `Err` carries `SMSTA` for the log.
+fn wait_ready(r: MmioRegion) -> Result<(), u32> {
+    let (done, status) = poll(r, |s| s & SMSTA_XEN != 0);
+    if !done || status & (SMSTA_TOM | SMSTA_MTO | SMSTA_MTA | SMSTA_MTN | SMSTA_XIP) != 0 {
+        return Err(status);
+    }
+    r.write32(REG_SMSTA, SMSTA_XEN);
+    Ok(())
+}
+
+fn fail(bus: &I2cBus, what: &str, addr: u8, status: u32) -> bool {
+    warn!("apple-i2c: {} {:#04x} failed, status {:#010x}", what, addr, status);
+    reset(bus);
     false
 }
 
-/// Writes `data` bytes to 7-bit I2C `addr`.
+/// Writes `data` bytes to 7-bit I2C `addr`, then STOP.
 pub fn write(addr: u8, data: &[u8]) -> bool {
     let Some(bus) = I2C0.get() else { return false };
+    let Some((last, head)) = data.split_last() else {
+        return false;
+    };
     let _g = bus.lock.lock();
-    let r = bus.regs;
-    reset_fifos(r);
-    r.write32(REG_MTXFIFO, MTXFIFO_START | ((addr as u32) << 1));
-    for (i, &b) in data.iter().enumerate() {
-        let mut word = b as u32;
-        if i + 1 == data.len() {
-            word |= MTXFIFO_STOP;
-        }
-        r.write32(REG_MTXFIFO, word);
+    if !begin(bus) {
+        return false;
     }
-    wait_done(r)
+    let r = bus.regs;
+    r.write32(REG_MTXFIFO, MTXFIFO_START | ((addr as u32) << 1));
+    for &b in head {
+        r.write32(REG_MTXFIFO, b as u32);
+    }
+    r.write32(REG_MTXFIFO, *last as u32 | MTXFIFO_STOP);
+    match wait_ready(r) {
+        Ok(()) => true,
+        Err(s) => fail(bus, "write", addr, s),
+    }
 }
 
-/// Writes `tx` (typically a 1- or 2-byte register address) then reads `rx.len()` bytes.
+/// Writes `tx` (a register address) without STOP, then a repeated START reads `rx.len()` bytes.
 pub fn write_read(addr: u8, tx: &[u8], rx: &mut [u8]) -> bool {
     let Some(bus) = I2C0.get() else { return false };
+    if tx.is_empty() || rx.is_empty() || rx.len() > 0xff {
+        return false;
+    }
     let _g = bus.lock.lock();
+    if !begin(bus) {
+        return false;
+    }
     let r = bus.regs;
-    reset_fifos(r);
     r.write32(REG_MTXFIFO, MTXFIFO_START | ((addr as u32) << 1));
     for &b in tx {
         r.write32(REG_MTXFIFO, b as u32);
     }
     r.write32(REG_MTXFIFO, MTXFIFO_START | ((addr as u32) << 1) | 1);
-    r.write32(REG_MTXFIFO, MTXFIFO_READ | MTXFIFO_STOP | (rx.len() as u32));
-    if !wait_done(r) {
-        return false;
+    r.write32(REG_MTXFIFO, rx.len() as u32 | MTXFIFO_READ | MTXFIFO_STOP);
+    if let Err(s) = wait_ready(r) {
+        return fail(bus, "read", addr, s);
     }
     for slot in rx.iter_mut() {
-        let deadline = time::now_ns() + 5_000_000;
-        loop {
-            let v = r.read32(REG_MRXFIFO);
-            if (v & MRXFIFO_EMPTY) == 0 {
-                *slot = (v & 0xff) as u8;
-                break;
-            }
-            if time::now_ns() >= deadline {
-                return false;
-            }
-            core::hint::spin_loop();
+        let v = r.read32(REG_MRXFIFO);
+        if v & MRXFIFO_EMPTY != 0 {
+            return fail(bus, "read (rx empty)", addr, r.read32(REG_SMSTA));
         }
+        *slot = (v & 0xff) as u8;
     }
     true
 }

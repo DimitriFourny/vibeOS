@@ -5,10 +5,13 @@
 //! - FIFO fill levels read from `STATUS` (`0x008`): `TXFIFO = bits 10:6`, `RXFIFO = bits 15:11`
 //! - Manual active-low Chip Select via GPIO185 (`pinctrl::set_output`)
 
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
+
 use super::pinctrl;
 use crate::mm::{self, mmio::MmioRegion};
-use crate::sync::{Once, SpinLock};
-use crate::{dtb, info, time, warn};
+use crate::sync::{Mutex, Once, SpinLock};
+use crate::{dtb, info, sched, time, warn};
 
 const REG_CTRL: usize = 0x000;
 const REG_CFG: usize = 0x004;
@@ -39,7 +42,12 @@ struct SpiCtrl {
     regs: MmioRegion,
     cs_gpio: u32,
     div: SpinLock<u32>,
-    lock: SpinLock<()>,
+    /// Sleeping lock: a transfer sleeps through the chip-select delays below.
+    lock: Mutex<()>,
+    /// Chip-select setup, hold and inactive times in µs (Linux `spi_device` cs_* delays).
+    cs_setup_us: AtomicU32,
+    cs_hold_us: AtomicU32,
+    cs_inactive_us: AtomicU32,
 }
 
 static SPI2: Once<SpiCtrl> = Once::new();
@@ -84,7 +92,10 @@ pub fn init() {
         regs,
         cs_gpio,
         div: SpinLock::new(div),
-        lock: SpinLock::new(()),
+        lock: Mutex::new(()),
+        cs_setup_us: AtomicU32::new(0),
+        cs_hold_us: AtomicU32::new(0),
+        cs_inactive_us: AtomicU32::new(0),
     });
     info!("apple-spi: SPI2 at {:#x}, cs-gpio {}, div {}", pa, cs_gpio, div);
 }
@@ -99,7 +110,22 @@ pub fn set_speed_hz(hz: u32) {
     *spi.div.lock() = div;
 }
 
-/// Full-duplex T7000 legacy PIO SPI transfer with manual active-low CS.
+/// Sets the chip-select setup, hold and inactive times (µs) used by every later transfer.
+pub fn set_cs_delays_us(setup: u32, hold: u32, inactive: u32) {
+    let Some(spi) = SPI2.get() else { return };
+    spi.cs_setup_us.store(setup, Ordering::Relaxed);
+    spi.cs_hold_us.store(hold, Ordering::Relaxed);
+    spi.cs_inactive_us.store(inactive, Ordering::Relaxed);
+}
+
+fn sleep_us(us: u32) {
+    if us != 0 {
+        sched::sleep(Duration::from_micros(us as u64));
+    }
+}
+
+/// Full-duplex T7000 legacy PIO SPI transfer with manual active-low CS. Thread context only:
+/// it sleeps through the chip-select delays.
 pub fn transfer(tx: &[u8], rx: &mut [u8]) -> bool {
     let Some(spi) = SPI2.get() else { return false };
     let len = tx.len().max(rx.len());
@@ -107,13 +133,21 @@ pub fn transfer(tx: &[u8], rx: &mut [u8]) -> bool {
         return true;
     }
     let _g = spi.lock.lock();
+
+    pinctrl::set_output(spi.cs_gpio, false);
+    sleep_us(spi.cs_setup_us.load(Ordering::Relaxed));
+    let ok = pio(spi, tx, rx, len);
+    sleep_us(spi.cs_hold_us.load(Ordering::Relaxed));
+    pinctrl::set_output(spi.cs_gpio, true);
+    sleep_us(spi.cs_inactive_us.load(Ordering::Relaxed));
+    ok
+}
+
+/// Exact `apple_spi_transfer_one_legacy_pio` sequence for `spi_v1 = true` (T7000).
+fn pio(spi: &SpiCtrl, tx: &[u8], rx: &mut [u8], len: usize) -> bool {
     let r = spi.regs;
     let div = *spi.div.lock();
 
-    // Assert active-low CS.
-    pinctrl::set_output(spi.cs_gpio, false);
-
-    // Exact `apple_spi_transfer_one_legacy_pio` sequence for `spi_v1 = true` (T7000).
     r.write32(REG_CTRL, 0);
     r.write32(REG_TXCNT, len as u32);
     r.write32(REG_RXCNT, len as u32);
@@ -145,7 +179,6 @@ pub fn transfer(tx: &[u8], rx: &mut [u8]) -> bool {
 
         if tx_level > FIFO_DEPTH || rx_level > FIFO_DEPTH || rx_level > sent - received {
             r.write32(REG_CTRL, 0);
-            pinctrl::set_output(spi.cs_gpio, true);
             return false;
         }
 
@@ -169,12 +202,10 @@ pub fn transfer(tx: &[u8], rx: &mut [u8]) -> bool {
 
         if time::now_ns() >= deadline {
             r.write32(REG_CTRL, 0);
-            pinctrl::set_output(spi.cs_gpio, true);
             return false;
         }
     }
 
     r.write32(REG_CTRL, 0);
-    pinctrl::set_output(spi.cs_gpio, true);
     true
 }
