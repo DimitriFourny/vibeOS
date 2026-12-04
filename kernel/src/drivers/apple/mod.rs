@@ -7,6 +7,7 @@ pub mod buttons;
 pub mod cpufreq;
 pub mod dwc2;
 pub mod i2c;
+pub mod pcie;
 pub mod pinctrl;
 pub mod pmgr;
 pub mod rng;
@@ -28,6 +29,7 @@ pub fn init_early() {
     i2c::init();
     spi::init();
     dwc2::init();
+    pcie::init();
 }
 
 /// Late Apple hardware bring-up (after `proc` / `fs::init`, once `initrd` is mounted):

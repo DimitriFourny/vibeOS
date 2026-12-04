@@ -43,7 +43,11 @@ struct ViewerApp {
 
 fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".png") || lower.ends_with(".bmp") || lower.ends_with(".ppm")
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".ppm")
 }
 
 fn scan_dir(dir: &str, out: &mut Vec<String>) {

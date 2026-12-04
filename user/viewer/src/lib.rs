@@ -10,6 +10,8 @@ extern crate std;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub mod jpeg;
+
 /// Decoded image in vibeOS native `0xAARRGGBB` pixel format.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedImage {
@@ -21,16 +23,18 @@ pub struct DecodedImage {
 const MAX_DIM: u32 = 4096;
 const MAX_PIXELS: usize = 4096 * 4096;
 
-/// Auto-detects PNG, BMP, or binary PPM (P6) and decodes to `0xAARRGGBB`.
+/// Auto-detects PNG, JPEG, BMP, or binary PPM (P6) and decodes to `0xAARRGGBB`.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(bytes)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        jpeg::decode_jpeg(bytes)
     } else if bytes.starts_with(b"BM") {
         decode_bmp(bytes)
     } else if bytes.starts_with(b"P6") {
         decode_ppm(bytes)
     } else {
-        Err("unsupported image format (expected PNG, BMP, or PPM)")
+        Err("unsupported image format (expected PNG, JPEG, BMP, or PPM)")
     }
 }
 
