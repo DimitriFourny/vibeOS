@@ -167,6 +167,11 @@ fn receive_extend(br: &mut BitReader<'_>, n: u8) -> Result<i32, &'static str> {
     if n == 0 {
         return Ok(0);
     }
+    // Baseline magnitudes: DC categories <= 11, AC sizes <= 10. A crafted Huffman table can
+    // name up to 255, where `1 << n` overflows.
+    if n > 15 {
+        return Err("invalid JPEG coefficient size");
+    }
     let v = br.read_bits(n)? as i32;
     if v < (1 << (n - 1)) {
         Ok(v - ((1 << n) - 1))
@@ -194,16 +199,17 @@ const IDCT_COS: [[i32; 8]; 8] = [
 ];
 
 fn idct_8x8(block: &[i32; 64], out: &mut [u8; 64]) {
-    let mut tmp = [0i32; 64];
+    let mut tmp = [0i64; 64];
     // 1D IDCT on rows
     for y in 0..8 {
         let row = y * 8;
         for x in 0..8 {
-            let mut sum = 0i32;
+            // i64: dequantized coefficients from a hostile file are unbounded.
+            let mut sum = 0i64;
             for u in 0..8 {
                 let c = block[row + u];
                 if c != 0 {
-                    sum += c * IDCT_COS[u][x];
+                    sum += c as i64 * IDCT_COS[u][x] as i64;
                 }
             }
             tmp[row + x] = (sum + 512) >> 10;
@@ -212,15 +218,15 @@ fn idct_8x8(block: &[i32; 64], out: &mut [u8; 64]) {
     // 1D IDCT on columns (overall scale factor is 1/4 = >> 2 after two >> 10 shifts)
     for x in 0..8 {
         for y in 0..8 {
-            let mut sum = 0i32;
+            let mut sum = 0i64;
             for v in 0..8 {
                 let c = tmp[v * 8 + x];
                 if c != 0 {
-                    sum += c * IDCT_COS[v][y];
+                    sum = sum.saturating_add(c.saturating_mul(IDCT_COS[v][y] as i64));
                 }
             }
-            let val = ((sum + 2048) >> 12) + 128;
-            out[y * 8 + x] = clamp_u8(val);
+            let val = sum.saturating_add(2048) >> 12;
+            out[y * 8 + x] = clamp_u8(val.clamp(-1024, 1024) as i32 + 128);
         }
     }
 }
@@ -335,9 +341,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
                 height = u16::from_be_bytes([seg[1], seg[2]]) as u32;
                 width = u16::from_be_bytes([seg[3], seg[4]]) as u32;
                 ncomp = seg[5] as usize;
-                if width == 0 || height == 0 || width > 4096 || height > 4096 {
-                    return Err("JPEG dimensions out of range");
-                }
+                crate::check_size(width, height)?;
                 if ncomp != 1 && ncomp != 3 {
                     return Err("only 1 or 3 component JPEG supported");
                 }
@@ -447,8 +451,8 @@ fn decode_scan(
                     let mut coeffs = [0i32; 64];
                     let cat = br.decode_huff(&dc_tables[c.dc_id])?;
                     let diff = receive_extend(&mut br, cat)?;
-                    c.dc_pred += diff;
-                    coeffs[0] = c.dc_pred * (qtables[c.qt_id][0] as i32);
+                    c.dc_pred = c.dc_pred.wrapping_add(diff);
+                    coeffs[0] = c.dc_pred.wrapping_mul(qtables[c.qt_id][0] as i32);
 
                     let mut k = 1usize;
                     while k < 64 {
@@ -468,7 +472,7 @@ fn decode_scan(
                         }
                         let val = receive_extend(&mut br, size)?;
                         let zz = ZIGZAG[k];
-                        coeffs[zz] = val * (qtables[c.qt_id][zz] as i32);
+                        coeffs[zz] = val.wrapping_mul(qtables[c.qt_id][zz] as i32);
                         k += 1;
                     }
                     idct_8x8(&coeffs, &mut mcu_buf[ci][bi]);

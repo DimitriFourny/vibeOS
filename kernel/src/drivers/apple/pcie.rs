@@ -30,6 +30,8 @@ const PORT_PERST_OFF: u32 = 1 << 0;
 // PCIe ECAM standard config offsets
 const PCI_VID_DID: usize = 0x00;
 const PCI_COMMAND: usize = 0x04;
+const PCI_COMMAND_MEMORY: u32 = 1 << 1;
+const PCI_COMMAND_MASTER: u32 = 1 << 2;
 const PCI_CLASS_REV: usize = 0x08;
 const PCI_BAR0: usize = 0x10;
 const PCI_BAR2: usize = 0x18;
@@ -154,8 +156,11 @@ pub fn init() {
     if let Ok(rp) = mm::ioremap((cfg_pa as usize) + 0x8000, 0x1000) {
         let rp_vid = rp.read32(PCI_VID_DID);
         rp.write32(PCI_BUS_NUMBERS, 0x0001_0100);
+        // Memory Space only. Bus Master would let the Wi-Fi firmware (an untrusted DMA master)
+        // reach RAM through a DART nobody has programmed yet (it may be in bypass after
+        // iBoot); set it only once a driver maps its DMA buffers in the DART.
         let cmd = rp.read32(PCI_COMMAND);
-        rp.write32(PCI_COMMAND, cmd | 0x0006); // Memory Space + Bus Master
+        rp.write32(PCI_COMMAND, (cmd | PCI_COMMAND_MEMORY) & !PCI_COMMAND_MASTER);
         info!("apple-pcie: root bridge pci@1,0 VID:DID={:#010x}", rp_vid);
     }
 
@@ -165,14 +170,10 @@ pub fn init() {
         let vendor_id = (vd & 0xffff) as u16;
         let device_id = ((vd >> 16) & 0xffff) as u16;
         let class_rev = ep.read32(PCI_CLASS_REV);
-        let bar0_lo = ep.read32(PCI_BAR0) as u64;
-        let bar0_hi = ep.read32(PCI_BAR0 + 4) as u64;
-        let bar2_lo = ep.read32(PCI_BAR2) as u64;
-        let bar2_hi = ep.read32(PCI_BAR2 + 4) as u64;
-        let bar0 = ((bar0_hi << 32) | (bar0_lo & !0xf)) as u64;
-        let bar2 = ((bar2_hi << 32) | (bar2_lo & !0xf)) as u64;
+        let bar0 = read_bar(ep, PCI_BAR0);
+        let bar2 = read_bar(ep, PCI_BAR2);
         let cmd = ep.read32(PCI_COMMAND);
-        ep.write32(PCI_COMMAND, cmd | 0x0006);
+        ep.write32(PCI_COMMAND, (cmd | PCI_COMMAND_MEMORY) & !PCI_COMMAND_MASTER);
 
         let dev = WifiPciDevice {
             vendor_id,
@@ -187,4 +188,15 @@ pub fn init() {
             vendor_id, device_id, class_rev, bar0, bar2
         );
     }
+}
+
+/// A memory BAR's address: the next register is its high half only for a 64-bit BAR (type 2).
+fn read_bar(cfg: crate::mm::mmio::MmioRegion, off: usize) -> u64 {
+    let lo = cfg.read32(off);
+    let hi = if (lo >> 1) & 0x3 == 0x2 {
+        cfg.read32(off + 4)
+    } else {
+        0
+    };
+    (u64::from(hi) << 32) | u64::from(lo & !0xf)
 }

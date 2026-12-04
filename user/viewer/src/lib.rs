@@ -21,7 +21,28 @@ pub struct DecodedImage {
 }
 
 const MAX_DIM: u32 = 4096;
-const MAX_PIXELS: usize = 4096 * 4096;
+/// 8 megapixels (the iPhone 6 camera), 32 MiB decoded: a header alone cannot ask for more.
+pub const MAX_PIXELS: usize = 8 * 1024 * 1024;
+
+/// Rejects a size before anything is allocated for it.
+pub(crate) fn check_size(width: u32, height: u32) -> Result<usize, &'static str> {
+    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
+        return Err("image dimensions out of range");
+    }
+    let px = width as usize * height as usize;
+    if px > MAX_PIXELS {
+        return Err("image too large (over 8 megapixels)");
+    }
+    Ok(px)
+}
+
+/// `0xAARRGGBB` premultiplied, as the whole graphics stack expects (`vibe_gfx` blends with
+/// `src + dst * (1 - a)`): straight alpha would brighten translucent pixels and carry between
+/// channels.
+fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    let mul = |c: u8| (c as u32 * a as u32 + 127) / 255;
+    ((a as u32) << 24) | (mul(r) << 16) | (mul(g) << 8) | mul(b)
+}
 
 /// Auto-detects PNG, JPEG, BMP, or binary PPM (P6) and decodes to `0xAARRGGBB`.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
@@ -100,9 +121,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
                 let bit_depth = data[8];
                 color_type = data[9];
                 let interlace = data[12];
-                if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
-                    return Err("PNG dimensions out of range");
-                }
+                check_size(width, height)?;
                 if bit_depth != 8 {
                     return Err("only 8-bit PNG supported");
                 }
@@ -145,7 +164,9 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
 
     // Decompress zlib stream via vibe-flate.
     let mut dec = vibe_flate::zlib::Decoder::new();
-    let mut raw = Vec::with_capacity(expected);
+    // Grown as data inflates, not reserved from the header: a 100-byte file must not cost
+    // the full image size before its first scanline decodes.
+    let mut raw = Vec::new();
     let mut out_buf = [0u8; 8192];
     let mut rest = idat.as_slice();
     loop {
@@ -168,10 +189,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
 
     let mut prev = vec![0u8; row_bytes];
     let mut cur = vec![0u8; row_bytes];
-    let total_px = (width as usize) * (height as usize);
-    if total_px > MAX_PIXELS {
-        return Err("PNG too large");
-    }
+    let total_px = check_size(width, height)?;
     let mut pixels = Vec::with_capacity(total_px);
 
     for y in 0..height as usize {
@@ -211,25 +229,17 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
                 for &idx in &cur {
                     let [r, g, b] = palette.get(idx as usize).copied().unwrap_or([0, 0, 0]);
                     let a = trns.get(idx as usize).copied().unwrap_or(255);
-                    pixels.push(
-                        ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
-                    );
+                    pixels.push(argb(a, r, g, b));
                 }
             }
             4 => {
                 for ga in cur.chunks_exact(2) {
-                    let (g, a) = (ga[0] as u32, ga[1] as u32);
-                    pixels.push((a << 24) | (g << 16) | (g << 8) | g);
+                    pixels.push(argb(ga[1], ga[0], ga[0], ga[0]));
                 }
             }
             6 => {
                 for rgba in cur.chunks_exact(4) {
-                    pixels.push(
-                        ((rgba[3] as u32) << 24)
-                            | ((rgba[0] as u32) << 16)
-                            | ((rgba[1] as u32) << 8)
-                            | rgba[2] as u32,
-                    );
+                    pixels.push(argb(rgba[3], rgba[0], rgba[1], rgba[2]));
                 }
             }
             _ => unreachable!(),
@@ -256,23 +266,30 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
     let top_down = h_raw < 0;
     let width = w.unsigned_abs();
     let height = h_raw.unsigned_abs();
-    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
-        return Err("BMP dimensions out of range");
-    }
+    let total_px = check_size(width, height)?;
     let bytes_per_px = (bpp / 8) as usize;
     let stride = (width as usize * bytes_per_px).next_multiple_of(4);
-    if data_off + stride * height as usize > bytes.len() {
+    let end = stride
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_add(data_off))
+        .ok_or("BMP size overflow")?;
+    if end > bytes.len() {
         return Err("BMP pixel data truncated");
     }
-    let mut pixels = vec![0u32; (width as usize) * (height as usize)];
+    // Most 32-bit BMPs are xRGB: an alpha byte that is 0 everywhere means "no alpha".
+    let has_alpha = bytes_per_px == 4
+        && (0..height as usize).any(|row| {
+            let r = &bytes[data_off + row * stride..data_off + row * stride + width as usize * 4];
+            r.chunks_exact(4).any(|p| p[3] != 0)
+        });
+    let mut pixels = vec![0u32; total_px];
     for row in 0..height as usize {
         let dst_y = if top_down { row } else { height as usize - 1 - row };
         let src_row = &bytes[data_off + row * stride..data_off + (row + 1) * stride];
         for x in 0..width as usize {
             let o = x * bytes_per_px;
-            let (b, g, r) = (src_row[o] as u32, src_row[o + 1] as u32, src_row[o + 2] as u32);
-            let a = if bytes_per_px == 4 { src_row[o + 3] as u32 } else { 255 };
-            pixels[dst_y * width as usize + x] = (a << 24) | (r << 16) | (g << 8) | b;
+            let a = if has_alpha { src_row[o + 3] } else { 255 };
+            pixels[dst_y * width as usize + x] = argb(a, src_row[o + 2], src_row[o + 1], src_row[o]);
         }
     }
     Ok(DecodedImage { width, height, pixels })
@@ -309,7 +326,8 @@ pub fn decode_ppm(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
     }
     i += 1;
     let (width, height, maxval) = (nums[0], nums[1], nums[2]);
-    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM || maxval != 255 {
+    check_size(width, height)?;
+    if maxval != 255 {
         return Err("unsupported PPM parameters");
     }
     let need = (width as usize) * (height as usize) * 3;
@@ -324,6 +342,47 @@ pub fn decode_ppm(bytes: &[u8]) -> Result<DecodedImage, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bmp32(px: [u8; 4]) -> Vec<u8> {
+        let mut b = vec![0u8; 54];
+        b[0..2].copy_from_slice(b"BM");
+        b[10..14].copy_from_slice(&54u32.to_le_bytes());
+        b[18..22].copy_from_slice(&1u32.to_le_bytes());
+        b[22..26].copy_from_slice(&1u32.to_le_bytes());
+        b[28..30].copy_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(&px);
+        b
+    }
+
+    #[test]
+    fn bmp32_without_alpha_is_opaque() {
+        let img = decode_bmp(&bmp32([0x30, 0x20, 0x10, 0x00])).unwrap();
+        assert_eq!(img.pixels, vec![0xFF10_2030]);
+    }
+
+    #[test]
+    fn bmp32_alpha_is_premultiplied() {
+        let img = decode_bmp(&bmp32([0xff, 0xff, 0xff, 0x80])).unwrap();
+        assert_eq!(img.pixels, vec![0x8080_8080]);
+    }
+
+    #[test]
+    fn oversized_headers_are_refused_before_allocating() {
+        // PNG IHDR announcing 4096x4096 (16 MP).
+        let mut png = Vec::from(&[0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&4096u32.to_be_bytes());
+        png.extend_from_slice(&4096u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(decode_png(&png).is_err());
+        // JPEG SOF0 announcing 4096x4096.
+        let jpg = [
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 8, 0x10, 0x00, 0x10, 0x00, 3, 1, 0x11, 0, 2,
+            0x11, 0, 3, 0x11, 0, 0xff, 0xd9,
+        ];
+        assert!(jpeg::decode_jpeg(&jpg).is_err());
+    }
 
     #[test]
     fn decodes_ppm_p6() {

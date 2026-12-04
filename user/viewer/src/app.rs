@@ -131,7 +131,13 @@ impl ViewerApp {
         }
         let path = &self.paths[self.idx];
         let short = path.rsplit('/').next().unwrap_or(path);
-        match fs::read(path) {
+        // A photo is a few MiB; refuse to read a huge file whole before decoding even starts.
+        const MAX_FILE: u64 = 32 * 1024 * 1024;
+        let read = match fs::metadata(path) {
+            Ok(m) if m.size > MAX_FILE => Err(None),
+            _ => fs::read(path).map_err(Some),
+        };
+        match read {
             Ok(bytes) => match decode_image(&bytes) {
                 Ok(dec) => {
                     self.img_dims = (dec.width, dec.height);

@@ -50,7 +50,9 @@ impl ArcadeApp {
     fn new(ui: &mut Ui<Msg>, cx: &Context<Msg>) -> Self {
         let mut custom_rom = None;
         if let Some(path) = vibe_rt::process::args().nth(1) {
-            if let Ok(bytes) = vibe_rt::fs::read(&path) {
+            // A CHIP-8 program fits in 3584 bytes (0x200..0x1000); never read more than that.
+            let small = vibe_rt::fs::metadata(&path).is_ok_and(|m| m.size <= 3584);
+            if let Some(bytes) = small.then(|| vibe_rt::fs::read(&path).ok()).flatten() {
                 let name = path.rsplit('/').next().unwrap_or(&path);
                 custom_rom = Some((String::from(name), bytes));
             }

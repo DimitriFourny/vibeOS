@@ -129,7 +129,10 @@ impl BrowserApp {
             }
         };
 
-        let req = web::Request::new(parsed);
+        let mut req = web::Request::new(parsed);
+        // A redirect to another origin (an https page sending you to http://, or anywhere else)
+        // is shown, not followed: the user decides, and a downgrade never happens silently.
+        req.follow = web::Follow::SameOrigin;
         match web::fetch(&req, None) {
             Ok(fetched) => {
                 let final_url = format!("{}", fetched.url);
