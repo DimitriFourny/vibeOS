@@ -153,10 +153,25 @@ fn enable_power_and_clock(reset_gpio: u32) {
     }
     sched::sleep(Duration::from_millis(5));
 
-    // 3. PMGR touch 32.768 kHz clock at 0x2_0e01_e000 (enable gate)
+    // 3. PMGR T7000 touch 32.768 kHz clock at 0x2_0e01_e000:
+    //    BIT(31) = DISABLE (must clear!), BIT(19) = ENABLE, BIT(18) = BUSY, bits 9:0 = divider.
+    //    24 MHz / 32768 Hz = 732.
     if let Ok(clk) = mm::ioremap(0x2_0e01_e000, 0x1000) {
-        let cur = clk.read32(0);
-        clk.write32(0, cur | (1 << 31));
+        const CLK_DISABLE: u32 = 1 << 31;
+        const CLK_ENABLE: u32 = 1 << 19;
+        const CLK_BUSY: u32 = 1 << 18;
+        const CLK_DIV_MASK: u32 = 0x3ff;
+        const CLK_DIV_32768: u32 = 732;
+
+        let mut v = clk.read32(0) & !CLK_DISABLE;
+        clk.write32(0, v);
+        sched::sleep(Duration::from_micros(50));
+        v = (v & !CLK_DIV_MASK) | CLK_ENABLE | CLK_DIV_32768;
+        clk.write32(0, v);
+        let deadline = time::now_ns() + 50_000_000;
+        while (clk.read32(0) & CLK_BUSY) != 0 && time::now_ns() < deadline {
+            core::hint::spin_loop();
+        }
     }
     sched::sleep(Duration::from_millis(15));
 }
@@ -296,7 +311,9 @@ pub fn init() {
     pinctrl::set_output(reset_gpio, true);
     sched::sleep(Duration::from_millis(15));
 
-    let _ = wait_rom_ready();
+    if !wait_rom_ready() {
+        sched::sleep(Duration::from_secs(4));
+    }
     if !upload_z2fw(&fw, cal_main, cal_prox) {
         warn!("apple-z2: firmware upload failed");
         return;
