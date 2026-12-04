@@ -142,6 +142,7 @@ fn enable_power_and_clock(reset_gpio: u32) {
     // Hold reset LOW (asserted) while powering rails and clock (`apple_z2_n61_power_on`).
     pinctrl::set_output(reset_gpio, false);
 
+    i2c::log_state();
     // 1. Chestnut touch HV analog supply (I2C0 0x27 reg 0x05 bit 4), preserve bits 0..2.
     // On n61 these reads still fail; iBoot leaves both rails on, so touch works regardless.
     match i2c::read_reg8(0x27, 0x05) {

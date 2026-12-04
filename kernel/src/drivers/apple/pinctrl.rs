@@ -72,6 +72,21 @@ pub fn get_pin(pin: u32) -> bool {
     (p.regs.read32(off) & DATA_BIT) != 0
 }
 
+/// Muxes `pin` to peripheral function `func` with its input buffer on (Linux
+/// `apple_gpio_pinmux_set`). Returns the register before and after, for bring-up logs.
+pub fn set_function(pin: u32, func: u32) -> Option<(u32, u32)> {
+    let p = PINCTRL.get()?;
+    let off = (pin as usize) * 4;
+    if off + 4 > p.len {
+        return None;
+    }
+    let _g = p.lock.lock();
+    let before = p.regs.read32(off);
+    let v = (before & !PERIPH_MASK) | ((func << 5) & PERIPH_MASK) | INPUT_ENABLE;
+    p.regs.write32(off, v);
+    Some((before, p.regs.read32(off)))
+}
+
 /// Configures GPIO `pin` as input with input buffer enabled.
 pub fn set_input(pin: u32) {
     let Some(p) = PINCTRL.get() else { return };

@@ -10,7 +10,8 @@
 
 use crate::mm::{self, mmio::MmioRegion};
 use crate::sync::{Mutex, Once};
-use crate::{dtb, info, time, warn};
+use crate::dtb::{self, Node};
+use crate::{info, time, warn};
 
 const REG_MTXFIFO: usize = 0x00;
 const REG_MRXFIFO: usize = 0x04;
@@ -53,10 +54,22 @@ const RX_DRAIN_MAX: usize = 256;
 struct I2cBus {
     regs: MmioRegion,
     ctl: u32,
+    rev: u32,
+    /// SDA/SCL pin registers after muxing (for `log_state`).
+    pins: [u32; 2],
     lock: Mutex<()>,
 }
 
 static I2C0: Once<I2cBus> = Once::new();
+
+fn bus() -> Option<&'static I2cBus> {
+    static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let b = I2C0.get();
+    if b.is_none() && !WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        warn!("apple-i2c: transfer before I2C0 was set up");
+    }
+    b
+}
 
 pub fn init() {
     let fdt = dtb::get();
@@ -65,12 +78,15 @@ pub fn init() {
             .next()
             .or_else(|| fdt.find_compatible("apple,i2c").next())
     }) else {
+        warn!("apple-i2c: no I2C0 node");
         return;
     };
     let Some((pa, len)) = node.reg().next() else {
+        warn!("apple-i2c: I2C0 has no reg");
         return;
     };
     super::pmgr::enable_node_power(&node);
+    let pins = apply_pinmux(&node);
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x1000)) else {
         warn!("apple-i2c: ioremap {:#x} failed", pa);
         return;
@@ -86,9 +102,53 @@ pub fn init() {
     let _ = I2C0.set(I2cBus {
         regs,
         ctl,
+        rev,
+        pins,
         lock: Mutex::new(()),
     });
     info!("apple-i2c: I2C0 at {:#x} rev {} ctl {:#x}", pa, rev, ctl);
+}
+
+/// Applies `pinctrl-0`: each `pinmux` cell is `function << 16 | pin` (Apple pinctrl binding).
+/// iBoot may leave SDA/SCL as plain GPIOs, and then nothing reaches the bus.
+fn apply_pinmux(node: &Node<'_>) -> [u32; 2] {
+    let mut out = [0u32; 2];
+    let fdt = dtb::get();
+    let Some(ph) = node.prop_u32("pinctrl-0") else { return out };
+    let Some(pins) = fdt.find_phandle(ph).and_then(|n| n.prop("pinmux")) else {
+        warn!("apple-i2c: pinctrl-0 {:#x} has no pinmux", ph);
+        return out;
+    };
+    for (i, cell) in pins.as_chunks::<4>().0.iter().enumerate() {
+        let v = u32::from_be_bytes(*cell);
+        let (pin, func) = (v & 0xffff, v >> 16);
+        match super::pinctrl::set_function(pin, func) {
+            Some((before, after)) => {
+                info!("apple-i2c: pin {} func {} {:#x}->{:#x}", pin, func, before, after);
+                if let Some(slot) = out.get_mut(i) {
+                    *slot = after;
+                }
+            }
+            None => warn!("apple-i2c: pin {} not muxed (no pinctrl)", pin),
+        }
+    }
+    out
+}
+
+/// One line with the controller's state, for drivers whose logs come after boot scrolled.
+pub fn log_state() {
+    match I2C0.get() {
+        Some(b) => info!(
+            "apple-i2c: rev {} ctl {:#x}/{:#x} smsta {:#010x} pins {:#x} {:#x}",
+            b.rev,
+            b.ctl,
+            b.regs.read32(REG_CTL),
+            b.regs.read32(REG_SMSTA),
+            b.pins[0],
+            b.pins[1]
+        ),
+        None => warn!("apple-i2c: I2C0 not set up"),
+    }
 }
 
 fn reset(bus: &I2cBus) {
@@ -158,7 +218,7 @@ fn fail(bus: &I2cBus, what: &str, addr: u8, status: u32) -> bool {
 
 /// Writes `data` bytes to 7-bit I2C `addr`, then STOP.
 pub fn write(addr: u8, data: &[u8]) -> bool {
-    let Some(bus) = I2C0.get() else { return false };
+    let Some(bus) = bus() else { return false };
     let Some((last, head)) = data.split_last() else {
         return false;
     };
@@ -180,7 +240,7 @@ pub fn write(addr: u8, data: &[u8]) -> bool {
 
 /// Writes `tx` (a register address) without STOP, then a repeated START reads `rx.len()` bytes.
 pub fn write_read(addr: u8, tx: &[u8], rx: &mut [u8]) -> bool {
-    let Some(bus) = I2C0.get() else { return false };
+    let Some(bus) = bus() else { return false };
     if tx.is_empty() || rx.is_empty() || rx.len() > 0xff {
         return false;
     }
