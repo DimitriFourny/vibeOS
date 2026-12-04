@@ -268,13 +268,19 @@ impl AppleDwc2Net {
     }
 
     fn arm_ep1_out(&self, mps: u16) {
-        self.regs.write32(doeptsiz(1), (1 << 19) | (mps as u32));
+        // Arm up to 4 packets (2048 B at HS, 256 B at FS) so an entire Ethernet frame arrives smoothly.
+        let max_xfer = (mps as u32) * 4;
+        self.regs.write32(doeptsiz(1), (4 << 19) | max_xfer);
         let ctl = EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (2 << 18) | (mps as u32);
         self.regs.write32(doepctl(1), ctl);
     }
 
     fn enable_data_eps(&self, inner: &mut Dwc2Inner) {
         let mps = inner.bulk_mps;
+        // Clear any latched EP1/EP2 interrupts before enabling.
+        self.regs.write32(diepint(1), 0xffff_ffff);
+        self.regs.write32(diepint(2), 0xffff_ffff);
+        self.regs.write32(doepint(1), 0xffff_ffff);
         // EP1 IN: Bulk (type 2), TXFNUM = 1, active, DATA0
         self.regs.write32(
             diepctl(1),
@@ -285,17 +291,18 @@ impl AppleDwc2Net {
             diepctl(2),
             EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (2 << 22) | (3 << 18) | 16,
         );
-        // EP1 OUT: Bulk (type 2), active, DATA0
+        // EP1 OUT: Bulk (type 2), active, DATA0, armed immediately
+        let max_xfer = (mps as u32) * 4;
+        self.regs.write32(doeptsiz(1), (4 << 19) | max_xfer);
         self.regs.write32(
             doepctl(1),
-            EPCTL_USBACTEP | EPCTL_SETD0PID | (2 << 18) | (mps as u32),
+            EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | EPCTL_SETD0PID | (2 << 18) | (mps as u32),
         );
         // Enable EP0 + EP1 IN/OUT interrupts
         self.regs.write32(DAINTMSK, (1 << 0) | (1 << 1) | (1 << 16) | (1 << 17));
         inner.ep1_tx_busy = false;
         inner.ep1_need_zlp = false;
         inner.rx_accum.clear();
-        self.arm_ep1_out(mps);
     }
 
     fn pump_ep1_tx(&self, inner: &mut Dwc2Inner) {
@@ -683,13 +690,13 @@ pub fn init() {
     let gahbcfg = (regs.read32(GAHBCFG) & !GAHBCFG_DMAEN) | GAHBCFG_GLBLINTRMSK;
     regs.write32(GAHBCFG, gahbcfg);
 
-    // 3. Configure High-Speed device mode and RX/TX FIFO partitioning (in 32-bit words).
+    // 3. Configure High-Speed device mode and RX/TX FIFO partitioning (total = 1024 words).
     let dcfg = (regs.read32(DCFG) & !0x7ff) | (1 << 2); // High Speed (0), NZSTSOUTHSHK
     regs.write32(DCFG, dcfg);
-    regs.write32(GRXFSIZ, 512);
-    regs.write32(GNPTXFSIZ, (64 << 16) | 512);
-    regs.write32(DIEPTXF1, (512 << 16) | 576);
-    regs.write32(DIEPTXF2, (32 << 16) | 1088);
+    regs.write32(GRXFSIZ, 512);                 // 0..512   (2048 B RX FIFO)
+    regs.write32(GNPTXFSIZ, (64 << 16) | 512);  // 512..576 (256 B EP0 TX)
+    regs.write32(DIEPTXF1, (416 << 16) | 576);  // 576..992 (1664 B EP1 Bulk TX >= 1536 B MTU)
+    regs.write32(DIEPTXF2, (32 << 16) | 992);   // 992..1024 (128 B EP2 Int TX)
 
     let dev = crate::drivers::virtio::leak(AppleDwc2Net {
         regs,

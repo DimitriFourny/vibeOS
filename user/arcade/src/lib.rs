@@ -1,0 +1,368 @@
+//! Pure-Rust `#![no_std]` CHIP-8 virtual machine + built-in playable retro ROMs for `/bin/arcade`.
+//! Zero third-party crates.
+
+#![no_std]
+
+pub const WIDTH: usize = 64;
+pub const HEIGHT: usize = 32;
+
+const FONTSET: [u8; 80] = [
+    0xF0, 0x90, 0x90, 0x90, 0xF0, // 0
+    0x20, 0x60, 0x20, 0x20, 0x70, // 1
+    0xF0, 0x10, 0xF0, 0x80, 0xF0, // 2
+    0xF0, 0x10, 0xF0, 0x10, 0xF0, // 3
+    0x90, 0x90, 0xF0, 0x10, 0x10, // 4
+    0xF0, 0x80, 0xF0, 0x10, 0xF0, // 5
+    0xF0, 0x80, 0xF0, 0x90, 0xF0, // 6
+    0xF0, 0x10, 0x20, 0x40, 0x40, // 7
+    0xF0, 0x90, 0xF0, 0x90, 0xF0, // 8
+    0xF0, 0x90, 0xF0, 0x10, 0xF0, // 9
+    0xF0, 0x90, 0xF0, 0x90, 0x90, // A
+    0xE0, 0x90, 0xE0, 0x90, 0xE0, // B
+    0xF0, 0x80, 0x80, 0x80, 0xF0, // C
+    0xE0, 0x90, 0x90, 0x90, 0xE0, // D
+    0xF0, 0x80, 0xF0, 0x80, 0xF0, // E
+    0xF0, 0x80, 0xF0, 0x80, 0x80, // F
+];
+
+/// Complete CHIP-8 virtual machine state.
+pub struct Chip8 {
+    ram: [u8; 4096],
+    v: [u8; 16],
+    i: u16,
+    pc: u16,
+    stack: [u16; 16],
+    sp: usize,
+    pub delay_timer: u8,
+    pub sound_timer: u8,
+    pub keys: [bool; 16],
+    pub fb: [u8; WIDTH * HEIGHT],
+    rng: u32,
+}
+
+impl Default for Chip8 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Chip8 {
+    pub fn new() -> Self {
+        let mut c = Self {
+            ram: [0; 4096],
+            v: [0; 16],
+            i: 0,
+            pc: 0x200,
+            stack: [0; 16],
+            sp: 0,
+            delay_timer: 0,
+            sound_timer: 0,
+            keys: [false; 16],
+            fb: [0; WIDTH * HEIGHT],
+            rng: 0x1337_cafe,
+        };
+        c.ram[0x50..0x50 + FONTSET.len()].copy_from_slice(&FONTSET);
+        c
+    }
+
+    pub fn load_rom(&mut self, rom: &[u8]) {
+        *self = Self::new();
+        let n = rom.len().min(4096 - 0x200);
+        self.ram[0x200..0x200 + n].copy_from_slice(&rom[..n]);
+    }
+
+    fn next_rand(&mut self) -> u8 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (x & 0xff) as u8
+    }
+
+    pub fn tick_timers(&mut self) {
+        if self.delay_timer > 0 {
+            self.delay_timer -= 1;
+        }
+        if self.sound_timer > 0 {
+            self.sound_timer -= 1;
+        }
+    }
+
+    /// Executes one CHIP-8 instruction.
+    pub fn step(&mut self) {
+        let pc = (self.pc as usize) & 0x0ffe;
+        let op = u16::from_be_bytes([self.ram[pc], self.ram[pc + 1]]);
+        self.pc = ((pc + 2) & 0x0fff) as u16;
+
+        let nnn = op & 0x0fff;
+        let nn = (op & 0x00ff) as u8;
+        let n = (op & 0x000f) as usize;
+        let x = ((op >> 8) & 0x0f) as usize;
+        let y = ((op >> 4) & 0x0f) as usize;
+
+        match op & 0xf000 {
+            0x0000 => match op {
+                0x00e0 => self.fb.fill(0),
+                0x00ee => {
+                    if self.sp > 0 {
+                        self.sp -= 1;
+                        self.pc = self.stack[self.sp];
+                    }
+                }
+                _ => {}
+            },
+            0x1000 => self.pc = nnn,
+            0x2000 => {
+                if self.sp < self.stack.len() {
+                    self.stack[self.sp] = self.pc;
+                    self.sp += 1;
+                }
+                self.pc = nnn;
+            }
+            0x3000 => {
+                if self.v[x] == nn {
+                    self.pc = self.pc.wrapping_add(2);
+                }
+            }
+            0x4000 => {
+                if self.v[x] != nn {
+                    self.pc = self.pc.wrapping_add(2);
+                }
+            }
+            0x5000 => {
+                if self.v[x] == self.v[y] {
+                    self.pc = self.pc.wrapping_add(2);
+                }
+            }
+            0x6000 => self.v[x] = nn,
+            0x7000 => self.v[x] = self.v[x].wrapping_add(nn),
+            0x8000 => match n {
+                0x0 => self.v[x] = self.v[y],
+                0x1 => self.v[x] |= self.v[y],
+                0x2 => self.v[x] &= self.v[y],
+                0x3 => self.v[x] ^= self.v[y],
+                0x4 => {
+                    let (res, carry) = self.v[x].overflowing_add(self.v[y]);
+                    self.v[x] = res;
+                    self.v[0xf] = u8::from(carry);
+                }
+                0x5 => {
+                    let (res, borrow) = self.v[x].overflowing_sub(self.v[y]);
+                    self.v[x] = res;
+                    self.v[0xf] = u8::from(!borrow);
+                }
+                0x6 => {
+                    self.v[0xf] = self.v[x] & 1;
+                    self.v[x] >>= 1;
+                }
+                0x7 => {
+                    let (res, borrow) = self.v[y].overflowing_sub(self.v[x]);
+                    self.v[x] = res;
+                    self.v[0xf] = u8::from(!borrow);
+                }
+                0xe => {
+                    self.v[0xf] = (self.v[x] >> 7) & 1;
+                    self.v[x] <<= 1;
+                }
+                _ => {}
+            },
+            0x9000 => {
+                if self.v[x] != self.v[y] {
+                    self.pc = self.pc.wrapping_add(2);
+                }
+            }
+            0xa000 => self.i = nnn,
+            0xb000 => self.pc = nnn.wrapping_add(self.v[0] as u16) & 0x0fff,
+            0xc000 => self.v[x] = self.next_rand() & nn,
+            0xd000 => {
+                let x0 = (self.v[x] as usize) % WIDTH;
+                let y0 = (self.v[y] as usize) % HEIGHT;
+                self.v[0xf] = 0;
+                for row in 0..n {
+                    let py = y0 + row;
+                    if py >= HEIGHT {
+                        break;
+                    }
+                    let byte = self.ram[((self.i as usize) + row) & 0x0fff];
+                    for bit in 0..8 {
+                        if (byte & (0x80 >> bit)) != 0 {
+                            let px = x0 + bit;
+                            if px >= WIDTH {
+                                break;
+                            }
+                            let idx = py * WIDTH + px;
+                            if self.fb[idx] != 0 {
+                                self.v[0xf] = 1;
+                            }
+                            self.fb[idx] ^= 1;
+                        }
+                    }
+                }
+            }
+            0xe000 => match nn {
+                0x9e => {
+                    if self.keys[(self.v[x] & 0x0f) as usize] {
+                        self.pc = self.pc.wrapping_add(2);
+                    }
+                }
+                0xa1 => {
+                    if !self.keys[(self.v[x] & 0x0f) as usize] {
+                        self.pc = self.pc.wrapping_add(2);
+                    }
+                }
+                _ => {}
+            },
+            0xf000 => match nn {
+                0x07 => self.v[x] = self.delay_timer,
+                0x0a => {
+                    if let Some(k) = self.keys.iter().position(|&p| p) {
+                        self.v[x] = k as u8;
+                    } else {
+                        self.pc = self.pc.wrapping_sub(2);
+                    }
+                }
+                0x15 => self.delay_timer = self.v[x],
+                0x18 => self.sound_timer = self.v[x],
+                0x1e => self.i = self.i.wrapping_add(self.v[x] as u16) & 0x0fff,
+                0x29 => self.i = 0x50 + ((self.v[x] & 0x0f) as u16) * 5,
+                0x33 => {
+                    let val = self.v[x];
+                    let i = self.i as usize;
+                    if i + 2 < 4096 {
+                        self.ram[i] = val / 100;
+                        self.ram[i + 1] = (val / 10) % 10;
+                        self.ram[i + 2] = val % 10;
+                    }
+                }
+                0x55 => {
+                    let i = self.i as usize;
+                    for k in 0..=x {
+                        if i + k < 4096 {
+                            self.ram[i + k] = self.v[k];
+                        }
+                    }
+                }
+                0x65 => {
+                    let i = self.i as usize;
+                    for k in 0..=x {
+                        if i + k < 4096 {
+                            self.v[k] = self.ram[i + k];
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Built-in public-domain CHIP-8 ROMs so Arcade is immediately playable on boot.
+pub struct BuiltinRom {
+    pub name: &'static str,
+    /// Maps (Up, Down, Left, Right, A, B) to CHIP-8 hex keys `0x0..=0xF`.
+    pub keymap: [u8; 6],
+    pub bytes: &'static [u8],
+}
+
+/// Classic CHIP-8 Pong (Left paddle: keys 1/4, Right wall/AI paddle: C/D).
+const ROM_PONG: &[u8] = &[
+    0x6A, 0x02, 0x6B, 0x0C, 0x6C, 0x3F, 0x6D, 0x0C, 0xA2, 0xEA, 0xDA, 0xB6, 0xDC, 0xD6, 0x6E, 0x00,
+    0x22, 0xD4, 0x66, 0x03, 0x68, 0x02, 0x60, 0x60, 0xF0, 0x15, 0xF0, 0x07, 0x30, 0x00, 0x12, 0x1A,
+    0xC7, 0x17, 0x77, 0x08, 0x69, 0xFF, 0xA2, 0xF0, 0xD6, 0x71, 0xA2, 0xEA, 0xDA, 0xB6, 0xDC, 0xD6,
+    0x60, 0x01, 0xE0, 0xA1, 0x7B, 0xFE, 0x60, 0x04, 0xE0, 0xA1, 0x7B, 0x02, 0x60, 0x1F, 0x8B, 0x02,
+    0xDA, 0xB6, 0x8D, 0x70, 0x60, 0x1A, 0x8D, 0x02, 0xDC, 0xD6, 0xA2, 0xF0, 0xD6, 0x71, 0x86, 0x84,
+    0x87, 0x94, 0x60, 0x3F, 0x86, 0x02, 0x61, 0x1F, 0x87, 0x12, 0x46, 0x02, 0x12, 0x78, 0x46, 0x3F,
+    0x12, 0x82, 0x47, 0x1F, 0x69, 0xFF, 0x47, 0x00, 0x69, 0x01, 0xD6, 0x71, 0x12, 0x2A, 0x68, 0x02,
+    0x63, 0x01, 0x80, 0x70, 0x80, 0xB5, 0x3F, 0x01, 0x12, 0xA2, 0x61, 0x02, 0x80, 0x15, 0x3F, 0x01,
+    0x12, 0xA0, 0x61, 0x02, 0x80, 0x15, 0x3F, 0x01, 0x12, 0x9C, 0x61, 0x02, 0x80, 0x15, 0x3F, 0x01,
+    0x12, 0x9A, 0x12, 0xA2, 0x68, 0xFE, 0x63, 0x0A, 0x80, 0x70, 0x80, 0xD5, 0x3F, 0x01, 0x12, 0xA2,
+    0x61, 0x02, 0x80, 0x15, 0x3F, 0x01, 0x12, 0xA0, 0x61, 0x02, 0x80, 0x15, 0x3F, 0x01, 0x12, 0x9C,
+    0x61, 0x02, 0x80, 0x15, 0x3F, 0x01, 0x12, 0x9A, 0x12, 0xA2, 0x69, 0x01, 0x12, 0x6A, 0x69, 0x00,
+    0x12, 0x6A, 0x69, 0xFF, 0x12, 0x6A, 0x86, 0x84, 0x60, 0x04, 0xF0, 0x18, 0x22, 0xD4, 0x8E, 0x34,
+    0x22, 0xD4, 0x66, 0x3E, 0x33, 0x01, 0x66, 0x03, 0x68, 0xFE, 0x33, 0x01, 0x68, 0x02, 0x12, 0x16,
+    0xA2, 0xF2, 0xFE, 0x33, 0xF2, 0x65, 0xF1, 0x29, 0x64, 0x14, 0x65, 0x00, 0xD4, 0x55, 0x74, 0x15,
+    0xF2, 0x29, 0xD4, 0x55, 0x00, 0xEE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00, 0x00,
+];
+
+/// Classic CHIP-8 IBM Logo / Sprite Demo.
+const ROM_IBM: &[u8] = &[
+    0x00, 0xE0, 0xA2, 0x2A, 0x60, 0x0C, 0x61, 0x08, 0xD0, 0x1F, 0x70, 0x09, 0xA2, 0x39, 0xD0, 0x1F,
+    0xA2, 0x48, 0x70, 0x08, 0xD0, 0x1F, 0x70, 0x04, 0xA2, 0x57, 0xD0, 0x1F, 0x70, 0x08, 0xA2, 0x66,
+    0xD0, 0x1F, 0x70, 0x08, 0xA2, 0x75, 0xD0, 0x1F, 0x12, 0x28, 0xFF, 0x00, 0xFF, 0x00, 0x3C, 0x00,
+    0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0xFF, 0x00, 0xFF, 0xFF, 0x00, 0xFF, 0x00, 0x38, 0x00, 0x3F,
+    0x00, 0x3F, 0x00, 0x38, 0x00, 0xFF, 0x00, 0xFF, 0x80, 0x00, 0xE0, 0x00, 0xE0, 0x00, 0x80, 0x00,
+    0x80, 0x00, 0xE0, 0x00, 0xE0, 0x00, 0x80, 0xF8, 0x00, 0xFC, 0x00, 0x3E, 0x00, 0x3F, 0x00, 0x3B,
+    0x00, 0x39, 0x00, 0xF8, 0x00, 0xF8, 0x03, 0x00, 0x07, 0x00, 0x0F, 0x00, 0xBF, 0x00, 0xFB, 0x00,
+    0xF3, 0x00, 0xE3, 0x00, 0x43, 0xE0, 0x00, 0xE0, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80,
+    0x00, 0xE0, 0x00, 0xE0,
+];
+
+/// Interactive CHIP-8 Breakout / Wall-Bounce (move paddle Left=4 / Right=6).
+const ROM_BREAKOUT: &[u8] = &[
+    // 0x200: CLS, paddle (V0=28, V1=30), ball (V2=31, V3=15, dX=1, dY=1)
+    0x00, 0xE0, 0x60, 0x1C, 0x61, 0x1E, 0x62, 0x1F, 0x63, 0x0F, 0x64, 0x01, 0x65, 0x01,
+    // 0x20E: Draw 3 brick rows (V7=2,4,6; V6=4..60 step 8), sprite @0x272
+    0x67, 0x02, 0x66, 0x04, 0xA2, 0x72, 0xD6, 0x71, 0x76, 0x08, 0x46, 0x3C, 0x12, 0x1E, 0x12, 0x12,
+    0x77, 0x02, 0x47, 0x08, 0x12, 0x26, 0x12, 0x10,
+    // 0x226: Draw initial paddle (@0x272) & ball (@0x274)
+    0xA2, 0x72, 0xD0, 0x11, 0xA2, 0x74, 0xD2, 0x31,
+    // 0x22E: Main loop — erase paddle, poll Left(4)/Right(6), clamp, draw paddle
+    0xA2, 0x72, 0xD0, 0x11, 0x68, 0x04, 0xE8, 0xA1, 0x70, 0xFE, 0x68, 0x06, 0xE8, 0xA1, 0x70, 0x02,
+    0x68, 0x38, 0x80, 0x82, 0xD0, 0x11,
+    // 0x244: Erase ball, advance, bounce walls
+    0xA2, 0x74, 0xD2, 0x31, 0x82, 0x44, 0x83, 0x54, 0x42, 0x00, 0x64, 0x01, 0x42, 0x3F, 0x64, 0xFF,
+    0x43, 0x00, 0x65, 0x01, 0x43, 0x1F, 0x65, 0xFF,
+    // 0x25C: Draw ball; if VF==1 (hit brick/paddle), invert dY
+    0xD2, 0x31, 0x3F, 0x01, 0x12, 0x66, 0x69, 0x00, 0x85, 0x97,
+    // 0x266: 1-tick delay timer wait, jump to 0x22E
+    0x6A, 0x01, 0xFA, 0x15, 0xFA, 0x07, 0x3A, 0x00, 0x12, 0x6A, 0x12, 0x2E,
+    // 0x272: Sprites: paddle/brick (0xFC), ball (0x80)
+    0xFC, 0x00, 0x80, 0x00,
+];
+
+pub const BUILTIN_ROMS: &[BuiltinRom] = &[
+    BuiltinRom {
+        name: "Breakout",
+        keymap: [0x2, 0x8, 0x4, 0x6, 0x5, 0x0],
+        bytes: ROM_BREAKOUT,
+    },
+    BuiltinRom {
+        name: "Pong",
+        keymap: [0x1, 0x4, 0x1, 0x4, 0x1, 0x4],
+        bytes: ROM_PONG,
+    },
+    BuiltinRom {
+        name: "IBM Demo",
+        keymap: [0x2, 0x8, 0x4, 0x6, 0x5, 0x0],
+        bytes: ROM_IBM,
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ibm_demo_renders_pixels() {
+        let mut vm = Chip8::new();
+        vm.load_rom(ROM_IBM);
+        for _ in 0..40 {
+            vm.step();
+        }
+        let lit = vm.fb.iter().filter(|&&p| p != 0).count();
+        assert!(lit > 100, "expected IBM logo pixels, got {lit}");
+    }
+
+    #[test]
+    fn breakout_runs_and_renders() {
+        let mut vm = Chip8::new();
+        vm.load_rom(ROM_BREAKOUT);
+        for _ in 0..80 {
+            vm.step();
+        }
+        let lit = vm.fb.iter().filter(|&&p| p != 0).count();
+        assert!(lit > 30, "expected breakout bricks and paddle, got {lit}");
+    }
+}
