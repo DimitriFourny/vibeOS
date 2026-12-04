@@ -39,6 +39,10 @@ struct TouchState {
     dev_id: u8,
     width: u32,
     height: u32,
+    sensor_min_x: i32,
+    sensor_max_x: i32,
+    sensor_min_y: i32,
+    sensor_max_y: i32,
     irq_gpio: u32,
 }
 
@@ -284,7 +288,15 @@ pub fn init() {
         warn!("apple-z2: firmware upload failed");
         return;
     }
-    sched::sleep(Duration::from_millis(20));
+    sched::sleep(Duration::from_millis(25));
+
+    // Query surface descriptor (report 0xd9, 16 bytes) for exact sensor bounds; fallback to n61 defaults.
+    let (sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y) =
+        query_surface_descriptor().unwrap_or((0, 5800, 0, 10400));
+    info!(
+        "apple-z2: sensor bounds x={}..{} y={}..{}",
+        sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y
+    );
 
     let dev_id = input::register_device(InputDeviceInfo {
         id: 0,
@@ -314,10 +326,51 @@ pub fn init() {
         dev_id,
         width,
         height,
+        sensor_min_x,
+        sensor_max_x,
+        sensor_min_y,
+        sensor_max_y,
         irq_gpio: TOUCH_IRQ_GPIO,
     });
     info!("apple-z2: touchscreen ready (dev {})", dev_id);
     let _ = sched::spawn("apple-z2", touch_thread);
+}
+
+/// Queries report `0xd9` (16-byte surface descriptor) using N61 long-read framing (`0xe7`).
+fn query_surface_descriptor() -> Option<(i32, i32, i32, i32)> {
+    let size: u16 = 16;
+    let report: u8 = 0xd9;
+    let sum: u16 = 0xe7u16 + report as u16 + (size & 0xff) + (size >> 8);
+    let mut tx = [0u8; 21];
+    let mut rx = [0u8; 21];
+    tx[0] = 0xe7;
+    tx[1] = report;
+    tx[2] = 1;
+    tx[3] = (size & 0xff) as u8;
+    tx[4] = (size >> 8) as u8;
+    tx[19] = (sum & 0xff) as u8;
+    tx[20] = (sum >> 8) as u8;
+
+    for _ in 0..5 {
+        if spi::transfer(&tx, &mut rx) && rx[0] == 0xe7 && rx[1] == report {
+            let d = &rx[3..19];
+            let min_x = le16(d, 8) as i16 as i32;
+            let min_y = le16(d, 10) as i16 as i32;
+            let max_x = le16(d, 12) as i16 as i32;
+            let max_y = le16(d, 14) as i16 as i32;
+            if max_x > min_x && max_y > min_y {
+                return Some((min_x, max_x, min_y, max_y));
+            }
+        }
+        sched::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+fn scale_coord(v: i32, min: i32, max: i32, out_max: i32) -> i32 {
+    let span = (max - min).max(1) as i64;
+    let clamped = (v - min).clamp(0, max - min) as i64;
+    ((clamped * out_max as i64 + span / 2) / span).clamp(0, out_max as i64) as i32
 }
 
 /// Gen1 2-phase `0xeb` packet read with N61 framing (`[0xeb, tag, 1, 0..., sum_lo, sum_hi]`).
@@ -382,26 +435,26 @@ fn touch_thread() {
                 continue;
             }
             let msg = &buf[4..n - 2];
-            if msg.len() < 20 || (msg[0] != 0x44 && msg[0] != 0x42) {
+            if msg.len() < 24 || (msg[0] != 0x44 && msg[0] != 0x42) {
                 continue;
             }
-            let hdr_len = (msg[1] as usize).max(24);
             let nfingers = msg[16] as usize;
             let now = time::now_ns();
 
             let mut active_pos: Option<(i32, i32)> = None;
             for i in 0..nfingers.min(10) {
-                let off = hdr_len + i * 30;
+                let off = 24 + i * 30;
                 if off + 30 > msg.len() {
                     break;
                 }
                 let state = msg[off + 1];
                 let raw_x = le16(msg, off + 4) as i16 as i32;
                 let raw_y = le16(msg, off + 6) as i16 as i32;
-                // Active contact states in Z2 are typically 3 or 4.
+                // Active contact states in Z2: 3 (started) or 4 (moved).
                 if state == 3 || state == 4 {
-                    let x = raw_x.clamp(0, st.width as i32 - 1);
-                    let y = raw_y.clamp(0, st.height as i32 - 1);
+                    let x = scale_coord(raw_x, st.sensor_min_x, st.sensor_max_x, st.width as i32 - 1);
+                    let y_raw = scale_coord(raw_y, st.sensor_min_y, st.sensor_max_y, st.height as i32 - 1);
+                    let y = (st.height as i32 - 1) - y_raw;
                     active_pos = Some((x, y));
                     break;
                 }
