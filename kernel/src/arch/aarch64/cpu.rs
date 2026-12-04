@@ -5,6 +5,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 /// DAIF.I — IRQ mask bit.
 const DAIF_I: u64 = 1 << 7;
+/// DAIF.F — FIQ mask bit (used by Apple AIC for the ARM generic timer).
+const DAIF_F: u64 = 1 << 6;
+
+static FIQ_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fiq_enabled(on: bool) {
+    FIQ_ENABLED.store(on, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn fiq_enabled() -> bool {
+    FIQ_ENABLED.load(Ordering::Relaxed)
+}
 
 /// PSTATE.DIT as it appears in SPSR (bit 24).
 pub const PSTATE_DIT: u64 = 1 << 24;
@@ -76,11 +89,16 @@ pub fn has_pan() -> bool {
 
 pub fn irq_save() -> u64 {
     let daif: u64;
-    // SAFETY: reading DAIF and masking IRQs has no memory effects; the compiler barrier
-    // (no `nomem`) keeps memory accesses inside the critical section.
-    unsafe {
-        asm!("mrs {0}, daif", "msr daifset, #2", out(reg) daif, options(nostack, preserves_flags))
-    };
+    // SAFETY: reading DAIF and masking IRQs (and FIQs on Apple AIC) has no memory effects.
+    if fiq_enabled() {
+        unsafe {
+            asm!("mrs {0}, daif", "msr daifset, #3", out(reg) daif, options(nostack, preserves_flags))
+        };
+    } else {
+        unsafe {
+            asm!("mrs {0}, daif", "msr daifset, #2", out(reg) daif, options(nostack, preserves_flags))
+        };
+    }
     daif
 }
 
@@ -93,7 +111,11 @@ pub fn daif_write(daif: u64) {
 
 #[inline(always)]
 pub fn daif_irqs_masked(daif: u64) -> bool {
-    daif & DAIF_I != 0
+    if fiq_enabled() {
+        (daif & (DAIF_I | DAIF_F)) != 0
+    } else {
+        daif & DAIF_I != 0
+    }
 }
 
 #[inline(always)]
@@ -101,19 +123,27 @@ pub fn irqs_enabled() -> bool {
     let daif: u64;
     // SAFETY: reading DAIF has no side effects.
     unsafe { asm!("mrs {0}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
-    daif & DAIF_I == 0
+    !daif_irqs_masked(daif)
 }
 
 #[inline(always)]
 pub fn irq_enable() {
-    // SAFETY: unmasking IRQs; callers only do this where interrupts may be taken.
-    unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
+    // SAFETY: unmasking IRQs (and FIQs on Apple AIC).
+    if fiq_enabled() {
+        unsafe { asm!("msr daifclr, #3", options(nostack, preserves_flags)) };
+    } else {
+        unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
+    }
 }
 
 #[inline(always)]
 pub fn irq_disable() {
-    // SAFETY: masking IRQs is always safe.
-    unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
+    // SAFETY: masking IRQs (and FIQs on Apple AIC) is always safe.
+    if fiq_enabled() {
+        unsafe { asm!("msr daifset, #3", options(nostack, preserves_flags)) };
+    } else {
+        unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
+    }
 }
 
 /// Waits for an interrupt. With IRQs masked a pending IRQ still ends the wait.

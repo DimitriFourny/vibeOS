@@ -47,6 +47,9 @@ extern "C" fn kmain(dtb_pa: usize, kernel_pa: usize, entry_ticks: u64, entry_el:
     // the blob is reserved from the frame allocator and never modified.
     let fdt = unsafe { dtb::init((DIRECT_MAP_BASE + dtb_pa) as *const u8) };
     console::early_init(fdt.as_ref().ok().copied());
+    if let Ok(fdt_ok) = fdt {
+        console::fbcon::early_init(fdt_ok, kernel_pa);
+    }
     let fdt = fdt.unwrap_or_else(|e| panic!("invalid device tree at {dtb_pa:#x}: {e:?}"));
     bootargs::init(fdt.bootargs());
     if bootargs::has("debug") {

@@ -249,23 +249,24 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     }
     reserved.sort();
 
-    // Early bump allocator: right after the image, inside the boot-mapped 1 GiB block, below
-    // the next reserved range and inside the RAM region holding the kernel.
-    let early_start = align_up(kernel_end_pa, PAGE_SIZE);
-    let mut early_limit = align_down(kernel_pa, 1 << 30) + (1 << 30);
-    if let Some(&(_, e)) = ram
-        .as_slice()
-        .iter()
-        .find(|&&(s, e)| (s..e).contains(&kernel_pa))
-    {
-        early_limit = early_limit.min(e);
-    }
-    for &(s, _) in reserved.as_slice() {
-        if s >= early_start {
-            early_limit = early_limit.min(s);
+    // Early bump allocator: pick the largest free RAM gap inside the boot-mapped 1 GiB block
+    // containing the kernel (the space immediately after the image can be tiny if the loader
+    // packed the DTB or initrd right above the kernel, e.g. m1n1 on Apple Silicon).
+    let block_lo = align_down(kernel_pa, 1 << 30);
+    let block_hi = block_lo + (1 << 30);
+    let mut best_early = (0usize, 0usize);
+    for &(s, e) in ram.as_slice() {
+        let s = s.max(block_lo);
+        let e = e.min(block_hi);
+        if s < e {
+            subtract(s, e, reserved.as_slice(), |a, b| {
+                if b - a > best_early.1 - best_early.0 {
+                    best_early = (a, b);
+                }
+            });
         }
     }
-    frame::early_init(early_start, early_limit);
+    frame::early_init(best_early.0, best_early.1);
 
     // Final kernel page tables.
     let mut kpt = PageTable::new_kernel().expect("mm: no memory for kernel page table");
@@ -274,7 +275,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         let mut map = |s: usize, e: usize, flags| {
             if s < e {
                 kpt.map_huge(PhysAddr::new(s).to_virt(), PhysAddr::new(s), e - s, flags)
-                    .expect("mm: direct map");
+                    .unwrap_or_else(|err| panic!("mm: direct map {s:#x}..{e:#x}: {err:?}"));
             }
         };
         // Kernel text/rodata are aliased read-only in the direct map (W^X across aliases).
@@ -295,8 +296,9 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
     let kernel_ttbr = kpt.ttbr();
     vm::set_kernel_space(kpt);
 
-    let (upa, ulen) = crate::console::uart_from_dtb(fdt).unwrap_or((0x0900_0000, 0x1000));
-    let uart = vm::ioremap(upa, ulen.max(0x1000)).expect("mm: ioremap console");
+    let uart = crate::console::uart_from_dtb(fdt)
+        .map(|(upa, ulen)| vm::ioremap(upa, ulen.max(0x1000)).expect("mm: ioremap console"));
+    let fb_va = crate::console::fbcon::prepare_remap(fdt);
     let empty = frame::alloc_zeroed_frame().expect("mm: no memory for empty TTBR0");
     vm::set_empty_ttbr0(empty.as_u64());
     crate::console::swap_uart(uart, || {
@@ -304,6 +306,7 @@ pub fn init(fdt: &Fdt, kernel_pa: usize) {
         // and the console at the addresses in use; TTBR0 identity mapping is no longer needed.
         unsafe { mmu::set_ttbr1(kernel_ttbr) };
         mmu::set_ttbr0(empty.as_u64());
+        crate::console::fbcon::finish_remap(fb_va);
     });
 
     // Buddy allocator over the whole RAM span. Its metadata (a byte per page) and the kernel

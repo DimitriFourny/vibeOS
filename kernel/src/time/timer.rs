@@ -123,6 +123,12 @@ fn timer_irq(_intid: u32, _ctx: usize) {
 
 /// Finds the EL1 virtual timer interrupt and installs the handler (once, on the boot CPU).
 pub fn init(fdt: &Fdt) {
+    if crate::arch::gic::is_apple_aic() {
+        // On Apple Silicon (AIC), the ARM generic timer is routed directly to the CPU FIQ line.
+        hw::disarm();
+        init_cpu();
+        return;
+    }
     let node = fdt
         .find_compatible("arm,armv8-timer")
         .next()
@@ -143,5 +149,14 @@ pub fn init(fdt: &Fdt) {
 pub fn init_cpu() {
     hw::deny_el0_access();
     hw::disarm();
-    crate::irq::enable(TIMER_IRQ.load(Ordering::Relaxed));
+    if !crate::arch::gic::is_apple_aic() {
+        crate::irq::enable(TIMER_IRQ.load(Ordering::Relaxed));
+    }
+}
+
+/// Handles a timer FIQ on Apple AIC platforms.
+pub fn handle_fiq() {
+    if hw::is_pending() {
+        timer_irq(0, 0);
+    }
 }

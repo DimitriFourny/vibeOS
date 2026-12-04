@@ -96,6 +96,7 @@
 //! turn. The writers blocked on the console at once are few, and a woken one only reads
 //! [`ROOM_TURN`] before sleeping again, so the line keeps `wake_all`.
 
+pub mod fbcon;
 pub mod pl011;
 #[cfg(feature = "selftest")]
 mod tests;
@@ -859,11 +860,17 @@ pub fn uart_from_dtb(fdt: &Fdt) -> Option<(usize, usize)> {
 
 /// Earliest console: through the boot device mapping, before the real page tables exist.
 pub fn early_init(fdt: Option<&Fdt>) {
-    let pa = fdt
-        .and_then(uart_from_dtb)
-        .map(|(pa, _)| pa)
-        .filter(|&pa| pa < EARLY_DEVICE_LIMIT)
-        .unwrap_or(FALLBACK_UART_PA);
+    let pa = match fdt {
+        Some(fdt) => uart_from_dtb(fdt)
+            .map(|(pa, _)| pa)
+            .filter(|&pa| pa < EARLY_DEVICE_LIMIT),
+        None => Some(FALLBACK_UART_PA),
+    };
+    let Some(pa) = pa else {
+        // No PL011 UART described in the DTB (e.g. Apple Silicon / iPhone 6):
+        // do not touch the QEMU fallback MMIO address.
+        return;
+    };
     // SAFETY: the boot page tables map [0, 1 GiB) of physical space as device memory at
     // DIRECT_MAP_BASE until `swap_uart` installs the final mapping.
     install(unsafe { MmioRegion::from_raw(DIRECT_MAP_BASE + pa, 0x1000) });
@@ -871,7 +878,7 @@ pub fn early_init(fdt: Option<&Fdt>) {
 
 /// Runs `switch` (the page-table switch) with the console locked and installs the UART mapping
 /// it returns, so no output can hit the old mapping after it disappears.
-pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {
+pub fn swap_uart(regs: Option<MmioRegion>, switch: impl FnOnce()) {
     let mut c = lock();
     // A holder of the transmitter writes through the old mapping with the lock released. There
     // is none: this runs once, on the boot CPU before any other CPU, interrupt or thread, and a
@@ -881,8 +888,16 @@ pub fn swap_uart(regs: MmioRegion, switch: impl FnOnce()) {
         "console: the transmitter is held across the page-table switch"
     );
     switch();
-    RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
-    c.uart = Some(Pl011::new(regs));
+    match regs {
+        Some(regs) => {
+            RAW_BASE.store(regs.base().as_usize(), Ordering::Release);
+            c.uart = Some(Pl011::new(regs));
+        }
+        None => {
+            RAW_BASE.store(0, Ordering::Release);
+            c.uart = None;
+        }
+    }
 }
 
 pub fn set_max_level(level: Level) {
@@ -929,6 +944,7 @@ fn emit(level: Option<Level>, args: fmt::Arguments) {
     if level.is_some() {
         let _ = text.write_str("\n");
     }
+    fbcon::write_bytes(&text.b[..text.n]);
     let (body, need) = if text.len <= LINE_BUF {
         (Body::Text(&text.b[..text.n]), HEADER_MAX + text.n)
     } else {
@@ -1419,6 +1435,7 @@ pub fn panic_write(args: fmt::Arguments) {
         PANICKING.store(true, Ordering::Release);
         flush_inner(true);
     }
+    fbcon::panic_write(args);
     let base = RAW_BASE.load(Ordering::Acquire);
     if base == 0 {
         return;

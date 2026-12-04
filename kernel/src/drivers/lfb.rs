@@ -290,6 +290,7 @@ impl DisplayDevice for LinearFb {
         if !any {
             return Ok(self.seq.load(Ordering::Acquire));
         }
+        crate::console::fbcon::handover();
         Ok(self.seq.fetch_add(1, Ordering::AcqRel) + 1)
     }
 

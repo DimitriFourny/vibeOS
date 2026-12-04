@@ -58,3 +58,12 @@ pub fn disarm() {
         )
     };
 }
+
+/// True if the EL1 virtual timer interrupt is currently asserted (`CNTV_CTL_EL0.ISTATUS`).
+#[inline]
+pub fn is_pending() -> bool {
+    let ctl: u64;
+    // SAFETY: reading CNTV_CTL_EL0.
+    unsafe { asm!("mrs {0}, cntv_ctl_el0", out(reg) ctl, options(nomem, nostack, preserves_flags)) };
+    (ctl & (1 << 2)) != 0
+}
