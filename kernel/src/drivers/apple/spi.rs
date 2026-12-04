@@ -31,8 +31,8 @@ const CFG_T7000_PIO: u32 = 0x4038;
 const PIN_KEEP_MOSI: u32 = 1 << 0;
 const PIN_CS: u32 = 1 << 1;
 
-const FIFOSTAT_TX_FULL: u32 = 1 << 0;
-const FIFOSTAT_RX_EMPTY: u32 = 1 << 8;
+const FIFOSTAT_TX_FULL: u32 = 1 << 4;
+const FIFOSTAT_RX_EMPTY: u32 = 1 << 20;
 
 const SPI_INPUT_HZ: u32 = 60_000_000;
 
