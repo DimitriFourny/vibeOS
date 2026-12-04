@@ -10,6 +10,8 @@ pub(crate) struct Look {
     /// The vibe-ui theme at the desktop's scale.
     pub ui: Theme,
     pub dark: bool,
+    /// Portrait phone mode (frameless maximized apps).
+    pub phone: bool,
     /// The UI scale every metric here is computed for.
     pub s: Scale,
     /// Title bar height.
@@ -59,7 +61,7 @@ pub(crate) const PANEL_RADIUS: i32 = 14;
 pub(crate) const PANEL_RESERVE: i32 = PANEL_H + 2 * PANEL_MARGIN;
 
 impl Look {
-    pub fn new(fonts: Fonts, dark: bool, s: Scale) -> Look {
+    pub fn new_with_phone(fonts: Fonts, dark: bool, s: Scale, phone: bool) -> Look {
         let ui = if dark { Theme::dark(fonts) } else { Theme::light(fonts) }.scaled(s);
         let c = &ui.colors;
         let (title_h, radius, line, reach) = (s.px(TITLE_H), s.px(RADIUS), s.line(), s.px(SHADOW_REACH));
@@ -67,6 +69,7 @@ impl Look {
             Look {
                 ui,
                 dark,
+                phone,
                 s,
                 title_h,
                 radius,
@@ -94,6 +97,7 @@ impl Look {
             Look {
                 ui,
                 dark,
+                phone,
                 s,
                 title_h,
                 radius,

@@ -277,6 +277,35 @@ impl Engine {
             Grab::Move { .. } => self.drag_move(),
             Grab::Resize { .. } => self.drag_resize(),
             Grab::Client { win } => {
+                if self.phone_mode
+                    && let Some((swin, start, last_y, scrolling)) = self.touch_scroll
+                    && swin == win
+                {
+                    let thresh = self.look.px(14);
+                    if !scrolling && (p.y - start.y).abs() >= thresh {
+                        if let Some(i) = self.idx(win) {
+                            let o = self.content_origin(i);
+                            let (c, cid) = (self.wins[i].client, self.wins[i].cid);
+                            self.send(c, Event::PointerLeave { window: cid });
+                            self.pointer_win = None;
+                            let dy = start.y - p.y;
+                            self.send(c, Event::Scroll { window: cid, x: p.x - o.x, y: p.y - o.y, dx: 0, dy });
+                        }
+                        self.touch_scroll = Some((win, start, p.y, true));
+                        return;
+                    } else if scrolling {
+                        let dy = last_y - p.y;
+                        if dy != 0
+                            && let Some(i) = self.idx(win)
+                        {
+                            let o = self.content_origin(i);
+                            let (c, cid) = (self.wins[i].client, self.wins[i].cid);
+                            self.send(c, Event::Scroll { window: cid, x: p.x - o.x, y: p.y - o.y, dx: 0, dy });
+                        }
+                        self.touch_scroll = Some((win, start, p.y, true));
+                        return;
+                    }
+                }
                 if let Some(i) = self.idx(win) {
                     let o = self.content_origin(i);
                     let (c, cid) = (self.wins[i].client, self.wins[i].cid);
@@ -412,6 +441,9 @@ impl Engine {
                         let mods = self.kbd.mods();
                         self.send(c, Event::PointerButton { window: cid, x: pt.x, y: pt.y, button, pressed: true, mods });
                         self.grab = Grab::Client { win: id };
+                        if self.phone_mode && left {
+                            self.touch_scroll = Some((id, p, p.y, false));
+                        }
                     }
                     Zone::Title if left => {
                         let now = self.now;
@@ -453,7 +485,10 @@ impl Engine {
         let p = self.pointer;
         match self.grab {
             Grab::Client { win } => {
-                if let Some(i) = self.idx(win) {
+                let was_scroll = self.touch_scroll.take().is_some_and(|(_, _, _, s)| s);
+                if !was_scroll
+                    && let Some(i) = self.idx(win)
+                {
                     let o = self.content_origin(i);
                     let (c, cid) = (self.wins[i].client, self.wins[i].cid);
                     let mods = self.kbd.mods();

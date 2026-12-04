@@ -398,6 +398,7 @@ impl Window {
 pub(crate) fn decor_for(mode: Mode, look: &Look) -> Decor {
     match mode {
         Mode::Fullscreen => Decor { title: 0, border: 0, radius: 0 },
+        Mode::Maximized if look.phone => Decor { title: 0, border: 0, radius: 0 },
         Mode::Maximized | Mode::TiledLeft | Mode::TiledRight => Decor { title: look.title_h, border: 0, radius: 0 },
         Mode::Normal => Decor { title: look.title_h, border: look.line, radius: look.radius },
     }

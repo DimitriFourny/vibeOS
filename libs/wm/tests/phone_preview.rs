@@ -62,8 +62,28 @@ fn phone_mode_home_and_osk_render_and_type() {
     });
     let w0 = r.info(c, 1);
     assert_eq!(w0.mode, Mode::Maximized);
+    // Frameless edge-to-edge in phone mode: content fills the entire frame (no wasted title bar).
+    assert_eq!(w0.content, w0.frame);
     r.show(c, 1, w0.content.w as u32, w0.content.h as u32, 0xFF10_181B);
     r.eng.render(r.now, &mut r.fb.canvas());
+
+    // Touch swipe-to-scroll inside content delivers Event::Scroll without a stray release click.
+    r.take(c);
+    r.eng.pointer_motion(r.now, 375, 500);
+    r.eng.pointer_button(r.now, Button::Left, true);
+    r.eng.pointer_motion(r.now, 375, 420);
+    r.eng.pointer_motion(r.now, 375, 360);
+    r.eng.pointer_button(r.now, Button::Left, false);
+    r.drain();
+    let scroll_evs = r.take(c);
+    assert!(
+        scroll_evs.iter().any(|e| matches!(e, Event::Scroll { dy, .. } if *dy > 0)),
+        "expected vertical touch swipe to emit Event::Scroll, got {scroll_evs:?}"
+    );
+    assert!(
+        !scroll_evs.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })),
+        "touch swipe must not emit a stray click release"
+    );
 
     // Tap the "Keys" button (3rd of 4 buttons in the bottom nav bar).
     let keys_x = 750 * 5 / 8;

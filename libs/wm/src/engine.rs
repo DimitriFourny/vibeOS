@@ -121,6 +121,8 @@ pub struct Engine {
     pub(crate) phone_mode: bool,
     pub(crate) phone: PhoneShell,
     pub(crate) osk: Osk,
+    /// Active touch-drag scroll in phone mode: (win_id, start_pt, last_y, scrolling).
+    pub(crate) touch_scroll: Option<(u32, Point, i32, bool)>,
     pub(crate) clipboard: String,
 
     pub(crate) now: u64,
@@ -199,8 +201,9 @@ impl Engine {
     /// (as for vibe-ui). Renders the wallpaper and rasterizes the cursors (a few ms).
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
         let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
+        let phone_mode = screen.h > screen.w;
         let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
-        let look = Look::new(fonts, cfg.dark, scale);
+        let look = Look::new_with_phone(fonts, cfg.dark, scale, phone_mode);
         let corner_r = look.radius - look.line;
         let mut kbd = Keyboard::new(cfg.layout);
         kbd.repeat_delay = cfg.repeat_delay_ms;
@@ -251,9 +254,10 @@ impl Engine {
             launcher: Launcher::new(),
             menu: Menu::new(),
             switcher: Switcher::new(),
-            phone_mode: screen.h > screen.w,
+            phone_mode,
             phone: PhoneShell::new(screen, scale),
             osk: Osk::new(),
+            touch_scroll: None,
             clipboard: String::new(),
             now: 0,
             panel_was_hidden: false,
@@ -355,7 +359,7 @@ impl Engine {
         if scale == old {
             return;
         }
-        self.look = Look::new(self.fonts, self.look.dark, scale);
+        self.look = Look::new_with_phone(self.fonts, self.look.dark, scale, self.phone_mode);
         self.corner_r = self.look.radius - self.look.line;
         self.corner = corner_mask(self.corner_r);
         self.glyphs = GlyphCache::new(glyph_budget(scale));
@@ -450,6 +454,7 @@ impl Engine {
         }
         self.screen = size;
         self.phone_mode = size.h > size.w;
+        self.look.phone = self.phone_mode;
         self.wallpaper = wallpaper(size, self.look.dark);
         let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);
         if s != self.look.s {
@@ -493,7 +498,7 @@ impl Engine {
         if dark == self.look.dark {
             return;
         }
-        self.look = Look::new(self.fonts, dark, self.look.s);
+        self.look = Look::new_with_phone(self.fonts, dark, self.look.s, self.phone_mode);
         self.wallpaper = wallpaper(self.screen, dark);
         for w in &mut self.wins {
             w.title_dirty = true;

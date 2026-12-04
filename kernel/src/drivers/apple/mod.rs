@@ -9,16 +9,18 @@ pub mod dwc2;
 pub mod i2c;
 pub mod pinctrl;
 pub mod pmgr;
+pub mod rng;
 pub mod spi;
 pub mod wdt;
 pub mod z2;
 
 /// Early Apple hardware bring-up (before `net` and `proc`):
-/// PMGR power domains, CPUFreq boost, watchdog, backlight, GPIO/pinctrl, physical buttons,
-/// I2C0/I2C1, SPI2, and USB DWC2 `usb0`.
+/// PMGR power domains, CPUFreq boost, entropy source, watchdog, backlight, GPIO/pinctrl,
+/// physical buttons, I2C0/I2C1, SPI2, and USB DWC2 `usb0`.
 pub fn init_early() {
     pmgr::init();
     cpufreq::init();
+    rng::init();
     wdt::init();
     backlight::init();
     pinctrl::init();
