@@ -31,7 +31,7 @@ Nothing is flashed to NAND — vibeOS boots cleanly into RAM via `checkm8` → `
 | **Watchdog Reboot** | Apple WDT (`apple,t7000-wdt`) | Working — clean SoC hardware reboot via `WD1` |
 | **Hardware Entropy** | Apple A8 timing-jitter RNG (`apple/rng.rs`) | Working — SHA-256 `CNTVCT_EL0` jitter enables SSH-2 & TLS 1.3 without `virtio-rng` |
 | **USB Networking** | Synopsys DWC2 (`apple,t7000-dwc2`) | Verified High-Speed CDC-ECM Ethernet (`05ac:4145`, `usb0` → `vibe-net` TCP/IP & SSH) |
-| **PCIe & DART IOMMU** | Apple T7000 PCIe/DART (`apple/pcie.rs`) | Phase 1 — PMGR power-up & Broadcom `pci14e4,43ab` (`apple,tempranillo`) port1 link probe |
+| **PCIe & DART IOMMU** | Apple T7000 PCIe/DART (`apple/dart.rs`, `apple/pcie.rs`) | Phase 2 — DART IOMMU probe, `PORT_APPCLK`/`PORT_PERST`/`LTSSM` link training & Broadcom `14e4:43ab` BAR enumeration |
 | **Wall Clock** | `rtc.rs` (`wall=` + `hosttz=` bootargs / PL031) | Working — real local date and time |
 
 ### Physical Button Controls on iPhone 6

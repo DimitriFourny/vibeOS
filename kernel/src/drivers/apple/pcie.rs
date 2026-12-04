@@ -1,15 +1,68 @@
-//! Apple T7000 PCIe + DART IOMMU + Broadcom BCM43455 Wi-Fi Phase 1 bring-up (`apple,t7000-pcie`).
+//! Apple T7000 PCIe Root Complex & Broadcom BCM43455 Wi-Fi (`pci14e4,43ab`) bring-up.
 //!
-//! Phase 1 safely powers on the DART IOMMU (`iommu@602002000`) and PCIe Root Complex
-//! (`pcie@610000000`) PMGR domains, inspects the `pci@1,0` / `wifi@0,0` (`pci14e4,43ab`) DTB
-//! metadata (board type, PERST# & WAKE GPIOs), and checks port link status without risking an
-//! SError on unlinked ECAM space.
+//! Phase 2 (pure Rust, zero crates):
+//! - Powers on PCIe + DART PMGR domains (`0x35`, `0x37`, `0x38`)
+//! - Drives `WAKE` (pin 200) and `PERST#` (pin 77) GPIOs from DTB
+//! - Runs the `pcie-apple.c` port link-training sequence (`PORT_APPCLK`, `PORT_PERST`,
+//!   `PORT_LTSSMCTL`, polls `PORT_LINKSTS_UP`)
+//! - When link trains, configures Root Bridge `pci@1,0` and enumerates Bus 1 Dev 0 Fn 0
+//!   (Broadcom BCM43455 `14e4:43ab`, BAR0 & BAR2) into `WIFI_PCI` for Phase 3 (`brcmfmac`).
+
+use core::time::Duration;
 
 use crate::mm;
-use crate::{dtb, info, warn};
+use crate::sync::Once;
+use crate::{dtb, info, sched, time, warn};
+
+const PORT_LTSSMCTL: usize = 0x080;
+const PORT_LTSSMCTL_START: u32 = 1 << 0;
 
 const PORT_LINKSTS: usize = 0x208;
 const PORT_LINKSTS_UP: u32 = 1 << 0;
+
+const PORT_APPCLK: usize = 0x800;
+const PORT_APPCLK_EN: u32 = 1 << 0;
+const PORT_APPCLK_CGDIS: u32 = 1 << 8;
+
+const PORT_PERST: usize = 0x814;
+const PORT_PERST_OFF: u32 = 1 << 0;
+
+// PCIe ECAM standard config offsets
+const PCI_VID_DID: usize = 0x00;
+const PCI_COMMAND: usize = 0x04;
+const PCI_CLASS_REV: usize = 0x08;
+const PCI_BAR0: usize = 0x10;
+const PCI_BAR2: usize = 0x18;
+const PCI_BUS_NUMBERS: usize = 0x18; // Type 1 bridge: primary[7:0], sec[15:8], sub[23:16]
+
+#[derive(Clone, Copy, Debug)]
+pub struct WifiPciDevice {
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub class_rev: u32,
+    pub bar0: u64,
+    pub bar2: u64,
+}
+
+static WIFI_PCI: Once<WifiPciDevice> = Once::new();
+
+fn be32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn gpio_pin(prop: &[u8]) -> Option<(u32, bool)> {
+    if prop.len() < 12 {
+        return None;
+    }
+    let pin = be32(prop, 4)?;
+    let flags = be32(prop, 8)?;
+    Some((pin, (flags & 1) != 0))
+}
+
+pub fn wifi_device() -> Option<&'static WifiPciDevice> {
+    WIFI_PCI.get()
+}
 
 pub fn init() {
     let fdt = dtb::get();
@@ -17,21 +70,21 @@ pub fn init() {
         return;
     };
 
-    // Enable DART IOMMU power domain first (shared by PCIe port1).
-    if let Some(dart) = fdt.find_path("/soc/iommu@602002000") {
-        super::pmgr::enable_node_power(&dart);
-        info!("apple-dart: powered on PCIe DART IOMMU at 0x602002000");
-    }
-
-    // Enable all PCIe PMGR power domains (0x35, 0x37, 0x38 on n61).
+    super::dart::init();
     super::pmgr::enable_node_power(&pcie);
 
-    // Log Wi-Fi child metadata if present.
+    // Extract Wi-Fi board metadata and GPIOs from DTB.
+    let mut perst_gpio: Option<(u32, bool)> = None;
+    let mut wake_gpio: Option<(u32, bool)> = None;
+    if let Some(p1_node) = fdt.find_path("/soc/pcie@610000000/pci@1,0") {
+        perst_gpio = p1_node.prop("reset-gpios").and_then(gpio_pin);
+    }
     if let Some(wifi) = fdt.find_compatible("pci14e4,43ab").next() {
         let board = wifi.prop_str("brcm,board-type").unwrap_or("unknown");
+        wake_gpio = wifi.prop("device-wake-gpios").and_then(gpio_pin);
         info!(
-            "apple-pcie: found Broadcom BCM43455 Wi-Fi node (pci14e4,43ab, board={})",
-            board
+            "apple-pcie: Wi-Fi node pci14e4,43ab (board={}, perst={:?}, wake={:?})",
+            board, perst_gpio, wake_gpio
         );
     }
 
@@ -42,28 +95,96 @@ pub fn init() {
     let _port0 = regs.next();
     let port1 = regs.next();
 
-    if let (Some((rc_pa, rc_len)), Some((p1_pa, p1_len))) = (rc, port1) {
-        let Ok(_rc_mmio) = mm::ioremap(rc_pa as usize, (rc_len as usize).max(0x2000)) else {
-            warn!("apple-pcie: ioremap rc {:#x} failed", rc_pa);
-            return;
-        };
-        let Ok(p1_mmio) = mm::ioremap(p1_pa as usize, (p1_len as usize).max(0x1000)) else {
-            warn!("apple-pcie: ioremap port1 {:#x} failed", p1_pa);
-            return;
-        };
-        let link_sts = p1_mmio.read32(PORT_LINKSTS);
-        let link_up = (link_sts & PORT_LINKSTS_UP) != 0;
-        info!(
-            "apple-pcie: RC={:#x} port1={:#x} link_sts={:#x} (link_up={})",
-            rc_pa, p1_pa, link_sts, link_up
-        );
-        // Only probe ECAM bus 1 dev 0 fn 0 if the physical PCIe link is already trained.
-        if link_up
-            && let Some((cfg_pa, _)) = cfg
-            && let Ok(ecam) = mm::ioremap((cfg_pa as usize) + 0x10_0000, 0x1000)
-        {
-            let vid_did = ecam.read32(0x00);
-            info!("apple-pcie: bus1 dev0 VID:DID = {:#010x}", vid_did);
+    let (Some((rc_pa, rc_len)), Some((p1_pa, p1_len))) = (rc, port1) else {
+        return;
+    };
+    let Ok(_rc_mmio) = mm::ioremap(rc_pa as usize, (rc_len as usize).max(0x2000)) else {
+        warn!("apple-pcie: ioremap rc {:#x} failed", rc_pa);
+        return;
+    };
+    let Ok(p1_mmio) = mm::ioremap(p1_pa as usize, (p1_len as usize).max(0x1000)) else {
+        warn!("apple-pcie: ioremap port1 {:#x} failed", p1_pa);
+        return;
+    };
+
+    // Assert WAKE high if present.
+    if let Some((pin, active_low)) = wake_gpio {
+        super::pinctrl::set_output(pin, !active_low);
+    }
+
+    // Check if link is already up; otherwise execute pcie-apple.c port1 link training.
+    let mut link_sts = p1_mmio.read32(PORT_LINKSTS);
+    if (link_sts & PORT_LINKSTS_UP) == 0 {
+        let appclk = p1_mmio.read32(PORT_APPCLK);
+        p1_mmio.write32(PORT_APPCLK, appclk | PORT_APPCLK_EN | PORT_APPCLK_CGDIS);
+
+        if let Some((pin, active_low)) = perst_gpio {
+            // Assert PERST# briefly, then release.
+            super::pinctrl::set_output(pin, !active_low);
+            sched::sleep(Duration::from_millis(5));
+            super::pinctrl::set_output(pin, active_low);
         }
+        let perst = p1_mmio.read32(PORT_PERST);
+        p1_mmio.write32(PORT_PERST, perst | PORT_PERST_OFF);
+        sched::sleep(Duration::from_millis(20));
+
+        p1_mmio.write32(PORT_LTSSMCTL, PORT_LTSSMCTL_START);
+
+        let deadline = time::now_ns() + 100_000_000; // 100 ms
+        while time::now_ns() < deadline {
+            link_sts = p1_mmio.read32(PORT_LINKSTS);
+            if (link_sts & PORT_LINKSTS_UP) != 0 {
+                break;
+            }
+            sched::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let link_up = (link_sts & PORT_LINKSTS_UP) != 0;
+    info!(
+        "apple-pcie: port1={:#x} link_sts={:#x} (link_up={})",
+        p1_pa, link_sts, link_up
+    );
+    if !link_up {
+        return;
+    }
+
+    let Some((cfg_pa, _)) = cfg else { return };
+    // Configure Root Bridge pci@1,0 (Bus 0 Dev 1 Fn 0 -> ECAM + 0x8000): primary=0, sec=1, sub=1.
+    if let Ok(rp) = mm::ioremap((cfg_pa as usize) + 0x8000, 0x1000) {
+        let rp_vid = rp.read32(PCI_VID_DID);
+        rp.write32(PCI_BUS_NUMBERS, 0x0001_0100);
+        let cmd = rp.read32(PCI_COMMAND);
+        rp.write32(PCI_COMMAND, cmd | 0x0006); // Memory Space + Bus Master
+        info!("apple-pcie: root bridge pci@1,0 VID:DID={:#010x}", rp_vid);
+    }
+
+    // Enumerate Bus 1 Dev 0 Fn 0 (ECAM + 0x10_0000): Broadcom BCM43455 Wi-Fi.
+    if let Ok(ep) = mm::ioremap((cfg_pa as usize) + 0x10_0000, 0x1000) {
+        let vd = ep.read32(PCI_VID_DID);
+        let vendor_id = (vd & 0xffff) as u16;
+        let device_id = ((vd >> 16) & 0xffff) as u16;
+        let class_rev = ep.read32(PCI_CLASS_REV);
+        let bar0_lo = ep.read32(PCI_BAR0) as u64;
+        let bar0_hi = ep.read32(PCI_BAR0 + 4) as u64;
+        let bar2_lo = ep.read32(PCI_BAR2) as u64;
+        let bar2_hi = ep.read32(PCI_BAR2 + 4) as u64;
+        let bar0 = ((bar0_hi << 32) | (bar0_lo & !0xf)) as u64;
+        let bar2 = ((bar2_hi << 32) | (bar2_lo & !0xf)) as u64;
+        let cmd = ep.read32(PCI_COMMAND);
+        ep.write32(PCI_COMMAND, cmd | 0x0006);
+
+        let dev = WifiPciDevice {
+            vendor_id,
+            device_id,
+            class_rev,
+            bar0,
+            bar2,
+        };
+        let _ = WIFI_PCI.set(dev);
+        info!(
+            "apple-pcie: enumerated Wi-Fi {:04x}:{:04x} class={:#010x} BAR0={:#x} BAR2={:#x}",
+            vendor_id, device_id, class_rev, bar0, bar2
+        );
     }
 }

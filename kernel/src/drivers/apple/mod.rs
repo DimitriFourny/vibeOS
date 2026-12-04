@@ -5,6 +5,7 @@
 pub mod backlight;
 pub mod buttons;
 pub mod cpufreq;
+pub mod dart;
 pub mod dwc2;
 pub mod i2c;
 pub mod pcie;
