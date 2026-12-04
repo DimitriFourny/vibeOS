@@ -29,7 +29,9 @@ Nothing is flashed to NAND — vibeOS boots cleanly into RAM via `checkm8` → `
 | **Touchscreen** | Apple Z2 (`apple,n61-touchscreen`) | Working — firmware upload, T7000 touch clock, GPIO3 IRQ, multi-touch framing |
 | **Physical Buttons** | `gpio-keys` (`Home`, `Power`, `Vol+`, `Vol-`, `Mute`) | Working — wired to backlight, sleep/wake, Home & theme toggle |
 | **Watchdog Reboot** | Apple WDT (`apple,t7000-wdt`) | Working — clean SoC hardware reboot via `WD1` |
-| **USB Networking** | Synopsys DWC2 (`apple,t7000-dwc2`) | CDC-ECM Ethernet gadget (`05ac:4145`, `usb0` → `vibe-net` TCP/IP & SSH) |
+| **Hardware Entropy** | Apple A8 timing-jitter RNG (`apple/rng.rs`) | Working — SHA-256 `CNTVCT_EL0` jitter enables SSH-2 & TLS 1.3 without `virtio-rng` |
+| **USB Networking** | Synopsys DWC2 (`apple,t7000-dwc2`) | Verified High-Speed CDC-ECM Ethernet (`05ac:4145`, `usb0` → `vibe-net` TCP/IP & SSH) |
+| **PCIe & DART IOMMU** | Apple T7000 PCIe/DART (`apple/pcie.rs`) | Phase 1 — PMGR power-up & Broadcom `pci14e4,43ab` (`apple,tempranillo`) port1 link probe |
 | **Wall Clock** | `rtc.rs` (`wall=` + `hosttz=` bootargs / PL031) | Working — real local date and time |
 
 ### Physical Button Controls on iPhone 6
@@ -44,18 +46,24 @@ Nothing is flashed to NAND — vibeOS boots cleanly into RAM via `checkm8` → `
 When running on a portrait display (`height > width`), the compositor automatically switches from the desktop shell to **Phone Mode** (`scale=200` → `375×667` logical pt, exact iPhone 6 `@2x` Retina):
 
 - **Top Status Bar** — real local clock, active app title, live CPU/RAM mini-meters, and Quick Settings / Power menu.
-- **Always-On Touch Home Screen** — hero clock & date, hardware status badge, and a **3×3 squircle app grid** for all 9 GUI apps (*About, Widgets, Terminal, Agent, Files, Editor, Calculator, System Monitor, Settings*).
-- **Auto-Maximized Single-App Windowing** — apps automatically fill the work area between the status bar and bottom navigation bar.
+- **Always-On Touch Home Screen** — hero clock & date, hardware status badge, and a **3×4 squircle app grid** for all 12 GUI apps (*About, Widgets, Terminal, Agent, Files, Editor, Calculator, System Monitor, Settings, Photos, Arcade, Browser*).
+- **Frameless Edge-to-Edge Windowing + Touch Swipe-to-Scroll** — maximized apps fill the entire work area without redundant desktop title bars (+76 px extra vertical space), and vertical finger swipes scroll any app smoothly without stray clicks.
 - **Floating Bottom Navigation Bar** — 4 large touch targets: **Home**, **Apps** (switcher + open-window badge), **Keys** (keyboard toggle), and **Close / Power**.
-- **Built-In On-Screen Touch Keyboard (OSK)** — two layers (`ABC` and `123`/symbols), one-shot `Shift` and `Ctrl` (for `Ctrl+C`/`Ctrl+D` in Terminal), arrow keys, `Tab`, `Del`, and `Enter`. Opening the keyboard automatically resizes the active app above it so prompts and text fields stay visible.
+- **Built-In On-Screen Touch Keyboard (OSK)** — two layers (`ABC` and `123`/symbols including `Esc`, `|`, `~`), one-shot `Shift` and `Ctrl` (for `Ctrl+C`/`Ctrl+D` in Terminal), arrow keys, `Tab`, `Del`, and `Enter`. Opening the keyboard automatically resizes the active app above it so prompts and text fields stay visible.
+
+### Native Pure-Rust Mobile Apps Added for iPhone 6
+
+- **Browser (`/bin/browser`)** — Fast, memory-safe, security-first GUI web browser: HTTPS-first **TLS 1.3 + X.509** certificate verification (111 Mozilla roots), **zero JavaScript** (immune to JS/DOM exploits), zero cookies/trackers, SSRF/private-IP refusal, streaming gzip, one-tap bookmarks, and clickable links.
+- **Photos (`/bin/viewer`)** — Native pure-Rust image gallery & decoder supporting **PNG** (via `vibe-flate` + all 5 scanline filters), **Baseline JPEG** (fixed-point integer IDCT, no `libm`), **BMP**, and **PPM**, with `Fit / 1:1 / 2x` touch zoom.
+- **Arcade (`/bin/arcade`)** — Pure-Rust **CHIP-8** retro emulator with a Game Boy-style **touch gamepad** (D-Pad + A/B, 3 retro palettes) and 3 built-in playable ROMs (*Breakout*, *Pong*, *IBM Demo*) plus `.ch8` file loading.
 
 ---
 
 ## How Light It Is
 
-- **Zero third-party crates** — kernel, libraries, 42 user programs, and build tool depend only on Rust `core` / `alloc` (and `std` on host).
-- **Compressed kernel (`n61/Image.gz`)**: ~434 KiB (uncompressed ~823 KiB).
-- **Full system image (`system.img`)**: ~10.8 MiB (42 userland programs, TrueType fonts, CA roots, Z2 touch firmware).
+- **Zero third-party crates** — kernel, libraries, 45 user programs, and build tool depend only on Rust `core` / `alloc` (and `std` on host).
+- **Compressed kernel (`n61/Image.gz`)**: ~437 KiB (uncompressed ~827 KiB).
+- **Full system image (`system.img`)**: ~12.5 MiB (45 userland programs, TrueType fonts, CA roots, Z2 touch firmware, sample gallery images).
 - **Tickless & damage-tracked** — idle CPUs sleep in `wfi`; compositor redraws only damaged rectangles.
 
 ### Desktop Mode (QEMU `virt`)
@@ -73,8 +81,8 @@ Desktop mode remains 100% intact on landscape screens and QEMU:
 ### Build for iPhone 6 (`n61`)
 
 ```sh
-# 1. Run host unit & compositor tests (including 750x1334 phone-mode + OSK tests)
-cargo test -p vibe-proto -p vibe-wm
+# 1. Run host unit & compositor tests (including 750x1334 phone-mode, PNG/JPEG, CHIP-8, and Browser tests)
+cargo test -p vibe-proto -p vibe-wm -p viewer -p arcade -p browser
 
 # 2. Build release kernel + userland system.img
 cargo xtask build --release
