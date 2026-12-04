@@ -27,6 +27,7 @@ const GRXSTSP: usize = 0x020;
 const GRXFSIZ: usize = 0x024;
 const GNPTXFSIZ: usize = 0x028;
 const GSNPSID: usize = 0x040;
+const GHWCFG3: usize = 0x04c;
 const DIEPTXF1: usize = 0x104;
 const DIEPTXF2: usize = 0x108;
 
@@ -55,9 +56,11 @@ const GAHBCFG_DMAEN: u32 = 1 << 5;
 const GUSBCFG_FDMOD: u32 = 1 << 30;
 const GUSBCFG_FHMOD: u32 = 1 << 29;
 
+const GRSTCTL_CSFTRST: u32 = 1 << 0;
 const GRSTCTL_RXFFLSH: u32 = 1 << 4;
 const GRSTCTL_TXFFLSH: u32 = 1 << 5;
 const GRSTCTL_TXFNUM_ALL: u32 = 0x10 << 6;
+const GRSTCTL_AHBIDLE: u32 = 1 << 31;
 
 const GINT_RXFLVL: u32 = 1 << 4;
 const GINT_USBRST: u32 = 1 << 12;
@@ -66,6 +69,8 @@ const GINT_IEPINT: u32 = 1 << 18;
 const GINT_OEPINT: u32 = 1 << 19;
 
 const DCTL_SFTDISCON: u32 = 1 << 1;
+const DCTL_CGNPINNAK: u32 = 1 << 8;
+const DCTL_CGOUTNAK: u32 = 1 << 10;
 
 const EPCTL_EPENA: u32 = 1 << 31;
 const EPCTL_SETD0PID: u32 = 1 << 28;
@@ -268,15 +273,17 @@ impl AppleDwc2Net {
     }
 
     fn arm_ep1_out(&self, mps: u16) {
-        // Arm up to 4 packets (2048 B at HS, 256 B at FS) so an entire Ethernet frame arrives smoothly.
-        let max_xfer = (mps as u32) * 4;
-        self.regs.write32(doeptsiz(1), (4 << 19) | max_xfer);
+        self.regs.write32(doeptsiz(1), (1 << 19) | (mps as u32));
         let ctl = EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (2 << 18) | (mps as u32);
         self.regs.write32(doepctl(1), ctl);
     }
 
     fn enable_data_eps(&self, inner: &mut Dwc2Inner) {
         let mps = inner.bulk_mps;
+        // Ensure Global IN/OUT NAK bits are clear so bulk tokens are ACKed.
+        let dctl = self.regs.read32(DCTL);
+        self.regs
+            .write32(DCTL, dctl | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
         // Clear any latched EP1/EP2 interrupts before enabling.
         self.regs.write32(diepint(1), 0xffff_ffff);
         self.regs.write32(diepint(2), 0xffff_ffff);
@@ -291,15 +298,24 @@ impl AppleDwc2Net {
             diepctl(2),
             EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (2 << 22) | (3 << 18) | 16,
         );
-        // EP1 OUT: Bulk (type 2), active, DATA0, armed immediately
-        let max_xfer = (mps as u32) * 4;
-        self.regs.write32(doeptsiz(1), (4 << 19) | max_xfer);
+        // EP1 OUT: 2-step activation per DWC2 databook (activate + DATA0 first, then arm).
         self.regs.write32(
             doepctl(1),
-            EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | EPCTL_SETD0PID | (2 << 18) | (mps as u32),
+            EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (2 << 18) | (mps as u32),
         );
+        self.arm_ep1_out(mps);
         // Enable EP0 + EP1 IN/OUT interrupts
         self.regs.write32(DAINTMSK, (1 << 0) | (1 << 1) | (1 << 16) | (1 << 17));
+        inner.ep1_tx_busy = false;
+        inner.ep1_need_zlp = false;
+        inner.rx_accum.clear();
+    }
+
+    fn disable_data_eps(&self, inner: &mut Dwc2Inner) {
+        for reg in [diepctl(1), diepctl(2), doepctl(1)] {
+            let v = self.regs.read32(reg);
+            self.regs.write32(reg, (v & !EPCTL_EPENA) | EPCTL_SNAK);
+        }
         inner.ep1_tx_busy = false;
         inner.ep1_need_zlp = false;
         inner.rx_accum.clear();
@@ -397,9 +413,10 @@ impl AppleDwc2Net {
             (0x00, 0x09) => {
                 // SET_CONFIGURATION
                 inner.configured = (w_val & 0xff) != 0;
-                if inner.configured {
-                    self.enable_data_eps(inner);
-                }
+                inner.alt_setting = 0;
+                self.link_up.store(false, Ordering::Release);
+                self.disable_data_eps(inner);
+                wake_net = true;
                 self.ep0_send_zlp(inner);
             }
             (0x00, 0x0a) => {
@@ -415,9 +432,40 @@ impl AppleDwc2Net {
                     let up = inner.alt_setting == 1;
                     if up {
                         self.enable_data_eps(inner);
+                    } else {
+                        self.disable_data_eps(inner);
                     }
                     self.link_up.store(up, Ordering::Release);
                     wake_net = true;
+                }
+                self.ep0_send_zlp(inner);
+            }
+            (0x00, 0x01) => {
+                // CLEAR_FEATURE
+                if w_val == 0 {
+                    // ENDPOINT_HALT: clear STALL, reset DATA0 PID
+                    let mps = inner.bulk_mps;
+                    match w_idx & 0xff {
+                        0x81 => {
+                            let v = self.regs.read32(diepctl(1));
+                            self.regs
+                                .write32(diepctl(1), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
+                        }
+                        0x01 => {
+                            let v = self.regs.read32(doepctl(1));
+                            self.regs
+                                .write32(doepctl(1), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
+                            if self.link_up.load(Ordering::Acquire) {
+                                self.arm_ep1_out(mps);
+                            }
+                        }
+                        0x82 => {
+                            let v = self.regs.read32(diepctl(2));
+                            self.regs
+                                .write32(diepctl(2), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
+                        }
+                        _ => {}
+                    }
                 }
                 self.ep0_send_zlp(inner);
             }
@@ -462,6 +510,9 @@ impl AppleDwc2Net {
                 inner.ep1_need_zlp = false;
                 inner.rx_accum.clear();
                 self.link_up.store(false, Ordering::Release);
+                let dctl = self.regs.read32(DCTL);
+                self.regs
+                    .write32(DCTL, dctl | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
                 self.regs.write32(DAINTMSK, (1 << 0) | (1 << 16));
                 self.regs.write32(DIEPMSK, EPINT_XFERCOMPL);
                 self.regs.write32(DOEPMSK, EPINT_XFERCOMPL | EPINT_SETUP);
@@ -527,7 +578,9 @@ impl AppleDwc2Net {
                 }
             }
 
-            if (pending & GINT_OEPINT) != 0 {
+            // Re-read GINTSTS after draining RXFLVL so DOEPINT.XFERCOMPL is handled immediately.
+            let oep_pending = ((pending | (self.regs.read32(GINTSTS) & msk)) & GINT_OEPINT) != 0;
+            if oep_pending {
                 let daint = self.regs.read32(DAINT) >> 16;
                 if (daint & (1 << 0)) != 0 {
                     let o0 = self.regs.read32(doepint(0));
@@ -678,25 +731,59 @@ pub fn init() {
 
     let snpsid = regs.read32(GSNPSID);
 
-    // 1. Soft-disconnect while reconfiguring device mode & FIFOs.
+    // 1. Soft-disconnect while resetting core and reconfiguring device mode & FIFOs.
     regs.write32(GINTMSK, 0);
     regs.write32(DAINTMSK, 0);
     let dctl = regs.read32(DCTL);
     regs.write32(DCTL, dctl | DCTL_SFTDISCON);
+    let saved_gusbcfg = regs.read32(GUSBCFG);
 
-    // 2. Force Device Mode (preserving iBoot's PHY interface bits) and Slave/PIO mode.
-    let gusbcfg = (regs.read32(GUSBCFG) & !GUSBCFG_FHMOD) | GUSBCFG_FDMOD;
+    // Core Soft Reset so any prior iBoot/Orchard DMA or endpoint NAK state is cleanly cleared.
+    let wait_ahb_1 = time::now_ns() + 10_000_000;
+    while (regs.read32(GRSTCTL) & GRSTCTL_AHBIDLE) == 0 && time::now_ns() < wait_ahb_1 {
+        core::hint::spin_loop();
+    }
+    regs.write32(GRSTCTL, GRSTCTL_CSFTRST);
+    let wait_rst = time::now_ns() + 10_000_000;
+    while (regs.read32(GRSTCTL) & GRSTCTL_CSFTRST) != 0 && time::now_ns() < wait_rst {
+        core::hint::spin_loop();
+    }
+    let wait_ahb_2 = time::now_ns() + 10_000_000;
+    while (regs.read32(GRSTCTL) & GRSTCTL_AHBIDLE) == 0 && time::now_ns() < wait_ahb_2 {
+        core::hint::spin_loop();
+    }
+
+    // 2. Restore PHY interface bits, Force Device Mode, wait 25 ms per DWC2 databook, and set PIO mode.
+    let gusbcfg = (saved_gusbcfg & !GUSBCFG_FHMOD) | GUSBCFG_FDMOD;
     regs.write32(GUSBCFG, gusbcfg);
+    let wait_fd = time::now_ns() + 25_000_000;
+    while time::now_ns() < wait_fd {
+        core::hint::spin_loop();
+    }
     let gahbcfg = (regs.read32(GAHBCFG) & !GAHBCFG_DMAEN) | GAHBCFG_GLBLINTRMSK;
     regs.write32(GAHBCFG, gahbcfg);
 
-    // 3. Configure High-Speed device mode and RX/TX FIFO partitioning (total = 1024 words).
+    // 3. Configure High-Speed device mode, clear global NAKs while staying soft-disconnected, and size FIFOs.
     let dcfg = (regs.read32(DCFG) & !0x7ff) | (1 << 2); // High Speed (0), NZSTSOUTHSHK
     regs.write32(DCFG, dcfg);
-    regs.write32(GRXFSIZ, 512);                 // 0..512   (2048 B RX FIFO)
-    regs.write32(GNPTXFSIZ, (64 << 16) | 512);  // 512..576 (256 B EP0 TX)
-    regs.write32(DIEPTXF1, (416 << 16) | 576);  // 576..992 (1664 B EP1 Bulk TX >= 1536 B MTU)
-    regs.write32(DIEPTXF2, (32 << 16) | 992);   // 992..1024 (128 B EP2 Int TX)
+    regs.write32(
+        DCTL,
+        (regs.read32(DCTL) & !0x7ff) | DCTL_SFTDISCON | DCTL_CGOUTNAK | DCTL_CGNPINNAK,
+    );
+    let dfifo = ((regs.read32(GHWCFG3) >> 16) & 0xffff).max(512);
+    if dfifo >= 1024 {
+        regs.write32(GRXFSIZ, 512);                 // 0..512   (2048 B RX FIFO)
+        regs.write32(GNPTXFSIZ, (64 << 16) | 512);  // 512..576 (256 B EP0 TX)
+        regs.write32(DIEPTXF1, (416 << 16) | 576);  // 576..992 (1664 B EP1 Bulk TX >= 1536 B MTU)
+        regs.write32(DIEPTXF2, (32 << 16) | 992);   // 992..1024 (128 B EP2 Int TX)
+    } else {
+        let ep1_tx = dfifo.saturating_sub(352).max(64);
+        let ep2_start = 320 + ep1_tx;
+        regs.write32(GRXFSIZ, 256);
+        regs.write32(GNPTXFSIZ, (64 << 16) | 256);
+        regs.write32(DIEPTXF1, (ep1_tx << 16) | 320);
+        regs.write32(DIEPTXF2, (32 << 16) | ep2_start);
+    }
 
     let dev = crate::drivers::virtio::leak(AppleDwc2Net {
         regs,
@@ -736,7 +823,7 @@ pub fn init() {
 
     net::register(dev);
     info!(
-        "apple-dwc2: CDC-ECM Ethernet gadget active at {:#x} (SNPSID {:#010x}, usb0 05ac:4145)",
-        pa, snpsid
+        "apple-dwc2: CDC-ECM Ethernet gadget active at {:#x} (SNPSID {:#010x}, dfifo={}, usb0 05ac:4145)",
+        pa, snpsid, dfifo
     );
 }
