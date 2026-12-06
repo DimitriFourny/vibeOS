@@ -88,6 +88,18 @@ fn enable_phandle(phandle: u32, depth: usize) {
     }
 }
 
+/// Raw PS register of the first PMGR domain `node`'s `power-domains` names, without changing it.
+pub fn read_node_state(node: &Node<'_>) -> Option<u32> {
+    let pmgr = PMGR.get()?;
+    let ph = node.prop_u32("power-domains")?;
+    let reg = dtb::get().find_phandle(ph)?.prop("reg")?;
+    let off = u32::from_be_bytes(reg.get(..4)?.try_into().ok()?) as usize;
+    if off + 4 > pmgr.len {
+        return None;
+    }
+    Some(pmgr.regs.read32(off))
+}
+
 /// Enables all PMGR power domains referenced by `node`'s `power-domains` property.
 pub fn enable_node_power(node: &Node<'_>) {
     if PMGR.get().is_none() {

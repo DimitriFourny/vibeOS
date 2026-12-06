@@ -1203,6 +1203,12 @@ pub mod info {
     pub const CMDLINE: u32 = 19;
     /// `SYS_INFO`: `MemInfo` (physical memory and the kernel heap in detail).
     pub const MEMORY: u32 = 20;
+    /// `SYS_INFO`: non-destructive kernel log snapshot (UTF-8, no terminator), oldest first,
+    /// followed by loss counters. Copies up to `len` bytes; returns this snapshot's full size.
+    /// Only enabled kernel log levels are retained; userspace console output is excluded.
+    pub const KLOG: u32 = 21;
+    /// Upper bound including the 64 KiB ring and its textual loss counters.
+    pub const KLOG_MAX: usize = 64 * 1024 + 256;
 }
 
 /// Exit codes the kernel assigns.

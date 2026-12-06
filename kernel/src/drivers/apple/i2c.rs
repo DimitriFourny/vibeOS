@@ -118,11 +118,8 @@ pub fn init() {
         warn!("apple-i2c: no I2C0 node");
     }
     if let Some(b1) = init_controller("/soc/i2c@20a111000", "I2C1", false) {
+        // The SN2400 charger on this bus is probed by `sn2400`.
         let _ = I2C1.set(b1);
-        // Probe SN2400 charger at 0x75 on I2C1 (read chip/status reg 0x00).
-        if let Some(v) = read_reg8_on(I2C1.get().unwrap(), 0x75, 0x00) {
-            info!("apple-i2c: I2C1 charger@75 online (reg0={:#04x})", v);
-        }
     }
 }
 
@@ -236,6 +233,10 @@ fn fail(bus: &I2cBus, what: &str, addr: u8, status: u32) -> bool {
 /// Writes `data` bytes to 7-bit I2C `addr`, then STOP.
 pub fn write(addr: u8, data: &[u8]) -> bool {
     let Some(bus) = bus() else { return false };
+    write_on(bus, addr, data)
+}
+
+fn write_on(bus: &I2cBus, addr: u8, data: &[u8]) -> bool {
     let Some((last, head)) = data.split_last() else {
         return false;
     };
@@ -297,6 +298,16 @@ pub fn write_read(addr: u8, tx: &[u8], rx: &mut [u8]) -> bool {
 pub fn read_reg8(addr: u8, reg: u8) -> Option<u8> {
     let mut b = [0u8; 1];
     write_read(addr, &[reg], &mut b).then_some(b[0])
+}
+
+/// `read_reg8` on I2C1 (the SN2400 charger; the iPad Air 2's speaker amplifiers).
+pub fn read_reg8_i2c1(addr: u8, reg: u8) -> Option<u8> {
+    read_reg8_on(I2C1.get()?, addr, reg)
+}
+
+/// `write_reg8` on I2C1 (the SN2400 charger; the iPad Air 2's speaker amplifiers).
+pub fn write_reg8_i2c1(addr: u8, reg: u8, val: u8) -> bool {
+    I2C1.get().is_some_and(|bus| write_on(bus, addr, &[reg, val]))
 }
 
 pub fn write_reg8(addr: u8, reg: u8, val: u8) -> bool {

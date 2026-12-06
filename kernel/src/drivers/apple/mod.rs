@@ -1,24 +1,31 @@
-//! Apple Silicon (T7000 / iPhone 6 `n61`) platform drivers.
+//! Apple Silicon (T7000 / iPhone 6 `n61`, T7001 / iPad Air 2 `j81`) platform drivers.
 //!
 //! All drivers probe strictly via device-tree `compatible` strings and are no-ops on QEMU.
 
+pub mod audio_probe;
 pub mod backlight;
 pub mod buttons;
 pub mod cpufreq;
 pub mod dart;
 pub mod dwc2;
 pub mod i2c;
+pub mod max98721;
+pub mod mca;
+pub mod nco;
 pub mod pcie;
 pub mod pinctrl;
 pub mod pmgr;
 pub mod rng;
+pub mod sio;
+pub mod sn2400;
 pub mod spi;
 pub mod wdt;
 pub mod z2;
 
 /// Early Apple hardware bring-up (before `net` and `proc`):
 /// PMGR power domains, CPUFreq boost, entropy source, watchdog, backlight, GPIO/pinctrl,
-/// physical buttons, I2C0/I2C1, SPI2, and USB DWC2 `usb0`.
+/// physical buttons, I2C0/I2C1, the SN2400 charger monitor, SPI2, USB DWC2 `usb0`, PCIe, and the
+/// read-only audio probe.
 pub fn init_early() {
     pmgr::init();
     cpufreq::init();
@@ -28,13 +35,18 @@ pub fn init_early() {
     pinctrl::init();
     buttons::init();
     i2c::init();
+    sn2400::init();
     spi::init();
     dwc2::init();
     pcie::init();
+    audio_probe::init();
 }
 
 /// Late Apple hardware bring-up (after `proc` / `fs::init`, once `initrd` is mounted):
-/// Apple Z2 touchscreen (loads `/lib/firmware/apple/n61-fwstart.z2fw` from initrd).
+/// Apple Z2 touchscreen (loads `/lib/firmware/apple/n61-fwstart.z2fw` from initrd), SmartIO, and
+/// the opt-in MCA3 speaker test tone (`audiotest`).
 pub fn init_late() {
     z2::init();
+    sio::init();
+    mca::init();
 }

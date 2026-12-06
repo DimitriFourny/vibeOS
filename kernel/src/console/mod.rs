@@ -121,6 +121,148 @@ pub enum Level {
 }
 
 static MAX_LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+
+// Independent of the UART transmit queue: retained even with no UART and after fbcon handover.
+// Formatting and allocation happen outside the lock. Writers never wait for this lock (including
+// in IRQ context); contention is counted instead. No user console bytes enter this buffer.
+const KLOG_BYTES: usize = 64 * 1024;
+static KLOG: SpinLock<LogRing<KLOG_BYTES>> = SpinLock::new(LogRing::new());
+static KLOG_CONTENDED: AtomicU64 = AtomicU64::new(0);
+
+struct LogRing<const N: usize> {
+    bytes: [u8; N],
+    head: usize,
+    len: usize,
+    overwritten: u64,
+    truncated: u64,
+}
+
+impl<const N: usize> LogRing<N> {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            head: 0,
+            len: 0,
+            overwritten: 0,
+            truncated: 0,
+        }
+    }
+
+    fn push(&mut self, line: &[u8], truncated: bool) {
+        assert!(line.len() <= N);
+        // Evict whole physical lines so a snapshot never starts inside a UTF-8 character.
+        while N - self.len < line.len() {
+            while self.len != 0 {
+                let byte = self.bytes[self.head];
+                self.head = (self.head + 1) % N;
+                self.len -= 1;
+                if byte == b'\n' {
+                    break;
+                }
+            }
+            self.overwritten = self.overwritten.saturating_add(1);
+        }
+        let tail = (self.head + self.len) % N;
+        let first = line.len().min(N - tail);
+        self.bytes[tail..tail + first].copy_from_slice(&line[..first]);
+        self.bytes[..line.len() - first].copy_from_slice(&line[first..]);
+        self.len += line.len();
+        self.truncated = self.truncated.saturating_add(u64::from(truncated));
+    }
+
+    fn copy_into(&self, out: &mut [u8]) -> usize {
+        let n = self.len.min(out.len());
+        let first = n.min(N - self.head);
+        out[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
+        out[first..n].copy_from_slice(&self.bytes[..n - first]);
+        n
+    }
+}
+
+fn retain_log(level: Level, text: &LineBuf) {
+    let mut prefix = LineBuf {
+        b: [0; LINE_BUF],
+        n: 0,
+        len: 0,
+    };
+    let _ = header(&mut prefix, level);
+    let mut line = [0; LINE_BUF * 2 + 16];
+    line[..prefix.n].copy_from_slice(&prefix.b[..prefix.n]);
+    line[prefix.n..prefix.n + text.n].copy_from_slice(&text.b[..text.n]);
+    let mut n = prefix.n + text.n;
+    let truncated = text.len > text.n;
+    if truncated {
+        let suffix = b" [truncated]\n";
+        line[n..n + suffix.len()].copy_from_slice(suffix);
+        n += suffix.len();
+    }
+    if let Some(mut ring) = KLOG.try_lock() {
+        ring.push(&line[..n], truncated);
+    } else {
+        KLOG_CONTENDED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Non-destructive snapshot, oldest retained line first, followed by loss counters.
+/// Thread context only. Allocate before locking; release before formatting or usercopy.
+pub fn klog_snapshot() -> alloc::vec::Vec<u8> {
+    let mut bytes = alloc::vec![0; KLOG_BYTES];
+    let (n, overwritten, truncated) = {
+        let ring = KLOG.lock();
+        (ring.copy_into(&mut bytes), ring.overwritten, ring.truncated)
+    };
+    bytes.truncate(n);
+    let counters = alloc::format!(
+        "[klog] overwritten_lines={} contended_records={} truncated_records={}\n",
+        overwritten,
+        KLOG_CONTENDED.load(Ordering::Relaxed),
+        truncated
+    );
+    bytes.extend_from_slice(counters.as_bytes());
+    bytes
+}
+
+crate::ktest!(
+    fn klog_wrap_preserves_lines_and_reads_do_not_consume() {
+        let mut ring = LogRing::<12>::new();
+        ring.push(b"one\n", false);
+        ring.push(b"two\n", false);
+        ring.push(b"three\n", true);
+        let mut first = [0; 12];
+        let n = ring.copy_into(&mut first);
+        assert_eq!(&first[..n], b"two\nthree\n");
+        assert_eq!(ring.overwritten, 1);
+        assert_eq!(ring.truncated, 1);
+        let mut second = [0; 12];
+        assert_eq!(ring.copy_into(&mut second), n);
+        assert_eq!(first, second);
+        let mut short = [0; 3];
+        assert_eq!(ring.copy_into(&mut short), 3);
+        assert_eq!(&short, b"two");
+    }
+);
+
+crate::ktest!(
+    fn klog_retains_without_uart_and_counts_contention() {
+        // Exercise the independent backend without changing the running console's UART or fbcon.
+        let mut text = LineBuf {
+            b: [0; LINE_BUF],
+            n: 0,
+            len: 0,
+        };
+        let _ = text.write_str("klog-retention-marker\n");
+        retain_log(Level::Info, &text);
+        let bytes = klog_snapshot();
+        assert!(bytes.windows(22).any(|w| w == b"klog-retention-marker\n"));
+        let held = KLOG.lock();
+        let before = KLOG_CONTENDED.load(Ordering::Relaxed);
+        retain_log(Level::Warn, &text);
+        let after = KLOG_CONTENDED.load(Ordering::Relaxed);
+        drop(held);
+        assert!(after > before);
+    }
+);
+
 static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
     uart: None,
     ring: [0; TX_RING],
@@ -959,6 +1101,9 @@ fn emit(level: Option<Level>, args: fmt::Arguments) {
     let _ = text.write_fmt(args);
     if level.is_some() {
         let _ = text.write_str("\n");
+    }
+    if let Some(level) = level {
+        retain_log(level, &text);
     }
     fbcon::write_bytes(&text.b[..text.n]);
     let (body, need) = if text.len <= LINE_BUF {

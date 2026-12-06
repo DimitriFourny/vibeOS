@@ -1,0 +1,3 @@
+#!/bin/sh
+# Use the shell's system-information command, including its pipeline/redirection support.
+dmesg "$@"
