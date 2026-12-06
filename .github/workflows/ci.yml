@@ -1,0 +1,112 @@
+# CI: lint (fmt + clippy on every target the repo builds), host tests of the pure libraries,
+# and the full QEMU suite (`cargo xtask test --tcg`). Toolchain comes from rust-toolchain.toml
+# via rustup; only official actions are used (checkout, cache, upload-artifact).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: lint-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: lint-${{ runner.os }}-
+      - name: rustfmt
+        run: cargo fmt --all --check
+      # Not -D warnings: the tree is not clippy-clean yet (see the warnings in the log).
+      - name: clippy (kernel)
+        run: cargo clippy -p vibe-kernel --target aarch64-unknown-none-softfloat
+      - name: clippy (bootloader)
+        run: cargo clippy -p vibe-efi --target aarch64-unknown-uefi
+      - name: clippy (userspace)
+        run: cargo clippy --workspace --exclude vibe-kernel --exclude vibe-efi --exclude xtask --target aarch64-unknown-none
+      - name: clippy (host crates)
+        run: >
+          cargo clippy --all-targets
+          -p vibe-abi -p vibe-fdt -p vibe-gfx -p vibe-ui -p vibe-wm -p vibe-term -p vibe-proto
+          -p vibe-fs -p vibe-net -p vibe-http -p vibe-json -p vibe-html -p vibe-agent
+          -p vibe-crypto -p vibe-ssh -p vibe-tls -p vibe-flate -p vibe-archive -p vibe-text
+          -p sh -p gzip -p tar -p unzip -p xtask
+
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: host-tests-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: host-tests-${{ runner.os }}-
+      # vibe-rt is left out: its inline asm is aarch64-only, so it does not build for the x86_64 runner.
+      - name: cargo test (pure libraries)
+        run: >
+          cargo test
+          -p vibe-gfx -p vibe-ui -p vibe-wm -p vibe-term -p vibe-proto -p vibe-fs -p vibe-net
+          -p vibe-http -p vibe-json -p vibe-html -p vibe-agent -p vibe-crypto -p vibe-ssh
+          -p vibe-tls -p vibe-flate -p vibe-archive -p vibe-text
+          -p sh -p gzip -p tar -p unzip
+
+  qemu-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU and the trust store
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm ca-certificates openssl openssh-client
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: qemu-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: qemu-${{ runner.os }}-
+      - name: cargo xtask test --tcg
+        run: |
+          mkdir -p target/ci
+          set -o pipefail
+          timeout --signal=TERM --kill-after=60 75m cargo xtask test --tcg 2>&1 | tee target/ci/xtask-test.log
+      - name: Upload the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-suite-logs
+          path: |
+            target/ci/xtask-test.log
+            target/e2e/*.log
+          if-no-files-found: ignore
+          retention-days: 14
