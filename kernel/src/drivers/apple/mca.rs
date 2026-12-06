@@ -201,9 +201,12 @@ impl Wiring {
             return None;
         }
 
-        super::pmgr::enable_node_power(&node);
-        super::pmgr::enable_node_power(&nco_node);
-        super::pmgr::enable_node_power(&sw_node);
+        for n in [&node, &nco_node, &sw_node] {
+            if let Err(e) = super::pmgr::power_on(n) {
+                warn!("apple-mca: power-on failed: {:?}", e);
+                return None;
+            }
+        }
         let mca = map_node(&node, "mca")?;
         let switch = map_node(&sw_node, "i2s-switch")?;
         let nco = Nco::from_node(&nco_node)?;

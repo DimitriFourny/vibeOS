@@ -88,7 +88,10 @@ pub fn init() {
         warn!("apple-bl: backlight node has no reg");
         return;
     };
-    super::pmgr::enable_node_power(&node);
+    if let Err(e) = super::pmgr::power_on(&node) {
+        warn!("apple-bl: power-on failed: {:?}", e);
+        return;
+    }
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x1000)) else {
         warn!("apple-bl: ioremap {:#x} failed", pa);
         return;

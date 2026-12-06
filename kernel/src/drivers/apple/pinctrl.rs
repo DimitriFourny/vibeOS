@@ -105,7 +105,10 @@ pub fn init() {
         warn!("apple-pinctrl: missing reg");
         return;
     };
-    super::pmgr::enable_node_power(&node);
+    if let Err(e) = super::pmgr::power_on(&node) {
+        warn!("apple-pinctrl: power-on failed: {:?}", e);
+        return;
+    }
     let map_len = (len as usize).max(0x1000);
     let Ok(regs) = mm::ioremap(pa as usize, map_len) else {
         warn!("apple-pinctrl: ioremap {:#x} failed", pa);

@@ -140,13 +140,6 @@ pub fn power_on(node: &Node<'_>) -> Result<(), PowerError> {
     Ok(())
 }
 
-/// deprecated: use power_on
-pub fn enable_node_power(node: &Node<'_>) {
-    if let Err(err) = power_on(node) {
-        warn!("apple-pmgr: {} power-on failed: {:?}", node.name(), err);
-    }
-}
-
 #[cfg(feature = "selftest")]
 crate::ktest!(
     fn apple_pmgr_actual_state_decodes() {

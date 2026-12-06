@@ -41,7 +41,10 @@ pub fn init() {
     let Some((pa, len)) = node.reg().next() else {
         return;
     };
-    super::pmgr::enable_node_power(&node);
+    if let Err(e) = super::pmgr::power_on(&node) {
+        warn!("apple-dart: power-on failed: {:?}", e);
+        return;
+    }
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x2000)) else {
         warn!("apple-dart: ioremap {:#x} failed", pa);
         return;

@@ -656,7 +656,10 @@ pub fn init() {
     let fw_name = node.prop_str("firmware-name").unwrap_or(DEFAULT_FIRMWARE);
     info!("apple-sio: node at {:#x}, firmware {}", reg_pa, fw_name);
 
-    super::pmgr::enable_node_power(&node);
+    if let Err(e) = super::pmgr::power_on(&node) {
+        warn!("apple-sio: power-on failed: {:?}", e);
+        return;
+    }
     let Ok(regs) = mm::ioremap(reg_pa as usize, MAP_LEN) else {
         warn!("apple-sio: ioremap failed");
         return;
