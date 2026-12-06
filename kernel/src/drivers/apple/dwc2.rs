@@ -1342,7 +1342,10 @@ pub fn init() {
                 && child.reg().next() == Some((pa, len))
         })
     }) {
-        super::pmgr::enable_node_power(&bus);
+        if let Err(err) = super::pmgr::power_on(&bus) {
+            warn!("apple-dwc2: bus power-on failed: {:?}", err);
+            return;
+        }
     }
     if let Some(phy) = node
         .prop_u32("phys")
@@ -1354,9 +1357,15 @@ pub fn init() {
                 .and_then(|(_, path)| fdt.find_path(path))
         })
     {
-        super::pmgr::enable_node_power(&phy);
+        if let Err(err) = super::pmgr::power_on(&phy) {
+            warn!("apple-dwc2: PHY power-on failed: {:?}", err);
+            return;
+        }
     }
-    super::pmgr::enable_node_power(&node);
+    if let Err(err) = super::pmgr::power_on(&node) {
+        warn!("apple-dwc2: controller power-on failed: {:?}", err);
+        return;
+    }
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x10000)) else {
         warn!("apple-dwc2: ioremap {:#x} failed", pa);
         return;

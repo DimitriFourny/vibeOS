@@ -75,8 +75,11 @@ pub fn init() {
         return;
     };
 
+    if let Err(err) = super::pmgr::power_on(&pcie) {
+        warn!("apple-pcie: power-on failed: {:?}", err);
+        return;
+    }
     super::dart::init();
-    super::pmgr::enable_node_power(&pcie);
 
     // Extract Wi-Fi board metadata and GPIOs from DTB.
     let mut perst_gpio: Option<(u32, bool)> = None;

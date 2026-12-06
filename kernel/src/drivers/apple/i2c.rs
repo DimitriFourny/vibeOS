@@ -94,7 +94,7 @@ fn bus() -> Option<&'static I2cBus> {
 
 fn init_controller(index: usize, name: &str) -> Option<I2cBus> {
     let fdt = dtb::get();
-    let (node, platform) = PLATFORMS.iter().find_map(|platform| {
+    let Some((node, platform)) = PLATFORMS.iter().find_map(|platform| {
         fdt.find_compatible(platform.compatible)
             .find(|node| {
                 node.reg()
@@ -102,12 +102,20 @@ fn init_controller(index: usize, name: &str) -> Option<I2cBus> {
                     .is_some_and(|(pa, _)| pa == platform.controllers[index])
             })
             .map(|node| (node, platform))
-    })?;
+    }) else {
+        if index == 0 {
+            warn!("apple-i2c: no I2C0 node");
+        }
+        return None;
+    };
     let Some((pa, len)) = node.reg().next() else {
         warn!("apple-i2c: {} has no reg", name);
         return None;
     };
-    super::pmgr::enable_node_power(&node);
+    if let Err(err) = super::pmgr::power_on(&node) {
+        warn!("apple-i2c: {} power-on failed: {:?}", name, err);
+        return None;
+    }
     let pins = apply_pinmux(&node);
     let Ok(regs) = mm::ioremap(pa as usize, (len as usize).max(0x1000)) else {
         warn!("apple-i2c: {} ioremap {:#x} failed", name, pa);
@@ -143,8 +151,6 @@ fn init_controller(index: usize, name: &str) -> Option<I2cBus> {
 pub fn init() {
     if let Some(b0) = init_controller(0, "I2C0") {
         let _ = I2C0.set(b0);
-    } else {
-        warn!("apple-i2c: no I2C0 node");
     }
     if let Some(b1) = init_controller(1, "I2C1") {
         // The SN2400 charger on this bus is probed by `sn2400`.
