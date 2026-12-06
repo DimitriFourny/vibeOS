@@ -16,6 +16,9 @@ pub struct AppleDart {
     pub bypass_supported: bool,
 }
 
+// Fallback for T7000 trees without a PCIe iommus link.
+const LEGACY_DART: &[(&str, &str)] = &[("apple,t7000-pcie", "/soc/iommu@602002000")];
+
 static PCIE_DART: Once<AppleDart> = Once::new();
 
 pub fn init() {
@@ -23,7 +26,16 @@ pub fn init() {
         return;
     }
     let fdt = dtb::get();
-    let Some(node) = fdt.find_path("/soc/iommu@602002000") else {
+    // Resolve the PCIe consumer's IOMMU, never an unrelated display/USB DART.
+    let Some(pcie) = fdt.find_compatible("apple,t7000-pcie").next() else {
+        return;
+    };
+    let Some(node) = pcie.prop_u32("iommus")
+        .and_then(|phandle| fdt.find_phandle(phandle))
+        .or_else(|| LEGACY_DART.iter().find(|(compat, _)| pcie.is_compatible(compat))
+            .and_then(|(_, path)| fdt.find_path(path)))
+        .filter(|node| node.is_compatible("apple,t7000-dart")
+            || node.is_compatible("apple,s5l8960x-dart")) else {
         return;
     };
     let Some((pa, len)) = node.reg().next() else {

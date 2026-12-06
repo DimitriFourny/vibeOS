@@ -46,6 +46,9 @@ pub struct WifiPciDevice {
     pub bar2: u64,
 }
 
+// Fallback when the Wi-Fi node is not nested under its root port.
+const LEGACY_PORTS: &[(&str, &str)] = &[("apple,t7000-pcie", "/soc/pcie@610000000/pci@1,0")];
+
 static WIFI_PCI: Once<WifiPciDevice> = Once::new();
 
 fn be32(b: &[u8], off: usize) -> Option<u32> {
@@ -78,7 +81,10 @@ pub fn init() {
     // Extract Wi-Fi board metadata and GPIOs from DTB.
     let mut perst_gpio: Option<(u32, bool)> = None;
     let mut wake_gpio: Option<(u32, bool)> = None;
-    if let Some(p1_node) = fdt.find_path("/soc/pcie@610000000/pci@1,0") {
+    if let Some(p1_node) = pcie.children().find(|port| {
+        port.children().any(|child| child.is_compatible("pci14e4,43ab"))
+    }).or_else(|| LEGACY_PORTS.iter().find(|(compat, _)| pcie.is_compatible(compat))
+        .and_then(|(_, path)| fdt.find_path(path))) {
         perst_gpio = p1_node.prop("reset-gpios").and_then(gpio_pin);
     }
     if let Some(wifi) = fdt.find_compatible("pci14e4,43ab").next() {

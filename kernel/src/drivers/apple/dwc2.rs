@@ -141,6 +141,21 @@ fn build_config_desc(bulk_mps: u16) -> [u8; 80] {
     ]
 }
 
+// Fallback for T7000 trees without a PHY reference.
+const LEGACY_USB_PHYS: &[(&str, &str)] = &[(
+    "apple,t7000-dwc2", "/soc/bus@20c000000/phy@20c000030",
+)];
+
+// Preserve the existing USB identity for this board.
+const USB_SERIALS: &[(&str, &str)] = &[("apple,t7000-dwc2", "n61-vibeos-01")];
+
+fn usb_serial() -> &'static str {
+    let fdt = dtb::get();
+    USB_SERIALS.iter()
+        .find(|(compatible, _)| fdt.find_compatible(compatible).next().is_some())
+        .map_or("vibeos-01", |(_, serial)| *serial)
+}
+
 fn build_string_desc(idx: u8) -> Option<Vec<u8>> {
     if idx == 0 {
         return Some(vec![4, 0x03, 0x09, 0x04]); // en-US
@@ -148,7 +163,7 @@ fn build_string_desc(idx: u8) -> Option<Vec<u8>> {
     let s = match idx {
         1 => "vibeOS",
         2 => "vibeOS iPhone 6 Ethernet",
-        3 => "n61-vibeos-01",
+        3 => usb_serial(),
         4 => "026E36310002", // Host-side MAC address for CDC-ECM
         _ => return None,
     };
@@ -717,10 +732,19 @@ pub fn init() {
     let Some((pa, len)) = node.reg().next() else {
         return;
     };
-    if let Some(bus) = fdt.find_path("/soc/bus@20c000000") {
+    // Power the containing bus before the PHY and controller. Locate the parent
+    // structurally so moving the USB complex does not change discovery.
+    if let Some(bus) = fdt.nodes().find(|parent| {
+        parent.children().any(|child| {
+            child.depth() == node.depth() && child.name() == node.name()
+                && child.reg().next() == Some((pa, len))
+        })
+    }) {
         super::pmgr::enable_node_power(&bus);
     }
-    if let Some(phy) = fdt.find_path("/soc/bus@20c000000/phy@20c000030") {
+    if let Some(phy) = node.prop_u32("phys").and_then(|phandle| fdt.find_phandle(phandle))
+        .or_else(|| LEGACY_USB_PHYS.iter().find(|(compat, _)| node.is_compatible(compat))
+            .and_then(|(_, path)| fdt.find_path(path))) {
         super::pmgr::enable_node_power(&phy);
     }
     super::pmgr::enable_node_power(&node);
