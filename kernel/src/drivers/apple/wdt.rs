@@ -15,14 +15,17 @@ const WD1_CTRL: usize = 0x1c;
 
 const CTRL_RESET_EN: u32 = 1 << 2;
 
+// Linux arch/arm64/boot/dts/apple/t7001.dtsi uses these same compatibles.
+// No distinct apple,t7001-wdt binding is confirmed; the WD1 layout is shared.
+const COMPATIBLES: &[&str] = &["apple,t7000-wdt", "apple,wdt"];
+
 static WDT: Once<MmioRegion> = Once::new();
 
 pub fn init() {
     let fdt = dtb::get();
-    let Some(node) = fdt
-        .find_compatible("apple,t7000-wdt")
-        .next()
-        .or_else(|| fdt.find_compatible("apple,wdt").next())
+    let Some(node) = COMPATIBLES
+        .iter()
+        .find_map(|compat| fdt.find_compatible(compat).next())
     else {
         return;
     };

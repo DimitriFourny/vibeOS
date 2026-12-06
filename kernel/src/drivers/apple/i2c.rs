@@ -8,9 +8,9 @@
 //! the 24 MHz reference, polled completion. Bit positions come from there; an earlier version
 //! had START and READ swapped, so no transaction ever reached a device.
 
+use crate::dtb::{self, Node};
 use crate::mm::{self, mmio::MmioRegion};
 use crate::sync::{Mutex, Once};
-use crate::dtb::{self, Node};
 use crate::{info, time, warn};
 
 const REG_MTXFIFO: usize = 0x00;
@@ -43,8 +43,28 @@ const CTL_EN: u32 = 1 << 11;
 const CTL_LEGACY_FLAGS: u32 = 0x7 << 8;
 const CTL_CLK_M: u32 = 0xff;
 
-/// `/clock-ref` (24 MHz) and the standard-mode bus rate.
-const REF_HZ: u32 = 24_000_000;
+// Linux arch/arm64/boot/dts/apple/t7001.dtsi also uses apple,t7000-i2c.
+// No distinct apple,t7001-i2c binding is confirmed. Controller identities keep the
+// existing I2C0/I2C1 API stable even if the DT node order changes.
+struct Platform {
+    compatible: &'static str,
+    controllers: [u64; 2],
+    ref_hz: u32,
+}
+
+const PLATFORMS: &[Platform] = &[
+    Platform {
+        compatible: "apple,t7000-i2c",
+        controllers: [0x20a110000, 0x20a111000],
+        ref_hz: 24_000_000,
+    },
+    Platform {
+        compatible: "apple,i2c",
+        controllers: [0x20a110000, 0x20a111000],
+        ref_hz: 24_000_000,
+    },
+];
+
 const BUS_HZ: u32 = 100_000;
 
 /// The hardware's clock-stretching limit is 25 ms; Linux allows 100 ms.
@@ -72,16 +92,16 @@ fn bus() -> Option<&'static I2cBus> {
     b
 }
 
-fn init_controller(path: &str, name: &str, fallback_compat: bool) -> Option<I2cBus> {
+fn init_controller(index: usize, name: &str) -> Option<I2cBus> {
     let fdt = dtb::get();
-    let node = fdt.find_path(path).or_else(|| {
-        if fallback_compat {
-            fdt.find_compatible("apple,t7000-i2c")
-                .next()
-                .or_else(|| fdt.find_compatible("apple,i2c").next())
-        } else {
-            None
-        }
+    let (node, platform) = PLATFORMS.iter().find_map(|platform| {
+        fdt.find_compatible(platform.compatible)
+            .find(|node| {
+                node.reg()
+                    .next()
+                    .is_some_and(|(pa, _)| pa == platform.controllers[index])
+            })
+            .map(|node| (node, platform))
     })?;
     let Some((pa, len)) = node.reg().next() else {
         warn!("apple-i2c: {} has no reg", name);
@@ -94,14 +114,23 @@ fn init_controller(path: &str, name: &str, fallback_compat: bool) -> Option<I2cB
         return None;
     };
     let rev = regs.read32(REG_REV);
-    let clk_div = REF_HZ.div_ceil(16 * BUS_HZ) & CTL_CLK_M;
+    let ref_hz = node
+        .prop_u32("clocks")
+        .and_then(|ph| fdt.find_phandle(ph))
+        .filter(|clock| clock.is_compatible("fixed-clock"))
+        .and_then(|clock| clock.prop_u32("clock-frequency"))
+        .unwrap_or(platform.ref_hz);
+    let clk_div = ref_hz.div_ceil(16 * BUS_HZ) & CTL_CLK_M;
     let mut ctl = CTL_LEGACY_FLAGS | clk_div;
     if rev >= 6 {
         ctl |= CTL_EN;
     }
     regs.write32(REG_IMASK, 0);
     regs.write32(REG_CTL, ctl);
-    info!("apple-i2c: {} at {:#x} rev {} ctl {:#x}", name, pa, rev, ctl);
+    info!(
+        "apple-i2c: {} at {:#x} rev {} ctl {:#x}",
+        name, pa, rev, ctl
+    );
     Some(I2cBus {
         regs,
         ctl,
@@ -112,12 +141,12 @@ fn init_controller(path: &str, name: &str, fallback_compat: bool) -> Option<I2cB
 }
 
 pub fn init() {
-    if let Some(b0) = init_controller("/soc/i2c@20a110000", "I2C0", true) {
+    if let Some(b0) = init_controller(0, "I2C0") {
         let _ = I2C0.set(b0);
     } else {
         warn!("apple-i2c: no I2C0 node");
     }
-    if let Some(b1) = init_controller("/soc/i2c@20a111000", "I2C1", false) {
+    if let Some(b1) = init_controller(1, "I2C1") {
         // The SN2400 charger on this bus is probed by `sn2400`.
         let _ = I2C1.set(b1);
     }
@@ -128,7 +157,9 @@ pub fn init() {
 fn apply_pinmux(node: &Node<'_>) -> [u32; 2] {
     let mut out = [0u32; 2];
     let fdt = dtb::get();
-    let Some(ph) = node.prop_u32("pinctrl-0") else { return out };
+    let Some(ph) = node.prop_u32("pinctrl-0") else {
+        return out;
+    };
     let Some(pins) = fdt.find_phandle(ph).and_then(|n| n.prop("pinmux")) else {
         warn!("apple-i2c: pinctrl-0 {:#x} has no pinmux", ph);
         return out;
@@ -138,7 +169,10 @@ fn apply_pinmux(node: &Node<'_>) -> [u32; 2] {
         let (pin, func) = (v & 0xffff, v >> 16);
         match super::pinctrl::set_function(pin, func) {
             Some((before, after)) => {
-                info!("apple-i2c: pin {} func {} {:#x}->{:#x}", pin, func, before, after);
+                info!(
+                    "apple-i2c: pin {} func {} {:#x}->{:#x}",
+                    pin, func, before, after
+                );
                 if let Some(slot) = out.get_mut(i) {
                     *slot = after;
                 }
@@ -225,7 +259,10 @@ fn wait_ready(r: MmioRegion) -> Result<(), u32> {
 }
 
 fn fail(bus: &I2cBus, what: &str, addr: u8, status: u32) -> bool {
-    warn!("apple-i2c: {} {:#04x} failed, status {:#010x}", what, addr, status);
+    warn!(
+        "apple-i2c: {} {:#04x} failed, status {:#010x}",
+        what, addr, status
+    );
     reset(bus);
     false
 }
@@ -307,7 +344,8 @@ pub fn read_reg8_i2c1(addr: u8, reg: u8) -> Option<u8> {
 
 /// `write_reg8` on I2C1 (the SN2400 charger; the iPad Air 2's speaker amplifiers).
 pub fn write_reg8_i2c1(addr: u8, reg: u8, val: u8) -> bool {
-    I2C1.get().is_some_and(|bus| write_on(bus, addr, &[reg, val]))
+    I2C1.get()
+        .is_some_and(|bus| write_on(bus, addr, &[reg, val]))
 }
 
 pub fn write_reg8(addr: u8, reg: u8, val: u8) -> bool {
