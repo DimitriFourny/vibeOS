@@ -1,5 +1,5 @@
-//! Portrait touch-phone shell (active automatically when `screen.h > screen.w`, e.g. iPhone 6
-//! at 750×1334 @2x = 375×667 logical pt):
+//! Portrait touch-phone shell (active automatically when `screen.h > screen.w`, e.g. a 750×1334
+//! panel at @2x = 375×667 logical pt):
 //! - Top status bar (clock, active app title, CPU/RAM meters, Quick Settings / Power button)
 //! - Always-on touch Home Screen (hero clock/date + 3-column squircle app grid)
 //! - Bottom floating navigation bar (Home, Apps, Keyboard, Close/Power)
@@ -406,7 +406,7 @@ pub(crate) fn render_phone_home(
         g,
         &style(look, 10.5, colors.text_dim),
         pill,
-        "iPhone 6 \u{2022} 1.39 GHz \u{2022} Z2 \u{2022} USB Net",
+        "vibeOS",
     );
 
     // 3x3 App Grid

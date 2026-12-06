@@ -81,8 +81,8 @@ fn phone_mode_home_and_osk_render_and_type() {
         "expected vertical touch swipe to emit Event::Scroll, got {scroll_evs:?}"
     );
     assert!(
-        !scroll_evs.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })),
-        "touch swipe must not emit a stray click release"
+        scroll_evs.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })),
+        "touch swipe must end with a release so the client does not keep the button pressed: {scroll_evs:?}"
     );
 
     // Tap the "Keys" button (3rd of 4 buttons in the bottom nav bar).
@@ -115,4 +115,71 @@ fn phone_mode_home_and_osk_render_and_type() {
         evs.iter().any(|e| matches!(e, Event::Key { key: Key::Char('q'), state: KeyState::Pressed, text: Some('q'), .. })),
         "expected OSK to deliver 'q', got {evs:?}"
     );
+}
+
+fn phone_with_window() -> (Raw, ClientId) {
+    let cfg = Config { screen: Size::new(750, 1334), scale: 200, reduce_motion: true, software_cursor: false, ..Config::default() };
+    let mut r = Raw::with(cfg);
+    let c = r.client();
+    let (w, h) = r.window(c, 1, 400, 300);
+    assert!(w > 0 && h > 0);
+    r.eng.render(r.now, &mut r.fb.canvas());
+    r.take(c);
+    (r, c)
+}
+
+fn tap_key_q(r: &mut Raw) {
+    // Open the OSK ("Keys" nav button), then tap 'q' (top-left key).
+    r.click(750 * 5 / 8, 1334 - 60);
+    r.click(40, 1334 - 120 - 416 + 40);
+}
+
+#[test]
+fn touch_scroll_releases_the_button_at_the_end() {
+    let (mut r, c) = phone_with_window();
+    r.drag((375, 500), (375, 300));
+    let evs = r.take(c);
+    let press = evs.iter().position(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
+    let release = evs.iter().rposition(|e| matches!(e, Event::PointerButton { pressed: false, .. }));
+    assert!(evs.iter().any(|e| matches!(e, Event::Scroll { .. })), "{evs:?}");
+    assert!(press.is_some() && release > press, "scroll drag never released: {evs:?}");
+}
+
+#[test]
+fn osk_never_types_into_a_hidden_window() {
+    let (mut r, c) = phone_with_window();
+    r.tap(0xac); // Home: minimizes every window.
+    r.wait(300);
+    r.take(c);
+    tap_key_q(&mut r);
+    let evs = r.take(c);
+    assert!(!evs.iter().any(|e| matches!(e, Event::Key { .. })), "hidden window got keys: {evs:?}");
+}
+
+#[test]
+fn hidden_window_does_not_schedule_frames() {
+    let (mut r, c) = phone_with_window();
+    r.wait(100);
+    r.tap(0xac); // Home.
+    r.wait(300);
+    // A client that keeps repainting while hidden must not wake the compositor.
+    let (w, h) = r.last_configure(c, 1).unwrap_or((100, 100));
+    r.take(c);
+    r.show(c, 1, w, h, 0xFF10_181B);
+    assert!(!r.eng.wants_frame(), "frame scheduled for a hidden window");
+    r.wait(100);
+    assert!(
+        !r.take(c).iter().any(|e| matches!(e, Event::FrameDone { .. })),
+        "FrameDone sent to a hidden window"
+    );
+}
+
+#[test]
+fn generic_library_has_no_device_names() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for e in std::fs::read_dir(src).unwrap() {
+        let path = e.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("iPhone"), "{} hard-codes a device name", path.display());
+    }
 }

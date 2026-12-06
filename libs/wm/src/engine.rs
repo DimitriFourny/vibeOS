@@ -797,7 +797,7 @@ impl Engine {
 
     /// True if a frame should be rendered (damage, animation or owed frame callbacks).
     pub fn wants_frame(&self) -> bool {
-        !self.damage.is_empty() || self.anims_active() || self.wins.iter().any(|w| w.frame_cb)
+        !self.damage.is_empty() || self.anims_active() || self.wins.iter().any(|w| w.frame_cb && w.interactive())
     }
 
     /// True if a frame is wanted and the frame interval since the last one has passed.
@@ -825,7 +825,9 @@ impl Engine {
         self.stats.pixels += damage.area();
         let now = self.now;
         for i in 0..self.wins.len() {
-            if self.wins[i].frame_cb {
+            // Hidden windows keep their callback owed (no frame is scheduled for them); it is
+            // answered once they are visible again.
+            if self.wins[i].frame_cb && self.wins[i].interactive() {
                 self.wins[i].frame_cb = false;
                 let (c, id) = (self.wins[i].client, self.wins[i].cid);
                 self.send(c, Event::FrameDone { window: id, time_ms: now });
