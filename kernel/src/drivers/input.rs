@@ -291,6 +291,28 @@ pub fn publish(evs: &[InputEvent]) {
         return;
     }
     EVENTS.fetch_add(evs.len() as u64, Ordering::Relaxed);
+    // Filter before all subscribers, including the display cursor observer.
+    // Forward contiguous runs so the normal (awake) path retains batch notification.
+    let mut start = 0;
+    for (i, e) in evs.iter().enumerate() {
+        if !super::apple::backlight::filter_input(e) {
+            deliver(&evs[start..i]);
+            start = i + 1;
+        }
+    }
+    deliver(&evs[start..]);
+}
+
+/// For GPIO keys that passed the wake filter before applying their local power action.
+pub(super) fn publish_unfiltered(evs: &[InputEvent]) {
+    EVENTS.fetch_add(evs.len() as u64, Ordering::Relaxed);
+    deliver(evs);
+}
+
+fn deliver(evs: &[InputEvent]) {
+    if evs.is_empty() {
+        return;
+    }
     let subs = SUBSCRIBERS.lock();
     for q in subs.iter() {
         q.push_batch(evs);

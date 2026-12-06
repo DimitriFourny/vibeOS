@@ -141,14 +141,6 @@ fn poll_thread() {
             let pressed = if k.active_low { !high } else { high };
             if pressed != k.pressed {
                 k.pressed = pressed;
-                if pressed {
-                    match k.code {
-                        0x73 => super::backlight::step_brightness(260), // KEY_VOLUMEUP
-                        0x72 => super::backlight::step_brightness(-260), // KEY_VOLUMEDOWN
-                        0x74 => super::backlight::toggle_sleep(),       // KEY_POWER
-                        _ => {}
-                    }
-                }
                 let val = if pressed { 1 } else { 0 };
                 let batch = [
                     InputEvent {
@@ -172,7 +164,23 @@ fn poll_thread() {
                         raw: 0,
                     },
                 ];
-                input::publish(&batch);
+                if super::backlight::filter_input(&batch[0]) {
+                    if pressed {
+                        match k.code {
+                            0x73 => super::backlight::step_brightness(260), // KEY_VOLUMEUP
+                            0x72 => super::backlight::step_brightness(-260), // KEY_VOLUMEDOWN
+                            0x74 => {
+                                super::backlight::toggle_sleep();
+                                super::backlight::suppress_until_release(id, k.code);
+                            } // KEY_POWER
+                            _ => {}
+                        }
+                    }
+                    input::publish_unfiltered(&batch);
+                } else {
+                    // Complete the filtered packet without publishing its SYN_REPORT.
+                    super::backlight::filter_input(&batch[1]);
+                }
             }
         }
     }
