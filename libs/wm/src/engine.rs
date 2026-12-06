@@ -15,7 +15,7 @@ use crate::osk::Osk;
 use crate::phone::{PhoneShell, NAV_RESERVE, STATUS_BAR_H};
 use crate::shell::{ClockFace, Launcher, Menu, Panel, Switcher};
 use crate::window::{Ctl, Window};
-use crate::{AppEntry, ClientId, ClientMemory, Config, HostAction, Status};
+use crate::{AppEntry, ClientId, ClientMemory, Config, FormFactor, HostAction, Status};
 
 /// Pointer grab: who receives pointer events while buttons are held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +119,7 @@ pub struct Engine {
     pub(crate) menu: Menu,
     pub(crate) switcher: Switcher,
     pub(crate) phone_mode: bool,
+    form_factor: FormFactor,
     pub(crate) phone: PhoneShell,
     pub(crate) osk: Osk,
     /// Active touch-drag scroll in phone mode: (win_id, start_pt, last_y, scrolling).
@@ -201,7 +202,7 @@ impl Engine {
     /// (as for vibe-ui). Renders the wallpaper and rasterizes the cursors (a few ms).
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
         let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
-        let phone_mode = screen.h > screen.w;
+        let phone_mode = cfg.form_factor.is_touch(screen);
         let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
         let look = Look::new_with_phone(fonts, cfg.dark, scale, phone_mode);
         let corner_r = look.radius - look.line;
@@ -255,6 +256,7 @@ impl Engine {
             menu: Menu::new(),
             switcher: Switcher::new(),
             phone_mode,
+            form_factor: cfg.form_factor,
             phone: PhoneShell::new(screen, scale),
             osk: Osk::new(),
             touch_scroll: None,
@@ -445,6 +447,11 @@ impl Engine {
         self.broadcast_settings();
     }
 
+    /// Whether the touch shell (home screen, navigation bar, on-screen keyboard) is active.
+    pub fn phone_mode(&self) -> bool {
+        self.phone_mode
+    }
+
     /// Changes the screen size (mode change): re-renders the wallpaper, re-fits maximized,
     /// tiled and fullscreen windows, keeps the others reachable, repaints everything.
     pub fn resize_screen(&mut self, size: Size) {
@@ -453,7 +460,7 @@ impl Engine {
             return;
         }
         self.screen = size;
-        self.phone_mode = size.h > size.w;
+        self.phone_mode = self.form_factor.is_touch(size);
         self.look.phone = self.phone_mode;
         self.wallpaper = wallpaper(size, self.look.dark);
         let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);

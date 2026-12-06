@@ -215,9 +215,48 @@ pub struct Status {
     pub mem_total: u64,
 }
 
+/// Which shell the engine presents: touch layout (home screen, navigation bar, on-screen
+/// keyboard) or the desktop (panel, pointer, physical keyboard).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FormFactor {
+    /// Phone layout when the screen is taller than wide, desktop otherwise.
+    #[default]
+    Auto,
+    /// Desktop layout in any orientation.
+    Desktop,
+    /// Phone layout in any orientation.
+    Phone,
+    /// Touch with on-screen keyboard in any orientation (same touch shell as `Phone`).
+    Tablet,
+}
+
+impl FormFactor {
+    /// Parses the `ui=` boot token value (`auto`, `desktop`, `phone`, `tablet`).
+    pub fn from_code(s: &str) -> Option<FormFactor> {
+        match s {
+            "auto" => Some(FormFactor::Auto),
+            "desktop" => Some(FormFactor::Desktop),
+            "phone" => Some(FormFactor::Phone),
+            "tablet" => Some(FormFactor::Tablet),
+            _ => None,
+        }
+    }
+
+    /// Whether the touch shell is used on a screen of this size.
+    pub fn is_touch(self, screen: Size) -> bool {
+        match self {
+            FormFactor::Auto => screen.h > screen.w,
+            FormFactor::Desktop => false,
+            FormFactor::Phone | FormFactor::Tablet => true,
+        }
+    }
+}
+
 /// Engine configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Shell layout (default: phone when the screen is portrait).
+    pub form_factor: FormFactor,
     /// Screen size in pixels.
     pub screen: Size,
     /// Start in the dark theme.
@@ -258,6 +297,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            form_factor: FormFactor::Auto,
             screen: Size::new(1280, 800),
             dark: false,
             layout: Layout::Us,

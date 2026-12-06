@@ -245,6 +245,7 @@ fn main() -> i32 {
         return 1;
     };
     let cfg = Config {
+        form_factor: opts.form_factor,
         screen,
         scale: settings.scale,
         boot_screen: Some(Size::new(info.width as i32, info.height as i32)),
