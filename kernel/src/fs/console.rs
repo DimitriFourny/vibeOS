@@ -1,7 +1,7 @@
 //! The serial console as a kernel object: a byte stream userspace reads with `FILE_READ`
 //! (non-blocking; wait for `READABLE`) and writes with `FILE_WRITE`.
 //!
-//! Input is interrupt driven: the PL011 RX interrupt drains the UART FIFO into a ring buffer
+//! Input is interrupt driven: UART and USB ACM receive into the same bounded ring buffer
 //! and asserts `READABLE`. Output goes through the console's transmit ring (`console`),
 //! blocking while it is full. Nothing polls.
 
@@ -49,7 +49,9 @@ impl Console {
     /// Queues `buf` for output, blocking while the console's transmit ring is full; fewer
     /// bytes only if the caller is being killed.
     pub fn write(&self, buf: &[u8]) -> KResult<usize> {
-        Ok(crate::console::write_bytes(buf))
+        let n = crate::console::write_bytes(buf);
+        crate::drivers::apple::dwc2::console_write(&buf[..n]);
+        Ok(n)
     }
 
     fn rx(&self) {
@@ -86,6 +88,31 @@ fn uart_irq(_intid: u32, _ctx: usize) {
     crate::console::tx_irq();
 }
 
+/// Registers the shared console stream for a non-UART input transport, too.
+pub fn register_input() {
+    CONSOLE.call_once(|| {
+        let mut ring = VecDeque::new();
+        ring.reserve(RING);
+        Arc::new(Console {
+            koid: new_koid(),
+            signals: SignalState::new(0),
+            ring: SpinLock::new(ring),
+        })
+    });
+}
+
+/// USB and UART input use the same bounded queue and READABLE signal.
+pub fn receive_input(bytes: &[u8]) -> usize {
+    let Some(c) = CONSOLE.get() else { return 0 };
+    let mut ring = c.ring.lock();
+    let n = bytes.len().min(RING - ring.len());
+    ring.extend(&bytes[..n]);
+    if n > 0 {
+        c.signals.update(0, signals::READABLE);
+    }
+    n
+}
+
 /// Finds the console UART's interrupt, creates the console object and enables input.
 pub fn init() {
     let fdt = dtb::get();
@@ -107,13 +134,7 @@ pub fn init() {
     let Some(spec) = node.interrupts().next() else {
         return;
     };
-    let mut ring = VecDeque::new();
-    ring.reserve(RING);
-    let _ = CONSOLE.set(Arc::new(Console {
-        koid: new_koid(),
-        signals: SignalState::new(0),
-        ring: SpinLock::new(ring),
-    }));
+    register_input();
     if irq::register_spec(spec, uart_irq, 0).is_err() {
         crate::warn!(
             "console: UART interrupt {} unavailable, no input",

@@ -172,6 +172,8 @@ pub fn handover() {
 
 /// Mirrors a kernel log slice to the framebuffer if active and not yet handed over.
 pub fn write_bytes(bytes: &[u8]) {
+    // `console::emit` calls this even without a framebuffer and after GUI handover.
+    crate::drivers::apple::dwc2::console_write(bytes);
     if !ACTIVE.load(Ordering::Acquire) || HANDED_OVER.load(Ordering::Acquire) {
         return;
     }
