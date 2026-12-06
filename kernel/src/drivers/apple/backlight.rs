@@ -26,7 +26,7 @@ const DWI_BL_CTL_SEND: u32 =
 const DWI_BL_CMD_SET_BRIGHTNESS: u32 = 0xa << 28;
 pub const MAX_BRIGHTNESS: u32 = 2047;
 const MIN_AWAKE_BRIGHTNESS: u32 = 120;
-const DEFAULT_BRIGHTNESS: u32 = 1400;
+const DEFAULT_BRIGHTNESS: u32 = MAX_BRIGHTNESS * 2 / 5;
 
 struct Backlight {
     regs: MmioRegion,
@@ -93,15 +93,15 @@ pub fn init() {
         warn!("apple-bl: ioremap {:#x} failed", pa);
         return;
     };
-    let cur = regs.read32(DWI_BL_CMD) & MAX_BRIGHTNESS;
-    let initial = if cur >= MIN_AWAKE_BRIGHTNESS {
-        cur
-    } else {
-        DEFAULT_BRIGHTNESS
-    };
+    // Firmware's command register may retain a high level; use the DT default instead.
+    let initial = node
+        .prop_u32("default-brightness")
+        .unwrap_or(DEFAULT_BRIGHTNESS)
+        .min(MAX_BRIGHTNESS);
     {
         let mut s = STATE.lock();
         s.level = initial;
+        s.idle.sleeping = initial == 0;
         s.idle.last = crate::time::now_ns();
         s.idle.timeout = crate::bootargs::value("blank")
             .and_then(|v| v.parse::<u64>().ok())
@@ -109,6 +109,7 @@ pub fn init() {
             .saturating_mul(1_000_000_000);
     }
     let _ = BL.set(Backlight { regs });
+    write_hw(initial);
     info!(
         "apple-bl: DWI backlight at {:#x} (initial level {})",
         pa, initial
