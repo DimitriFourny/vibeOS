@@ -1,6 +1,9 @@
 //! Scheduler self-tests for placement, balancing and migration. They run on any number of
 //! CPUs; on a uniprocessor the expectations become those of one CPU (no stealing, no IPIs).
-//! Bounds are loose enough for TCG on a busy host; the measured values are printed.
+//! Functional checks (who runs where, ordering, fairness in relative terms) are hard failures
+//! everywhere. Absolute latency and utilisation bounds are performance checks: they hold on
+//! HVF/KVM, and under TCG (where the host's own load is part of every measurement) they are
+//! widened by [`perf_ns`] / [`perf_pct`]. The measured values are always printed.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,6 +19,37 @@ use crate::{kprint, ktest, percpu, sched};
 
 fn ncpu() -> usize {
     percpu::online_count().max(1)
+}
+
+/// A latency bound in ns for a performance check: `accel` on HVF/KVM, three times that under
+/// TCG, where a loaded host stalls the vCPU threads for milliseconds at a time. Only for
+/// bounds that are about speed; the two tests whose bound encodes a structural delay (a chain
+/// of woken threads, a 15 ms spin) keep their fixed figure, which a misordering exceeds (in every sample, hence the lower quartile under TCG).
+fn perf_ns(accel: u64) -> u64 {
+    if crate::test::emulated() {
+        accel * 3
+    } else {
+        accel
+    }
+}
+
+/// The figure a latency check compares with its bound: the worst sample on HVF/KVM; the lower
+/// quartile under TCG, where several samples can include a stall of the host (measured: median
+/// 248 us, max 23 ms in one run; 2 of 4 samples over 10 ms in another) while a scheduling
+/// regression, which delays every wake-up behind a hog, still moves the lower quartile. `sorted` is ascending.
+fn latency_figure(sorted: &[u64]) -> u64 {
+    if crate::test::emulated() {
+        sorted[sorted.len() / 4]
+    } else {
+        sorted[sorted.len() - 1]
+    }
+}
+
+/// A utilisation bound in percent for a performance check: `accel` on HVF/KVM, `tcg` under
+/// TCG. `tcg` must stay clear of what a functional failure gives (two spinners on one CPU
+/// get 50 % each, a CPU left idle shows 100 % idle).
+fn perf_pct(accel: u64, tcg: u64) -> u64 {
+    if crate::test::emulated() { tcg } else { accel }
 }
 
 /// CPU-bound threads that spin until dropped.
@@ -83,10 +117,16 @@ ktest!(
         drop(sp);
         kprint!("  {} spinners on {} CPUs: share {:?} %, idle {:?} %\n", n, n, sh, idle);
         for (i, s) in sh.iter().enumerate() {
-            assert!(*s >= 85, "spinner {i} got only {s}% of a CPU: {sh:?}");
+            assert!(
+                *s >= perf_pct(85, 70),
+                "spinner {i} got only {s}% of a CPU: {sh:?}"
+            );
         }
         for (i, s) in idle.iter().enumerate() {
-            assert!(*s <= 15, "cpu{i} idled {s}% with a spinner per CPU: {idle:?}");
+            assert!(
+                *s <= 100 - perf_pct(85, 70),
+                "cpu{i} idled {s}% with a spinner per CPU: {idle:?}"
+            );
         }
     }
 );
@@ -106,7 +146,7 @@ ktest!(
         }
         let total: u64 = sh.iter().sum();
         assert!(
-            total >= 85 * n as u64,
+            total >= perf_pct(85, 70) * n as u64,
             "only {total}% of {n} CPUs used: {sh:?}"
         );
     }
@@ -174,7 +214,7 @@ ktest!(
                 moved += 1;
             }
             assert!(
-                l < 20_000_000,
+                l < perf_ns(20_000_000),
                 "round {round}: woken thread waited {} us",
                 l / 1000
             );
@@ -349,7 +389,8 @@ ktest!(
             seen.load(Ordering::Relaxed),
             moved
         );
-        assert!(p99 < 15_000_000, "sleeper woke {} us late (p99)", p99 / 1000);
+        let fig = latency_figure(&late);
+        assert!(fig < 15_000_000, "sleeper woke {} us late", fig / 1000);
     }
 );
 
@@ -479,8 +520,12 @@ ktest!(
             max / 1000,
             share
         );
-        assert!(max < BOUND_NS, "sleeper woke {} us late", max / 1000);
-        assert!(share >= 90, "spinners got only {share}% of the CPUs");
+        let fig = latency_figure(&late);
+        assert!(fig < BOUND_NS, "sleeper woke {} us late", fig / 1000);
+        assert!(
+            share >= perf_pct(90, 70),
+            "spinners got only {share}% of the CPUs"
+        );
     }
 );
 
@@ -575,7 +620,9 @@ ktest!(
             me: 20,
         };
         let (c, late) = fresh_sleepers_behind_hogs(at, Duration::from_millis(2));
-        let worst = late.iter().copied().max().unwrap_or(0);
+        let mut sorted = late.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         kprint!(
             "  woken thread level with the waiting hog on cpu{}: late {:?} us\n",
             c,
@@ -600,7 +647,9 @@ ktest!(
             me: 900,
         };
         let (c, late) = fresh_sleepers_behind_hogs(at, Duration::from_millis(1));
-        let worst = late.iter().copied().max().unwrap_or(0);
+        let mut sorted = late.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         kprint!(
             "  woken thread not yet due to preempt on cpu{}: late {:?} us\n",
             c,
@@ -752,7 +801,9 @@ ktest!(
             c,
             waits.iter().map(|w| w / 1000).collect::<Vec<_>>()
         );
-        let worst = waits.iter().copied().max().unwrap_or(0);
+        let mut sorted = waits.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         assert!(
             worst < BOUND_NS,
             "the lowest thread waited {} us",
@@ -824,7 +875,9 @@ ktest!(
             c,
             late.iter().map(|l| l / 1000).collect::<Vec<_>>()
         );
-        let worst = late.iter().copied().max().unwrap_or(0);
+        let mut sorted = late.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         assert!(
             worst < 8_000_000,
             "second woken thread ran {} us late",
