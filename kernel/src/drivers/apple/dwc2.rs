@@ -39,20 +39,38 @@ const DIEPMSK: usize = 0x810;
 const DOEPMSK: usize = 0x814;
 const DAINT: usize = 0x818;
 const DAINTMSK: usize = 0x81c;
+const DIEPEMPMSK: usize = 0x834;
 
 // Per-endpoint register helpers
-const fn diepctl(ep: usize) -> usize { 0x900 + ep * 0x20 }
-const fn diepint(ep: usize) -> usize { 0x908 + ep * 0x20 }
-const fn dieptsiz(ep: usize) -> usize { 0x910 + ep * 0x20 }
-const fn dtxfsts(ep: usize) -> usize { 0x918 + ep * 0x20 }
-const fn doepctl(ep: usize) -> usize { 0xb00 + ep * 0x20 }
-const fn doepint(ep: usize) -> usize { 0xb08 + ep * 0x20 }
-const fn doeptsiz(ep: usize) -> usize { 0xb10 + ep * 0x20 }
-const fn ep_fifo(ep: usize) -> usize { 0x1000 + ep * 0x1000 }
+const fn diepctl(ep: usize) -> usize {
+    0x900 + ep * 0x20
+}
+const fn diepint(ep: usize) -> usize {
+    0x908 + ep * 0x20
+}
+const fn dieptsiz(ep: usize) -> usize {
+    0x910 + ep * 0x20
+}
+const fn dtxfsts(ep: usize) -> usize {
+    0x918 + ep * 0x20
+}
+const fn doepctl(ep: usize) -> usize {
+    0xb00 + ep * 0x20
+}
+const fn doepint(ep: usize) -> usize {
+    0xb08 + ep * 0x20
+}
+const fn doeptsiz(ep: usize) -> usize {
+    0xb10 + ep * 0x20
+}
+const fn ep_fifo(ep: usize) -> usize {
+    0x1000 + ep * 0x1000
+}
 
 // Bit definitions
 const GAHBCFG_GLBLINTRMSK: u32 = 1 << 0;
 const GAHBCFG_DMAEN: u32 = 1 << 5;
+const GAHBCFG_TXEMPTY_LEVEL: u32 = (1 << 7) | (1 << 8);
 const GUSBCFG_FDMOD: u32 = 1 << 30;
 const GUSBCFG_FHMOD: u32 = 1 << 29;
 
@@ -81,6 +99,14 @@ const EPCTL_USBACTEP: u32 = 1 << 15;
 
 const EPINT_XFERCOMPL: u32 = 1 << 0;
 const EPINT_SETUP: u32 = 1 << 3;
+const EPINT_DISABLED: u32 = 1 << 1;
+const EPINT_AHBERR: u32 = 1 << 2;
+const EPINT_TXEMPTY: u32 = 1 << 7;
+const EPINT_PKTERR: u32 = 1 << 8;
+const EPINT_PKTDROP: u32 = 1 << 11;
+const IN_ERRORS: u32 = EPINT_DISABLED | EPINT_AHBERR | EPINT_SETUP | EPINT_PKTERR;
+const OUT_ERRORS: u32 = EPINT_DISABLED | EPINT_AHBERR | EPINT_PKTERR | EPINT_PKTDROP;
+const IRQ_MASK: u32 = GINT_USBRST | GINT_ENUMDONE | GINT_RXFLVL | GINT_IEPINT | GINT_OEPINT;
 
 const PKTSTS_OUT_DATA: u32 = 2;
 const PKTSTS_OUT_DONE: u32 = 3;
@@ -89,42 +115,233 @@ const PKTSTS_SETUP_DATA: u32 = 6;
 
 const MAX_FRAME: usize = 1536;
 const RX_RING_CAP: usize = 32;
+const FALLBACK_MAC: [u8; 6] = [0x02, 0x6e, 0x36, 0x31, 0x00, 0x01];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FifoLayout {
+    rx: u32,
+    ep0: u32,
+    ep1: u32,
+    ep2: u32,
+}
+
+impl FifoLayout {
+    fn new(hwcfg3: u32, rx: Option<u32>, ep0: Option<u32>, tx: &[u8]) -> Option<Self> {
+        let total = hwcfg3 >> 16;
+        if !tx.len().is_multiple_of(4) || tx.len() > 8 {
+            return None;
+        }
+        let cell = |i| {
+            tx.get(i..i + 4)
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+        };
+        let rx = rx.unwrap_or(if total >= 1024 { 512 } else { 256 });
+        let ep0 = ep0.unwrap_or(64);
+        let ep2 = cell(4).unwrap_or(32);
+        let remaining = total.checked_sub(rx.checked_add(ep0)?.checked_add(ep2)?)?;
+        let ep1 = cell(0).unwrap_or(remaining.min(416));
+        // RX holds a HS packet plus status/setup entries; every TX FIFO holds at least one packet.
+        if rx < 256 || ep0 < 16 || ep1 < 128 || ep2 < 16 || ep1 > remaining {
+            return None;
+        }
+        Some(Self { rx, ep0, ep1, ep2 })
+    }
+}
+
+fn tx_fifo_chunk(remaining: usize, mps: usize, depth: u32, free: u32) -> usize {
+    let room = depth.min(free) as usize * 4;
+    if remaining <= room {
+        remaining
+    } else {
+        // Never create an early short packet in the middle of an ECM frame.
+        (room / mps) * mps
+    }
+}
+
+fn derive_mac(local: Option<&[u8]>, serial: Option<&str>) -> [u8; 6] {
+    let mut mac = if let Some(bytes) =
+        local.filter(|b| b.len() == 6 && b[0] & 1 == 0 && b.iter().any(|v| *v != 0))
+    {
+        bytes.try_into().unwrap()
+    } else if let Some(serial) = serial.filter(|s| !s.is_empty()) {
+        // FNV-1a is a stable identity hash, not a source of randomness or a secret.
+        let hash = serial.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100000001b3)
+        });
+        hash.to_be_bytes()[2..].try_into().unwrap()
+    } else {
+        FALLBACK_MAC
+    };
+    mac[0] = (mac[0] & !1) | 2;
+    mac
+}
+
+fn peer_mac(mut mac: [u8; 6]) -> [u8; 6] {
+    // A distinct address on the same board, preserving the historical fallback pair.
+    mac[5] = mac[5].wrapping_add(1);
+    mac
+}
+
+fn mac_string_desc(mac: [u8; 6]) -> Vec<u8> {
+    let mut out = vec![26, 3];
+    for b in mac {
+        for nibble in [b >> 4, b & 15] {
+            out.extend_from_slice(&[b"0123456789ABCDEF"[nibble as usize], 0]);
+        }
+    }
+    out
+}
+
+fn valid_setup(s: [u8; 8], configured: bool) -> bool {
+    let value = u16::from_le_bytes([s[2], s[3]]);
+    let index = u16::from_le_bytes([s[4], s[5]]);
+    let len = u16::from_le_bytes([s[6], s[7]]);
+    let endpoint = matches!(index, 0x81 | 0x01 | 0x82);
+    match (s[0], s[1]) {
+        (0x00, 5) => value <= 127 && index == 0 && len == 0,
+        (0x80, 6) => {
+            let kind = value >> 8;
+            len > 0
+                && match kind {
+                    1 | 2 | 6 => value & 255 == 0 && index == 0,
+                    3 => value & 255 <= 4 && (index == 0 || index == 0x0409),
+                    _ => false,
+                }
+        }
+        (0x80, 8) => value == 0 && index == 0 && len == 1,
+        (0x00, 9) => value <= 1 && index == 0 && len == 0,
+        (0x81, 10) => configured && value == 0 && index <= 1 && len == 1,
+        (0x01, 11) => {
+            configured && len == 0 && (index == 1 && value <= 1 || index == 0 && value == 0)
+        }
+        (0x02, 1) => configured && value == 0 && endpoint && len == 0,
+        (0x80, 0) => value == 0 && index == 0 && len == 2,
+        (0x81, 0) => configured && value == 0 && index <= 1 && len == 2,
+        (0x82, 0) => {
+            value == 0 && len == 2 && (index == 0 || index == 0x80 || configured && endpoint)
+        }
+        // The advertised ECM capabilities require only SET_ETHERNET_PACKET_FILTER.
+        (0x21, 0x43) => configured && index == 0 && value & !0x1f == 0 && len == 0,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct EndpointStats {
+    rx_packets: u64,
+    tx_packets: u64,
+    errors: u64,
+    overflows: u64,
+}
+
+#[derive(Default)]
+struct RxFrame {
+    bytes: Vec<u8>,
+    dropping: bool,
+}
+
+impl RxFrame {
+    fn drop_partial(&mut self) {
+        self.bytes.clear();
+        self.dropping = true;
+    }
+
+    fn accept(&mut self, count: usize, mps: usize, stats: &mut EndpointStats) -> bool {
+        stats.rx_packets += 1;
+        if !self.dropping && (count > mps || self.bytes.len() + count > MAX_FRAME) {
+            self.drop_partial();
+            stats.errors += 1;
+            stats.overflows += 1;
+        }
+        !self.dropping
+    }
+
+    fn finish_packet(&mut self, count: usize, mps: usize) -> Option<Vec<u8>> {
+        if count >= mps {
+            return None;
+        }
+        // ECM boundaries are short packets (including ZLP), not per-packet OUT_DONE entries.
+        let frame = if !self.dropping && self.bytes.len() >= 14 {
+            Some(core::mem::take(&mut self.bytes))
+        } else {
+            None
+        };
+        self.bytes.clear();
+        self.dropping = false;
+        frame
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushState {
+    Idle,
+    Tx(u64),
+    Rx(u64),
+    Failed,
+}
+
+impl FlushState {
+    fn advance(self, ctl: u32, now: u64) -> Self {
+        match self {
+            Self::Tx(_) if ctl & GRSTCTL_TXFFLSH == 0 => Self::Rx(now + 5_000_000),
+            Self::Rx(_) if ctl & GRSTCTL_RXFFLSH == 0 => Self::Idle,
+            Self::Tx(deadline) | Self::Rx(deadline) if now >= deadline => Self::Failed,
+            state => state,
+        }
+    }
+}
+
+fn needs_rearm(ctl: u32) -> bool {
+    ctl & (EPCTL_EPENA | EPCTL_STALL) == 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InRecovery {
+    None,
+    Rearm,
+    Complete,
+}
+
+fn in_recovery(ctl: u32, busy: bool, remaining: u32, all_loaded: bool) -> InRecovery {
+    if !busy || !needs_rearm(ctl) {
+        InRecovery::None
+    } else if remaining == 0 && all_loaded {
+        InRecovery::Complete
+    } else {
+        InRecovery::Rearm
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // USB 2.0 CDC-ECM Descriptors
 
 const DEV_DESC: [u8; 18] = [
-    18,         // bLength
-    0x01,       // bDescriptorType = DEVICE
+    18,   // bLength
+    0x01, // bDescriptorType = DEVICE
     0x00, 0x02, // bcdUSB = 2.00
-    0x02,       // bDeviceClass = CDC
-    0x00,       // bDeviceSubClass
-    0x00,       // bDeviceProtocol
-    64,         // bMaxPacketSize0
+    0x02, // bDeviceClass = CDC
+    0x00, // bDeviceSubClass
+    0x00, // bDeviceProtocol
+    64,   // bMaxPacketSize0
     0xac, 0x05, // idVendor = 0x05ac (Apple)
     0x45, 0x41, // idProduct = 0x4145 (vibeOS Ethernet)
     0x00, 0x01, // bcdDevice = 1.00
-    1,          // iManufacturer
-    2,          // iProduct
-    3,          // iSerialNumber
-    1,          // bNumConfigurations
+    1,    // iManufacturer
+    2,    // iProduct
+    3,    // iSerialNumber
+    1,    // bNumConfigurations
 ];
 
-const DEV_QUAL_DESC: [u8; 10] = [
-    10, 0x06, 0x00, 0x02, 0x02, 0x00, 0x00, 64, 1, 0,
-];
+const DEV_QUAL_DESC: [u8; 10] = [10, 0x06, 0x00, 0x02, 0x02, 0x00, 0x00, 64, 1, 0];
 
 fn build_config_desc(bulk_mps: u16) -> [u8; 80] {
     let mps_lo = (bulk_mps & 0xff) as u8;
     let mps_hi = (bulk_mps >> 8) as u8;
     [
         // Configuration Descriptor (9)
-        9, 0x02, 80, 0, 2, 1, 0, 0xc0, 50,
-        // Interface 0: CDC Control / ECM (9)
-        9, 0x04, 0, 0, 1, 0x02, 0x06, 0x00, 0,
-        // CDC Header Functional Descriptor (5)
-        5, 0x24, 0x00, 0x10, 0x01,
-        // CDC Union Functional Descriptor (5): control=0, data=1
+        9, 0x02, 80, 0, 2, 1, 0, 0xc0, 50, // Interface 0: CDC Control / ECM (9)
+        9, 0x04, 0, 0, 1, 0x02, 0x06, 0x00, 0, // CDC Header Functional Descriptor (5)
+        5, 0x24, 0x00, 0x10, 0x01, // CDC Union Functional Descriptor (5): control=0, data=1
         5, 0x24, 0x06, 0, 1,
         // CDC Ethernet Networking Functional Descriptor (13): iMAC=4, maxSeg=1514
         13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,
@@ -133,25 +350,23 @@ fn build_config_desc(bulk_mps: u16) -> [u8; 80] {
         // Interface 1, Alt 0: CDC Data (idle, 0 endpoints) (9)
         9, 0x04, 1, 0, 0, 0x0a, 0x00, 0x00, 0,
         // Interface 1, Alt 1: CDC Data (active, 2 bulk endpoints) (9)
-        9, 0x04, 1, 1, 2, 0x0a, 0x00, 0x00, 0,
-        // Endpoint 1 IN (Bulk) (7)
-        7, 0x05, 0x81, 0x02, mps_lo, mps_hi, 0,
-        // Endpoint 1 OUT (Bulk) (7)
+        9, 0x04, 1, 1, 2, 0x0a, 0x00, 0x00, 0, // Endpoint 1 IN (Bulk) (7)
+        7, 0x05, 0x81, 0x02, mps_lo, mps_hi, 0, // Endpoint 1 OUT (Bulk) (7)
         7, 0x05, 0x01, 0x02, mps_lo, mps_hi, 0,
     ]
 }
 
 // Fallback for T7000 trees without a PHY reference.
-const LEGACY_USB_PHYS: &[(&str, &str)] = &[(
-    "apple,t7000-dwc2", "/soc/bus@20c000000/phy@20c000030",
-)];
+const LEGACY_USB_PHYS: &[(&str, &str)] =
+    &[("apple,t7000-dwc2", "/soc/bus@20c000000/phy@20c000030")];
 
 // Preserve the existing USB identity for this board.
 const USB_SERIALS: &[(&str, &str)] = &[("apple,t7000-dwc2", "n61-vibeos-01")];
 
 fn usb_serial() -> &'static str {
     let fdt = dtb::get();
-    USB_SERIALS.iter()
+    USB_SERIALS
+        .iter()
         .find(|(compatible, _)| fdt.find_compatible(compatible).next().is_some())
         .map_or("vibeos-01", |(_, serial)| *serial)
 }
@@ -164,7 +379,7 @@ fn build_string_desc(idx: u8) -> Option<Vec<u8>> {
         1 => "vibeOS",
         2 => "vibeOS iPhone 6 Ethernet",
         3 => usb_serial(),
-        4 => "026E36310002", // Host-side MAC address for CDC-ECM
+        4 => return Some(mac_string_desc(peer_mac(FALLBACK_MAC))),
         _ => return None,
     };
     let mut out = Vec::with_capacity(2 + s.len() * 2);
@@ -185,19 +400,33 @@ struct Dwc2Inner {
     configured: bool,
     alt_setting: u8,
     setup_buf: [u8; 8],
+    setup_valid: bool,
     ep0_tx: Vec<u8>,
     ep0_tx_off: usize,
+    ep0_tx_busy: bool,
     ep1_tx_busy: bool,
     ep1_need_zlp: bool,
-    rx_accum: Vec<u8>,
+    ep1_tx: Vec<u8>,
+    ep1_tx_off: usize,
+    rx: RxFrame,
     rx_queue: VecDeque<Vec<u8>>,
     tx_buf: Vec<u8>,
     tx_queued: VecDeque<Vec<u8>>,
+    flush: FlushState,
+    stats: [EndpointStats; 3],
+    spurious_irqs: u64,
+    missed_irqs: u64,
+    next_stats_log: u64,
+    stats_dirty: bool,
+    service_timer: Option<time::timer::TimerId>,
+    service_generation: usize,
+    irq_watch_pending: bool,
 }
 
 pub struct AppleDwc2Net {
     regs: MmioRegion,
     mac: [u8; 6],
+    ep1_fifo_words: u32,
     link_up: AtomicBool,
     rx_dropped: AtomicU64,
     inner: SpinLock<Dwc2Inner>,
@@ -206,17 +435,88 @@ pub struct AppleDwc2Net {
 static DWC2: Once<&'static AppleDwc2Net> = Once::new();
 
 impl AppleDwc2Net {
-    fn flush_fifos(&self) {
-        self.regs.write32(GRSTCTL, GRSTCTL_TXFFLSH | GRSTCTL_TXFNUM_ALL);
-        let d1 = time::now_ns() + 5_000_000;
-        while (self.regs.read32(GRSTCTL) & GRSTCTL_TXFFLSH) != 0 && time::now_ns() < d1 {
-            core::hint::spin_loop();
+    fn schedule_service(&self, inner: &mut Dwc2Inner, delay: u64) {
+        if let Some(id) = inner.service_timer.take() {
+            time::timer::cancel(id);
         }
-        self.regs.write32(GRSTCTL, GRSTCTL_RXFFLSH);
-        let d2 = time::now_ns() + 5_000_000;
-        while (self.regs.read32(GRSTCTL) & GRSTCTL_RXFFLSH) != 0 && time::now_ns() < d2 {
-            core::hint::spin_loop();
+        inner.service_generation = inner.service_generation.wrapping_add(1);
+        inner.service_timer = Some(time::timer::add(
+            time::Instant::from_nanos(time::now_ns() + delay),
+            time::timer::TimerAction::Call(dwc2_service, inner.service_generation),
+        ));
+    }
+
+    fn start_flush(&self, inner: &mut Dwc2Inner) {
+        self.regs.write32(GINTMSK, GINT_USBRST);
+        self.regs.write32(DAINTMSK, 0);
+        self.regs.write32(DIEPEMPMSK, 0);
+        for ep in 0..3 {
+            self.regs.write32(diepint(ep), 0xffff_ffff);
+            self.regs.write32(doepint(ep), 0xffff_ffff);
         }
+        self.regs
+            .write32(GRSTCTL, GRSTCTL_TXFFLSH | GRSTCTL_TXFNUM_ALL);
+        inner.flush = FlushState::Tx(time::now_ns() + 5_000_000);
+        self.schedule_service(inner, 1_000_000);
+    }
+
+    fn service_flush(&self, inner: &mut Dwc2Inner) {
+        let old = inner.flush;
+        inner.flush = old.advance(self.regs.read32(GRSTCTL), time::now_ns());
+        if old == inner.flush {
+            return;
+        }
+        inner.stats_dirty = true;
+        match inner.flush {
+            FlushState::Rx(_) => self.regs.write32(GRSTCTL, GRSTCTL_RXFFLSH),
+            FlushState::Idle => {
+                self.regs.write32(DAINTMSK, (1 << 0) | (1 << 16));
+                self.regs.write32(DIEPMSK, EPINT_XFERCOMPL | IN_ERRORS);
+                self.regs
+                    .write32(DOEPMSK, EPINT_XFERCOMPL | EPINT_SETUP | OUT_ERRORS);
+                self.arm_ep0_out();
+                self.regs.write32(GINTMSK, IRQ_MASK);
+                self.regs.write32(
+                    DCTL,
+                    (self.regs.read32(DCTL) & !DCTL_SFTDISCON) | DCTL_CGOUTNAK | DCTL_CGNPINNAK,
+                );
+            }
+            FlushState::Failed => {
+                inner.stats[0].errors += 1;
+                self.regs
+                    .write32(DCTL, self.regs.read32(DCTL) | DCTL_SFTDISCON);
+                self.regs.write32(GINTMSK, 0);
+            }
+            FlushState::Tx(_) => {}
+        }
+    }
+
+    fn log_stats(&self) {
+        let snapshot = {
+            let mut inner = self.inner.lock();
+            let now = time::now_ns();
+            if !inner.stats_dirty || now < inner.next_stats_log {
+                return;
+            }
+            inner.next_stats_log = now + 5_000_000_000;
+            inner.stats_dirty = false;
+            (
+                inner.stats,
+                inner.spurious_irqs,
+                inner.missed_irqs,
+                inner.flush,
+            )
+        };
+        for (ep, stats) in snapshot.0.iter().enumerate() {
+            info!(
+                "apple-dwc2: ep{} rx={} tx={} errors={} overflows={}",
+                ep, stats.rx_packets, stats.tx_packets, stats.errors, stats.overflows
+            );
+        }
+        info!(
+            "apple-dwc2: spurious-irqs={} missed-irqs={} flush={:?}",
+            snapshot.1, snapshot.2, snapshot.3
+        );
     }
 
     fn arm_ep0_out(&self) {
@@ -229,6 +529,8 @@ impl AppleDwc2Net {
         let v = self.regs.read32(diepctl(0));
         self.regs.write32(diepctl(0), v | EPCTL_STALL);
         self.arm_ep0_out();
+        let v = self.regs.read32(doepctl(0));
+        self.regs.write32(doepctl(0), v | EPCTL_STALL);
     }
 
     fn write_fifo(&self, ep: usize, data: &[u8]) {
@@ -270,6 +572,7 @@ impl AppleDwc2Net {
     fn ep0_send_next(&self, inner: &mut Dwc2Inner) {
         let rem = inner.ep0_tx.len().saturating_sub(inner.ep0_tx_off);
         let chunk = rem.min(64);
+        inner.ep0_tx_busy = true;
         self.regs.write32(dieptsiz(0), (1 << 19) | (chunk as u32));
         // EP0 MPS = 0 (64 bytes), TXFNUM = 0
         self.regs.write32(diepctl(0), EPCTL_EPENA | EPCTL_CNAK);
@@ -283,6 +586,7 @@ impl AppleDwc2Net {
     fn ep0_send_zlp(&self, inner: &mut Dwc2Inner) {
         inner.ep0_tx.clear();
         inner.ep0_tx_off = 0;
+        inner.ep0_tx_busy = true;
         self.regs.write32(dieptsiz(0), 1 << 19);
         self.regs.write32(diepctl(0), EPCTL_EPENA | EPCTL_CNAK);
     }
@@ -320,10 +624,13 @@ impl AppleDwc2Net {
         );
         self.arm_ep1_out(mps);
         // Enable EP0 + EP1 IN/OUT interrupts
-        self.regs.write32(DAINTMSK, (1 << 0) | (1 << 1) | (1 << 16) | (1 << 17));
+        self.regs
+            .write32(DAINTMSK, (1 << 0) | (1 << 1) | (1 << 16) | (1 << 17));
         inner.ep1_tx_busy = false;
         inner.ep1_need_zlp = false;
-        inner.rx_accum.clear();
+        inner.ep1_tx.clear();
+        inner.ep1_tx_off = 0;
+        inner.rx = RxFrame::default();
     }
 
     fn disable_data_eps(&self, inner: &mut Dwc2Inner) {
@@ -333,11 +640,17 @@ impl AppleDwc2Net {
         }
         inner.ep1_tx_busy = false;
         inner.ep1_need_zlp = false;
-        inner.rx_accum.clear();
+        inner.ep1_tx.clear();
+        inner.ep1_tx_off = 0;
+        self.regs.write32(DIEPEMPMSK, 0);
+        inner.rx = RxFrame::default();
     }
 
     fn pump_ep1_tx(&self, inner: &mut Dwc2Inner) {
-        if inner.ep1_tx_busy || !self.link_up.load(Ordering::Acquire) {
+        if inner.ep1_tx_busy
+            || inner.flush != FlushState::Idle
+            || !self.link_up.load(Ordering::Acquire)
+        {
             return;
         }
         let mps = inner.bulk_mps as usize;
@@ -345,12 +658,8 @@ impl AppleDwc2Net {
             inner.ep1_need_zlp = false;
             inner.ep1_tx_busy = true;
             self.regs.write32(dieptsiz(1), 1 << 19);
-            let ctl = EPCTL_EPENA
-                | EPCTL_CNAK
-                | EPCTL_USBACTEP
-                | (1 << 22)
-                | (2 << 18)
-                | (mps as u32);
+            let ctl =
+                EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (1 << 22) | (2 << 18) | (mps as u32);
             self.regs.write32(diepctl(1), ctl);
             return;
         }
@@ -359,30 +668,67 @@ impl AppleDwc2Net {
         };
         let len = frame.len();
         if len == 0 || len > MAX_FRAME {
-            return;
-        }
-        // Check TX FIFO space (32-bit words) before writing.
-        let words = len.div_ceil(4) as u32;
-        if (self.regs.read32(dtxfsts(1)) & 0xffff) < words {
-            inner.tx_queued.push_front(frame);
+            inner.stats[1].errors += 1;
             return;
         }
         let pkts = len.div_ceil(mps).max(1) as u32;
         inner.ep1_tx_busy = true;
         inner.ep1_need_zlp = (len % mps) == 0;
+        inner.ep1_tx = frame;
+        inner.ep1_tx_off = 0;
         self.regs.write32(dieptsiz(1), (pkts << 19) | (len as u32));
-        let ctl = EPCTL_EPENA
-            | EPCTL_CNAK
-            | EPCTL_USBACTEP
-            | (1 << 22)
-            | (2 << 18)
-            | (mps as u32);
+        let ctl = EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (1 << 22) | (2 << 18) | (mps as u32);
         self.regs.write32(diepctl(1), ctl);
-        self.write_fifo(1, &frame);
+        self.fill_ep1_fifo(inner);
+    }
+
+    fn fill_ep1_fifo(&self, inner: &mut Dwc2Inner) {
+        let remaining = inner.ep1_tx.len().saturating_sub(inner.ep1_tx_off);
+        let chunk = tx_fifo_chunk(
+            remaining,
+            inner.bulk_mps as usize,
+            self.ep1_fifo_words,
+            self.regs.read32(dtxfsts(1)) & 0xffff,
+        );
+        let end = inner.ep1_tx_off + chunk;
+        self.write_fifo(1, &inner.ep1_tx[inner.ep1_tx_off..end]);
+        inner.ep1_tx_off = end;
+        // TXEMPTY is a level interrupt: mask it as soon as all bytes have been loaded.
+        self.regs.write32(
+            DIEPEMPMSK,
+            if end < inner.ep1_tx.len() { 1 << 1 } else { 0 },
+        );
+    }
+
+    fn complete_ep1_tx(&self, inner: &mut Dwc2Inner) {
+        if !inner.ep1_tx_busy
+            || inner.ep1_tx_off != inner.ep1_tx.len()
+            || self.regs.read32(dieptsiz(1)) & 0x7ffff != 0
+        {
+            inner.stats[1].errors += 1;
+            self.recover_endpoints(inner);
+            return;
+        }
+        inner.stats[1].tx_packets +=
+            inner.ep1_tx.len().div_ceil(inner.bulk_mps as usize).max(1) as u64;
+        inner.ep1_tx_busy = false;
+        inner.ep1_tx.clear();
+        inner.ep1_tx_off = 0;
+        self.regs.write32(DIEPEMPMSK, 0);
+        self.pump_ep1_tx(inner);
     }
 
     fn handle_setup(&self, inner: &mut Dwc2Inner) -> bool {
         let s = inner.setup_buf;
+        let valid = core::mem::take(&mut inner.setup_valid) && valid_setup(s, inner.configured);
+        inner.ep0_tx.clear();
+        inner.ep0_tx_off = 0;
+        inner.ep0_tx_busy = false;
+        if !valid {
+            inner.stats[0].errors += 1;
+            self.stall_ep0();
+            return false;
+        }
         let bm_req = s[0];
         let b_req = s[1];
         let w_val = u16::from_le_bytes([s[2], s[3]]);
@@ -406,6 +752,7 @@ impl AppleDwc2Net {
                 let data: Option<Vec<u8>> = match dtype {
                     0x01 => Some(DEV_DESC.to_vec()),
                     0x02 => Some(build_config_desc(inner.bulk_mps).to_vec()),
+                    0x03 if didx == 4 => Some(mac_string_desc(peer_mac(self.mac))),
                     0x03 => build_string_desc(didx),
                     0x06 => Some(DEV_QUAL_DESC.to_vec()),
                     _ => None,
@@ -436,7 +783,7 @@ impl AppleDwc2Net {
             }
             (0x00, 0x0a) => {
                 // GET_INTERFACE
-                inner.ep0_tx = vec![inner.alt_setting];
+                inner.ep0_tx = vec![if w_idx == 1 { inner.alt_setting } else { 0 }];
                 inner.ep0_tx_off = 0;
                 self.ep0_send_next(inner);
             }
@@ -486,12 +833,24 @@ impl AppleDwc2Net {
             }
             (0x00, 0x00) => {
                 // GET_STATUS
-                inner.ep0_tx = vec![0, 0];
+                let status = if bm_req == 0x80 {
+                    1 // Self-powered, matching bmAttributes in the configuration descriptor.
+                } else if bm_req == 0x82 {
+                    let ep = (w_idx & 0xf) as usize;
+                    let reg = if w_idx & 0x80 != 0 {
+                        diepctl(ep)
+                    } else {
+                        doepctl(ep)
+                    };
+                    u8::from(self.regs.read32(reg) & EPCTL_STALL != 0)
+                } else {
+                    0
+                };
+                inner.ep0_tx = vec![status, 0];
                 inner.ep0_tx_off = 0;
                 self.ep0_send_next(inner);
             }
-            // CDC Class requests (e.g. SET_ETHERNET_PACKET_FILTER 0x43)
-            (0x20, _) => {
+            (0x20, 0x43) => {
                 self.ep0_send_zlp(inner);
             }
             _ => {
@@ -501,39 +860,137 @@ impl AppleDwc2Net {
         wake_net
     }
 
-    fn handle_irq(&self) {
-        let sts = self.regs.read32(GINTSTS);
-        let msk = self.regs.read32(GINTMSK);
-        let pending = sts & msk;
-        if pending == 0 {
+    fn recover_endpoints(&self, inner: &mut Dwc2Inner) {
+        // FIFO data can arrive after the IRQ's initial snapshot. Let it be consumed before
+        // treating an inactive OUT endpoint as a lost completion and overwriting its size.
+        if inner.flush != FlushState::Idle
+            || self.regs.read32(GINTSTS) & (GINT_RXFLVL | GINT_USBRST) != 0
+        {
             return;
         }
+        let before = inner.stats;
+        if needs_rearm(self.regs.read32(doepctl(0))) {
+            inner.stats[0].errors += 1;
+            inner.missed_irqs += 1;
+            inner.setup_valid = false;
+            self.arm_ep0_out();
+        }
+        let ctl = self.regs.read32(diepctl(0));
+        let recovery = in_recovery(
+            ctl,
+            inner.ep0_tx_busy,
+            self.regs.read32(dieptsiz(0)) & 0x7f,
+            true,
+        );
+        if recovery != InRecovery::None {
+            inner.stats[0].errors += 1;
+            inner.missed_irqs += 1;
+            if recovery == InRecovery::Complete {
+                self.regs.write32(diepint(0), EPINT_XFERCOMPL);
+                self.complete_ep0_tx(inner);
+            } else {
+                self.regs
+                    .write32(diepctl(0), ctl | EPCTL_EPENA | EPCTL_CNAK);
+            }
+        }
+        if !self.link_up.load(Ordering::Acquire) {
+            inner.stats_dirty |= inner.stats != before;
+            return;
+        }
+        if needs_rearm(self.regs.read32(doepctl(1))) {
+            inner.stats[1].errors += 1;
+            inner.missed_irqs += 1;
+            // An unaccounted OUT completion can hide a lost fragment or frame boundary.
+            inner.rx.drop_partial();
+            self.arm_ep1_out(inner.bulk_mps);
+        }
+        if inner.ep1_tx_busy {
+            let ctl = self.regs.read32(diepctl(1));
+            let recovery = in_recovery(
+                ctl,
+                true,
+                self.regs.read32(dieptsiz(1)) & 0x7ffff,
+                inner.ep1_tx_off == inner.ep1_tx.len(),
+            );
+            if recovery != InRecovery::None {
+                inner.stats[1].errors += 1;
+                inner.missed_irqs += 1;
+                if recovery == InRecovery::Complete {
+                    self.regs.write32(diepint(1), EPINT_XFERCOMPL);
+                    self.complete_ep1_tx(inner);
+                } else {
+                    // Retain both the residual transfer size and bytes already in the FIFO.
+                    self.regs
+                        .write32(diepctl(1), ctl | EPCTL_EPENA | EPCTL_CNAK);
+                }
+            }
+            self.fill_ep1_fifo(inner);
+        } else {
+            self.pump_ep1_tx(inner);
+        }
+        inner.stats_dirty |= inner.stats != before;
+    }
+
+    fn complete_ep0_tx(&self, inner: &mut Dwc2Inner) {
+        if !inner.ep0_tx_busy || self.regs.read32(dieptsiz(0)) & 0x7f != 0 {
+            inner.stats[0].errors += 1;
+            self.recover_endpoints(inner);
+            return;
+        }
+        inner.stats[0].tx_packets += 1;
+        inner.ep0_tx_busy = false;
+        if inner.ep0_tx_off < inner.ep0_tx.len() {
+            self.ep0_send_next(inner);
+        } else {
+            self.arm_ep0_out();
+        }
+    }
+
+    fn handle_irq(&self) {
         let mut wake_net = false;
 
         {
             let mut inner = self.inner.lock();
+            let msk = self.regs.read32(GINTMSK);
+            let pending = self.regs.read32(GINTSTS) & msk;
+            inner.irq_watch_pending = false;
+            inner.stats_dirty = true;
+            if pending == 0 {
+                inner.spurious_irqs += 1;
+                self.recover_endpoints(&mut inner);
+                drop(inner);
+                net::wake();
+                return;
+            }
 
             if (pending & GINT_USBRST) != 0 {
                 let dcfg = self.regs.read32(DCFG) & !(0x7f << 4);
                 self.regs.write32(DCFG, dcfg);
-                self.flush_fifos();
                 inner.configured = false;
                 inner.alt_setting = 0;
                 inner.ep0_tx.clear();
                 inner.ep0_tx_off = 0;
+                inner.ep0_tx_busy = false;
+                inner.setup_valid = false;
                 inner.ep1_tx_busy = false;
                 inner.ep1_need_zlp = false;
-                inner.rx_accum.clear();
+                inner.ep1_tx.clear();
+                inner.ep1_tx_off = 0;
+                inner.rx = RxFrame::default();
+                inner.rx_queue.clear();
+                inner.tx_queued.clear();
                 self.link_up.store(false, Ordering::Release);
                 let dctl = self.regs.read32(DCTL);
                 self.regs
                     .write32(DCTL, dctl | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
-                self.regs.write32(DAINTMSK, (1 << 0) | (1 << 16));
-                self.regs.write32(DIEPMSK, EPINT_XFERCOMPL);
-                self.regs.write32(DOEPMSK, EPINT_XFERCOMPL | EPINT_SETUP);
-                self.arm_ep0_out();
                 self.regs.write32(GINTSTS, GINT_USBRST);
-                wake_net = true;
+                self.start_flush(&mut inner);
+                drop(inner);
+                net::wake();
+                return;
+            }
+            if inner.flush != FlushState::Idle {
+                return;
             }
 
             if (pending & GINT_ENUMDONE) != 0 {
@@ -543,6 +1000,18 @@ impl AppleDwc2Net {
                 self.regs.write32(GINTSTS, GINT_ENUMDONE);
             }
 
+            // Invalidate before draining: a tail must never be delivered before its error IRQ.
+            let out_errors = self.regs.read32(doepint(1)) & OUT_ERRORS;
+            if out_errors != 0 {
+                inner.rx.drop_partial();
+                inner.stats[1].errors += 1;
+                if out_errors & EPINT_PKTDROP != 0 {
+                    inner.stats[1].overflows += 1;
+                    self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                self.regs.write32(doepint(1), out_errors);
+                wake_net = true;
+            }
             if (pending & GINT_RXFLVL) != 0 {
                 // Drain available RX FIFO status entries (bounded).
                 for _ in 0..32 {
@@ -559,28 +1028,45 @@ impl AppleDwc2Net {
                             let w1 = self.regs.read32(ep_fifo(0)).to_le_bytes();
                             inner.setup_buf[..4].copy_from_slice(&w0);
                             inner.setup_buf[4..].copy_from_slice(&w1);
+                            inner.setup_valid = true;
+                            inner.stats[0].rx_packets += 1;
+                        }
+                        (0, PKTSTS_SETUP_DATA) => {
+                            self.discard_fifo(bcnt);
+                            inner.setup_valid = false;
+                            inner.stats[0].errors += 1;
+                            self.stall_ep0();
                         }
                         (1, PKTSTS_OUT_DATA) => {
-                            if inner.rx_accum.len() + bcnt <= MAX_FRAME {
-                                self.read_fifo(&mut inner.rx_accum, bcnt);
+                            let mps = inner.bulk_mps as usize;
+                            let before = inner.stats[1].overflows;
+                            let Dwc2Inner { rx, stats, .. } = &mut *inner;
+                            if rx.accept(bcnt, mps, &mut stats[1]) {
+                                self.read_fifo(&mut rx.bytes, bcnt);
                             } else {
                                 self.discard_fifo(bcnt);
-                                inner.rx_accum.clear();
-                                self.rx_dropped.fetch_add(1, Ordering::Relaxed);
                             }
-                            if bcnt < inner.bulk_mps as usize {
-                                if inner.rx_accum.len() >= 14 {
-                                    if inner.rx_queue.len() < RX_RING_CAP {
-                                        let frame = core::mem::take(&mut inner.rx_accum);
-                                        inner.rx_queue.push_back(frame);
-                                        wake_net = true;
-                                    } else {
-                                        inner.rx_accum.clear();
-                                        self.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                                    }
+                            if inner.stats[1].overflows != before {
+                                self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                                wake_net = true;
+                            }
+                            if let Some(frame) = inner.rx.finish_packet(bcnt, mps) {
+                                if inner.rx_queue.len() < RX_RING_CAP {
+                                    inner.rx_queue.push_back(frame);
+                                    wake_net = true;
                                 } else {
-                                    inner.rx_accum.clear();
+                                    inner.stats[1].errors += 1;
+                                    inner.stats[1].overflows += 1;
+                                    self.rx_dropped.fetch_add(1, Ordering::Relaxed);
                                 }
+                            }
+                        }
+                        (0, PKTSTS_OUT_DATA) => {
+                            self.discard_fifo(bcnt);
+                            inner.stats[0].rx_packets += 1;
+                            if bcnt != 0 {
+                                inner.stats[0].errors += 1;
+                                self.stall_ep0();
                             }
                         }
                         (_, PKTSTS_OUT_DONE | PKTSTS_SETUP_DONE) => {}
@@ -591,51 +1077,111 @@ impl AppleDwc2Net {
                         }
                     }
                 }
+                // More entries remain: leave level IRQ asserted and finish draining on the next IRQ.
+                // Processing SETUP/XFERCOMPL now could consume stale data or overwrite a live OUT size.
+                if self.regs.read32(GINTSTS) & GINT_RXFLVL != 0 {
+                    drop(inner);
+                    net::wake();
+                    return;
+                }
             }
 
             // Re-read GINTSTS after draining RXFLVL so DOEPINT.XFERCOMPL is handled immediately.
             let oep_pending = ((pending | (self.regs.read32(GINTSTS) & msk)) & GINT_OEPINT) != 0;
             if oep_pending {
-                let daint = self.regs.read32(DAINT) >> 16;
+                let daint = (self.regs.read32(DAINT) & self.regs.read32(DAINTMSK)) >> 16;
+                if daint == 0 && out_errors == 0 {
+                    inner.spurious_irqs += 1;
+                    self.recover_endpoints(&mut inner);
+                    wake_net = true;
+                }
+                if out_errors != 0
+                    && self.link_up.load(Ordering::Acquire)
+                    && needs_rearm(self.regs.read32(doepctl(1)))
+                {
+                    self.arm_ep1_out(inner.bulk_mps);
+                }
                 if (daint & (1 << 0)) != 0 {
-                    let o0 = self.regs.read32(doepint(0));
+                    let o0 = self.regs.read32(doepint(0)) & self.regs.read32(DOEPMSK);
                     self.regs.write32(doepint(0), o0);
                     if (o0 & EPINT_SETUP) != 0 {
                         if self.handle_setup(&mut inner) {
                             wake_net = true;
                         }
                     } else if (o0 & EPINT_XFERCOMPL) != 0 {
-                        self.arm_ep0_out();
-                    }
-                }
-                if (daint & (1 << 1)) != 0 {
-                    let o1 = self.regs.read32(doepint(1));
-                    self.regs.write32(doepint(1), o1);
-                    if (o1 & EPINT_XFERCOMPL) != 0 && self.link_up.load(Ordering::Acquire) {
-                        self.arm_ep1_out(inner.bulk_mps);
-                    }
-                }
-            }
-
-            if (pending & GINT_IEPINT) != 0 {
-                let daint = self.regs.read32(DAINT) & 0xffff;
-                if (daint & (1 << 0)) != 0 {
-                    let i0 = self.regs.read32(diepint(0));
-                    self.regs.write32(diepint(0), i0);
-                    if (i0 & EPINT_XFERCOMPL) != 0 {
-                        if inner.ep0_tx_off < inner.ep0_tx.len() {
-                            self.ep0_send_next(&mut inner);
-                        } else {
+                        if needs_rearm(self.regs.read32(doepctl(0))) {
+                            self.arm_ep0_out();
+                        }
+                    } else {
+                        inner.stats[0].errors += 1;
+                        inner.setup_valid = false;
+                        if needs_rearm(self.regs.read32(doepctl(0))) {
                             self.arm_ep0_out();
                         }
                     }
                 }
                 if (daint & (1 << 1)) != 0 {
-                    let i1 = self.regs.read32(diepint(1));
-                    self.regs.write32(diepint(1), i1);
+                    let o1 = self.regs.read32(doepint(1)) & self.regs.read32(DOEPMSK);
+                    self.regs.write32(doepint(1), o1);
+                    if o1 == 0 && out_errors == 0 {
+                        inner.stats[1].errors += 1;
+                        inner.rx.drop_partial();
+                        wake_net = true;
+                    }
+                    if self.link_up.load(Ordering::Acquire)
+                        && needs_rearm(self.regs.read32(doepctl(1)))
+                    {
+                        self.arm_ep1_out(inner.bulk_mps);
+                    }
+                }
+            }
+
+            if ((pending | self.regs.read32(GINTSTS)) & msk & GINT_IEPINT) != 0 {
+                let daint = self.regs.read32(DAINT) & self.regs.read32(DAINTMSK) & 0xffff;
+                if daint == 0 {
+                    inner.spurious_irqs += 1;
+                    self.recover_endpoints(&mut inner);
+                    wake_net = true;
+                }
+                if (daint & (1 << 0)) != 0 {
+                    let i0 = self.regs.read32(diepint(0)) & self.regs.read32(DIEPMSK);
+                    self.regs.write32(diepint(0), i0);
+                    if (i0 & EPINT_XFERCOMPL) != 0 {
+                        self.complete_ep0_tx(&mut inner);
+                    } else {
+                        inner.stats[0].errors += 1;
+                        self.recover_endpoints(&mut inner);
+                        wake_net = true;
+                    }
+                }
+                if (daint & (1 << 1)) != 0 {
+                    let mask = self.regs.read32(DIEPMSK)
+                        | if self.regs.read32(DIEPEMPMSK) & (1 << 1) != 0 {
+                            EPINT_TXEMPTY
+                        } else {
+                            0
+                        };
+                    let i1 = self.regs.read32(diepint(1)) & mask;
+                    self.regs.write32(diepint(1), i1 & !EPINT_TXEMPTY);
                     if (i1 & EPINT_XFERCOMPL) != 0 {
-                        inner.ep1_tx_busy = false;
-                        self.pump_ep1_tx(&mut inner);
+                        self.complete_ep1_tx(&mut inner);
+                        wake_net = true;
+                    } else if i1 & EPINT_TXEMPTY != 0 {
+                        self.fill_ep1_fifo(&mut inner);
+                    }
+                    if i1 & IN_ERRORS != 0 || i1 == 0 {
+                        inner.stats[1].errors += 1;
+                        self.recover_endpoints(&mut inner);
+                        wake_net = true;
+                    }
+                }
+                if daint & (1 << 2) != 0 {
+                    let i2 = self.regs.read32(diepint(2)) & self.regs.read32(DIEPMSK);
+                    self.regs.write32(diepint(2), i2);
+                    if i2 & EPINT_XFERCOMPL != 0 {
+                        inner.stats[2].tx_packets += 1;
+                    } else {
+                        inner.stats[2].errors += 1;
                     }
                 }
             }
@@ -695,8 +1241,15 @@ impl NetDevice for AppleDwc2Net {
 
     fn tx_commit(&self, len: usize) {
         let mut inner = self.inner.lock();
-        let n = len.min(inner.tx_buf.len());
-        let frame = inner.tx_buf[..n].to_vec();
+        if len == 0 || len > inner.tx_buf.len() || inner.tx_queued.len() >= RX_RING_CAP {
+            inner.stats[1].errors += 1;
+            if len > inner.tx_buf.len() || inner.tx_queued.len() >= RX_RING_CAP {
+                inner.stats[1].overflows += 1;
+            }
+            inner.stats_dirty = true;
+            return;
+        }
+        let frame = inner.tx_buf[..len].to_vec();
         inner.tx_queued.push_back(frame);
     }
 
@@ -704,9 +1257,11 @@ impl NetDevice for AppleDwc2Net {
         let mut inner = self.inner.lock();
         if !self.link_up.load(Ordering::Acquire) {
             inner.tx_queued.clear();
-            return;
+        } else {
+            self.pump_ep1_tx(&mut inner);
         }
-        self.pump_ep1_tx(&mut inner);
+        drop(inner);
+        self.log_stats();
     }
 
     fn rx_dropped(&self) -> u64 {
@@ -717,6 +1272,52 @@ impl NetDevice for AppleDwc2Net {
 fn dwc2_irq(_intid: u32, _ctx: usize) {
     if let Some(dev) = DWC2.get() {
         dev.handle_irq();
+    }
+}
+
+fn dwc2_service(generation: usize) {
+    let Some(dev) = DWC2.get() else { return };
+    let flushing = {
+        let mut inner = dev.inner.lock();
+        if generation != inner.service_generation {
+            return;
+        }
+        inner.service_timer = None;
+        dev.service_flush(&mut inner);
+        inner.flush != FlushState::Idle
+    };
+    if !flushing {
+        // Give a newly pending IRQ a chance to dispatch before counting it as missed.
+        let (pending, recover) = {
+            let mut inner = dev.inner.lock();
+            let pending = dev.regs.read32(GINTSTS) & dev.regs.read32(GINTMSK) != 0;
+            let recover = pending && inner.irq_watch_pending;
+            inner.irq_watch_pending = pending && !recover;
+            if recover {
+                inner.missed_irqs += 1;
+            }
+            (pending, recover)
+        };
+        if recover {
+            dev.handle_irq();
+        }
+        if !pending || recover {
+            dev.recover_endpoints(&mut dev.inner.lock());
+        }
+    }
+    let mut inner = dev.inner.lock();
+    let state = inner.flush;
+    if inner.stats_dirty && time::now_ns() >= inner.next_stats_log {
+        net::wake();
+    }
+    if state != FlushState::Failed && inner.service_timer.is_none() {
+        let delay =
+            if matches!(state, FlushState::Tx(_) | FlushState::Rx(_)) || inner.irq_watch_pending {
+                1_000_000
+            } else {
+                100_000_000
+            };
+        dev.schedule_service(&mut inner, delay);
     }
 }
 
@@ -736,15 +1337,23 @@ pub fn init() {
     // structurally so moving the USB complex does not change discovery.
     if let Some(bus) = fdt.nodes().find(|parent| {
         parent.children().any(|child| {
-            child.depth() == node.depth() && child.name() == node.name()
+            child.depth() == node.depth()
+                && child.name() == node.name()
                 && child.reg().next() == Some((pa, len))
         })
     }) {
         super::pmgr::enable_node_power(&bus);
     }
-    if let Some(phy) = node.prop_u32("phys").and_then(|phandle| fdt.find_phandle(phandle))
-        .or_else(|| LEGACY_USB_PHYS.iter().find(|(compat, _)| node.is_compatible(compat))
-            .and_then(|(_, path)| fdt.find_path(path))) {
+    if let Some(phy) = node
+        .prop_u32("phys")
+        .and_then(|phandle| fdt.find_phandle(phandle))
+        .or_else(|| {
+            LEGACY_USB_PHYS
+                .iter()
+                .find(|(compat, _)| node.is_compatible(compat))
+                .and_then(|(_, path)| fdt.find_path(path))
+        })
+    {
         super::pmgr::enable_node_power(&phy);
     }
     super::pmgr::enable_node_power(&node);
@@ -784,7 +1393,10 @@ pub fn init() {
     while time::now_ns() < wait_fd {
         core::hint::spin_loop();
     }
-    let gahbcfg = (regs.read32(GAHBCFG) & !GAHBCFG_DMAEN) | GAHBCFG_GLBLINTRMSK;
+    // Assert FIFO-empty IRQs only when empty, so a small FIFO never interrupts with less
+    // than one MPS of space and repeatedly fails to make progress in the IRQ handler.
+    let gahbcfg =
+        (regs.read32(GAHBCFG) & !GAHBCFG_DMAEN) | GAHBCFG_GLBLINTRMSK | GAHBCFG_TXEMPTY_LEVEL;
     regs.write32(GAHBCFG, gahbcfg);
 
     // 3. Configure High-Speed device mode, clear global NAKs while staying soft-disconnected, and size FIFOs.
@@ -794,24 +1406,33 @@ pub fn init() {
         DCTL,
         (regs.read32(DCTL) & !0x7ff) | DCTL_SFTDISCON | DCTL_CGOUTNAK | DCTL_CGNPINNAK,
     );
-    let dfifo = ((regs.read32(GHWCFG3) >> 16) & 0xffff).max(512);
-    if dfifo >= 1024 {
-        regs.write32(GRXFSIZ, 512);                 // 0..512   (2048 B RX FIFO)
-        regs.write32(GNPTXFSIZ, (64 << 16) | 512);  // 512..576 (256 B EP0 TX)
-        regs.write32(DIEPTXF1, (416 << 16) | 576);  // 576..992 (1664 B EP1 Bulk TX >= 1536 B MTU)
-        regs.write32(DIEPTXF2, (32 << 16) | 992);   // 992..1024 (128 B EP2 Int TX)
-    } else {
-        let ep1_tx = dfifo.saturating_sub(352).max(64);
-        let ep2_start = 320 + ep1_tx;
-        regs.write32(GRXFSIZ, 256);
-        regs.write32(GNPTXFSIZ, (64 << 16) | 256);
-        regs.write32(DIEPTXF1, (ep1_tx << 16) | 320);
-        regs.write32(DIEPTXF2, (32 << 16) | ep2_start);
-    }
+    let hwcfg3 = regs.read32(GHWCFG3);
+    let dfifo = hwcfg3 >> 16;
+    let Some(fifo) = FifoLayout::new(
+        hwcfg3,
+        node.prop_u32("g-rx-fifo-size"),
+        node.prop_u32("g-np-tx-fifo-size"),
+        node.prop("g-tx-fifo-size").unwrap_or(&[]),
+    ) else {
+        warn!(
+            "apple-dwc2: invalid FIFO layout (hardware depth {} words); staying disconnected",
+            dfifo
+        );
+        return;
+    };
+    regs.write32(GRXFSIZ, fifo.rx);
+    regs.write32(GNPTXFSIZ, (fifo.ep0 << 16) | fifo.rx);
+    regs.write32(DIEPTXF1, (fifo.ep1 << 16) | (fifo.rx + fifo.ep0));
+    regs.write32(DIEPTXF2, (fifo.ep2 << 16) | (fifo.rx + fifo.ep0 + fifo.ep1));
+    let serial = node
+        .prop_str("serial-number")
+        .or_else(|| fdt.root().and_then(|root| root.prop_str("serial-number")));
+    let mac = derive_mac(node.prop("local-mac-address"), serial);
 
     let dev = crate::drivers::virtio::leak(AppleDwc2Net {
         regs,
-        mac: [0x02, 0x6e, 0x36, 0x31, 0x00, 0x01], // device-side "n61" MAC
+        mac,
+        ep1_fifo_words: fifo.ep1,
         link_up: AtomicBool::new(false),
         rx_dropped: AtomicU64::new(0),
         inner: SpinLock::new(Dwc2Inner {
@@ -819,103 +1440,314 @@ pub fn init() {
             configured: false,
             alt_setting: 0,
             setup_buf: [0u8; 8],
+            setup_valid: false,
             ep0_tx: Vec::new(),
             ep0_tx_off: 0,
+            ep0_tx_busy: false,
             ep1_tx_busy: false,
             ep1_need_zlp: false,
-            rx_accum: Vec::with_capacity(MAX_FRAME),
+            ep1_tx: Vec::new(),
+            ep1_tx_off: 0,
+            rx: RxFrame {
+                bytes: Vec::with_capacity(MAX_FRAME),
+                dropping: false,
+            },
             rx_queue: VecDeque::with_capacity(RX_RING_CAP),
             tx_buf: vec![0u8; MAX_FRAME],
             tx_queued: VecDeque::with_capacity(RX_RING_CAP),
+            flush: FlushState::Idle,
+            stats: [EndpointStats::default(); 3],
+            spurious_irqs: 0,
+            missed_irqs: 0,
+            next_stats_log: 0,
+            stats_dirty: true,
+            service_timer: None,
+            service_generation: 0,
+            irq_watch_pending: false,
         }),
     });
     let _ = DWC2.set(dev);
 
-    dev.flush_fifos();
     regs.write32(GINTSTS, 0xffff_ffff);
-    regs.write32(
-        GINTMSK,
-        GINT_USBRST | GINT_ENUMDONE | GINT_RXFLVL | GINT_IEPINT | GINT_OEPINT,
-    );
-
-    if let Some(spec) = node.interrupts().next() {
-        let _ = irq::register_spec(spec, dwc2_irq, 0);
+    let Some(spec) = node.interrupts().next() else {
+        warn!("apple-dwc2: missing interrupt; staying disconnected");
+        return;
+    };
+    if irq::register_spec(spec, dwc2_irq, 0).is_err() {
+        warn!("apple-dwc2: interrupt registration failed; staying disconnected");
+        return;
     }
-
-    // 4. Reconnect pull-up so host PC enumerates CDC-ECM Ethernet (`05ac:4145`).
-    regs.write32(DCTL, regs.read32(DCTL) & !DCTL_SFTDISCON);
+    // 4. Flush asynchronously, then reconnect only after both flush commands complete.
+    dev.start_flush(&mut dev.inner.lock());
 
     net::register(dev);
     info!(
         "apple-dwc2: CDC-ECM Ethernet gadget active at {:#x} (SNPSID {:#010x}, dfifo={}, usb0 05ac:4145)",
         pa, snpsid, dfifo
     );
+    info!(
+        "apple-dwc2: FIFO words rx={} ep0={} ep1={} ep2={}, MAC={:02x?}",
+        fifo.rx, fifo.ep0, fifo.ep1, fifo.ep2, mac
+    );
 }
 
 #[cfg(feature = "selftest")]
-crate::ktest!(fn dwc2_descriptors_are_self_consistent() {
-    assert_eq!(DEV_DESC[0] as usize, DEV_DESC.len());
-    assert_eq!(DEV_DESC[1], 0x01);
-    assert_eq!(u16::from_le_bytes([DEV_DESC[8], DEV_DESC[9]]), 0x05ac);
-    assert_eq!(u16::from_le_bytes([DEV_DESC[10], DEV_DESC[11]]), 0x4145);
-    assert_eq!(DEV_QUAL_DESC[0] as usize, DEV_QUAL_DESC.len());
-    assert_eq!(DEV_QUAL_DESC[1], 0x06);
+crate::ktest!(
+    fn dwc2_descriptors_are_self_consistent() {
+        assert_eq!(DEV_DESC[0] as usize, DEV_DESC.len());
+        assert_eq!(DEV_DESC[1], 0x01);
+        assert_eq!(u16::from_le_bytes([DEV_DESC[8], DEV_DESC[9]]), 0x05ac);
+        assert_eq!(u16::from_le_bytes([DEV_DESC[10], DEV_DESC[11]]), 0x4145);
+        assert_eq!(DEV_QUAL_DESC[0] as usize, DEV_QUAL_DESC.len());
+        assert_eq!(DEV_QUAL_DESC[1], 0x06);
 
-    // wTotalLength matches the array, and the descriptors chain exactly to its end.
-    let cfg = build_config_desc(512);
-    assert_eq!(u16::from_le_bytes([cfg[2], cfg[3]]) as usize, cfg.len());
-    let mut off = 0;
-    let mut count = 0;
-    while off < cfg.len() {
-        let len = cfg[off] as usize;
-        assert!(len >= 2 && off + len <= cfg.len());
-        off += len;
-        count += 1;
-    }
-    assert_eq!(off, cfg.len());
-    // config, ECM iface, 3 functional, notify EP, 2 data alts, bulk IN, bulk OUT.
-    assert_eq!(count, 10);
-});
-
-#[cfg(feature = "selftest")]
-crate::ktest!(fn dwc2_config_honors_bulk_mps() {
-    for mps in [64u16, 512] {
-        let cfg = build_config_desc(mps);
-        let mut found = 0;
+        // wTotalLength matches the array, and the descriptors chain exactly to its end.
+        let cfg = build_config_desc(512);
+        assert_eq!(u16::from_le_bytes([cfg[2], cfg[3]]) as usize, cfg.len());
         let mut off = 0;
+        let mut count = 0;
         while off < cfg.len() {
             let len = cfg[off] as usize;
-            // Endpoint descriptors of type bulk (bmAttributes = 2).
-            if cfg[off + 1] == 0x05 && cfg[off + 3] == 0x02 {
-                assert_eq!(u16::from_le_bytes([cfg[off + 4], cfg[off + 5]]), mps);
-                found += 1;
-            }
+            assert!(len >= 2 && off + len <= cfg.len());
             off += len;
+            count += 1;
         }
-        assert_eq!(found, 2);
+        assert_eq!(off, cfg.len());
+        // config, ECM iface, 3 functional, notify EP, 2 data alts, bulk IN, bulk OUT.
+        assert_eq!(count, 10);
     }
-});
+);
 
 #[cfg(feature = "selftest")]
-crate::ktest!(fn dwc2_string_descriptors_are_utf16le() {
-    let langid = build_string_desc(0).unwrap();
-    assert_eq!(langid, [4, 0x03, 0x09, 0x04]);
-    // Index 3 (serial) reads the device tree, so it is not exercised here.
-    for (idx, expect) in [(1u8, "vibeOS"), (2, "vibeOS iPhone 6 Ethernet"), (4, "026E36310002")] {
-        let d = build_string_desc(idx).unwrap();
-        assert_eq!(d[0] as usize, d.len());
-        assert_eq!(d[1], 0x03);
-        assert_eq!(d.len(), 2 + expect.len() * 2);
-        for (i, c) in expect.bytes().enumerate() {
-            assert_eq!(d[2 + i * 2], c);
-            assert_eq!(d[3 + i * 2], 0);
+crate::ktest!(
+    fn dwc2_config_honors_bulk_mps() {
+        for mps in [64u16, 512] {
+            let cfg = build_config_desc(mps);
+            let mut found = 0;
+            let mut off = 0;
+            while off < cfg.len() {
+                let len = cfg[off] as usize;
+                // Endpoint descriptors of type bulk (bmAttributes = 2).
+                if cfg[off + 1] == 0x05 && cfg[off + 3] == 0x02 {
+                    assert_eq!(u16::from_le_bytes([cfg[off + 4], cfg[off + 5]]), mps);
+                    found += 1;
+                }
+                off += len;
+            }
+            assert_eq!(found, 2);
         }
     }
-    // iMACAddress (index 4) is 12 hex digits, as CDC-ECM requires.
-    let mac = build_string_desc(4).unwrap();
-    assert_eq!((mac.len() - 2) / 2, 12);
-    assert!(mac[2..].chunks(2).all(|c| c[0].is_ascii_hexdigit() && c[1] == 0));
-    // The config's iMACAddress field points at that string.
-    assert_eq!(build_config_desc(512)[9 + 9 + 5 + 5 + 3], 4);
-    assert!(build_string_desc(5).is_none());
-});
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_string_descriptors_are_utf16le() {
+        let langid = build_string_desc(0).unwrap();
+        assert_eq!(langid, [4, 0x03, 0x09, 0x04]);
+        // Index 3 (serial) reads the device tree, so it is not exercised here.
+        for (idx, expect) in [
+            (1u8, "vibeOS"),
+            (2, "vibeOS iPhone 6 Ethernet"),
+            (4, "026E36310002"),
+        ] {
+            let d = build_string_desc(idx).unwrap();
+            assert_eq!(d[0] as usize, d.len());
+            assert_eq!(d[1], 0x03);
+            assert_eq!(d.len(), 2 + expect.len() * 2);
+            for (i, c) in expect.bytes().enumerate() {
+                assert_eq!(d[2 + i * 2], c);
+                assert_eq!(d[3 + i * 2], 0);
+            }
+        }
+        // iMACAddress (index 4) is 12 hex digits, as CDC-ECM requires.
+        let mac = build_string_desc(4).unwrap();
+        assert_eq!((mac.len() - 2) / 2, 12);
+        assert!(
+            mac[2..]
+                .chunks(2)
+                .all(|c| c[0].is_ascii_hexdigit() && c[1] == 0)
+        );
+        // The config's iMACAddress field points at that string.
+        assert_eq!(build_config_desc(512)[9 + 9 + 5 + 5 + 3], 4);
+        assert!(build_string_desc(5).is_none());
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_fifo_layout_and_streaming_tx() {
+        for total in [480, 512, 768, 1024, 2048, 65535] {
+            let fifo = FifoLayout::new(total << 16, None, None, &[]).unwrap();
+            assert!(fifo.rx + fifo.ep0 + fifo.ep1 + fifo.ep2 <= total);
+            for mps in [64, 512] {
+                for len in [60, 64, 512, 1514, 1536] {
+                    let mut left = len;
+                    let mut packets = 0;
+                    // The old driver could never start 1536-byte TX with these small FIFOs.
+                    for _ in 0..MAX_FRAME / 64 + 1 {
+                        if left == 0 {
+                            break;
+                        }
+                        let n = tx_fifo_chunk(left, mps, fifo.ep1, fifo.ep1);
+                        assert!(n > 0 && n.div_ceil(4) <= fifo.ep1 as usize);
+                        assert!(n == left || n.is_multiple_of(mps));
+                        packets += n.div_ceil(mps);
+                        left -= n;
+                    }
+                    assert_eq!(left, 0);
+                    assert_eq!(packets, len.div_ceil(mps));
+                }
+            }
+        }
+        assert_eq!(tx_fifo_chunk(1514, 512, 160, 0), 0);
+        assert_eq!(tx_fifo_chunk(1514, 512, 160, 127), 0);
+        assert_eq!(tx_fifo_chunk(1514, 512, 160, 128), 512);
+        assert_eq!(tx_fifo_chunk(490, 512, 160, 123), 490);
+        assert!(FifoLayout::new(0, None, None, &[]).is_none());
+        assert!(FifoLayout::new(479 << 16, None, None, &[]).is_none());
+        assert!(FifoLayout::new(512 << 16, Some(u32::MAX), None, &[]).is_none());
+        assert!(FifoLayout::new(512 << 16, None, None, &[0, 0, 1, 160]).is_none());
+        assert!(FifoLayout::new(512 << 16, None, None, &[0, 0, 0, 127]).is_none());
+        let fifo =
+            FifoLayout::new(512 << 16, Some(256), Some(32), &[0, 0, 0, 128, 0, 0, 0, 16]).unwrap();
+        assert_eq!((fifo.rx, fifo.ep0, fifo.ep1, fifo.ep2), (256, 32, 128, 16));
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_rx_overflow_discards_through_boundary() {
+        let mut rx = RxFrame::default();
+        let mut stats = EndpointStats::default();
+        let mut packet = |count| {
+            if rx.accept(count, 512, &mut stats) {
+                rx.bytes.resize(rx.bytes.len() + count, 0x5a);
+            }
+            rx.finish_packet(count, 512)
+        };
+        for _ in 0..5 {
+            assert!(packet(512).is_none());
+        }
+        // A valid-looking tail must not become an Ethernet frame.
+        assert!(packet(60).is_none());
+        assert_eq!(packet(60).unwrap().len(), 60);
+        assert_eq!(stats.overflows, 1);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.rx_packets, 7);
+        rx.drop_partial();
+        assert!(!rx.accept(512, 512, &mut stats));
+        assert!(rx.finish_packet(512, 512).is_none());
+        assert!(!rx.accept(0, 512, &mut stats));
+        assert!(rx.finish_packet(0, 512).is_none());
+        assert!(rx.accept(60, 512, &mut stats));
+        // Overflow on the short packet itself resynchronizes immediately after dropping it.
+        rx.bytes.resize(MAX_FRAME, 0);
+        assert!(!rx.accept(60, 512, &mut stats));
+        assert!(rx.finish_packet(60, 512).is_none());
+        assert!(rx.accept(60, 512, &mut stats));
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_rearm_preserves_live_and_halted_endpoints() {
+        assert!(needs_rearm(EPCTL_USBACTEP | EPCTL_SNAK));
+        assert!(needs_rearm(0));
+        assert!(!needs_rearm(EPCTL_EPENA | EPCTL_USBACTEP));
+        assert!(!needs_rearm(EPCTL_STALL));
+        assert!(!needs_rearm(EPCTL_STALL | EPCTL_EPENA));
+        assert_eq!(in_recovery(EPCTL_EPENA, true, 0, true), InRecovery::None);
+        assert_eq!(in_recovery(EPCTL_STALL, true, 0, true), InRecovery::None);
+        assert_eq!(in_recovery(0, false, 0, true), InRecovery::None);
+        assert_eq!(in_recovery(0, true, 0, true), InRecovery::Complete);
+        assert_eq!(in_recovery(0, true, 64, true), InRecovery::Rearm);
+        // A spurious completion cannot discard bytes that have not reached the FIFO.
+        assert_eq!(in_recovery(0, true, 0, false), InRecovery::Rearm);
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_setup_checks_direction_length_and_recipient() {
+        let requests = [
+            [0x00, 5, 42, 0, 0, 0, 0, 0],
+            [0x80, 6, 0, 1, 0, 0, 18, 0],
+            [0x80, 8, 0, 0, 0, 0, 1, 0],
+            [0x00, 9, 1, 0, 0, 0, 0, 0],
+            [0x81, 10, 0, 0, 1, 0, 1, 0],
+            [0x01, 11, 1, 0, 1, 0, 0, 0],
+            [0x02, 1, 0, 0, 0x81, 0, 0, 0],
+            [0x80, 0, 0, 0, 0, 0, 2, 0],
+            [0x81, 0, 0, 0, 1, 0, 2, 0],
+            [0x82, 0, 0, 0, 0x81, 0, 2, 0],
+            [0x21, 0x43, 15, 0, 0, 0, 0, 0],
+        ];
+        for s in requests {
+            assert!(valid_setup(s, true));
+            let mut wrong_direction = s;
+            wrong_direction[0] ^= 0x80;
+            assert!(!valid_setup(wrong_direction, true));
+            let mut wrong_length = s;
+            wrong_length[6] = if s[1] == 6 { 0 } else { s[6] + 1 };
+            assert!(!valid_setup(wrong_length, true));
+            let mut wrong_index = s;
+            wrong_index[5] = 0xff;
+            assert!(!valid_setup(wrong_index, true));
+        }
+        assert!(!valid_setup([0x21, 0x44, 0, 0, 0, 0, 0, 0], true));
+        assert!(!valid_setup([0x00, 5, 128, 0, 0, 0, 0, 0], true));
+        assert!(!valid_setup([0x01, 11, 1, 0, 1, 0, 0, 0], false));
+        assert!(valid_setup([0x80, 6, 0, 2, 0, 0, 9, 0], false));
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_mac_is_stable_local_and_shared_with_descriptor() {
+        assert_eq!(derive_mac(None, None), FALLBACK_MAC);
+        assert_eq!(derive_mac(None, Some("")), FALLBACK_MAC);
+        assert_eq!(
+            derive_mac(Some(&[0; 6]), Some("board-one")),
+            derive_mac(None, Some("board-one"))
+        );
+        assert_eq!(derive_mac(Some(&[1; 6]), None), FALLBACK_MAC);
+        assert_eq!(
+            derive_mac(Some(&[0, 1, 2, 3, 4, 5]), Some("ignored")),
+            [2, 1, 2, 3, 4, 5]
+        );
+        let first = derive_mac(None, Some("board-one"));
+        assert_eq!(first, derive_mac(None, Some("board-one")));
+        assert_ne!(first, derive_mac(None, Some("board-two")));
+        assert_eq!(first[0] & 3, 2);
+        let peer = peer_mac(first);
+        assert_ne!(first, peer);
+        let d = mac_string_desc(peer);
+        assert_eq!(d.len(), 26);
+        for (i, b) in peer.iter().enumerate() {
+            assert_eq!(d[2 + i * 4], b"0123456789ABCDEF"[(b >> 4) as usize]);
+            assert_eq!(d[4 + i * 4], b"0123456789ABCDEF"[(b & 15) as usize]);
+        }
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_flush_is_ordered_bounded_and_endpoint_stats_are_separate() {
+        let tx = FlushState::Tx(5_000_000);
+        assert_eq!(tx.advance(GRSTCTL_TXFFLSH, 1_000_000), tx);
+        assert_eq!(tx.advance(GRSTCTL_TXFFLSH, 5_000_000), FlushState::Failed);
+        let rx = tx.advance(0, 1_000_000);
+        assert_eq!(rx, FlushState::Rx(6_000_000));
+        assert_eq!(rx.advance(GRSTCTL_RXFFLSH, 2_000_000), rx);
+        assert_eq!(rx.advance(GRSTCTL_RXFFLSH, 6_000_000), FlushState::Failed);
+        assert_eq!(rx.advance(0, 2_000_000), FlushState::Idle);
+        let mut stats = [EndpointStats::default(); 3];
+        let mut rx = RxFrame::default();
+        assert!(!rx.accept(513, 512, &mut stats[1]));
+        assert_eq!(stats[1].rx_packets, 1);
+        assert_eq!(stats[1].overflows, 1);
+        assert_eq!(stats[1].errors, 1);
+        assert_eq!(stats[0].rx_packets + stats[2].rx_packets, 0);
+        assert_eq!(stats[0].errors + stats[2].errors, 0);
+    }
+);

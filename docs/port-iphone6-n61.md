@@ -24,6 +24,37 @@ Public branch: `port/iphone6-n61` at `https://github.com/robcqm-bot/vibeOS`.
 ### Phase 4 — USB Peripheral Networking (`kernel/src/drivers/apple/dwc2.rs`)
 - **Apple DWC2 OTG (`dwc2.rs`)**: maps `apple,t7000-dwc2` (`0x2_0c10_0000`, IRQ `0xb6`), wires AIC IRQ dispatch, and registers `usb0` (`NetDevice`) with `vibeOS`'s `vibe-net` stack (foundation for full CDC-ECM bulk data path).
 
+#### U-02a: FIFO and control-path recovery
+
+FIFO depths are words, not bytes. `GHWCFG3` supplies the actual total; optional
+`g-rx-fifo-size`, `g-np-tx-fifo-size`, and `g-tx-fifo-size` override the allocation.
+An invalid allocation keeps the gadget disconnected. EP1 needs space for one HS packet
+(128 words), rather than the whole Ethernet frame: FIFO-empty interrupts refill it in
+whole USB packets. The final short packet/ZLP still terminates the ECM frame.
+
+An oversized or hardware-dropped RX frame stays in discard mode through the next short
+packet/ZLP. `OUT_DONE` is only a USB packet completion and must not end that discard mode.
+Reset FIFO flushes use bounded timer steps; a 100 ms watchdog services missed IRQs and
+re-arms disabled endpoints without resetting live transfers or clearing a deliberate STALL.
+The driver's `dwc2_*` kernel self-tests cover these pure decisions, SETUP validation, and
+MAC derivation. Endpoint log counters count USB packets (including ZLPs), errors, and
+overflows; `spurious-irqs`, `missed-irqs`, and the flush state accompany them. Snapshots are
+logged from the network thread at most once every five seconds after activity.
+
+MAC identity uses the controller's `local-mac-address`, otherwise controller/root
+`serial-number`, otherwise the historical fallback. Addresses are local unicast; the ECM
+host address differs from the device address and follows the same board identity.
+
+References: [DWC2 register definitions](https://github.com/torvalds/linux/blob/master/drivers/usb/dwc2/hw.h),
+[gadget FIFO handling](https://github.com/torvalds/linux/blob/master/drivers/usb/dwc2/gadget.c),
+and [DT FIFO properties](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/usb/dwc2.yaml).
+These establish register/property meanings, not verification on this phone. QEMU `virt`
+does not emulate the Apple controller. Next hardware check: record FIFO depths and endpoint
+counters during HS/FS enumeration, 1514-byte transfers, exact-MPS frames, and unplug/reset.
+The development sandbox denied WSL access (`Wsl/E_ACCESSDENIED`); an ARM64 metadata check
+and a direct self-test kernel link passed, but executing the self-tests and phone validation
+remain necessary. No new tool or skill is warranted for this driver-specific change.
+
 ## Build & Boot (via `m1n1` / `orchard`)
 Place your privately extracted `n61-fwstart.z2fw` in `local-firmware/apple/n61-fwstart.z2fw` (gitignored, never committed), then:
 ```bash
