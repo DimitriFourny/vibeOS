@@ -30,6 +30,14 @@ use crate::{dtb, info, time, warn};
 
 /// 8 MiB of `u32` indices: twice the A8's 4 MiB L3, so chained loads go to DRAM.
 const POOL_WORDS: usize = 2 * 1024 * 1024;
+// Root compatibles confirmed by Linux t7000-n61.dts / t7001-j81.dts.
+// Keep the legacy arm-platform fallback and pool size; each boot must still pass
+// the health and entropy tests before any entropy is credited on either SoC.
+const PLATFORMS: &[(&str, usize)] = &[
+    ("apple,t7000", POOL_WORDS),
+    ("apple,t7001", POOL_WORDS),
+    ("apple,arm-platform", POOL_WORDS),
+];
 /// Dependent loads timed per sample (~1 µs of DRAM latency, ~20+ ticks).
 const LOADS_PER_SAMPLE: usize = 8;
 
@@ -221,12 +229,13 @@ pub fn init() {
         return;
     }
     let fdt = dtb::get();
-    let is_apple = fdt.find_compatible("apple,t7000").next().is_some()
-        || fdt.find_compatible("apple,arm-platform").next().is_some();
-    if !is_apple {
+    let Some(pool_words) = PLATFORMS
+        .iter()
+        .find_map(|(compat, words)| fdt.find_compatible(compat).next().map(|_| *words))
+    else {
         return;
-    }
-    let Some(next) = build_cycle(POOL_WORDS) else {
+    };
+    let Some(next) = build_cycle(pool_words) else {
         warn!("apple-rng: no memory for the sampling pool; no entropy source");
         return;
     };
@@ -272,6 +281,10 @@ pub fn init() {
         pu % 10000,
         lo,
         hi,
-        if seed.is_some() { ", + boot rng-seed" } else { "" }
+        if seed.is_some() {
+            ", + boot rng-seed"
+        } else {
+            ""
+        }
     );
 }

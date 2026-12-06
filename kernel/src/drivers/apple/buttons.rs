@@ -30,6 +30,9 @@ const POLL: Duration = Duration::from_millis(20);
 static KEYS: Once<(u8, SpinLock<Vec<GpioKey>>, bool)> = Once::new();
 static KEY_EVENT: Event = Event::new();
 
+// Root compatibles: Linux arch/arm64/boot/dts/apple/t700{0,1}-*.dts.
+const SOC_IDS: &[(&str, u16)] = &[("apple,t7000", 0x7000), ("apple,t7001", 0x7001)];
+
 fn be32(b: &[u8], off: usize) -> Option<u32> {
     let s = b.get(off..off + 4)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
@@ -52,9 +55,13 @@ pub fn init() {
         if gpios.len() < 12 {
             continue;
         }
-        let Some(phandle) = be32(gpios, 0) else { continue };
+        let Some(phandle) = be32(gpios, 0) else {
+            continue;
+        };
         let Some(pin) = be32(gpios, 4) else { continue };
-        let Some(flags) = be32(gpios, 8) else { continue };
+        let Some(flags) = be32(gpios, 8) else {
+            continue;
+        };
         let Some(code) = child.prop_u32("linux,code") else {
             continue;
         };
@@ -84,13 +91,21 @@ pub fn init() {
         KEY_EVENT.set();
     }
 
+    let product = SOC_IDS
+        .iter()
+        .find_map(|(compat, id)| {
+            fdt.root()
+                .filter(|root| root.is_compatible(compat))
+                .map(|_| *id)
+        })
+        .unwrap_or(0);
     let dev_id = input::register_device(InputDeviceInfo {
         id: 0,
         kind: DeviceKind::Keyboard,
         name: String::from("Apple GPIO Keys"),
         abs: [None, None],
         keys: keys.len() as u32,
-        ids: (0x19, 0x05ac, 0x7000, 1), // BUS_HOST, Apple, T7000
+        ids: (0x19, 0x05ac, product, 1), // BUS_HOST, Apple, SoC
     });
     info!(
         "apple-keys: registered {} physical buttons (dev {}, {})",
@@ -128,9 +143,9 @@ fn poll_thread() {
                 k.pressed = pressed;
                 if pressed {
                     match k.code {
-                        0x73 => super::backlight::step_brightness(260),  // KEY_VOLUMEUP
+                        0x73 => super::backlight::step_brightness(260), // KEY_VOLUMEUP
                         0x72 => super::backlight::step_brightness(-260), // KEY_VOLUMEDOWN
-                        0x74 => super::backlight::toggle_sleep(),        // KEY_POWER
+                        0x74 => super::backlight::toggle_sleep(),       // KEY_POWER
                         _ => {}
                     }
                 }

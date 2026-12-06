@@ -22,7 +22,14 @@ const APPLE_DVFS_STATUS: usize = 0x50;
 const APPLE_DVFS_STATUS_CUR_SHIFT: u32 = 3;
 const APPLE_DVFS_STATUS_MASK: u64 = 0x7;
 
-const DEFAULT_MAX_LEVEL: u32 = 6; // opp06 = 1392 MHz on n61
+// Legacy fallback for n61 trees without OPP data. Other boards must supply their OPPs.
+const BOARD_DEFAULTS: &[(&str, (u32, u64))] = &[("apple,n61", (6, 1_392_000_000))];
+// Linux arch/arm64/boot/dts/apple/t7001.dtsi uses these same compatibles;
+// no distinct apple,t7001-cluster-cpufreq binding is confirmed.
+const COMPATIBLES: &[&str] = &[
+    "apple,t7000-cluster-cpufreq",
+    "apple,s5l8960x-cluster-cpufreq",
+];
 
 fn wait_not_busy(regs: MmioRegion) -> bool {
     let deadline = time::now_ns() + 10_000_000; // 10 ms
@@ -35,11 +42,27 @@ fn wait_not_busy(regs: MmioRegion) -> bool {
     false
 }
 
-/// Finds the highest enabled `(opp-level, opp-hz)` in `/opp-table` (skipping `status = "disabled"`).
-fn best_opp() -> (u32, u64) {
+/// Finds the highest enabled OPP belonging to this performance domain.
+fn best_opp(domain: &dtb::Node<'_>) -> Option<(u32, u64)> {
     let fdt = dtb::get();
-    let Some(table) = fdt.find_path("/opp-table") else {
-        return (DEFAULT_MAX_LEVEL, 1_392_000_000);
+    let fallback = || {
+        BOARD_DEFAULTS.iter().find_map(|(compat, opp)| {
+            fdt.root()
+                .filter(|root| root.is_compatible(compat))
+                .map(|_| *opp)
+        })
+    };
+    let table = fdt.nodes().find_map(|cpu| {
+        if cpu.prop_str("device_type") != Some("cpu")
+            || cpu.prop_u32("performance-domains") != domain.phandle()
+            || domain.phandle().is_none()
+        {
+            return None;
+        }
+        fdt.find_phandle(cpu.prop_u32("operating-points-v2")?)
+    });
+    let Some(table) = table else {
+        return fallback();
     };
     let mut best = (0u32, 0u64);
     for child in table.children() {
@@ -54,19 +77,14 @@ fn best_opp() -> (u32, u64) {
             best = (lvl, hz);
         }
     }
-    if best.0 == 0 {
-        (DEFAULT_MAX_LEVEL, 1_392_000_000)
-    } else {
-        best
-    }
+    if best.0 == 0 { fallback() } else { Some(best) }
 }
 
 pub fn init() {
     let fdt = dtb::get();
-    let Some(node) = fdt
-        .find_compatible("apple,t7000-cluster-cpufreq")
-        .next()
-        .or_else(|| fdt.find_compatible("apple,s5l8960x-cluster-cpufreq").next())
+    let Some(node) = COMPATIBLES
+        .iter()
+        .find_map(|compat| fdt.find_compatible(compat).next())
     else {
         return;
     };
@@ -79,7 +97,10 @@ pub fn init() {
         return;
     };
 
-    let (target_lvl, target_hz) = best_opp();
+    let Some((target_lvl, target_hz)) = best_opp(&node) else {
+        warn!("apple-cpufreq: no OPP data for performance domain");
+        return;
+    };
     let cur_before = ((regs.read64(APPLE_DVFS_STATUS) >> APPLE_DVFS_STATUS_CUR_SHIFT)
         & APPLE_DVFS_STATUS_MASK) as u32;
 
