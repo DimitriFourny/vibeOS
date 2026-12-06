@@ -108,11 +108,11 @@ fn sha512_monte_carlo() {
 
 // A distinct type keeps the existing vector runners identical for both backends and
 // avoids global configuration races when the test runner executes tests in parallel.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[derive(Clone)]
 struct ArmSha256(Sha256);
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 impl Hash for ArmSha256 {
     type Output = [u8; 32];
     type Block = [u8; 64];
@@ -136,7 +136,7 @@ impl Hash for ArmSha256 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[test]
 fn sha256_arm_vectors() {
     if !std::arch::is_aarch64_feature_detected!("sha2")
