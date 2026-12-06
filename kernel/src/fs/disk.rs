@@ -6,7 +6,9 @@
 //! every block device is considered in discovery order. A device holding a vibe-fs volume is
 //! mounted (read-only if the device is); a **blank** writable device (both superblock slots
 //! all zeros) is formatted first; anything else (foreign or damaged data) is logged and left
-//! untouched. The first success is mounted at `/data`. No disk: no `/data`, boot goes on.
+//! untouched. The first success is mounted at `/data`. No disk: no `/data`, boot goes on, unless
+//! `ramdata=<MiB>` is given: then a volatile RAM disk of that size (clamped, see
+//! [`crate::drivers::ramdisk`]) is created, formatted and mounted instead.
 //!
 //! # Locking
 //! One [`FairMutex`] per volume around the [`Fs`] (vibe-fs has no internal locking and sleeps
@@ -644,6 +646,10 @@ pub fn mount_data() {
     if want == Some("none") {
         info!("fs: data=none, no data disk");
         return;
+    }
+    // `ramdata=<MiB>`: a volatile RAM disk, only when there is no other block device.
+    if want.is_none() && block::devices().is_empty() {
+        crate::drivers::ramdisk::create_from_bootargs();
     }
     let devs: Vec<_> = match want {
         Some(name) => match block::find(name) {
