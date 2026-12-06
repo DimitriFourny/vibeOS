@@ -55,6 +55,42 @@ The development sandbox denied WSL access (`Wsl/E_ACCESSDENIED`); an ARM64 metad
 and a direct self-test kernel link passed, but executing the self-tests and phone validation
 remain necessary. No new tool or skill is warranted for this driver-specific change.
 
+#### O-03: composite USB serial console
+
+ACM is enabled by default; `usbacm=off` restores the original ECM-only device and
+80-byte configuration descriptor. The composite device uses the IAD class triplet
+`ef/02/01`: ECM remains interfaces 0/1 with EP1 bulk IN/OUT and EP2 notification IN;
+ACM uses interfaces 2/3, EP3 bulk IN/OUT and EP4 notification IN. Its configuration
+descriptor is 154 bytes, with 64-byte FS / 512-byte HS bulk packets. The ACM function
+advertises line coding/control-state requests and SERIAL_STATE notifications.
+
+The FIFO allocator reserves 128 words for EP3 and 16 for EP4, then validates the
+whole allocation against `GHWCFG3`, including DT overrides. An invalid layout stays
+disconnected; it never silently overlaps the ECM FIFOs. The 2048-byte ACM TX ring
+is best-effort: full, suspended, unconfigured or contended writes are dropped and
+counted. DTR/RTS and the seven line-coding bytes are stored but do not alter the
+virtual console. Reset/unconfiguration retires transfers and flushes dedicated
+FIFOs using bounded timer steps before reuse, rather than waiting in the USB IRQ.
+
+`dwc2::console_write` is the nonblocking output hook. `fs::console::register_input`
+creates the same console object used by UART input; `receive_input` accepts only
+the remaining space in its 4096-byte preallocated queue and signals READABLE.
+The serial shell can therefore run on Apple without a PL011. Framebuffer-console
+log writes are mirrored before GUI handover checks, and console-object writes are
+mirrored after the existing console output path. `console/mod.rs` is unchanged.
+Direct `DEBUG_WRITE` bypasses these hooks; mirroring it would require an additional
+hook in the protected console module or handler. Panic output is not mirrored, and
+IRQ-driven USB cannot guarantee delivery while interrupts are disabled or the USB
+lock is held. Messages emitted before DWC2 registration are not replayed.
+
+Descriptor/FIFO, TX-ring, request-validation, asynchronous reset and bounded RX
+tests run as kernel self-tests. QEMU `virt` checks their logic and the existing UART
+path, but does not emulate this Apple USB peripheral. Hardware acceptance still
+requires Linux `cdc_acm` / Windows `usbser.sys` binding, both speeds, bidirectional
+serial traffic with ECM traffic in parallel, unplug/replug, suspend/resume and
+repeated configuration changes. No hardware binding or throughput is inferred from
+descriptor tests alone.
+
 ## Build & Boot (via `m1n1` / `orchard`)
 Place your privately extracted `n61-fwstart.z2fw` in `local-firmware/apple/n61-fwstart.z2fw` (gitignored, never committed), then:
 ```bash
