@@ -41,7 +41,7 @@ impl Features {
     /// The caller must establish that SHA2 and NEON are supported and enabled wherever
     /// this value or a hash constructed with it can execute, including after migration.
     /// Kernel callers must also arrange SIMD register ownership and preservation.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     pub const unsafe fn arm_sha2() -> Self {
         Self { sha2: true }
     }
@@ -74,7 +74,7 @@ impl Sha256 {
 }
 
 fn compress(features: Features, state: &mut [u32; 8], block: &[u8; 64]) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if features.sha2 {
         // SAFETY: Features::arm_sha2 requires SHA2/NEON on every executing CPU.
         unsafe { compress_arm(state, block) };
@@ -178,8 +178,8 @@ impl Drop for Sha256 {
 }
 
 /// Four rounds per SHA2 instruction pair, with a four-vector rolling schedule.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sha2,neon")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "sha2")]
 unsafe fn compress_arm(state: &mut [u32; 8], block: &[u8; 64]) {
     use core::arch::aarch64::*;
 
