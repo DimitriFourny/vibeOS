@@ -105,3 +105,66 @@ fn sha384_monte_carlo() {
 fn sha512_monte_carlo() {
     monte::<Sha512>("SHA512Monte.rsp");
 }
+
+// A distinct type keeps the existing vector runners identical for both backends and
+// avoids global configuration races when the test runner executes tests in parallel.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone)]
+struct ArmSha256(Sha256);
+
+#[cfg(target_arch = "aarch64")]
+impl Hash for ArmSha256 {
+    type Output = [u8; 32];
+    type Block = [u8; 64];
+    const OUTPUT_LEN: usize = 32;
+    const BLOCK_LEN: usize = 64;
+
+    fn new() -> Self {
+        assert!(std::arch::is_aarch64_feature_detected!("sha2"));
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        // SAFETY: The host OS feature detection above establishes SHA2 and NEON support.
+        let features = unsafe { vibe_crypto::hash::sha256::Features::arm_sha2() };
+        Self(Sha256::with_features(features))
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    fn finalize(self) -> Self::Output {
+        self.0.finalize()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn sha256_arm_vectors() {
+    if !std::arch::is_aarch64_feature_detected!("sha2")
+        || !std::arch::is_aarch64_feature_detected!("neon")
+    {
+        eprintln!("ARM SHA2 vectors skipped: CPU lacks SHA2 or NEON");
+        return;
+    }
+    check_msgs::<ArmSha256>("SHA256ShortMsg.rsp", 65);
+    check_msgs::<ArmSha256>("SHA256LongMsg.rsp", 64);
+    monte::<ArmSha256>("SHA256Monte.rsp");
+
+    // Exercise every padding boundary, byte-at-a-time buffering, and cloned states.
+    for len in 0..=256 {
+        let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        let expected = Sha256::digest(&msg);
+        let mut arm = ArmSha256::new();
+        for byte in &msg {
+            arm.update(core::slice::from_ref(byte));
+        }
+        assert_eq!(arm.clone().finalize(), expected, "clone length {len}");
+        assert_eq!(arm.finalize(), expected, "length {len}");
+    }
+}
+
+#[test]
+fn sha256_explicit_software_configuration() {
+    let mut hash = Sha256::with_features(vibe_crypto::hash::sha256::Features::default());
+    hash.update(b"abc");
+    assert_eq!(hash.finalize(), Sha256::digest(b"abc"));
+}
