@@ -167,3 +167,25 @@ crate::ktest!(fn sn2400_input_limit_decodes() {
     assert_eq!(input_limit_ma(CONTROL_OFF, 41), 0);
     assert_eq!(input_limit_ma(0, 0), INPUT_MIN_MA);
 });
+
+#[cfg(feature = "selftest")]
+crate::ktest!(fn sn2400_status_and_limits_decode() {
+    assert_eq!(STATUS_VBUS, 0x20);
+    assert_eq!(STATUS_CHARGING, 0x80);
+    let status = STATUS_VBUS | STATUS_CHARGING;
+    assert!(status & STATUS_VBUS != 0 && status & STATUS_CHARGING != 0);
+    assert!(STATUS_VBUS & STATUS_CHARGING == 0);
+    // Charge limit is value * 10 mA; input limit is 90 mA + value * 10 mA.
+    assert_eq!(150u32 * CHARGE_STEP_MA, 1500);
+    assert_eq!(input_limit_ma(0, 255), 90 + 2550);
+    // Only the OFF bit gates the input path; other CONTROL bits do not.
+    assert_eq!(input_limit_ma(!CONTROL_OFF, 41), 500);
+    assert_eq!(CONTROL_OFF, 0x08);
+    // ADC channel field fits bits 3:1 and never collides with START.
+    for ch in [Channel::Vbus, Channel::Ibus, Channel::VddMain, Channel::Tjunc] {
+        assert_eq!(ch as u8 & ADC_CHANNEL_MASK, ch as u8);
+        assert_eq!(ch as u8 & ADC_START, 0);
+    }
+    assert_eq!(adc_scale(Channel::Vbus, 0), 0);
+    assert_eq!(adc_scale(Channel::VddMain, 0), 2500);
+});

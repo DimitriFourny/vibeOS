@@ -851,3 +851,71 @@ pub fn init() {
         pa, snpsid, dfifo
     );
 }
+
+#[cfg(feature = "selftest")]
+crate::ktest!(fn dwc2_descriptors_are_self_consistent() {
+    assert_eq!(DEV_DESC[0] as usize, DEV_DESC.len());
+    assert_eq!(DEV_DESC[1], 0x01);
+    assert_eq!(u16::from_le_bytes([DEV_DESC[8], DEV_DESC[9]]), 0x05ac);
+    assert_eq!(u16::from_le_bytes([DEV_DESC[10], DEV_DESC[11]]), 0x4145);
+    assert_eq!(DEV_QUAL_DESC[0] as usize, DEV_QUAL_DESC.len());
+    assert_eq!(DEV_QUAL_DESC[1], 0x06);
+
+    // wTotalLength matches the array, and the descriptors chain exactly to its end.
+    let cfg = build_config_desc(512);
+    assert_eq!(u16::from_le_bytes([cfg[2], cfg[3]]) as usize, cfg.len());
+    let mut off = 0;
+    let mut count = 0;
+    while off < cfg.len() {
+        let len = cfg[off] as usize;
+        assert!(len >= 2 && off + len <= cfg.len());
+        off += len;
+        count += 1;
+    }
+    assert_eq!(off, cfg.len());
+    // config, ECM iface, 3 functional, notify EP, 2 data alts, bulk IN, bulk OUT.
+    assert_eq!(count, 10);
+});
+
+#[cfg(feature = "selftest")]
+crate::ktest!(fn dwc2_config_honors_bulk_mps() {
+    for mps in [64u16, 512] {
+        let cfg = build_config_desc(mps);
+        let mut found = 0;
+        let mut off = 0;
+        while off < cfg.len() {
+            let len = cfg[off] as usize;
+            // Endpoint descriptors of type bulk (bmAttributes = 2).
+            if cfg[off + 1] == 0x05 && cfg[off + 3] == 0x02 {
+                assert_eq!(u16::from_le_bytes([cfg[off + 4], cfg[off + 5]]), mps);
+                found += 1;
+            }
+            off += len;
+        }
+        assert_eq!(found, 2);
+    }
+});
+
+#[cfg(feature = "selftest")]
+crate::ktest!(fn dwc2_string_descriptors_are_utf16le() {
+    let langid = build_string_desc(0).unwrap();
+    assert_eq!(langid, [4, 0x03, 0x09, 0x04]);
+    // Index 3 (serial) reads the device tree, so it is not exercised here.
+    for (idx, expect) in [(1u8, "vibeOS"), (2, "vibeOS iPhone 6 Ethernet"), (4, "026E36310002")] {
+        let d = build_string_desc(idx).unwrap();
+        assert_eq!(d[0] as usize, d.len());
+        assert_eq!(d[1], 0x03);
+        assert_eq!(d.len(), 2 + expect.len() * 2);
+        for (i, c) in expect.bytes().enumerate() {
+            assert_eq!(d[2 + i * 2], c);
+            assert_eq!(d[3 + i * 2], 0);
+        }
+    }
+    // iMACAddress (index 4) is 12 hex digits, as CDC-ECM requires.
+    let mac = build_string_desc(4).unwrap();
+    assert_eq!((mac.len() - 2) / 2, 12);
+    assert!(mac[2..].chunks(2).all(|c| c[0].is_ascii_hexdigit() && c[1] == 0));
+    // The config's iMACAddress field points at that string.
+    assert_eq!(build_config_desc(512)[9 + 9 + 5 + 5 + 3], 4);
+    assert!(build_string_desc(5).is_none());
+});
