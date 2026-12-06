@@ -56,11 +56,19 @@ ktest!(
         /// Longest masked section allowed during a drop, whatever its size (any CPU's): a batch
         /// of frees takes a few us on HVF, tens under TCG. Freeing the whole tree under the lock
         /// took 25 ns a page on HVF (1.6 ms for 256 MiB), 280-360 ns under TCG (19-24 ms).
-        const BOUND_NS: u64 = 500_000;
+        const ACCEL_BOUND_NS: u64 = 500_000;
         /// As in `sched::tests::periodic_sleeper_not_delayed_by_spinners`.
-        const LATE_NS: u64 = 5_000_000;
+        const ACCEL_LATE_NS: u64 = 5_000_000;
+        // Performance bounds: under TCG the host's own load is part of every measurement.
+        // Lateness is tripled. The masked section is scaled by 20 (10 ms): measured healthy
+        // best-of-3 for 64 MiB under TCG was 3.5 ms, with single attempts up to 11.7 ms, while
+        // the old code masked 19-24 ms there (and grows with the size), so a regression still
+        // exceeds it in every attempt.
+        let tcg = crate::test::emulated();
+        let bound_ns = ACCEL_BOUND_NS * if tcg { 20 } else { 1 };
+        let late_ns = ACCEL_LATE_NS * if tcg { 3 } else { 1 };
         const ATTEMPTS: usize = 3;
-        sched::spawn_on(crate::percpu::id(), "irqoff", || {
+        sched::spawn_on(crate::percpu::id(), "irqoff", move || {
             for mib in [4, 64, 256] {
                 let (mut masked_best, mut late_best) = (u64::MAX, u64::MAX);
                 for attempt in 1..=ATTEMPTS {
@@ -76,17 +84,17 @@ ktest!(
                     );
                     masked_best = masked_best.min(masked);
                     late_best = late_best.min(late);
-                    if masked_best < BOUND_NS && late_best < LATE_NS {
+                    if masked_best < bound_ns && late_best < late_ns {
                         break;
                     }
                 }
                 assert!(
-                    masked_best < BOUND_NS,
+                    masked_best < bound_ns,
                     "dropping a {mib} MiB VMO masked IRQs for {} us at best of {ATTEMPTS}",
                     masked_best / 1000
                 );
                 assert!(
-                    late_best < LATE_NS,
+                    late_best < late_ns,
                     "a sleeper woke {} us late during a {mib} MiB VMO drop, at best of {ATTEMPTS}",
                     late_best / 1000
                 );

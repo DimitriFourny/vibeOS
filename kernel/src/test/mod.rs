@@ -166,14 +166,27 @@ const MASKS_IRQS_ON_PURPOSE: &[&str] = &[
     "drivers::observer::observer_slot_set_waits_for_running_notification",
 ];
 
+/// Whether the guest runs on QEMU's software emulation (`-cpu cortex-a72`) rather than HVF/KVM.
+/// Under TCG every wall-clock figure also contains whatever the host takes (QEMU's thread
+/// descheduled, a concurrent build or test run), so performance bounds are widened there;
+/// functional checks (ordering, fairness, completion) are not.
+#[cfg(feature = "selftest")]
+pub fn emulated() -> bool {
+    const CORTEX_A72: u64 = 0x410f_d080;
+    crate::arch::cpu::midr() & 0xff0f_fff0 == CORTEX_A72
+}
+
 /// Longest a `SpinLock` or `IrqGuard` section may keep IRQs masked during the self-tests (the
 /// kernel's and the userspace suite after them), with one CPU: `irqoff=US` on the command line,
-/// else 10 ms on HVF and 15 ms under TCG (QEMU's `-cpu cortex-a72` here). Generous on purpose:
+/// else 10 ms on HVF and 60 ms under TCG (QEMU's `-cpu cortex-a72` here). Generous on purpose:
 /// see `sync::irqwatch`. Longest sections measured on healthy runs (1 CPU): `proc::vm`
 /// unmapping hundreds of regions at once, 2.2-2.7 ms under TCG; a device exit to QEMU (RTC
 /// read, UART write) up to 3.9 ms on a loaded HVF host. Dropping an OOM-killed process's heap
 /// used to keep IRQs masked 1.2-3 ms (HVF) and 20-34 ms (TCG; the lower figures are release
-/// builds): the TCG bound sits under those and five times over the healthy maximum.
+/// builds). The TCG bound was 15 ms, which a host running other suites at the same time
+/// exceeded in a healthy run (a stalled vCPU counts as masked time); 60 ms still catches
+/// work that grows without limit, and the tight checks of particular paths live in
+/// `test::irqoff`.
 ///
 /// With several CPUs sections are only logged: there a section includes the wait for its lock,
 /// and the host may stop the vCPU holding it, or the whole VM (8 CPUs on HVF: several CPUs masked
@@ -183,11 +196,10 @@ fn irq_off_bound_ns() -> u64 {
     if let Some(us) = bootargs::value("irqoff").and_then(|v| v.parse::<u64>().ok()) {
         return us.max(1) * 1000;
     }
-    const CORTEX_A72: u64 = 0x410f_d080;
     if crate::percpu::online_count() > 1 {
         u64::MAX
-    } else if crate::arch::cpu::midr() & 0xff0f_fff0 == CORTEX_A72 {
-        15_000_000
+    } else if emulated() {
+        60_000_000
     } else {
         10_000_000
     }
@@ -214,12 +226,23 @@ pub fn drain_all_cpus() {
 }
 
 /// [`free_bytes_exact`] once the system has settled (a short sleep, then every CPU reaps its
-/// exited threads and drains its heap cache): take leak-check baselines with this, so memory
-/// an earlier test still held cannot come back during the check and hide a leak.
+/// exited threads and drains its heap cache, repeated until two readings in a row agree, at
+/// most 20 rounds: under a loaded TCG host an exited thread can be reaped a round late): take
+/// leak-check baselines with this, so memory an earlier test still held cannot come back during
+/// the check and hide a leak. If it never stabilises, the last reading is returned and the
+/// check that uses it reports the difference.
 #[cfg(feature = "selftest")]
 pub fn settled_free_bytes() -> usize {
-    crate::sched::sleep(core::time::Duration::from_millis(2));
-    drain_all_cpus();
+    let mut last = usize::MAX;
+    for _ in 0..20 {
+        crate::sched::sleep(core::time::Duration::from_millis(2));
+        drain_all_cpus();
+        let now = free_bytes_exact();
+        if now == last {
+            break;
+        }
+        last = now;
+    }
     *HEAP_BASELINE.lock() = crate::mm::heap::objects_in_use();
     free_bytes_exact()
 }
