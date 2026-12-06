@@ -18,7 +18,7 @@ use core::time::Duration;
 
 use super::{i2c, pinctrl, spi};
 use crate::drivers::input::{self, AbsInfo, DeviceKind, InputDeviceInfo, InputEvent, ev};
-use crate::sync::Once;
+use crate::sync::{Event, Once};
 use crate::{dtb, fs, info, mm, sched, time, warn};
 
 const Z2FW_MAGIC: &[u8; 4] = b"Z2FW";
@@ -59,9 +59,14 @@ struct TouchState {
     sensor_min_y: i32,
     sensor_max_y: i32,
     irq_gpio: u32,
+    /// The touch line raises a pinctrl interrupt (else the thread polls the level).
+    irq: bool,
 }
 
 static TOUCH: Once<TouchState> = Once::new();
+static TOUCH_EVENT: Event = Event::new();
+/// Safety net for the interrupt-driven wait: a lost edge costs at most this much latency.
+const IRQ_RECHECK: Duration = Duration::from_secs(2);
 
 fn le16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
@@ -326,6 +331,10 @@ pub fn init() {
         .prop("interrupts-extended")
         .and_then(|p| be32(p, 4))
         .unwrap_or(profile.irq_gpio);
+    let irq_mode = node
+        .prop("interrupts-extended")
+        .and_then(|p| be32(p, 8))
+        .and_then(pinctrl::IrqMode::from_dt_flags);
     let clk_pa = touch_clock_pa(&node);
     let fw_name = node
         .prop_str("firmware-name")
@@ -410,6 +419,7 @@ pub fn init() {
         ids: (0x1c, 0x05ac, 0x0061, 1), // BUS_SPI, Apple, n61
     });
 
+    let irq = irq_mode.is_some_and(|m| pinctrl::request_irq(irq_gpio, m, &TOUCH_EVENT));
     let _ = TOUCH.set(TouchState {
         dev_id,
         width,
@@ -419,8 +429,13 @@ pub fn init() {
         sensor_min_y,
         sensor_max_y,
         irq_gpio,
+        irq,
     });
-    info!("apple-z2: touchscreen ready (dev {})", dev_id);
+    info!(
+        "apple-z2: touchscreen ready (dev {}, {})",
+        dev_id,
+        if irq { "interrupt driven" } else { "polling" }
+    );
     let _ = sched::spawn("apple-z2", touch_thread);
 }
 
@@ -672,7 +687,14 @@ fn touch_thread() {
     loop {
         // GPIO3 is active-low while reports are queued.
         if pinctrl::get_pin(st.irq_gpio) {
-            sched::sleep(Duration::from_millis(8));
+            if st.irq {
+                // Reset before re-reading the level at the top: an edge in between sets the
+                // event again and the level read sees the line low.
+                TOUCH_EVENT.wait_timeout(IRQ_RECHECK);
+                TOUCH_EVENT.reset();
+            } else {
+                sched::sleep(Duration::from_millis(8));
+            }
             continue;
         }
         for _ in 0..4 {
