@@ -16,9 +16,12 @@
 //!
 //! Secondary CPUs enter at `secondary_entry` (PSCI CPU_ON) with `x0` = physical address of a
 //! [`SecondaryBoot`] block, reuse the identity map, and switch straight to the final TTBR1.
+//! Spin-table CPUs (Apple, no PSCI) get no argument registers: they enter at `spin_entry`, which
+//! loads `x0` from [`SPIN_MAILBOX`] and continues as above.
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
+use core::sync::atomic::AtomicU64;
 
 use crate::arch::mmu;
 use crate::mm::layout::DIRECT_MAP_BASE;
@@ -52,6 +55,12 @@ pub struct SecondaryBoot {
     pub percpu: u64,
     pub cpu_index: u64,
 }
+
+/// Physical address of the [`SecondaryBoot`] block for the one spin-table CPU being released
+/// (those CPUs start with no argument registers). Written and cleaned to the point of coherency
+/// before the release address is written; CPUs are released one at a time, each checking in
+/// before the next.
+pub static SPIN_MAILBOX: AtomicU64 = AtomicU64::new(0);
 
 impl BootStack {
     pub fn top(&self) -> usize {
@@ -245,6 +254,11 @@ boot_hang:
     wfe
     b       boot_hang
 
+.global spin_entry
+spin_entry:
+    adrp    x1, {spin_mailbox}      // MMU off: PC-relative gives the physical address
+    ldr     x0, [x1, :lo12:{spin_mailbox}]
+    // falls through
 .global secondary_entry
 secondary_entry:
     mov     x19, x0                 // SecondaryBoot PA
@@ -326,6 +340,7 @@ secondary_high:
     b       boot_hang
 "#,
     boot_pt = sym BOOT_PT,
+    spin_mailbox = sym SPIN_MAILBOX,
     boot_stack = sym BOOT_STACK,
     boot_stack_size = const BOOT_STACK_SIZE,
     cpus = sym crate::percpu::CPUS,
