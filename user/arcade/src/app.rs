@@ -87,7 +87,7 @@ impl ArcadeApp {
         });
         ui.focus(app.canvas);
         app.update_label(ui);
-        cx.every(16, Msg::Tick);
+        cx.every_visible(16, Msg::Tick);
         app
     }
 
