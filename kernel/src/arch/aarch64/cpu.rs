@@ -10,6 +10,50 @@ const DAIF_F: u64 = 1 << 6;
 
 static FIQ_ENABLED: AtomicBool = AtomicBool::new(false);
 
+// Intersection and publication flag, serialized against a secondary arriving after
+// SMP's boot timeout. No CPU may go online without supporting the published bits.
+static CPU_FEATURES: crate::sync::SpinLock<(u64, bool)> =
+    crate::sync::SpinLock::new((u64::MAX, false));
+
+fn decode_crypto_features(isar0: u64) -> u64 {
+    use vibe_abi::cpu_features::*;
+    let aes = (isar0 >> 4) & 0xf;
+    let sha1 = (isar0 >> 8) & 0xf;
+    let sha2 = (isar0 >> 12) & 0xf;
+    let crc32 = (isar0 >> 16) & 0xf;
+    // Only architecturally defined encodings grant capabilities.
+    (if matches!(aes, 1 | 2) { AES } else { 0 })
+        | (if aes == 2 { PMULL } else { 0 })
+        | (if matches!(sha2, 1 | 2) { SHA2 } else { 0 })
+        | (if sha2 == 2 { SHA512 } else { 0 })
+        | (if sha1 == 1 { SHA1 } else { 0 })
+        | (if crc32 == 1 { CRC32 } else { 0 })
+}
+
+fn record_cpu_features() {
+    let isar0: u64;
+    // SAFETY: read-only ID register at EL1; no SIMD instructions or register use.
+    unsafe {
+        asm!("mrs {0}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags))
+    };
+    let local = decode_crypto_features(isar0);
+    let mut state = CPU_FEATURES.lock();
+    if state.1 && local & state.0 != state.0 {
+        drop(state);
+        crate::warn!("cpu: late CPU lacks published instruction features; leaving it offline");
+        halt();
+    }
+    state.0 &= local;
+}
+
+/// Freezes the boot intersection for userspace caching. SMP bring-up precedes
+/// userspace; an incompatible late CPU is stopped before it can go online.
+pub fn cpu_features() -> u64 {
+    let mut state = CPU_FEATURES.lock();
+    state.1 = true;
+    state.0
+}
+
 pub fn set_fiq_enabled(on: bool) {
     FIQ_ENABLED.store(on, Ordering::Relaxed);
 }
@@ -42,6 +86,9 @@ pub fn has_dit() -> bool {
 /// The boot CPU decides for all (`off`: the `nodit` boot argument, for measurements); later
 /// CPUs and every new user thread follow.
 pub fn enable_dit(off: bool) -> bool {
+    // This is the once-per-CPU boot hook in kmain and secondary_main, even with
+    // nodit. Record capabilities before either CPU is made schedulable.
+    record_cpu_features();
     if off || !has_dit() {
         return false;
     }
@@ -68,9 +115,7 @@ pub fn dit() -> bool {
     }
     let v: u64;
     // SAFETY: MRS from DIT, present per the check above.
-    unsafe {
-        asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack, preserves_flags))
-    };
+    unsafe { asm!("mrs {0}, s3_3_c4_c2_5", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v & PSTATE_DIT != 0
 }
 
@@ -276,6 +321,23 @@ pub fn midr() -> u64 {
 }
 
 crate::ktest!(
+    fn crypto_feature_id_fields() {
+        use vibe_abi::cpu_features::*;
+        assert_eq!(decode_crypto_features(0), 0);
+        assert_eq!(decode_crypto_features(0x11110), AES | SHA1 | SHA2 | CRC32);
+        assert_eq!(
+            decode_crypto_features(0x12120),
+            AES | PMULL | SHA1 | SHA2 | SHA512 | CRC32
+        );
+        assert_eq!(decode_crypto_features(u64::MAX), 0);
+        let a72 = decode_crypto_features(0x11120);
+        let sha_only = decode_crypto_features(0x1000);
+        assert_eq!(a72 & sha_only, SHA2);
+        assert_eq!(a72 & decode_crypto_features(0), 0);
+    }
+);
+
+crate::ktest!(
     fn dit_set_for_kernel_and_new_user_threads() {
         let tf = crate::arch::TrapFrame::new_user(0x20_0000, 0x30_0000, 0);
         if !dit_on() {
@@ -284,7 +346,11 @@ crate::ktest!(
             return;
         }
         assert!(has_dit() && dit(), "PSTATE.DIT clear on this CPU");
-        assert_ne!(tf.spsr & PSTATE_DIT, 0, "new user threads must start with DIT");
+        assert_ne!(
+            tf.spsr & PSTATE_DIT,
+            0,
+            "new user threads must start with DIT"
+        );
         // It survives a context switch (another thread runs in between).
         crate::sched::yield_now();
         crate::sched::sleep(core::time::Duration::from_millis(1));

@@ -107,3 +107,21 @@ pub mod vmo;
 pub use error::{Error, Result};
 pub use handle::{AsHandle, Handle};
 pub use vibe_abi as abi;
+
+/// Instruction capabilities shared by all CPUs (`abi::cpu_features` bits), cached
+/// once per process. An unavailable topic or malformed reply conservatively selects
+/// software. The kernel guarantees these bits remain valid after CPU migration.
+pub fn cpu_features() -> u64 {
+    static FEATURES: sync::Once<u64> = sync::Once::new();
+    *FEATURES.get_or_init(|| {
+        let mut bits = 0u64;
+        match sys::sys_info(
+            abi::info::CPU_FEATURES,
+            &mut bits as *mut u64 as *mut u8,
+            core::mem::size_of::<u64>(),
+        ) {
+            Ok(8) => bits,
+            _ => 0,
+        }
+    })
+}
