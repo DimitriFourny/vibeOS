@@ -16,6 +16,11 @@
 //! over 16-byte blocks and the partial-block length (public), and it does no loads at
 //! computed indices.
 //!
+//! With caller-asserted `PMULL` support (`Features::arm_aes_pmull`) the six 64x64 products
+//! become three `PMULL` (Karatsuba) and the shifts/reduction below are shared. `PMULL` has
+//! data-independent timing. The hardware code needs NEON as a target feature (not enabled
+//! on the kernel's soft-float target).
+//!
 //! Only GCM uses it, hence crate-private.
 
 use crate::zeroize::Zeroize;
@@ -51,6 +56,8 @@ pub(crate) struct Ghash {
     h0r: u64,
     h1r: u64,
     h2r: u64,
+    /// 1 to multiply with `PMULL` (a `u64` keeps the type free of padding bytes).
+    hw: u64,
 }
 
 /// The running `Y` of one message, as BearSSL keeps it: `y1` = first 8 bytes (big-endian),
@@ -71,18 +78,21 @@ impl Ghash {
             h0r: 0,
             h1r: 0,
             h2r: 0,
+            hw: 0,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn new(h: &[u8; 16]) -> Ghash {
+    pub(crate) fn new(h: &[u8; 16], pmull: bool) -> Ghash {
         let mut g = Ghash::zeroed();
-        g.set_h(h);
+        g.set_h(h, pmull);
         g
     }
 
-    /// Keys `self` with `H`, in place.
-    pub(crate) fn set_h(&mut self, h: &[u8; 16]) {
+    /// Keys `self` with `H`, in place. `pmull` selects the hardware multiplication; only
+    /// `Features::pmull` may pass `true`.
+    pub(crate) fn set_h(&mut self, h: &[u8; 16], pmull: bool) {
+        self.hw = u64::from(pmull);
         let mut hb = [0u8; 8];
         hb.copy_from_slice(&h[..8]);
         self.h1 = u64::from_be_bytes(hb);
@@ -114,6 +124,16 @@ impl Ghash {
     fn block(&self, y: &mut GhashState, src: &[u8; 16]) {
         let y1 = y.y1 ^ u64::from_be_bytes(src[..8].try_into().unwrap());
         let y0 = y.y0 ^ u64::from_be_bytes(src[8..].try_into().unwrap());
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if self.hw != 0 {
+            // SAFETY: `hw` is set only from `Features::pmull`, whose constructor makes the
+            // caller assert AES/PMULL and NEON.
+            let [v0, v1, v2, v3] = unsafe { arm::product(y0, y1, self.h0, self.h1, self.h2) };
+            fold(y, v0, v1, v2, v3);
+            return;
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let _ = self.hw;
         let y0r = rev64(y0);
         let y1r = rev64(y1);
         let y2 = y0 ^ y1;
@@ -131,23 +151,48 @@ impl Ghash {
         z1h = rev64(z1h) >> 1;
         z2h = rev64(z2h) >> 1;
 
-        let mut v0 = z0;
-        let mut v1 = z0h ^ z2;
-        let mut v2 = z1 ^ z2h;
-        let mut v3 = z1h;
+        fold(y, z0, z0h ^ z2, z1 ^ z2h, z1h);
+    }
+}
 
-        v3 = (v3 << 1) | (v2 >> 63);
-        v2 = (v2 << 1) | (v1 >> 63);
-        v1 = (v1 << 1) | (v0 >> 63);
-        v0 <<= 1;
+/// Shifts the 256-bit product `v3:v2:v1:v0` left by one bit (GCM's reflected order) and
+/// reduces it modulo x^128 + x^7 + x^2 + x + 1 into `y`. Shifts and XORs only.
+#[inline(always)]
+fn fold(y: &mut GhashState, mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) {
+    v3 = (v3 << 1) | (v2 >> 63);
+    v2 = (v2 << 1) | (v1 >> 63);
+    v1 = (v1 << 1) | (v0 >> 63);
+    v0 <<= 1;
 
-        v2 ^= v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7);
-        v1 ^= (v0 << 63) ^ (v0 << 62) ^ (v0 << 57);
-        v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7);
-        v2 ^= (v1 << 63) ^ (v1 << 62) ^ (v1 << 57);
+    v2 ^= v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7);
+    v1 ^= (v0 << 63) ^ (v0 << 62) ^ (v0 << 57);
+    v3 ^= v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7);
+    v2 ^= (v1 << 63) ^ (v1 << 62) ^ (v1 << 57);
 
-        y.y0 = v2;
-        y.y1 = v3;
+    y.y0 = v2;
+    y.y1 = v3;
+}
+
+/// The 256-bit product of the two 128-bit operands with three `PMULL` (Karatsuba), as the
+/// four words `fold` takes (the software path computes the same words).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod arm {
+    use core::arch::aarch64::vmull_p64;
+
+    /// # Safety
+    /// AES/PMULL and NEON must be supported.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn product(y0: u64, y1: u64, h0: u64, h1: u64, h2: u64) -> [u64; 4] {
+        // Register-only instructions, safe to call here: this function enables their feature.
+        let p0 = vmull_p64(y0, h0);
+        let p1 = vmull_p64(y1, h1);
+        let pm = vmull_p64(y0 ^ y1, h2) ^ p0 ^ p1;
+        [
+            p0 as u64,
+            (p0 >> 64) as u64 ^ pm as u64,
+            p1 as u64 ^ (pm >> 64) as u64,
+            (p1 >> 64) as u64,
+        ]
     }
 }
 
@@ -169,6 +214,7 @@ impl Drop for Ghash {
         self.h0r.zeroize();
         self.h1r.zeroize();
         self.h2r.zeroize();
+        self.hw = 0;
     }
 }
 
@@ -196,6 +242,18 @@ mod tests {
             v = if v & 1 == 1 { (v >> 1) ^ R } else { v >> 1 };
         }
         z
+    }
+
+    /// The multiplication back-ends this host can run: software, plus `PMULL` where the CPU
+    /// has it (only aarch64 builds with NEON compile the hardware path).
+    fn pmull_paths() -> std::vec::Vec<bool> {
+        #[allow(unused_mut)] // pushed to only on aarch64
+        let mut v = std::vec![false];
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if std::arch::is_aarch64_feature_detected!("pmull") {
+            v.push(true);
+        }
+        v
     }
 
     fn rng(s: &mut u64) -> u64 {
@@ -242,17 +300,24 @@ mod tests {
                 let x = edge[case / edge.len()].to_be_bytes();
                 data = x.to_vec();
             }
-            let g = Ghash::new(&h.to_be_bytes());
-            let mut st = GhashState::default();
-            g.update(&mut st, &data);
-            let got = u128::from_be_bytes(st.finalize());
+            let gots: std::vec::Vec<u128> = pmull_paths()
+                .into_iter()
+                .map(|pmull| {
+                    let g = Ghash::new(&h.to_be_bytes(), pmull);
+                    let mut st = GhashState::default();
+                    g.update(&mut st, &data);
+                    u128::from_be_bytes(st.finalize())
+                })
+                .collect();
             let mut y = 0u128;
             for c in data.chunks(16) {
                 let mut b = [0u8; 16];
                 b[..c.len()].copy_from_slice(c);
                 y = gf_mul_reference(y ^ u128::from_be_bytes(b), h);
             }
-            assert_eq!(got, y, "case {case} len {n}");
+            for got in gots {
+                assert_eq!(got, y, "case {case} len {n}");
+            }
         }
     }
 
@@ -278,7 +343,7 @@ mod tests {
         for (i, b) in h.iter_mut().enumerate() {
             *b = 0x11u8.wrapping_mul(i as u8 + 1);
         }
-        let g = Ghash::new(&h);
+        let g = Ghash::new(&h, false);
         assert!(g.h2 != 0 && g.h2r != 0);
         let mut y = GhashState::default();
         g.update(&mut y, b"some data to hash, more than one block long");

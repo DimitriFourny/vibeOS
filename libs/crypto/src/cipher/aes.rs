@@ -35,13 +35,70 @@
 //! slices; loads and stores use addresses computed from those counters only; no
 //! `ldrb`-from-computed-index (table lookup) exists in any of them.
 //!
-//! Throughput (host, release): see `tests/bench.rs`. A hardware AES path (ARMv8 Crypto
-//! Extensions) is a later round; it would replace this module's core, not its API.
+//! Throughput (host, release): see `tests/bench.rs`.
+//!
+//! ## ARMv8 Crypto Extensions (opt-in)
+//! A key made with [`Features::arm_aes`] stores the plain FIPS 197 round keys (16 bytes per
+//! round, in the same array) instead of the bitsliced ones and encrypts with `AESE`/`AESMC`
+//! (counter mode and single blocks). The key schedule still runs through the bitsliced
+//! `sub_word`, so the key expansion stays table free. The hardware instructions have
+//! data-independent timing and the path has no branch or index that depends on key or data:
+//! the round count and the lengths are public. Without caller-asserted [`Features`] (and on
+//! every target without NEON) only the software path exists. This module does no hardware
+//! discovery. The hardware code is compiled only when NEON is a target feature, because
+//! the kernel's soft-float target cannot enable it.
 
 use crate::zeroize::Zeroize;
 
 /// Round keys of AES-256, the larger case: 15 rounds keys of 8 words.
 const SK_WORDS: usize = 8 * 15;
+
+/// Caller-supplied CPU capabilities for AES and GHASH. The default uses software on every
+/// architecture. Keep this value in platform configuration and pass it when keying.
+#[derive(Clone, Copy, Default)]
+pub struct Features {
+    aes: bool,
+    pmull: bool,
+}
+
+impl Features {
+    /// Select the portable constant-time software implementation explicitly.
+    pub const SOFTWARE: Self = Self {
+        aes: false,
+        pmull: false,
+    };
+
+    /// Assert that the ARMv8 AES instructions and NEON are available (GHASH stays software).
+    ///
+    /// # Safety
+    /// The caller must establish that AES and NEON are supported and enabled wherever a key
+    /// made with this value can execute, including after migration. Kernel callers must also
+    /// arrange SIMD register ownership and preservation.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub const unsafe fn arm_aes() -> Self {
+        Self {
+            aes: true,
+            pmull: false,
+        }
+    }
+
+    /// Assert that the ARMv8 AES and 64-bit `PMULL` instructions and NEON are available.
+    ///
+    /// # Safety
+    /// As [`arm_aes`](Self::arm_aes), and the 64x64 -> 128 bit polynomial multiply
+    /// (`FEAT_PMULL`) must be supported too.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub const unsafe fn arm_aes_pmull() -> Self {
+        Self {
+            aes: true,
+            pmull: true,
+        }
+    }
+
+    pub(crate) const fn pmull(self) -> bool {
+        self.pmull
+    }
+}
 
 /// BearSSL `br_aes_ct64_bitslice_Sbox`: the Boyar–Peralta circuit on 8 bit-planes.
 #[inline(always)]
@@ -312,8 +369,12 @@ const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x
 /// An expanded AES key (128 or 256 bits) in the bitsliced layout; the common core of
 /// [`Aes128`] and [`Aes256`].
 pub(crate) struct AesKey {
+    /// Bitsliced round keys, or (when `hw` is set) the plain round keys, 16 bytes each.
     sk: [u64; SK_WORDS],
     rounds: usize,
+    /// 1 when the round keys are in the hardware layout (a `usize` keeps the type free of
+    /// padding bytes). Set only by [`Features::arm_aes`] keys.
+    hw: usize,
 }
 
 impl AesKey {
@@ -323,6 +384,7 @@ impl AesKey {
         AesKey {
             sk: [0; SK_WORDS],
             rounds: 0,
+            hw: 0,
         }
     }
 
@@ -344,6 +406,12 @@ impl AesKey {
     /// bytes (callers pass fixed arrays). The temporaries are erased; the dead stack of this
     /// frame is the caller's to scrub (`aead::aes_gcm` does).
     pub(crate) fn set_key(&mut self, key: &[u8]) {
+        self.set_key_with(key, Features::SOFTWARE);
+    }
+
+    /// [`set_key`](Self::set_key) with the round keys laid out for the instructions `features`
+    /// asserts.
+    pub(crate) fn set_key_with(&mut self, key: &[u8], features: Features) {
         let nk = key.len() / 4;
         let rounds = nk + 6;
         let nkf = (rounds + 1) * 4;
@@ -372,6 +440,17 @@ impl AesKey {
 
         self.sk.zeroize();
         self.rounds = rounds;
+        self.hw = usize::from(features.aes);
+        if self.hw != 0 {
+            // Plain round keys: the key-schedule words in memory order (little endian).
+            for (r, words) in w[..nkf].as_chunks::<4>().0.iter().enumerate() {
+                self.sk[2 * r] = u64::from(words[0]) | (u64::from(words[1]) << 32);
+                self.sk[2 * r + 1] = u64::from(words[2]) | (u64::from(words[3]) << 32);
+            }
+            w.zeroize();
+            crate::zeroize::erasure_probe!(w);
+            return;
+        }
         let mut q = [0u64; 8];
         let mut comp = [0u64; 2];
         for (r, words) in w[..nkf].as_chunks::<4>().0.iter().enumerate() {
@@ -443,6 +522,14 @@ impl AesKey {
     }
 
     pub(crate) fn encrypt_block(&self, block: &mut [u8; 16]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if self.hw != 0 {
+            // SAFETY: `hw` is set only by a key made with `Features::arm_aes*`, whose caller
+            // asserted AES and NEON; `sk` holds `rounds + 1` plain round keys (rounds is 10
+            // or 14, so at most 240 of the array's 960 bytes).
+            unsafe { arm::encrypt_block(&self.sk, self.rounds, block) };
+            return;
+        }
         let mut w = [0u32; 16];
         for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_le_bytes(*c);
@@ -459,6 +546,12 @@ impl AesKey {
     /// bounds the length so the counter does not wrap within one message (GCM: at most
     /// 2^32 - 2 blocks after its first counter).
     pub(crate) fn ctr32_xor(&self, iv: &[u8; 12], ctr: u32, data: &mut [u8]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if self.hw != 0 {
+            // SAFETY: as in `encrypt_block`.
+            unsafe { arm::ctr32_xor(&self.sk, self.rounds, iv, ctr, data) };
+            return;
+        }
         let mut ivw = [0u32; 3];
         for (i, c) in iv.as_chunks::<4>().0.iter().enumerate() {
             ivw[i] = u32::from_le_bytes(*c);
@@ -483,6 +576,84 @@ impl AesKey {
         w.zeroize();
         ks.zeroize();
         ivw.zeroize();
+    }
+}
+
+/// AESE/AESMC encryption over plain round keys.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod arm {
+    use super::SK_WORDS;
+    use crate::zeroize::Zeroize;
+    use core::arch::aarch64::*;
+
+    /// One block through `rounds` rounds. The loop bound is the public round count.
+    ///
+    /// # Safety
+    /// AES and NEON must be supported; `sk` holds `rounds + 1` round keys (`rounds` is 10
+    /// or 14).
+    #[inline]
+    #[target_feature(enable = "aes")]
+    unsafe fn encrypt_one(
+        sk: &[u64; SK_WORDS],
+        rounds: usize,
+        block: uint8x16_t,
+    ) -> uint8x16_t {
+        let rk = sk.as_ptr().cast::<u8>();
+        // SAFETY: every load reads 16 bytes at offset 16 * i with i <= rounds <= 14, inside
+        // the 960 byte array; `vld1q_u8` has no alignment requirement. The caller guarantees
+        // the instruction set.
+        unsafe {
+            let mut b = block;
+            for i in 0..rounds - 1 {
+                b = vaesmcq_u8(vaeseq_u8(b, vld1q_u8(rk.add(16 * i))));
+            }
+            b = vaeseq_u8(b, vld1q_u8(rk.add(16 * (rounds - 1))));
+            veorq_u8(b, vld1q_u8(rk.add(16 * rounds)))
+        }
+    }
+
+    /// # Safety
+    /// As [`encrypt_one`].
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn encrypt_block(sk: &[u64; SK_WORDS], rounds: usize, block: &mut [u8; 16]) {
+        // SAFETY: `block` is 16 bytes, loaded then stored; the caller guarantees the rest.
+        unsafe {
+            let b = encrypt_one(sk, rounds, vld1q_u8(block.as_ptr()));
+            vst1q_u8(block.as_mut_ptr(), b);
+        }
+    }
+
+    /// GCM counter mode, one block at a time: `IV || counter (big endian)`.
+    ///
+    /// # Safety
+    /// As [`encrypt_one`].
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ctr32_xor(
+        sk: &[u64; SK_WORDS],
+        rounds: usize,
+        iv: &[u8; 12],
+        ctr: u32,
+        data: &mut [u8],
+    ) {
+        let mut cb = [0u8; 16];
+        cb[..12].copy_from_slice(iv);
+        let mut ks = [0u8; 16];
+        let mut cc = ctr;
+        for chunk in data.chunks_mut(16) {
+            cb[12..].copy_from_slice(&cc.to_be_bytes());
+            // SAFETY: `cb` and `ks` are 16 bytes; the caller guarantees the instruction set.
+            unsafe {
+                let k = encrypt_one(sk, rounds, vld1q_u8(cb.as_ptr()));
+                vst1q_u8(ks.as_mut_ptr(), k);
+            }
+            // The length of the last chunk is public.
+            for (d, k) in chunk.iter_mut().zip(&ks) {
+                *d ^= k;
+            }
+            cc = cc.wrapping_add(1);
+        }
+        cb.zeroize();
+        ks.zeroize();
     }
 }
 
