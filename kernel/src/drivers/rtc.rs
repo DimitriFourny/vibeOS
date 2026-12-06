@@ -77,6 +77,36 @@ pub fn init() {
     );
 }
 
+/// Seeds the wall clock from an external RTC (e.g. Apple PMIC RTC) when neither
+/// PL031 nor `wall=` has already initialized it. Returns `false` if already set or
+/// if `wall_ns` overflows `i64`.
+pub fn seed_wall_ns(wall_ns: u64, source: &str) -> bool {
+    let Ok(wall_i64) = i64::try_from(wall_ns) else {
+        warn!("rtc: {} timestamp {} ns out of i64 range", source, wall_ns);
+        return false;
+    };
+    let mono = time::now_ns() as i64;
+    let Some(offset) = wall_i64.checked_sub(mono) else {
+        warn!("rtc: {} offset overflow", source);
+        return false;
+    };
+    if RTC
+        .set(Rtc {
+            regs: None,
+            offset: SpinLock::new(offset),
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let (y, mo, d, h, mi, s) = civil(wall_ns / NS as u64);
+    info!(
+        "rtc: seeded from {}, {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        source, y, mo, d, h, mi, s
+    );
+    true
+}
+
 /// Nanoseconds since the Unix epoch (UTC), or `None` without an RTC.
 pub fn wall_ns() -> Option<u64> {
     let r = RTC.get()?;

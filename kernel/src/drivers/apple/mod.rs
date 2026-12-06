@@ -15,6 +15,7 @@ pub mod nco;
 pub mod pcie;
 pub mod pinctrl;
 pub mod pmgr;
+pub mod pmic_rtc;
 pub mod rng;
 pub mod sio;
 pub mod sn2400;
@@ -24,8 +25,8 @@ pub mod z2;
 
 /// Early Apple hardware bring-up (before `net` and `proc`):
 /// PMGR power domains, CPUFreq boost, entropy source, watchdog, backlight, GPIO/pinctrl,
-/// physical buttons, I2C0/I2C1, the SN2400 charger monitor, SPI2, USB DWC2 `usb0`, PCIe, and the
-/// read-only audio probe.
+/// physical buttons, I2C0/I2C1, PMIC RTC, the SN2400 charger monitor, SPI2, USB DWC2 `usb0`,
+/// PCIe, and the read-only audio probe.
 pub fn init_early() {
     pmgr::init();
     cpufreq::init();
@@ -35,6 +36,7 @@ pub fn init_early() {
     pinctrl::init();
     buttons::init();
     i2c::init();
+    pmic_rtc::init();
     sn2400::init();
     spi::init();
     dwc2::init();
