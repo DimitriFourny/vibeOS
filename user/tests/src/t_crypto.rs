@@ -43,6 +43,10 @@ pub static TESTS: &[Test] = &[
         f: aes_gcm,
     },
     Test {
+        name: "crypto::hardware_paths",
+        f: hardware_paths,
+    },
+    Test {
         name: "crypto::x25519",
         f: x25519_kat,
     },
@@ -219,6 +223,10 @@ fn chacha20_poly1305() {
 }
 
 fn aes_gcm() {
+    aes_gcm_vectors(vibe_crypto::cipher::aes::Features::SOFTWARE);
+}
+
+fn aes_gcm_vectors(features: vibe_crypto::cipher::aes::Features) {
     // FIPS 197 C.1 and C.3.
     let mut b = hex_n::<16>("00112233445566778899aabbccddeeff");
     Aes128::new(&hex_n("000102030405060708090a0b0c0d0e0f")).encrypt_block(&mut b);
@@ -236,7 +244,7 @@ fn aes_gcm() {
     let pt = hex(
         "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
     );
-    let g = Aes128Gcm::new(&k);
+    let g = Aes128Gcm::new_with_features(&k, features);
     let mut buf = pt.clone();
     let tag = g.encrypt_in_place_detached(&iv, &aad, &mut buf).unwrap();
     check_eq!(
@@ -262,7 +270,7 @@ fn aes_gcm() {
     k256[..16].copy_from_slice(&k);
     k256[16..].copy_from_slice(&k);
     let mut buf = pt.clone();
-    let tag = Aes256Gcm::new(&k256)
+    let tag = Aes256Gcm::new_with_features(&k256, features)
         .encrypt_in_place_detached(&iv, &aad, &mut buf)
         .unwrap();
     check_eq!(
@@ -289,6 +297,136 @@ fn aes_gcm() {
     check!(o.open_in_place(b"hdr", &mut r, &[0; 16]).is_err());
     let t = s.seal_in_place(b"hdr", &mut r).unwrap().into_bytes();
     check!(o.open_in_place(b"hdr", &mut r, &t).is_err());
+}
+
+fn hardware_paths() {
+    use vibe_rt::abi::{cpu_features as caps, info};
+    let mut bits = 0u64;
+    check_eq!(
+        vibe_rt::sys::sys_info(info::CPU_FEATURES, &mut bits as *mut u64 as *mut u8, 8),
+        Ok(8)
+    );
+    check_eq!(bits, vibe_rt::cpu_features());
+    check_eq!(bits, vibe_rt::cpu_features());
+    let mut short = [0xa5u8; 7];
+    check_eq!(
+        vibe_rt::sys::sys_info(info::CPU_FEATURES, short.as_mut_ptr(), short.len()),
+        Err(Error::BUFFER_TOO_SMALL)
+    );
+    check_eq!(short, [0xa5; 7]);
+    println!("  CPU instruction features: {:#x}", bits);
+    // A fixed test seed makes differential failures reproducible, even with --no-rng.
+    let mut rng = Csprng::new(&[0x42; 32]);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if bits & caps::SHA2 != 0 {
+            // SAFETY: the kernel reports SHA2 on every schedulable CPU, and the
+            // userspace ABI enables NEON and preserves SIMD state across migration.
+            let features = unsafe { vibe_crypto::hash::sha256::Features::arm_sha2() };
+            for (message, expected) in [
+                (
+                    &b"abc"[..],
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                ),
+                (
+                    &b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"[..],
+                    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+                ),
+            ] {
+                let mut h = Sha256::with_features(features);
+                h.update(message);
+                check_eq!(h.finalize().to_vec(), hex(expected));
+            }
+            let mut input = [0u8; 2049];
+            for len in [
+                0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 1024, 2049,
+            ] {
+                rng.fill_bytes(&mut input[..len]);
+                let mut hw = Sha256::with_features(features);
+                for chunk in input[..len].chunks(17) {
+                    hw.update(chunk);
+                    thread::yield_now();
+                }
+                check_eq!(hw.finalize(), Sha256::digest(&input[..len]));
+            }
+            println!("  SHA2 hardware vectors and differential checks executed");
+        } else {
+            println!("  SHA2 hardware checks skipped: feature absent");
+        }
+        if bits & caps::AES != 0 {
+            // SAFETY: AES is in the kernel's migration-safe intersection; NEON
+            // is enabled and saved/restored for userspace threads.
+            let aes = unsafe { vibe_crypto::cipher::aes::Features::arm_aes() };
+            aes_gcm_vectors(aes);
+            hardware_gcm_random(aes, &mut rng);
+            println!("  AES hardware / software GHASH checks executed");
+            if bits & caps::PMULL != 0 {
+                // SAFETY: both AES and PMULL are reported for every schedulable
+                // CPU; userspace SIMD ownership is handled by the kernel.
+                let both = unsafe { vibe_crypto::cipher::aes::Features::arm_aes_pmull() };
+                aes_gcm_vectors(both);
+                hardware_gcm_random(both, &mut rng);
+                println!("  AES/PMULL hardware vectors and differential checks executed");
+            } else {
+                println!("  PMULL hardware checks skipped: feature absent");
+            }
+        } else {
+            println!("  AES/PMULL hardware checks skipped: AES absent");
+        }
+    }
+}
+
+fn hardware_gcm_random(features: vibe_crypto::cipher::aes::Features, rng: &mut Csprng) {
+    // Exercise single/four-block CTR boundaries and partial GHASH blocks, with
+    // independent random keys, nonces, AAD and messages for each case/key size.
+    for len in [0, 1, 15, 16, 17, 63, 64, 65, 255, 1025] {
+        for aad_len in [0, 1, 15, 16, 17, 33] {
+            let mut key = [0u8; 32];
+            let mut nonce = [0u8; 12];
+            let mut aad = [0u8; 33];
+            let mut plain = vec![0u8; len];
+            rng.fill_bytes(&mut key);
+            rng.fill_bytes(&mut nonce);
+            rng.fill_bytes(&mut aad);
+            rng.fill_bytes(&mut plain);
+            let aad = &aad[..aad_len];
+            // Keep both AEAD types concrete, as in the production dispatch.
+            macro_rules! compare {
+                ($aead:ident, $key:expr) => {{
+                    let hw = $aead::new_with_features($key, features);
+                    let sw = $aead::new($key);
+                    let mut actual = plain.clone();
+                    let mut expected = plain.clone();
+                    let tag = hw
+                        .encrypt_in_place_detached(&nonce, aad, &mut actual)
+                        .unwrap()
+                        .into_bytes();
+                    let sw_tag = sw
+                        .encrypt_in_place_detached(&nonce, aad, &mut expected)
+                        .unwrap()
+                        .into_bytes();
+                    check_eq!(actual, expected);
+                    check_eq!(tag, sw_tag);
+                    thread::yield_now();
+                    let mut bad_tag = tag;
+                    bad_tag[0] ^= 1;
+                    check!(
+                        hw.decrypt_in_place_detached(&nonce, aad, &mut actual, &bad_tag)
+                            .is_err()
+                    );
+                    check_eq!(actual, expected);
+                    hw.decrypt_in_place_detached(&nonce, aad, &mut actual, &sw_tag)
+                        .unwrap();
+                    sw.decrypt_in_place_detached(&nonce, aad, &mut expected, &tag)
+                        .unwrap();
+                    check_eq!(actual, plain);
+                    check_eq!(expected, plain);
+                }};
+            }
+            compare!(Aes128Gcm, key[..16].try_into().unwrap());
+            compare!(Aes256Gcm, &key);
+        }
+    }
 }
 
 fn x25519_kat() {

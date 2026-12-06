@@ -1209,6 +1209,28 @@ pub mod info {
     pub const KLOG: u32 = 21;
     /// Upper bound including the 64 KiB ring and its textual loss counters.
     pub const KLOG_MAX: usize = 64 * 1024 + 256;
+    /// `SYS_INFO`: one native-endian `u64` of `cpu_features` bits; returns 8, or
+    /// `BUFFER_TOO_SMALL` if `len < 8`. Features are available on every online CPU, including
+    /// after migration, and never withdrawn. Unknown bits are reserved (currently zero).
+    pub const CPU_FEATURES: u32 = 22;
+}
+
+/// ARM instruction capabilities reported by `info::CPU_FEATURES`. These describe
+/// instructions, not the availability of accelerated implementations in a library.
+/// Userspace has NEON enabled and its SIMD state preserved across context switches.
+pub mod cpu_features {
+    /// FEAT_SHA256: SHA-256 compression instructions (ISAR0.SHA2 >= 1).
+    pub const SHA2: u64 = 1 << 0;
+    /// FEAT_AES: AES round instructions (ISAR0.AES >= 1).
+    pub const AES: u64 = 1 << 1;
+    /// FEAT_PMULL: 64-bit polynomial multiply (ISAR0.AES >= 2).
+    pub const PMULL: u64 = 1 << 2;
+    /// FEAT_SHA512: SHA-512 compression instructions (ISAR0.SHA2 >= 2).
+    pub const SHA512: u64 = 1 << 3;
+    /// FEAT_SHA1: SHA-1 compression instructions (ISAR0.SHA1 >= 1).
+    pub const SHA1: u64 = 1 << 4;
+    /// FEAT_CRC32: CRC32 instructions (ISAR0.CRC32 >= 1).
+    pub const CRC32: u64 = 1 << 5;
 }
 
 /// Exit codes the kernel assigns.

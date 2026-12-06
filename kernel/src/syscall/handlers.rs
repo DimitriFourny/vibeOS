@@ -847,6 +847,7 @@ fn sys_info(topic: u64, buf: u64, len: u64) -> SysResult {
             copy_to_user(buf, &s[..s.len().min(len)])?;
             Ok(s.len() as u64)
         }
+        info::CPU_FEATURES => put_info(buf as u64, len as u64, &crate::arch::cpu::cpu_features()),
         info::KLOG => {
             check_range(buf, len.min(info::KLOG_MAX))?;
             let snapshot = crate::console::klog_snapshot();
