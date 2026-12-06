@@ -26,15 +26,29 @@ const CHUNK_RAW: u32 = 0;
 const CHUNK_BLOB_ACK: u32 = 1;
 const CHUNK_CALIBRATION: u32 = 6;
 
-const N61_SPI_CHUNK: usize = 4096;
 const ACK_BYTES: [u8; 2] = [0x1a, 0xa1];
 
 const CMD_READ_INT_DATA: u8 = 0xeb;
 const REPLY_INT_DATA: u8 = 0xe1;
 
 /// Fallbacks for a device tree without `interrupts-extended` / `reset-gpios`.
-const TOUCH_IRQ_GPIO: u32 = 3;
-const TOUCH_RESET_GPIO: u32 = 2;
+struct TouchProfile {
+    compatible: &'static str,
+    firmware: &'static str,
+    width: u32,
+    height: u32,
+    irq_gpio: u32,
+    reset_gpio: u32,
+}
+
+const TOUCH_PROFILES: &[TouchProfile] = &[TouchProfile {
+    compatible: "apple,n61-touchscreen",
+    firmware: "apple/n61-fwstart.z2fw",
+    width: 750,
+    height: 1334,
+    irq_gpio: 3,
+    reset_gpio: 2,
+}];
 
 struct TouchState {
     dev_id: u8,
@@ -109,8 +123,8 @@ fn send_blob_ack(data: &[u8]) -> bool {
     true
 }
 
-const N61_PREAMBLE: [u8; 2] = [0x19, 0xc1];
-const N61_CHECK: [u8; 16] = [
+const GEN1_PREAMBLE: [u8; 2] = [0x19, 0xc1];
+const GEN1_CHECK: [u8; 16] = [
     0x1a, 0xa1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
     0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
 ];
@@ -122,7 +136,7 @@ fn is_rom_word_valid(w: u16) -> bool {
 fn wait_rom_ready() -> bool {
     let mut rx = [0u8; 16];
     for _ in 0..50 {
-        if spi::transfer(&N61_CHECK, &mut rx) {
+        if spi::transfer(&GEN1_CHECK, &mut rx) {
             let w0 = u16::from_be_bytes([rx[0], rx[1]]);
             let w1 = u16::from_be_bytes([rx[2], rx[3]]);
             if is_rom_word_valid(w0) && is_rom_word_valid(w1) {
@@ -281,12 +295,13 @@ fn touch_clock_pa(node: &dtb::Node<'_>) -> Option<u64> {
         return None;
     }
     let (off, _) = clk.reg().next()?;
-    let pmgr = fdt
-        .find_compatible("apple,t7000-pmgr")
-        .next()
-        .or_else(|| fdt.find_compatible("apple,pmgr").next())?;
+    // Use the clock's actual PMGR parent rather than the first PMGR in the tree.
+    let pmgr = fdt.nodes().find(|parent| {
+        (parent.is_compatible("apple,t7000-pmgr") || parent.is_compatible("apple,pmgr"))
+            && parent.children().any(|child| child.phandle() == clk.phandle())
+    })?;
     let (base, _) = pmgr.reg().next()?;
-    Some(base + off)
+    base.checked_add(off)
 }
 
 /// Initializes the iPhone 6 Z2 touchscreen after the VFS (`initrd`) is mounted.
@@ -295,24 +310,26 @@ pub fn init() {
         return;
     }
     let fdt = dtb::get();
-    let Some(node) = fdt.find_compatible("apple,n61-touchscreen").next() else {
+    let Some((profile, node)) = TOUCH_PROFILES.iter().find_map(|profile| {
+        fdt.find_compatible(profile.compatible).next().map(|node| (profile, node))
+    }) else {
         return;
     };
-    let width = node.prop_u32("touchscreen-size-x").unwrap_or(750);
-    let height = node.prop_u32("touchscreen-size-y").unwrap_or(1334);
+    let width = node.prop_u32("touchscreen-size-x").unwrap_or(profile.width);
+    let height = node.prop_u32("touchscreen-size-y").unwrap_or(profile.height);
     let reset_gpio = node
         .prop("reset-gpios")
         .and_then(|p| be32(p, 4))
-        .unwrap_or(TOUCH_RESET_GPIO);
+        .unwrap_or(profile.reset_gpio);
     // `interrupts-extended = <&pinctrl GPIO FLAGS>`: the IRQ line is read as a GPIO.
     let irq_gpio = node
         .prop("interrupts-extended")
         .and_then(|p| be32(p, 4))
-        .unwrap_or(TOUCH_IRQ_GPIO);
+        .unwrap_or(profile.irq_gpio);
     let clk_pa = touch_clock_pa(&node);
     let fw_name = node
         .prop_str("firmware-name")
-        .unwrap_or("apple/n61-fwstart.z2fw");
+        .unwrap_or(profile.firmware);
     let fw_path = alloc::format!("/lib/firmware/{fw_name}");
 
     let Some(fw) = load_firmware_file(&fw_path) else {
@@ -326,7 +343,7 @@ pub fn init() {
     let cal_main = node.prop("apple,z2-cal-blob");
     let cal_prox = node.prop("apple,z2-prox-cal-blob");
     info!(
-        "apple-z2: n61 {}x{}, fw {} bytes, cal={}B prox={}B",
+        "apple-z2: Apple A8 {}x{}, fw {} bytes, cal={}B prox={}B",
         width,
         height,
         fw.len(),
@@ -342,9 +359,9 @@ pub fn init() {
 
     // Exact `apple_z2_n61_boot` pre-reset exchanges while reset is STILL held LOW:
     let mut pre_rx = [0u8; 16];
-    let _ = spi::transfer(&N61_PREAMBLE, &mut pre_rx[..2]);
+    let _ = spi::transfer(&GEN1_PREAMBLE, &mut pre_rx[..2]);
     sched::sleep(Duration::from_millis(10));
-    let _ = spi::transfer(&N61_CHECK, &mut pre_rx);
+    let _ = spi::transfer(&GEN1_CHECK, &mut pre_rx);
 
     // Release reset (output HIGH) and wait 15 ms before polling ROM readiness.
     pinctrl::set_output(reset_gpio, true);
@@ -360,7 +377,7 @@ pub fn init() {
     // `apple_z2_upload_firmware` (N61): 50 ms, then the report initialization below.
     sched::sleep(Duration::from_millis(50));
 
-    let Some((sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y)) = n61_init_reports() else {
+    let Some((sensor_min_x, sensor_max_x, sensor_min_y, sensor_max_y)) = init_reports() else {
         warn!("apple-z2: report initialization failed (touch disabled)");
         return;
     };
@@ -514,7 +531,7 @@ fn read_report_long(report: u8, len: u16) -> Option<Vec<u8>> {
 
 /// `apple_z2_n61_init_locked`: wake the firmware, read the surface descriptor, then the
 /// reports that start the touch stream. Returns the sensor bounds.
-fn n61_init_reports() -> Option<(i32, i32, i32, i32)> {
+fn init_reports() -> Option<(i32, i32, i32, i32)> {
     z2_cmd(CMD_WAKE, 0)?;
     let (status, len) = report_info(REPORT_SURFACE)?;
     if status != 0 || len != SURFACE_DESCRIPTOR_SIZE {

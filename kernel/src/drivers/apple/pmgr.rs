@@ -24,7 +24,7 @@ static PMGR: Once<Pmgr> = Once::new();
 
 pub fn init() {
     let fdt = dtb::get();
-    let Some(node) = fdt.find_path("/soc/power-management@20e000000") else {
+    let Some(node) = fdt.find_compatible("apple,t7000-pmgr").next() else {
         return;
     };
     let Some((pa, len)) = node.reg().next() else {
