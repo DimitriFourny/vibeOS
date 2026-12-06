@@ -485,10 +485,10 @@ impl Engine {
         let p = self.pointer;
         match self.grab {
             Grab::Client { win } => {
-                let was_scroll = self.touch_scroll.take().is_some_and(|(_, _, _, s)| s);
-                if !was_scroll
-                    && let Some(i) = self.idx(win)
-                {
+                // A touch drag that turned into a scroll still ends with a release, otherwise
+                // the client keeps the button pressed forever.
+                self.touch_scroll = None;
+                if let Some(i) = self.idx(win) {
                     let o = self.content_origin(i);
                     let (c, cid) = (self.wins[i].client, self.wins[i].cid);
                     let mods = self.kbd.mods();
@@ -778,7 +778,10 @@ impl Engine {
             }
             ShellTarget::Osk(r, c) => {
                 if let Some((key, mods, text)) = self.osk.activate(r, c) {
-                    if let Some(i) = self.focus.and_then(|f| self.idx(f)) {
+                    // Only the focused window receives typed keys, and only while it is visible;
+                    // otherwise the key is dropped rather than sent to a window the user did not pick.
+                    let target = self.focus.and_then(|f| self.idx(f)).filter(|&i| self.wins[i].interactive());
+                    if let Some(i) = target {
                         let (cl, cid) = (self.wins[i].client, self.wins[i].cid);
                         self.send(cl, Event::Key { window: cid, key, mods, state: KeyState::Pressed, text });
                         self.send(cl, Event::Key { window: cid, key, mods, state: KeyState::Released, text: None });
@@ -836,7 +839,7 @@ impl Engine {
     /// (host-side repeats of a held key are ignored).
     pub fn key(&mut self, now: u64, code: u16, pressed: bool) {
         self.now = self.now.max(now);
-        // Hardware buttons on iPhone 6 (gpio-keys):
+        // Hardware buttons of the phone (gpio-keys):
         // 0xac = KEY_HOMEPAGE (Home button) -> return to Phone Home Screen
         // 0x71 = KEY_MUTE (Mute switch) -> toggle Dark / Light theme
         if self.phone_mode && pressed {
