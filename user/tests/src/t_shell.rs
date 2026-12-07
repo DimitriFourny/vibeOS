@@ -99,6 +99,10 @@ pub static TESTS: &[Test] = &[
         name: "shell::tools",
         f: tools,
     },
+    Test {
+        name: "shell::dmesg_redirect",
+        f: dmesg_redirect,
+    },
 ];
 
 /// `tests child:shell.<mode>`.
@@ -321,6 +325,63 @@ fn c_redirections() {
         text(&c)
     );
     check_eq!(c.code, 1);
+    let _ = fs::remove_dir_all(&d);
+}
+
+fn dmesg_redirect() {
+    let d = scratch("dmesg");
+    let _ = fs::remove_file("/data/dmesg.log");
+
+    let c = sh("dmesg > /data/dmesg.log");
+    check!(c.code == 0 && text(&c).is_empty(), "{:?} {}", text(&c), c.code);
+    let first = fs::read_to_string("/data/dmesg.log").unwrap();
+    check!(
+        !first.is_empty() && first.len() <= vibe_rt::abi::info::KLOG_MAX,
+        "len={}",
+        first.len()
+    );
+    check!(first.lines().count() >= 2, "too few klog lines");
+    check!(
+        first.contains("[klog] overwritten_lines="),
+        "missing klog counters"
+    );
+    if first.contains("[klog] overwritten_lines=0 ") {
+        check!(first.contains("vibeOS:"), "missing vibeOS banner");
+        check!(
+            first.contains("init: boot complete"),
+            "missing boot complete line"
+        );
+    }
+
+    let c = sh("dmesg > /data/dmesg.log");
+    check!(c.code == 0 && text(&c).is_empty(), "{:?} {}", text(&c), c.code);
+    let second = fs::read_to_string("/data/dmesg.log").unwrap();
+    check!(
+        second.len() <= vibe_rt::abi::info::KLOG_MAX
+            && second.lines().count() >= 2
+            && second.contains("[klog] overwritten_lines="),
+        "len={}",
+        second.len()
+    );
+
+    let c = sh("dmesg -w");
+    check!(
+        c.code != 0 && text(&c).contains("usage: dmesg"),
+        "{:?} {}",
+        text(&c),
+        c.code
+    );
+
+    let c = sh(&format!("dmesg | cat > {d}/piped.log"));
+    check!(c.code == 0 && text(&c).is_empty(), "{:?} {}", text(&c), c.code);
+    let piped = fs::read_to_string(&format!("{d}/piped.log")).unwrap();
+    check!(
+        piped.lines().count() >= 2 && piped.contains("[klog] overwritten_lines="),
+        "piped len={}",
+        piped.len()
+    );
+
+    let _ = fs::remove_file("/data/dmesg.log");
     let _ = fs::remove_dir_all(&d);
 }
 

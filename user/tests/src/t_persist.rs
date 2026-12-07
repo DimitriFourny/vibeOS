@@ -45,6 +45,10 @@ pub static TESTS: &[Test] = &[
         f: nodata,
     },
     Test {
+        name: "manual::klogdump_verify",
+        f: klogdump_verify,
+    },
+    Test {
         name: "manual::fsbench",
         f: fsbench,
     },
@@ -237,6 +241,39 @@ fn nodata() {
     check!(!fs::exists("/data"), "/data exists");
     check!(fs::exists("/bin/init"));
     println!("NODATA-OK");
+}
+
+fn check_dmesg_file(path: &str) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    !text.is_empty()
+        && text.len() <= vibe_rt::abi::info::KLOG_MAX
+        && text.contains("vibeOS:")
+        && text.contains("init: boot complete")
+        && text.contains("[klog] overwritten_lines=")
+}
+
+fn klogdump_verify() {
+    check!(fs::exists("/data"), "no /data");
+    check!(
+        check_dmesg_file("/data/dmesg.log"),
+        "initial /data/dmesg.log missing or incomplete"
+    );
+
+    // Delete it and confirm the periodic 10 s klog-dump thread recreates it.
+    fs::remove_file("/data/dmesg.log").unwrap();
+    fs::sync().unwrap();
+
+    let deadline = Instant::after(Duration::from_secs(20));
+    while Instant::now() < deadline {
+        if check_dmesg_file("/data/dmesg.log") {
+            println!("KLOGDUMP-OK");
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    panic!("periodic klogdump did not recreate /data/dmesg.log within 20s");
 }
 
 fn fsbench() {

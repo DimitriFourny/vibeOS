@@ -15,6 +15,7 @@ pub mod console;
 pub mod disk;
 pub mod fairlock;
 pub mod initrd;
+pub mod klogdump;
 pub mod ops;
 pub mod secrets;
 pub mod writeback;
@@ -312,6 +313,15 @@ pub fn secret_volume() -> Option<Arc<dyn FileSystem>> {
         .lock()
         .iter()
         .find(|m| m.protect)
+        .map(|m| m.fs.clone())
+}
+
+/// The filesystem mounted at `/data`, if any.
+pub fn data_volume() -> Option<Arc<dyn FileSystem>> {
+    MOUNTS
+        .lock()
+        .iter()
+        .find(|m| m.path == "/data")
         .map(|m| m.fs.clone())
 }
 
