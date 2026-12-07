@@ -656,6 +656,24 @@ mod tests {
         assert_eq!(type_keys(&mut kb, &seq), "hE!L2l /");
     }
 
+    /// The '-' key reports '-', never the '~' of its neighbour (code 41): the reported OSK
+    /// bug by name, on the physical path too.
+    #[test]
+    fn dash_types_a_dash() {
+        let mut kb = Keyboard::new(Layout::Us);
+        assert_eq!(kb.logical(12), Key::Char('-'));
+        assert_eq!(type_keys(&mut kb, &tap(12)), "-");
+        // Shift gives its own upper level, and the tilde stays on its own key.
+        kb.key(KEY_LEFTSHIFT, true, 0);
+        assert_eq!(type_keys(&mut kb, &[(12, true)]), "_");
+        kb.key(KEY_LEFTSHIFT, false, 0);
+        assert_eq!(type_keys(&mut kb, &tap(41)), "`");
+        kb.key(KEY_LEFTSHIFT, true, 0);
+        assert_eq!(type_keys(&mut kb, &[(41, true)]), "~");
+        // The keypad's '-' too.
+        assert_eq!(type_keys(&mut kb, &tap(74)), "-");
+    }
+
     #[test]
     fn ctrl_gives_key_without_text() {
         let mut kb = Keyboard::new(Layout::Us);
