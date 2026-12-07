@@ -212,9 +212,9 @@ pub struct Theme {
     pub icon_size: i32,
 }
 
-/// The vibeOS teal accent (light variant).
+/// Femboy OS purple accent used by compatibility code.
 pub const ACCENT_LIGHT: Color = Color::hex(0x8B5CF6);
-/// The vibeOS teal accent (dark variant).
+/// Femboy OS bright purple accent.
 pub const ACCENT_DARK: Color = Color::hex(0xA78BFA);
 
 impl Theme {
@@ -226,15 +226,15 @@ impl Theme {
             fonts,
             font_size: 14.0,
             small_size: 12.5,
-            heading_size: 15.5,
-            title_size: 24.0,
+            heading_size: 16.0,
+            title_size: 26.0,
             mono_size: 13.0,
-            radius: 6.0,
-            radius_large: 10.0,
-            control_height: 32,
-            row_height: 30,
-            spacing: 8,
-            control_padding: 14,
+            radius: 8.0,
+            radius_large: 12.0,
+            control_height: 34,
+            row_height: 32,
+            spacing: 10,
+            control_padding: 15,
             icon_size: 16,
         }
     }
