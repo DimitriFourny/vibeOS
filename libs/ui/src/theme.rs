@@ -1,7 +1,7 @@
-//! [`Theme`]: colours, metrics and fonts, with the Femboy OS dark purple theme.
+//! [`Theme`]: colours, metrics and fonts, with the Femboy OS purple visual language.
 //!
-//! The Femboy OS look: deep black surfaces, rich purple accents, soft rounded corners,
-//! subtle borders, and a clean dark desktop. There is intentionally no white/light visual theme.
+//! Femboy OS supports two polished appearances: a bright white/purple mode and a deep
+//! black/purple mode. Both share the same typography, spacing and purple identity.
 
 use alloc::boxed::Box;
 
@@ -170,8 +170,8 @@ impl Default for Scale {
     }
 }
 
-/// Visual parameters of the toolkit. Femboy OS intentionally uses a single dark-purple visual
-/// language; both compatibility constructors return that same dark theme.
+/// Visual parameters of the toolkit. Femboy OS keeps the same purple identity in both
+/// appearances while allowing the surfaces and contrast to switch between light and dark.
 ///
 /// The metric fields are physical pixels at [`Theme::scale`]: [`Theme::light`] /
 /// [`Theme::dark`] give the 100 % look and [`Theme::scaled`] derives every metric (font sizes
@@ -278,43 +278,41 @@ impl Theme {
         self.scale.line()
     }
 
-    /// The Femboy OS dark-purple preset.
+    /// The Femboy OS white-and-purple preset.
     pub fn light(fonts: Fonts) -> Theme {
-        let accent = ACCENT_LIGHT;
         let colors = Palette {
-            bg: Color::hex(0x09070D),
-            surface: Color::hex(0x100C18),
-            chrome: Color::hex(0x0D0A12),
-            input: Color::hex(0x0B0910),
-            control: Color::hex(0x171022),
-            control_hover: Color::hex(0x211631),
-            control_pressed: Color::hex(0x2A1B3E),
-            border: Color::hex(0x2A2038),
-            border_strong: Color::hex(0x4A3766),
-            text: Color::hex(0xF5F3FF),
-            text_dim: Color::hex(0xA8A3B5),
-            text_disabled: Color::hex(0x5F596B),
-            accent,
-            accent_hover: Color::hex(0xA78BFA),
-            accent_pressed: Color::hex(0x7C3AED),
+            bg: Color::hex(0xFAF8FF),
+            surface: Color::hex(0xFFFFFF),
+            chrome: Color::hex(0xF3EFFA),
+            input: Color::hex(0xFFFFFF),
+            control: Color::hex(0xF0EBF7),
+            control_hover: Color::hex(0xE8DFF5),
+            control_pressed: Color::hex(0xDDD0EF),
+            border: Color::hex(0xDDD5E8),
+            border_strong: Color::hex(0xB9A8D0),
+            text: Color::hex(0x211A2B),
+            text_dim: Color::hex(0x6E647A),
+            text_disabled: Color::hex(0xAAA1B4),
+            accent: ACCENT_LIGHT,
+            accent_hover: Color::hex(0x7C3AED),
+            accent_pressed: Color::hex(0x6D28D9),
             on_accent: Color::WHITE,
-            accent_soft: Color::hex(0x261642),
-            danger: Color::hex(0xE0568A),
-            danger_hover: Color::hex(0xF06AA0),
+            accent_soft: Color::hex(0xEDE4FF),
+            danger: Color::hex(0xC83B70),
+            danger_hover: Color::hex(0xB12F61),
             on_danger: Color::WHITE,
-            success: Color::hex(0x58C98B),
-            warning: Color::hex(0xD9A441),
-            hover: Color::rgba(167, 139, 250, 18),
-            pressed: Color::rgba(167, 139, 250, 30),
-            shadow: Color::rgba(0, 0, 0, 150),
-            scrollbar: Color::rgba(167, 139, 250, 100),
-            tooltip: Color::hex(0x1B1428),
-            on_tooltip: Color::hex(0xF5F3FF),
+            success: Color::hex(0x2F9B68),
+            warning: Color::hex(0xA96E00),
+            hover: Color::rgba(139, 92, 246, 20),
+            pressed: Color::rgba(139, 92, 246, 32),
+            shadow: Color::rgba(39, 20, 61, 55),
+            scrollbar: Color::rgba(139, 92, 246, 105),
+            tooltip: Color::hex(0x2A2136),
+            on_tooltip: Color::hex(0xFFFFFF),
         };
-        Theme::metrics(true, colors, fonts)
+        Theme::metrics(false, colors, fonts)
     }
-
-    /// The Femboy OS dark-purple preset.
+    /// The Femboy OS black-and-purple preset.
     pub fn dark(fonts: Fonts) -> Theme {
         let colors = Palette {
             bg: Color::hex(0x09070D),
