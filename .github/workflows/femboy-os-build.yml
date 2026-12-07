@@ -1,0 +1,46 @@
+name: Femboy OS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - femboy-purple-theme
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm ovmf openssl pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-uefi
+          components: rustfmt,llvm-tools
+
+      - name: Build Femboy OS
+        run: cargo xtask build --release
+
+      - name: Build UEFI image
+        run: cargo xtask image --release --check
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: femboy-os-release
+          if-no-files-found: error
+          path: |
+            target/vibeos/release/kernel.bin
+            target/vibeos/release/system.img
+            target/vibeos/release/vibeos.img
