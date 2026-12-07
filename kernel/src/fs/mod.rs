@@ -15,6 +15,7 @@ pub mod console;
 pub mod disk;
 pub mod fairlock;
 pub mod initrd;
+pub mod klogdump;
 pub mod ops;
 pub mod secrets;
 pub mod writeback;
@@ -327,7 +328,7 @@ pub fn secret_volume() -> Option<Arc<dyn FileSystem>> {
         .map(|m| m.fs.clone())
 }
 
-/// The persistent data volume mounted at `/data`, if any.
+/// The filesystem mounted at `/data`, if any.
 pub fn data_volume() -> Option<Arc<dyn FileSystem>> {
     MOUNTS
         .lock()

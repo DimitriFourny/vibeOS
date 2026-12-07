@@ -73,6 +73,7 @@ pub fn init_thread_main() {
         "init: boot complete at {} ms",
         Instant::now().as_nanos() / 1_000_000
     );
+    crate::fs::klogdump::init();
     if bootargs::has("test") {
         test::run_all();
     }

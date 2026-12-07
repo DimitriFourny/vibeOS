@@ -452,6 +452,49 @@ impl Engine {
         self.phone_mode
     }
 
+    /// Opens or closes the on-screen keyboard (phone mode) — what the shell's "Keys" button
+    /// does. Tests reach the keyboard through this instead of tapping the nav bar.
+    pub fn set_osk_open(&mut self, open: bool) {
+        if self.phone_mode && self.osk.open != open {
+            self.toggle_osk();
+        }
+    }
+
+    /// Whether the on-screen keyboard is open (phone mode only).
+    pub fn osk_open(&self) -> bool {
+        self.phone_mode && self.osk.open
+    }
+
+    /// The on-screen keyboard's rect for key `(row, col)` in screen coordinates. `None` in
+    /// desktop mode or outside its grid of 4 rows (the key count of a row is
+    /// [`Engine::osk_row_len`]); an empty keyboard gives empty rects.
+    pub fn osk_key_rect(&self, row: usize, col: usize) -> Option<Rect> {
+        if !self.phone_mode || row >= 4 {
+            return None;
+        }
+        let r = self.osk.key_rect(row, col);
+        (r != Rect::EMPTY).then(|| r.translate(self.osk.rect.x, self.osk.rect.y))
+    }
+
+    /// How many keys the on-screen keyboard's row `row` has. `None` in desktop mode or for
+    /// a row out of range.
+    pub fn osk_row_len(&self, row: usize) -> Option<usize> {
+        if !self.phone_mode || row >= 4 {
+            return None;
+        }
+        self.osk.row_len(row)
+    }
+
+    /// What a screen point means to the on-screen keyboard: its key, or `None` for a point
+    /// that types nothing. Tests audit touch hit-testing with this; the shell routes taps
+    /// through the same code.
+    pub fn osk_hit(&self, p: Point) -> Option<(usize, usize)> {
+        if !self.phone_mode {
+            return None;
+        }
+        self.osk.hit(p)
+    }
+
     /// Changes the screen size (mode change): re-renders the wallpaper, re-fits maximized,
     /// tiled and fullscreen windows, keeps the others reachable, repaints everything.
     pub fn resize_screen(&mut self, size: Size) {

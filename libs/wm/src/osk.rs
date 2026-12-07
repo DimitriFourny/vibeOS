@@ -188,7 +188,12 @@ impl Osk {
         }
     }
 
-    fn key_rect(&self, row: usize, col: usize) -> Rect {
+    /// How many keys row `row` has (`None` for a row out of range).
+    pub(crate) fn row_len(&self, row: usize) -> Option<usize> {
+        self.rows().get(row).map(|defs| defs.len())
+    }
+
+    pub(crate) fn key_rect(&self, row: usize, col: usize) -> Rect {
         let rows = self.rows();
         let defs = rows[row];
         let pad_x = self.s.px(4);
@@ -224,14 +229,23 @@ impl Osk {
         }
         let l = Point::new(p.x - self.rect.x, p.y - self.rect.y);
         let rows = self.rows();
+        // Snap to the nearest key, not "inside a drawn key or nothing": the gaps between
+        // (and around) the drawn keys are part of a finger's target, and a tap there used
+        // to be dropped whole. Rows and keys are a few dozen points, so scanning is free
+        // next to the drawing this mirrors.
+        let mut best: Option<(i64, usize, usize)> = None;
         for (r, defs) in rows.iter().enumerate() {
             for c in 0..defs.len() {
-                if self.key_rect(r, c).contains(l) {
-                    return Some((r, c));
+                let k = self.key_rect(r, c);
+                let dx = (k.x - l.x).max(l.x - k.right()).max(0);
+                let dy = (k.y - l.y).max(l.y - k.bottom()).max(0);
+                let d = dx as i64 * dx as i64 + dy as i64 * dy as i64;
+                if best.is_none_or(|(bd, _, _)| d < bd) {
+                    best = Some((d, r, c));
                 }
             }
         }
-        None
+        best.map(|(_, r, c)| (r, c))
     }
 
     /// Resolves a key tap into an optional `(Key, Modifiers, Option<char>)` to send to the
@@ -341,9 +355,7 @@ pub(crate) fn render_osk(osk: &mut Osk, look: &Look, g: &mut GlyphCache) {
                 || (matches!(k.action, OskAction::Ctrl) && ctrl);
             let is_fn = !matches!(k.action, OskAction::Char(_)) || k.label == "space";
 
-            let bg = if is_pressed {
-                colors.accent
-            } else if k.accent || is_toggled {
+            let bg = if is_pressed || k.accent || is_toggled {
                 colors.accent
             } else if is_fn && k.label != "space" {
                 fn_bg

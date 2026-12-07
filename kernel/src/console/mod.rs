@@ -128,6 +128,7 @@ static MAX_LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 const KLOG_BYTES: usize = 64 * 1024;
 static KLOG: SpinLock<LogRing<KLOG_BYTES>> = SpinLock::new(LogRing::new());
 static KLOG_CONTENDED: AtomicU64 = AtomicU64::new(0);
+static KLOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct LogRing<const N: usize> {
     bytes: [u8; N],
@@ -198,18 +199,30 @@ fn retain_log(level: Level, text: &LineBuf) {
     }
     if let Some(mut ring) = KLOG.try_lock() {
         ring.push(&line[..n], truncated);
+        KLOG_SEQ.fetch_add(1, Ordering::Release);
     } else {
         KLOG_CONTENDED.fetch_add(1, Ordering::Relaxed);
+        KLOG_SEQ.fetch_add(1, Ordering::Release);
     }
 }
 
-/// Non-destructive snapshot, oldest retained line first, followed by loss counters.
-/// Thread context only. Allocate before locking; release before formatting or usercopy.
-pub fn klog_snapshot() -> alloc::vec::Vec<u8> {
+/// Monotonic count of kernel log retention attempts (lock-free, safe anywhere).
+pub fn klog_seq() -> u64 {
+    KLOG_SEQ.load(Ordering::Acquire)
+}
+
+/// Non-destructive snapshot plus its sequence number, oldest retained line first, followed by
+/// loss counters. Thread context only. Allocate before locking; release before formatting.
+pub fn klog_snapshot_with_seq() -> (alloc::vec::Vec<u8>, u64) {
     let mut bytes = alloc::vec![0; KLOG_BYTES];
-    let (n, overwritten, truncated) = {
+    let (n, overwritten, truncated, seq) = {
         let ring = KLOG.lock();
-        (ring.copy_into(&mut bytes), ring.overwritten, ring.truncated)
+        (
+            ring.copy_into(&mut bytes),
+            ring.overwritten,
+            ring.truncated,
+            KLOG_SEQ.load(Ordering::Acquire),
+        )
     };
     bytes.truncate(n);
     let counters = alloc::format!(
@@ -219,7 +232,13 @@ pub fn klog_snapshot() -> alloc::vec::Vec<u8> {
         truncated
     );
     bytes.extend_from_slice(counters.as_bytes());
-    bytes
+    (bytes, seq)
+}
+
+/// Non-destructive snapshot, oldest retained line first, followed by loss counters.
+/// Thread context only. Allocate before locking; release before formatting or usercopy.
+pub fn klog_snapshot() -> alloc::vec::Vec<u8> {
+    klog_snapshot_with_seq().0
 }
 
 crate::ktest!(
@@ -251,8 +270,10 @@ crate::ktest!(
             len: 0,
         };
         let _ = text.write_str("klog-retention-marker\n");
+        let seq_before = klog_seq();
         retain_log(Level::Info, &text);
-        let bytes = klog_snapshot();
+        let (bytes, seq_after) = klog_snapshot_with_seq();
+        assert!(seq_after > seq_before);
         assert!(bytes.windows(22).any(|w| w == b"klog-retention-marker\n"));
         let held = KLOG.lock();
         let before = KLOG_CONTENDED.load(Ordering::Relaxed);
@@ -260,6 +281,7 @@ crate::ktest!(
         let after = KLOG_CONTENDED.load(Ordering::Relaxed);
         drop(held);
         assert!(after > before);
+        assert!(klog_seq() > seq_after);
     }
 );
 

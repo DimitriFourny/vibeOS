@@ -198,9 +198,16 @@ impl Shell {
                     ) {
                         Ok(n) => {
                             let n = (n as usize).min(bytes.len());
-                            let _ = self.write_out(&bytes[..n]);
+                            if let Err(e) = self.write_out(&bytes[..n]) {
+                                self.failed = true;
+                                if e != vibe_rt::Error::PEER_CLOSED {
+                                    err!(self, "dmesg: {}\n", crate::files::msg(e));
+                                }
+                            } else if !self.flush_out() {
+                                self.failed = true;
+                            }
                         }
-                        Err(e) => err!(self, "dmesg: {:?}\n", e),
+                        Err(e) => err!(self, "dmesg: {}\n", crate::files::msg(e)),
                     }
                 }
             }

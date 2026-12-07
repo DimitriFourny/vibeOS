@@ -30,6 +30,27 @@ static CONSOLE: Once<Arc<Console>> = Once::new();
 static INTID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 
 impl Console {
+    fn new() -> Self {
+        let mut ring = VecDeque::new();
+        // RX runs in interrupt context and must never grow the allocation.
+        ring.reserve(RING);
+        Self {
+            koid: new_koid(),
+            signals: SignalState::new(0),
+            ring: SpinLock::new(ring),
+        }
+    }
+
+    fn receive(&self, bytes: &[u8]) -> usize {
+        let mut ring = self.ring.lock();
+        let n = bytes.len().min(RING - ring.len());
+        ring.extend(&bytes[..n]);
+        if n > 0 {
+            self.signals.update(0, signals::READABLE);
+        }
+        n
+    }
+
     /// Non-blocking read: `SHOULD_WAIT` if no input is buffered.
     pub fn read(&self, buf: &mut [u8]) -> KResult<usize> {
         let mut r = self.ring.lock();
@@ -90,27 +111,13 @@ fn uart_irq(_intid: u32, _ctx: usize) {
 
 /// Registers the shared console stream for a non-UART input transport, too.
 pub fn register_input() {
-    CONSOLE.call_once(|| {
-        let mut ring = VecDeque::new();
-        ring.reserve(RING);
-        Arc::new(Console {
-            koid: new_koid(),
-            signals: SignalState::new(0),
-            ring: SpinLock::new(ring),
-        })
-    });
+    CONSOLE.call_once(|| Arc::new(Console::new()));
 }
 
 /// USB and UART input use the same bounded queue and READABLE signal.
 pub fn receive_input(bytes: &[u8]) -> usize {
     let Some(c) = CONSOLE.get() else { return 0 };
-    let mut ring = c.ring.lock();
-    let n = bytes.len().min(RING - ring.len());
-    ring.extend(&bytes[..n]);
-    if n > 0 {
-        c.signals.update(0, signals::READABLE);
-    }
-    n
+    c.receive(bytes)
 }
 
 /// Finds the console UART's interrupt, creates the console object and enables input.
@@ -160,3 +167,35 @@ pub fn uart_intid() -> Option<u32> {
 pub fn get() -> Option<ObjRef> {
     CONSOLE.get().map(|c| c.clone() as ObjRef)
 }
+
+crate::ktest!(
+    fn usb_acm_console_input_bounds_and_signals() {
+        // A private console leaves QEMU's live UART input untouched.
+        let console = Console::new();
+        let capacity = console.ring.lock().capacity();
+        let mut small = [0; 2];
+        assert_eq!(console.read(&mut small), Err(Error::SHOULD_WAIT));
+        assert_eq!(console.receive(b"a\0\x03\n"), 4);
+        assert_eq!(console.signals.get(), signals::READABLE);
+        assert_eq!(console.read(&mut small), Ok(2));
+        assert_eq!(&small, b"a\0");
+        assert_eq!(console.signals.get(), signals::READABLE);
+        assert_eq!(console.read(&mut small), Ok(2));
+        assert_eq!(&small, b"\x03\n");
+        assert_eq!(console.signals.get(), 0);
+
+        let mut bytes = alloc::vec![0xa5; RING + 1];
+        assert_eq!(console.receive(&bytes), RING);
+        assert_eq!(console.receive(b"lost"), 0);
+        assert_eq!(console.read(&mut bytes[..3]), Ok(3));
+        assert_eq!(&bytes[..3], &[0xa5; 3]);
+        assert_eq!(console.receive(b"xyz!"), 3);
+        assert_eq!(console.read(&mut bytes), Ok(RING));
+        assert!(bytes[..RING - 3].iter().all(|b| *b == 0xa5));
+        assert_eq!(&bytes[RING - 3..RING], b"xyz");
+        assert_eq!(console.signals.get(), 0);
+        assert_eq!(console.ring.lock().capacity(), capacity);
+        assert_eq!(console.receive(&[]), 0);
+        assert_eq!(console.read(&mut small), Err(Error::SHOULD_WAIT));
+    }
+);
