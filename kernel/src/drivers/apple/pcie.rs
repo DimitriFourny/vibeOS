@@ -65,6 +65,16 @@ fn gpio_pin(prop: &[u8]) -> Option<(u32, bool)> {
     Some((pin, (flags & 1) != 0))
 }
 
+/// Whether the PCIe/Wi-Fi block should be brought up for this board and command line.
+/// T7000 is the iPhone 6 (n61) tree; it stays off until a Wi-Fi driver exists.
+fn should_enable(root_t7000: bool, arg: Option<&str>) -> bool {
+    match arg {
+        Some("on") => true,
+        Some("off") => false,
+        _ => !root_t7000,
+    }
+}
+
 pub fn wifi_device() -> Option<&'static WifiPciDevice> {
     WIFI_PCI.get()
 }
@@ -75,6 +85,43 @@ pub fn init() {
         return;
     };
 
+    let root_t7000 = fdt
+        .root()
+        .is_some_and(|root| root.is_compatible("apple,t7000"));
+    if !should_enable(root_t7000, crate::bootargs::value("pcie")) {
+        // Firmware may have left the PMGR domains on.  The power-down protocol is not
+        // documented by this driver, so leave those domains untouched rather than guessing.
+        let mut perst_gpio = None;
+        let mut wake_gpio = None;
+        if let Some(p1_node) = pcie
+            .children()
+            .find(|port| {
+                port.children()
+                    .any(|child| child.is_compatible("pci14e4,43ab"))
+            })
+            .or_else(|| {
+                LEGACY_PORTS
+                    .iter()
+                    .find(|(compat, _)| pcie.is_compatible(compat))
+                    .and_then(|(_, path)| fdt.find_path(path))
+            })
+        {
+            perst_gpio = p1_node.prop("reset-gpios").and_then(gpio_pin);
+        }
+        if let Some(wifi) = fdt.find_compatible("pci14e4,43ab").next() {
+            wake_gpio = wifi.prop("device-wake-gpios").and_then(gpio_pin);
+        }
+        // Hold the chip in PERST# (asserted) and drop DEVICE_WAKE so it idles in reset.
+        if let Some((pin, active_low)) = perst_gpio {
+            super::pinctrl::set_output(pin, !active_low);
+        }
+        if let Some((pin, active_low)) = wake_gpio {
+            super::pinctrl::set_output(pin, active_low);
+        }
+        info!("apple-pcie: disabled (pcie=off)");
+        return;
+    }
+
     if let Err(err) = super::pmgr::power_on(&pcie) {
         warn!("apple-pcie: power-on failed: {:?}", err);
         return;
@@ -84,10 +131,19 @@ pub fn init() {
     // Extract Wi-Fi board metadata and GPIOs from DTB.
     let mut perst_gpio: Option<(u32, bool)> = None;
     let mut wake_gpio: Option<(u32, bool)> = None;
-    if let Some(p1_node) = pcie.children().find(|port| {
-        port.children().any(|child| child.is_compatible("pci14e4,43ab"))
-    }).or_else(|| LEGACY_PORTS.iter().find(|(compat, _)| pcie.is_compatible(compat))
-        .and_then(|(_, path)| fdt.find_path(path))) {
+    if let Some(p1_node) = pcie
+        .children()
+        .find(|port| {
+            port.children()
+                .any(|child| child.is_compatible("pci14e4,43ab"))
+        })
+        .or_else(|| {
+            LEGACY_PORTS
+                .iter()
+                .find(|(compat, _)| pcie.is_compatible(compat))
+                .and_then(|(_, path)| fdt.find_path(path))
+        })
+    {
         perst_gpio = p1_node.prop("reset-gpios").and_then(gpio_pin);
     }
     if let Some(wifi) = fdt.find_compatible("pci14e4,43ab").next() {
@@ -169,7 +225,10 @@ pub fn init() {
         // reach RAM through a DART nobody has programmed yet (it may be in bypass after
         // iBoot); set it only once a driver maps its DMA buffers in the DART.
         let cmd = rp.read32(PCI_COMMAND);
-        rp.write32(PCI_COMMAND, (cmd | PCI_COMMAND_MEMORY) & !PCI_COMMAND_MASTER);
+        rp.write32(
+            PCI_COMMAND,
+            (cmd | PCI_COMMAND_MEMORY) & !PCI_COMMAND_MASTER,
+        );
         info!("apple-pcie: root bridge pci@1,0 VID:DID={:#010x}", rp_vid);
     }
 
@@ -182,7 +241,10 @@ pub fn init() {
         let bar0 = read_bar(ep, PCI_BAR0);
         let bar2 = read_bar(ep, PCI_BAR2);
         let cmd = ep.read32(PCI_COMMAND);
-        ep.write32(PCI_COMMAND, (cmd | PCI_COMMAND_MEMORY) & !PCI_COMMAND_MASTER);
+        ep.write32(
+            PCI_COMMAND,
+            (cmd | PCI_COMMAND_MEMORY) & !PCI_COMMAND_MASTER,
+        );
 
         let dev = WifiPciDevice {
             vendor_id,
@@ -198,6 +260,19 @@ pub fn init() {
         );
     }
 }
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn apple_pcie_bootarg_policy() {
+        assert!(!should_enable(true, None));
+        assert!(should_enable(true, Some("on")));
+        assert!(!should_enable(true, Some("off")));
+        assert!(should_enable(false, None));
+        assert!(!should_enable(false, Some("off")));
+        assert!(should_enable(false, Some("on")));
+        assert!(!should_enable(true, Some("bogus")));
+    }
+);
 
 /// A memory BAR's address: the next register is its high half only for a 64-bit BAR (type 2).
 fn read_bar(cfg: crate::mm::mmio::MmioRegion, off: usize) -> u64 {
