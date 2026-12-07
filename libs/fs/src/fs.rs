@@ -81,6 +81,10 @@ pub struct Fs<D: BlockDevice> {
     /// Bumped by every change to the in-memory state (detects partial operations).
     pub(crate) mutations: u64,
     pub(crate) open: BTreeMap<Ino, u32>,
+    /// Named copy-on-write snapshots stored in the superblock.
+    pub(crate) snaps: Vec<SnapEntry>,
+    /// Bitset of blocks referenced by at least one snapshot (empty when `snaps` is empty).
+    pub(crate) snap_pinned: Vec<u64>,
     /// Orphans whose reclaim ran out of space; retried at `sync`.
     pub(crate) stalled: bool,
     pub(crate) tmp: Box<[u8; BS]>,
@@ -231,7 +235,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             if let Some(s) = Super::decode(&b[..])
                 && s.seq % 2 == slot
-                && best.is_none_or(|x| s.seq > x.seq)
+                && best.as_ref().is_none_or(|x| s.seq > x.seq)
             {
                 best = Some(s);
             }
@@ -289,6 +293,8 @@ impl<D: BlockDevice> Fs<D> {
             poisoned: None,
             mutations: 0,
             open: BTreeMap::new(),
+            snaps: sb.snaps,
+            snap_pinned: Vec::new(),
             stalled: false,
             tmp: boxed_block(),
             tmp2: boxed_block(),
@@ -299,6 +305,9 @@ impl<D: BlockDevice> Fs<D> {
         let ri = fs.inode(ROOT_INO)?;
         if !ri.is_dir() {
             return Err(Error::Corrupt);
+        }
+        if !fs.snaps.is_empty() {
+            fs.rebuild_snap_pinned()?;
         }
         if !fs.ro {
             fs.op(|fs| fs.reclaim_orphans())?;
@@ -459,6 +468,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.disk.flush()?;
         let sb = Super {
+            ro_compat: if self.snaps.is_empty() { 0 } else { RO_COMPAT_SNAPSHOTS },
             total: self.total,
             seq: s,
             root: self.root,
@@ -471,6 +481,7 @@ impl<D: BlockDevice> Fs<D> {
             uuid: self.uuid,
             format_time: self.format_time,
             commit_time: self.now(),
+            snaps: self.snaps.clone(),
             ..Super::default()
         };
         sb.encode(&mut self.tmp);
@@ -543,8 +554,28 @@ impl<D: BlockDevice> Fs<D> {
         if txn == self.txn {
             self.cache.discard_range(start, len);
             self.space.free_now(start, len)
-        } else {
+        } else if self.snap_pinned.is_empty() {
             self.space.free_deferred(start, len)
+        } else {
+            let mut run_start = 0u64;
+            let mut run_len = 0u64;
+            for b in start..start + len {
+                if self.is_snap_pinned(b) {
+                    if run_len > 0 {
+                        self.space.free_deferred(run_start, run_len)?;
+                        run_len = 0;
+                    }
+                } else if run_len == 0 {
+                    run_start = b;
+                    run_len = 1;
+                } else {
+                    run_len += 1;
+                }
+            }
+            if run_len > 0 {
+                self.space.free_deferred(run_start, run_len)?;
+            }
+            Ok(())
         }
     }
 

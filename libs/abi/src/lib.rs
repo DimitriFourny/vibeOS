@@ -263,6 +263,19 @@ pub mod sys {
     /// `secret_remove(resource_h, name, name_len) -> 0`. Removes the record and commits the
     /// volume (**blocks**). Errors: `NOT_FOUND`, `READ_ONLY`, `IO`.
     pub const SECRET_REMOVE: u64 = 85;
+    /// `fs_snap_create(resource_h, name, len) -> 0`. Creates a named CoW snapshot of `/data`.
+    /// Requires a `RESOURCE` with `MANAGE`; missing or insufficient authority returns `ACCESS`
+    /// before name validation. Commits the volume (**blocks**).
+    pub const FS_SNAP_CREATE: u64 = 86;
+    /// `fs_snap_list(buf: *mut SnapInfo, cap_bytes) -> total_count`. Unprivileged: lists only
+    /// snapshot names, creation times and sequence numbers (`SnapInfo::nodes` is zero).
+    pub const FS_SNAP_LIST: u64 = 87;
+    /// `fs_snap_restore(resource_h, name, len) -> 0`. Restores all of `/data`, including
+    /// settings and secret records. Same authority check as `FS_SNAP_CREATE` (**blocks**).
+    pub const FS_SNAP_RESTORE: u64 = 88;
+    /// `fs_snap_delete(resource_h, name, len) -> 0`. Deletes the named snapshot on `/data`.
+    /// Same authority check as `FS_SNAP_CREATE`; releases unreferenced blocks (**blocks**).
+    pub const FS_SNAP_DELETE: u64 = 89;
 
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
@@ -664,6 +677,18 @@ pub mod fs {
             && name
                 .iter()
                 .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+    }
+
+    /// A valid snapshot name: 1..=`limits::SNAP_NAME_MAX` bytes, not `.` or `..`, ASCII
+    /// alphanumeric plus `-`, `_`, `.`.
+    pub fn valid_snap_name(name: &[u8]) -> bool {
+        !name.is_empty()
+            && name.len() <= super::limits::SNAP_NAME_MAX
+            && name != b"."
+            && name != b".."
+            && name
+                .iter()
+                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
     }
 }
 
@@ -1271,6 +1296,10 @@ pub mod limits {
     pub const SECRET_MAX: usize = 4096;
     /// Longest record name of the secret store.
     pub const SECRET_NAME_MAX: usize = 32;
+    /// Longest snapshot name (bytes).
+    pub const SNAP_NAME_MAX: usize = 32;
+    /// Maximum number of named snapshots per volume.
+    pub const SNAP_MAX: usize = 32;
     pub const ARGS_MAX: usize = 4096;
     /// Handles passed to `PROCESS_SPAWN`.
     pub const SPAWN_HANDLES_MAX: usize = 16;
@@ -1649,10 +1678,41 @@ pub struct StatFs {
     pub name: [u8; 32],
 }
 
+/// `FS_SNAP_LIST` record (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapInfo {
+    pub seq: u64,
+    pub created: u64,
+    /// Reserved in the userspace listing; always zero.
+    pub nodes: u64,
+    pub name_len: u32,
+    pub _pad: u32,
+    pub name: [u8; limits::SNAP_NAME_MAX],
+}
+
+impl SnapInfo {
+    pub const fn empty() -> Self {
+        Self {
+            seq: 0,
+            created: 0,
+            nodes: 0,
+            name_len: 0,
+            _pad: 0,
+            name: [0; limits::SNAP_NAME_MAX],
+        }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(limits::SNAP_NAME_MAX)]
+    }
+}
+
 const _: () = assert!(
     core::mem::size_of::<DirEntry>() == 280
         && core::mem::size_of::<Stat>() == 64
         && core::mem::size_of::<StatFs>() == 72
+        && core::mem::size_of::<SnapInfo>() == 64
 );
 
 /// The system image ("vibe image"): a read-only archive loaded with QEMU `-initrd`, packed by

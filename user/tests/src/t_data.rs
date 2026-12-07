@@ -67,6 +67,10 @@ pub static TESTS: &[Test] = &[
         name: "data::fairness",
         f: fairness,
     },
+    Test {
+        name: "data::snapshots",
+        f: snapshots,
+    },
 ];
 
 /// A fresh, empty test directory `/data/t-<name>`, or `None` without `/data`.
@@ -486,14 +490,23 @@ fn hostile() {
     check_eq!(raw(nr::FILE_TRUNCATE, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
     check_eq!(raw(nr::FILE_WRITE_AT, [rh, byte.as_ptr() as u64, 1, 0, 0, 0]), err(E::ACCESS));
     check_eq!(raw(nr::FILE_SET_TIMES, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
-    // Unused numbers of the range (the secret store's calls follow FILE_SET_TIMES).
+    // The secret store's calls follow FILE_SET_TIMES; 90 and 91 remain unassigned.
     check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
-    for n in [nr::SECRET_REMOVE + 1, nr::FS_LAST] {
+    check_eq!(nr::FS_LAST, nr::FS_SNAP_DELETE);
+    for n in [90, 91] {
         check_eq!(raw(n, [0; 6]), err(E::NOSYS));
     }
     for n in [nr::SECRET_READ, nr::SECRET_WRITE, nr::SECRET_REMOVE] {
         check_eq!(raw(n, [0; 6]), err(E::BAD_HANDLE));
     }
+    for n in [nr::FS_SNAP_CREATE, nr::FS_SNAP_RESTORE, nr::FS_SNAP_DELETE] {
+        check_eq!(raw(n, [0; 6]), err(E::ACCESS));
+        // Authority is checked before touching the name, including malformed handles.
+        for h in [rh, u64::MAX, 1u64 << 32] {
+            check_eq!(raw(n, [h, 1, 4, 0, 0, 0]), err(E::ACCESS));
+        }
+    }
+    check_eq!(raw(nr::FS_SNAP_LIST, [1, 64, 0, 0, 0, 0]), err(E::FAULT));
     // Path traversal never escapes: `..` above `/` stays at `/`.
     check!(File::open("/data/../../../../bin/init").is_ok());
     check_eq!(
@@ -1030,5 +1043,55 @@ fn fairness() {
         worst, n
     );
     check!(worst < 150_000, "starved for {} us", worst);
+    fs::remove_dir_all(&d).unwrap();
+}
+
+fn run_snap(args: &[&str]) -> (i64, String) {
+    let mut cmd = vibe_rt::process::Command::new("/bin/snap");
+    for a in args {
+        cmd = cmd.arg(a);
+    }
+    let c = vibe_rt::session::capture(
+        cmd,
+        b"",
+        64 * 1024,
+        Some(Instant::after(vibe_rt::time::Duration::from_secs(30))),
+    )
+    .unwrap();
+    check!(!c.timed_out, "snap {:?} timed out", args);
+    let out = String::from_utf8_lossy(&c.output).into_owned();
+    (c.code, out)
+}
+
+fn snapshots() {
+    let Some(d) = test_dir("snap") else { return };
+    let res = crate::t_polish::resource().expect("init did not lend the suite a resource");
+    check_eq!(res.info().unwrap().rights & rights::MANAGE, 0);
+    let before = fs::snap_list().unwrap();
+    check!(before.iter().all(|s| s.nodes == 0));
+    // The suite's resource has no MANAGE, even though it carries other privileged rights.
+    check_eq!(fs::snap_create(res, "t-snap-1"), Err(Error::ACCESS));
+    check_eq!(fs::snap_restore(res, "t-snap-1"), Err(Error::ACCESS));
+    check_eq!(fs::snap_delete(res, "t-snap-1"), Err(Error::ACCESS));
+    for call in [nr::FS_SNAP_CREATE, nr::FS_SNAP_RESTORE, nr::FS_SNAP_DELETE] {
+        for h in [0, res.raw() as u64] {
+            let name = b"t-snap-1";
+            check_eq!(
+                raw(call, [h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0]),
+                err(E::ACCESS)
+            );
+            // No authority: invalid names and pointers must not change the error.
+            check_eq!(raw(call, [h, 1, 4, 0, 0, 0]), err(E::ACCESS));
+        }
+    }
+    // capture passes no resource to /bin/snap, as with an SSH shell's children.
+    for cmd in ["create", "restore", "delete"] {
+        let (code, out) = run_snap(&[cmd, "t-snap-1"]);
+        check_eq!(code, 1, "snap {}: {}", cmd, out);
+        check!(out.contains("requires a resource with MANAGE"), "{}", out);
+    }
+    let (code, out) = run_snap(&["list"]);
+    check_eq!(code, 0, "snap list failed: {}", out);
+    check_eq!(fs::snap_list().unwrap(), before);
     fs::remove_dir_all(&d).unwrap();
 }

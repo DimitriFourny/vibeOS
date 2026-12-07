@@ -29,7 +29,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use vibe_abi::{DirEntry, Stat, StatFs, fs as vfs, limits, obj};
+use vibe_abi::{DirEntry, SnapInfo, Stat, StatFs, fs as vfs, limits, obj};
 
 use crate::object::vmo::Vmo;
 use crate::object::{Error, KResult, KernelObject, new_koid};
@@ -167,6 +167,18 @@ pub trait FileSystem: Send + Sync {
         };
         put_name(&mut s.name, self.name());
         Ok(s)
+    }
+    fn snap_create(&self, _name: &str) -> KResult<SnapInfo> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn snap_list(&self) -> KResult<Vec<SnapInfo>> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn snap_restore(&self, _name: &str) -> KResult<()> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn snap_delete(&self, _name: &str) -> KResult<()> {
+        Err(Error::UNSUPPORTED)
     }
 }
 
