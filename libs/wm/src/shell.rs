@@ -71,24 +71,17 @@ fn text_centered(c: &mut Canvas<'_>, g: &mut GlyphCache, st: &TextStyle<'_>, r: 
 }
 
 /// Soft tints for launcher tiles, picked by app index: (background, icon) per theme.
-fn tint(i: usize, dark: bool) -> (Color, Color) {
-    const LIGHT: [(u32, u32); 6] = [
-        (0xD5EEEA, 0x0C877C),
-        (0xDCE8F7, 0x2F6DB5),
-        (0xF6E8D3, 0xB86E12),
-        (0xF5DEE2, 0xB83A55),
-        (0xE6E1F4, 0x6650B0),
-        (0xDDEDDA, 0x3C8A3A),
+fn tint(i: usize, _dark: bool) -> (Color, Color) {
+    // Keep launcher tiles within the black/purple identity instead of rainbow accents.
+    const PURPLE: [(u32, u32); 6] = [
+        (0x24143A, 0xA78BFA),
+        (0x201235, 0x8B5CF6),
+        (0x2A1745, 0xC4B5FD),
+        (0x1C102F, 0xA78BFA),
+        (0x26163F, 0x8B5CF6),
+        (0x211432, 0xB39AFD),
     ];
-    const DARK: [(u32, u32); 6] = [
-        (0x173D3A, 0x4FD1C0),
-        (0x1B2E45, 0x7FB2EE),
-        (0x3A2E1C, 0xEAB062),
-        (0x3D2129, 0xEE8BA0),
-        (0x2B2642, 0xB3A2F0),
-        (0x203621, 0x8BD488),
-    ];
-    let (a, b) = if dark { DARK[i % 6] } else { LIGHT[i % 6] };
+    let (a, b) = PURPLE[i % PURPLE.len()];
     (Color::hex(a), Color::hex(b))
 }
 
