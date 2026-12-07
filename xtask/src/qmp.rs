@@ -295,3 +295,12 @@ mod tests {
         assert_eq!(quote("a\"b\n"), r#""a\"b\n""#);
     }
 }
+
+/// Whether a unix socket can be created at `path` (it is removed again). Some filesystems, such as WSL's
+/// DrvFs, refuse sockets, and QEMU then fails to start with `-qmp unix:...`.
+pub fn can_bind(path: &std::path::Path) -> bool {
+    let _ = std::fs::remove_file(path);
+    let ok = std::os::unix::net::UnixListener::bind(path).is_ok();
+    let _ = std::fs::remove_file(path);
+    ok
+}

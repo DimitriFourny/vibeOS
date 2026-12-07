@@ -139,8 +139,8 @@ impl Session {
         let dir = crate::root().join("target").join("vibeos");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut sock = dir.join(format!("qmp-{}.sock", std::process::id()));
-        if sock.as_os_str().len() > 100 {
-            // sun_path is 104 bytes on macOS.
+        // sun_path is 104 bytes on macOS; WSL's DrvFs (/mnt/<drive>) cannot hold sockets at all.
+        if sock.as_os_str().len() > 100 || !crate::qmp::can_bind(&sock) {
             sock = std::env::temp_dir().join(format!("vibeos-qmp-{}.sock", std::process::id()));
         }
         let _ = std::fs::remove_file(&sock);
