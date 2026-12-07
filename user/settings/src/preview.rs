@@ -12,7 +12,7 @@ pub struct TileState {
     pub focused: bool,
 }
 
-/// Draws a preview of the light or dark desktop filling `c`. `look` is the palette of the
+/// Draws one of the two dark Femboy OS appearance variants filling `c`. `look` is the palette of the
 /// previewed theme, `host` the palette of the current one (the card behind the tile, the
 /// selection ring). `k` is the UI scale (the canvas is in pixels).
 pub fn draw(
@@ -32,24 +32,24 @@ pub fn draw(
         return;
     }
     let radius = pxf(10.0);
-    // Wallpaper ("Lagoon" colours of the shell).
+    // Wallpaper: both appearance variants stay dark; only the purple depth changes.
     let stops = if dark {
         [
-            GradientStop::new(0.0, Color::hex(0x0D2830)),
-            GradientStop::new(1.0, Color::hex(0x07141A)),
+            GradientStop::new(0.0, Color::hex(0x171026)),
+            GradientStop::new(1.0, Color::hex(0x09070D)),
         ]
     } else {
         [
-            GradientStop::new(0.0, Color::hex(0xD8EDF0)),
-            GradientStop::new(1.0, Color::hex(0xB9DCD6)),
+            GradientStop::new(0.0, Color::hex(0x100C18)),
+            GradientStop::new(1.0, Color::hex(0x050408)),
         ]
     };
     c.fill_gradient(r, &LinearGradient::vertical(r, &stops));
     c.intersect_clip(r);
     let glow = if dark {
-        Color::rgba(46, 187, 170, 40)
+        Color::rgba(167, 139, 250, 48)
     } else {
-        Color::rgba(255, 255, 255, 120)
+        Color::rgba(139, 92, 246, 30)
     };
     c.fill_ellipse(
         (r.x + r.w * 3 / 4) as f32,
