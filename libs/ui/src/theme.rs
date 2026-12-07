@@ -170,8 +170,8 @@ impl Default for Scale {
     }
 }
 
-/// Visual parameters of the toolkit. Build one with [`Theme::light`] or [`Theme::dark`] and
-/// tweak fields freely; apply changes with [`Ui::set_theme`](crate::Ui::set_theme).
+/// Visual parameters of the toolkit. Femboy OS intentionally uses a single dark-purple visual
+/// language; both compatibility constructors return that same dark theme.
 ///
 /// The metric fields are physical pixels at [`Theme::scale`]: [`Theme::light`] /
 /// [`Theme::dark`] give the 100 % look and [`Theme::scaled`] derives every metric (font sizes
