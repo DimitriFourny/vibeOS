@@ -12,9 +12,9 @@ pub struct TileState {
     pub focused: bool,
 }
 
-/// Draws one of the two dark Femboy OS appearance variants filling `c`. `look` is the palette of the
-/// previewed theme, `host` the palette of the current one (the card behind the tile, the
-/// selection ring). `k` is the UI scale (the canvas is in pixels).
+/// Draws one of the two Femboy OS appearance variants filling `c`: white/purple or
+/// black/purple. `look` is the palette of the previewed theme, `host` the palette of the
+/// current one (the card behind the tile, the selection ring). `k` is the UI scale.
 pub fn draw(
     c: &mut Canvas<'_>,
     dark: bool,
@@ -32,7 +32,7 @@ pub fn draw(
         return;
     }
     let radius = pxf(10.0);
-    // Wallpaper: both appearance variants stay dark; only the purple depth changes.
+    // Wallpaper preview: dark mode is black/purple, light mode is white/purple.
     let stops = if dark {
         [
             GradientStop::new(0.0, Color::hex(0x171026)),
@@ -40,8 +40,8 @@ pub fn draw(
         ]
     } else {
         [
-            GradientStop::new(0.0, Color::hex(0x100C18)),
-            GradientStop::new(1.0, Color::hex(0x050408)),
+            GradientStop::new(0.0, Color::hex(0xFFFFFF)),
+            GradientStop::new(1.0, Color::hex(0xF1ECF8)),
         ]
     };
     c.fill_gradient(r, &LinearGradient::vertical(r, &stops));
@@ -49,7 +49,7 @@ pub fn draw(
     let glow = if dark {
         Color::rgba(167, 139, 250, 48)
     } else {
-        Color::rgba(139, 92, 246, 30)
+        Color::rgba(139, 92, 246, 28)
     };
     c.fill_ellipse(
         (r.x + r.w * 3 / 4) as f32,
