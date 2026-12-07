@@ -1,9 +1,7 @@
-//! [`Theme`]: colours, metrics and fonts, with the vibeOS light and dark presets.
+//! [`Theme`]: colours, metrics and fonts, with the Femboy OS dark purple theme.
 //!
-//! The vibeOS look ("Lagoon"): calm cool-grey neutrals with a faint green cast, one deep teal
-//! accent, soft 6 px control corners, hairline borders, and focus shown as a two-pixel accent
-//! ring with a one-pixel gap around the control. Selected rows carry a small accent bar on
-//! their leading edge.
+//! The Femboy OS look: deep black surfaces, rich purple accents, soft rounded corners,
+//! subtle borders, and a clean dark desktop. There is intentionally no white/light visual theme.
 
 use alloc::boxed::Box;
 
@@ -215,9 +213,9 @@ pub struct Theme {
 }
 
 /// The vibeOS teal accent (light variant).
-pub const ACCENT_LIGHT: Color = Color::hex(0x0C877C);
+pub const ACCENT_LIGHT: Color = Color::hex(0x8B5CF6);
 /// The vibeOS teal accent (dark variant).
-pub const ACCENT_DARK: Color = Color::hex(0x2EBBAA);
+pub const ACCENT_DARK: Color = Color::hex(0xA78BFA);
 
 impl Theme {
     fn metrics(dark: bool, colors: Palette, fonts: Fonts) -> Theme {
@@ -280,73 +278,73 @@ impl Theme {
         self.scale.line()
     }
 
-    /// The light preset.
+    /// The Femboy OS dark-purple preset.
     pub fn light(fonts: Fonts) -> Theme {
         let accent = ACCENT_LIGHT;
         let colors = Palette {
-            bg: Color::hex(0xF3F5F5),
-            surface: Color::hex(0xFFFFFF),
-            chrome: Color::hex(0xEAEEEE),
-            input: Color::hex(0xFFFFFF),
-            control: Color::hex(0xE6EAEA),
-            control_hover: Color::hex(0xDCE1E1),
-            control_pressed: Color::hex(0xD0D6D6),
-            border: Color::hex(0xDCE1E1),
-            border_strong: Color::hex(0xA8B3B3),
-            text: Color::hex(0x172022),
-            text_dim: Color::hex(0x5E6C6D),
-            text_disabled: Color::hex(0xA5AEAE),
+            bg: Color::hex(0x09070D),
+            surface: Color::hex(0x100C18),
+            chrome: Color::hex(0x0D0A12),
+            input: Color::hex(0x0B0910),
+            control: Color::hex(0x171022),
+            control_hover: Color::hex(0x211631),
+            control_pressed: Color::hex(0x2A1B3E),
+            border: Color::hex(0x2A2038),
+            border_strong: Color::hex(0x4A3766),
+            text: Color::hex(0xF5F3FF),
+            text_dim: Color::hex(0xA8A3B5),
+            text_disabled: Color::hex(0x5F596B),
             accent,
-            accent_hover: Color::hex(0x0A796F),
-            accent_pressed: Color::hex(0x086960),
+            accent_hover: Color::hex(0xA78BFA),
+            accent_pressed: Color::hex(0x7C3AED),
             on_accent: Color::WHITE,
-            accent_soft: Color::hex(0xDCEFEC),
-            danger: Color::hex(0xC9354F),
-            danger_hover: Color::hex(0xB32C45),
+            accent_soft: Color::hex(0x261642),
+            danger: Color::hex(0xE0568A),
+            danger_hover: Color::hex(0xF06AA0),
             on_danger: Color::WHITE,
-            success: Color::hex(0x2D9A58),
-            warning: Color::hex(0xCF8418),
-            hover: Color::rgba(20, 40, 40, 14),
-            pressed: Color::rgba(20, 40, 40, 28),
-            shadow: Color::rgba(10, 30, 30, 60),
-            scrollbar: Color::rgba(30, 45, 46, 90),
-            tooltip: Color::hex(0x243032),
-            on_tooltip: Color::hex(0xF0F4F4),
+            success: Color::hex(0x58C98B),
+            warning: Color::hex(0xD9A441),
+            hover: Color::rgba(167, 139, 250, 18),
+            pressed: Color::rgba(167, 139, 250, 30),
+            shadow: Color::rgba(0, 0, 0, 150),
+            scrollbar: Color::rgba(167, 139, 250, 100),
+            tooltip: Color::hex(0x1B1428),
+            on_tooltip: Color::hex(0xF5F3FF),
         };
-        Theme::metrics(false, colors, fonts)
+        Theme::metrics(true, colors, fonts)
     }
 
-    /// The dark preset.
+    /// The Femboy OS dark-purple preset.
     pub fn dark(fonts: Fonts) -> Theme {
         let colors = Palette {
-            bg: Color::hex(0x161B1C),
-            surface: Color::hex(0x1D2324),
-            chrome: Color::hex(0x1A2021),
-            input: Color::hex(0x111617),
-            control: Color::hex(0x293132),
-            control_hover: Color::hex(0x313A3B),
-            control_pressed: Color::hex(0x384243),
-            border: Color::hex(0x2C3435),
-            border_strong: Color::hex(0x485354),
-            text: Color::hex(0xE3E9E9),
-            text_dim: Color::hex(0x92A0A0),
-            text_disabled: Color::hex(0x56615F),
+            bg: Color::hex(0x09070D),
+            surface: Color::hex(0x100C18),
+            chrome: Color::hex(0x0D0A12),
+            input: Color::hex(0x0B0910),
+            control: Color::hex(0x171022),
+            control_hover: Color::hex(0x211631),
+            control_pressed: Color::hex(0x2A1B3E),
+            border: Color::hex(0x2A2038),
+            border_strong: Color::hex(0x4A3766),
+            text: Color::hex(0xF5F3FF),
+            text_dim: Color::hex(0xA8A3B5),
+            text_disabled: Color::hex(0x5F596B),
             accent: ACCENT_DARK,
-            accent_hover: Color::hex(0x45C8B8),
-            accent_pressed: Color::hex(0x26A091),
-            on_accent: Color::hex(0x04201D),
-            accent_soft: Color::hex(0x173D3A),
-            danger: Color::hex(0xE0566E),
-            danger_hover: Color::hex(0xE86F84),
-            on_danger: Color::hex(0x2A0710),
-            success: Color::hex(0x47B874),
-            warning: Color::hex(0xE39B33),
-            hover: Color::rgba(220, 240, 240, 14),
-            pressed: Color::rgba(220, 240, 240, 26),
-            shadow: Color::rgba(0, 0, 0, 120),
-            scrollbar: Color::rgba(220, 235, 235, 80),
-            tooltip: Color::hex(0xDCE4E4),
-            on_tooltip: Color::hex(0x172022),
+            accent_hover: Color::hex(0xC4B5FD),
+            accent_pressed: Color::hex(0x8B5CF6),
+            on_accent: Color::hex(0x0B0810),
+            accent_soft: Color::hex(0x261642),
+            danger: Color::hex(0xE0568A),
+            danger_hover: Color::hex(0xF06AA0),
+            on_danger: Color::hex(0x220912),
+            success: Color::hex(0x58C98B),
+            warning: Color::hex(0xD9A441),
+            hover: Color::rgba(167, 139, 250, 18),
+            pressed: Color::rgba(167, 139, 250, 30),
+            shadow: Color::rgba(0, 0, 0, 150),
+            scrollbar: Color::rgba(167, 139, 250, 100),
+            tooltip: Color::hex(0x1B1428),
+            on_tooltip: Color::hex(0xF5F3FF),
         };
         Theme::metrics(true, colors, fonts)
     }
