@@ -125,6 +125,8 @@ fn timer_irq(_intid: u32, _ctx: usize) {
 pub fn init(fdt: &Fdt) {
     if crate::arch::gic::is_apple_aic() {
         // On Apple Silicon (AIC), the ARM generic timer is routed directly to the CPU FIQ line.
+        // Record counters under PPI 27 so Apple AIC exposes the same `"timer"` row as GIC.
+        crate::irq::set_timer_irq(27);
         hw::disarm();
         init_cpu();
         return;
@@ -141,6 +143,7 @@ pub fn init(fdt: &Fdt) {
     TIMER_IRQ.store(spec.intid, Ordering::Relaxed);
     hw::disarm();
     crate::irq::register(spec.intid, timer_irq, 0).expect("timer IRQ already taken");
+    crate::irq::set_timer_irq(spec.intid);
     crate::irq::set_trigger(spec.intid, spec.trigger);
     init_cpu();
 }
@@ -157,6 +160,7 @@ pub fn init_cpu() {
 /// Handles a timer FIQ on Apple AIC platforms.
 pub fn handle_fiq() {
     if hw::is_pending() {
+        crate::irq::record_fiq_timer();
         timer_irq(0, 0);
     }
 }

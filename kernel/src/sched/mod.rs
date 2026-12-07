@@ -870,6 +870,7 @@ pub fn idle_loop() -> ! {
         } else {
             // A pending interrupt ends WFI even with IRQs masked; it is taken right below.
             cpu::wfi();
+            crate::irq::record_wfi_wakeup();
             may_steal = true;
         }
         cpu::irq_enable();

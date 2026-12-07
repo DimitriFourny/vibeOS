@@ -253,6 +253,8 @@ unsafe impl Pod for vibe_abi::InputEvent {}
 unsafe impl Pod for vibe_abi::InputDeviceInfo {}
 // SAFETY: as above.
 unsafe impl Pod for vibe_abi::InputQueueInfo {}
+// SAFETY: plain `repr(C)` integers and arrays of them, no padding.
+unsafe impl Pod for vibe_abi::IrqStats {}
 
 /// Byte view of a POD value.
 pub fn bytes_of<T: Pod>(v: &T) -> &[u8] {

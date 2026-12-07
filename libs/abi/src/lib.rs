@@ -1213,6 +1213,10 @@ pub mod info {
     /// `BUFFER_TOO_SMALL` if `len < 8`. Features are available on every online CPU, including
     /// after migration, and never withdrawn. Unknown bits are reserved (currently zero).
     pub const CPU_FEATURES: u32 = 22;
+    /// `SYS_INFO`: `IrqStats` (per-IRQ dispatch counts and optional driver names, plus per-CPU
+    /// timer, IPI and WFI wake-up counters). Returns `size_of::<IrqStats>()`, or
+    /// `BUFFER_TOO_SMALL` if `len < size_of::<IrqStats>()`.
+    pub const IRQ_STATS: u32 = 23;
 }
 
 /// ARM instruction capabilities reported by `info::CPU_FEATURES`. These describe
@@ -1476,6 +1480,82 @@ pub struct MemInfo {
     pub arenas_returned: u64,
     pub fallback_taken: u64,
 }
+
+/// Bounded array sizes for [`IrqStats`].
+pub const IRQ_STATS_MAX: usize = 64;
+pub const IRQ_NAME_MAX: usize = 16;
+pub const IRQ_CPUS_MAX: usize = 8;
+
+/// One interrupt line's counter entry inside [`IrqStats`] (32 bytes, no pointers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrqEntry {
+    pub intid: u32,
+    pub name_len: u32,
+    pub count: u64,
+    /// Optional driver name (UTF-8, zero-padded to `IRQ_NAME_MAX`).
+    pub name: [u8; IRQ_NAME_MAX],
+}
+
+/// Per-CPU wake-up counters inside [`IrqStats`] (24 bytes, no pointers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuWakeStats {
+    pub timer_irqs: u64,
+    pub ipis: u64,
+    pub wfi_wakeups: u64,
+}
+
+/// `info::IRQ_STATS`: per-IRQ dispatch counts (top [`IRQ_STATS_MAX`]) and per-CPU timer,
+/// IPI and WFI wake-up counters (2264 bytes, no pointers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IrqStats {
+    pub uptime_ns: u64,
+    pub cpu_count: u32,
+    /// Number of valid entries in `irqs` (`<= IRQ_STATS_MAX`).
+    pub irq_count: u32,
+    /// Active interrupt lines omitted beyond `IRQ_STATS_MAX`.
+    pub overflow_irqs: u32,
+    pub _reserved: u32,
+    pub cpus: [CpuWakeStats; IRQ_CPUS_MAX],
+    pub irqs: [IrqEntry; IRQ_STATS_MAX],
+}
+
+impl IrqStats {
+    pub const fn zeroed() -> Self {
+        Self {
+            uptime_ns: 0,
+            cpu_count: 0,
+            irq_count: 0,
+            overflow_irqs: 0,
+            _reserved: 0,
+            cpus: [CpuWakeStats {
+                timer_irqs: 0,
+                ipis: 0,
+                wfi_wakeups: 0,
+            }; IRQ_CPUS_MAX],
+            irqs: [IrqEntry {
+                intid: 0,
+                name_len: 0,
+                count: 0,
+                name: [0; IRQ_NAME_MAX],
+            }; IRQ_STATS_MAX],
+        }
+    }
+}
+
+impl Default for IrqStats {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+const _: () = assert!(
+    core::mem::size_of::<IrqEntry>() == 32
+        && core::mem::size_of::<CpuWakeStats>() == 24
+        && core::mem::size_of::<IrqStats>() == 2264
+);
 
 /// `info::VMO`.
 #[repr(C)]
