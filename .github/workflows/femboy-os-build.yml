@@ -55,10 +55,13 @@ jobs:
           mcopy -i "$ESP" ::/vibeos/system.img "$ISO_ROOT/vibeos/system.img"
           mcopy -i "$ESP" ::/vibeos/cmdline.txt "$ISO_ROOT/vibeos/cmdline.txt"
 
+          # xorriso -e expects the boot image path inside the ISO tree, not the host filesystem.
+          cp "$ESP" "$ISO_ROOT/femboy-os-esp.img"
+
           xorriso -as mkisofs \
             -R -J \
             -V "FEMBOY_OS" \
-            -e "$ESP" \
+            -e "/femboy-os-esp.img" \
             -no-emul-boot \
             -o "$OUT/femboy-os-aarch64.iso" \
             "$ISO_ROOT"
