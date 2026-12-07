@@ -3,8 +3,14 @@
 //! Full Slave/PIO device-mode implementation in pure Rust:
 //! - EP0 control state machine (Device, Config, CDC-ECM Functional, String descriptors,
 //!   `SET_ADDRESS`, `SET_CONFIGURATION`, `SET_INTERFACE`, `SET_ETHERNET_PACKET_FILTER`)
-//! - EP1 IN (`0x81`) & EP1 OUT (`0x01`) Bulk Ethernet pipes bridged into `vibe-net`'s `usb0`
-//! - Optional ACM console: interfaces 2/3, EP3 bulk IN/OUT, EP4 interrupt IN (`usbacm=off` disables).
+//! - EP1 IN (`0x81`) & EP2 OUT (`0x02`) Bulk Ethernet pipes bridged into `vibe-net`'s `usb0`,
+//!   EP3 IN (`0x83`) interrupt notification (ECM).
+//! - Optional ACM console: interfaces 2/3, EP5 bulk IN/OUT (`0x85`/`0x05`), EP6 interrupt IN
+//!   (`0x86`) (`usbacm=off` disables).
+//! - Endpoint directions are fixed in the A8 core (measured: `DAINTMSK` reads back `0x01f501eb`):
+//!   EP0 bidirectional, EP1/EP3 IN only, EP2/EP4 OUT only, EP5..EP8 bidirectional. Every
+//!   endpoint used here must exist in that direction (`EP_HW_DIR`, checked at compile time and
+//!   in the descriptor ktest). `DIEPCTL.TXFNUM` is the TX FIFO index, not the endpoint number.
 //! - Exposes a standard CDC-ECM Ethernet adapter (`VID 0x05ac / PID 0x4145`) over Lightning
 //!   so Windows/WSL can connect via TCP/IP and SSH (`/bin/sshd`) and share internet.
 
@@ -68,6 +74,50 @@ const fn doeptsiz(ep: usize) -> usize {
 }
 const fn ep_fifo(ep: usize) -> usize {
     0x1000 + ep * 0x1000
+}
+
+// Endpoint plan. Directions are fixed by the hardware (bit 0 = IN exists, bit 1 = OUT exists),
+// indexed by endpoint number.
+const EP_HW_DIR: [u8; 9] = [3, 1, 2, 1, 2, 3, 3, 3, 3];
+const EP_COUNT: usize = 7; // EP0..EP6 are the endpoints this driver uses.
+const EP_ECM_IN: usize = 1;
+const EP_ECM_OUT: usize = 2;
+const EP_ECM_NOTIFY: usize = 3;
+const EP_ACM_DATA: usize = 5;
+const EP_ACM_NOTIFY: usize = 6;
+// Dedicated TX FIFO indices (`DIEPCTL.TXFNUM`, `DIEPTXFn`, `GRSTCTL.TXFNUM`).
+const FIFO_ECM_IN: u32 = 1;
+const FIFO_ECM_NOTIFY: u32 = 2;
+const FIFO_ACM_DATA: u32 = 3;
+const FIFO_ACM_NOTIFY: u32 = 4;
+// Endpoint addresses (bit 7 = IN).
+const ADDR_ECM_IN: u16 = 0x80 | EP_ECM_IN as u16;
+const ADDR_ECM_OUT: u16 = EP_ECM_OUT as u16;
+const ADDR_ECM_NOTIFY: u16 = 0x80 | EP_ECM_NOTIFY as u16;
+const ADDR_ACM_IN: u16 = 0x80 | EP_ACM_DATA as u16;
+const ADDR_ACM_OUT: u16 = EP_ACM_DATA as u16;
+const ADDR_ACM_NOTIFY: u16 = 0x80 | EP_ACM_NOTIFY as u16;
+
+/// True when the core implements the endpoint address in that direction.
+const fn hw_endpoint_exists(addr: u16) -> bool {
+    let ep = (addr & 0xf) as usize;
+    ep < EP_HW_DIR.len() && EP_HW_DIR[ep] & if addr & 0x80 != 0 { 1 } else { 2 } != 0
+}
+
+const _: () = {
+    assert!(hw_endpoint_exists(ADDR_ECM_IN));
+    assert!(hw_endpoint_exists(ADDR_ECM_OUT));
+    assert!(hw_endpoint_exists(ADDR_ECM_NOTIFY));
+    assert!(hw_endpoint_exists(ADDR_ACM_IN));
+    assert!(hw_endpoint_exists(ADDR_ACM_OUT));
+    assert!(hw_endpoint_exists(ADDR_ACM_NOTIFY));
+};
+
+const fn in_bit(ep: usize) -> u32 {
+    1 << ep
+}
+const fn out_bit(ep: usize) -> u32 {
+    1 << (16 + ep)
 }
 
 // Bit definitions
@@ -197,7 +247,7 @@ impl FifoLayout {
         let rx = rx.unwrap_or(if total >= 1024 { 512 } else { 256 });
         let ep0 = ep0.unwrap_or(64);
         let ep2 = cell(4).unwrap_or(32);
-        // Dedicated FIFOs: one HS bulk packet on EP3, minimum depth on notification EP4.
+        // Dedicated FIFOs: one HS bulk packet on ACM data (FIFO 3), minimum depth on ACM notify (FIFO 4).
         let ep3 = if acm { 128 } else { 0 };
         let ep4 = if acm { 16 } else { 0 };
         let remaining = total.checked_sub(
@@ -270,8 +320,8 @@ fn valid_setup(s: [u8; 8], configured: bool, acm: bool) -> bool {
     let value = u16::from_le_bytes([s[2], s[3]]);
     let index = u16::from_le_bytes([s[4], s[5]]);
     let len = u16::from_le_bytes([s[6], s[7]]);
-    let endpoint =
-        matches!(index, 0x81 | 0x01 | 0x82) || acm && matches!(index, 0x83 | 0x03 | 0x84);
+    let endpoint = matches!(index, ADDR_ECM_IN | ADDR_ECM_OUT | ADDR_ECM_NOTIFY)
+        || acm && matches!(index, ADDR_ACM_IN | ADDR_ACM_OUT | ADDR_ACM_NOTIFY);
     let interface = index < if acm { 4 } else { 2 };
     match (s[0], s[1]) {
         (0x00, 5) => value <= 127 && index == 0 && len == 0,
@@ -412,6 +462,7 @@ const DEV_DESC: [u8; 18] = [
 
 const DEV_QUAL_DESC: [u8; 10] = [10, 0x06, 0x00, 0x02, 0x02, 0x00, 0x00, 64, 1, 0];
 
+#[rustfmt::skip]
 fn build_config_desc(bulk_mps: u16) -> [u8; 80] {
     let mps_lo = (bulk_mps & 0xff) as u8;
     let mps_hi = (bulk_mps >> 8) as u8;
@@ -423,17 +474,18 @@ fn build_config_desc(bulk_mps: u16) -> [u8; 80] {
         5, 0x24, 0x06, 0, 1,
         // CDC Ethernet Networking Functional Descriptor (13): iMAC=4, maxSeg=1514
         13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,
-        // Endpoint 2 IN (Interrupt, 16B) (7)
-        7, 0x05, 0x82, 0x03, 16, 0, 9,
+        // Endpoint 3 IN (Interrupt, 16B) (7)
+        7, 0x05, ADDR_ECM_NOTIFY as u8, 0x03, 16, 0, 9,
         // Interface 1, Alt 0: CDC Data (idle, 0 endpoints) (9)
         9, 0x04, 1, 0, 0, 0x0a, 0x00, 0x00, 0,
         // Interface 1, Alt 1: CDC Data (active, 2 bulk endpoints) (9)
         9, 0x04, 1, 1, 2, 0x0a, 0x00, 0x00, 0, // Endpoint 1 IN (Bulk) (7)
-        7, 0x05, 0x81, 0x02, mps_lo, mps_hi, 0, // Endpoint 1 OUT (Bulk) (7)
-        7, 0x05, 0x01, 0x02, mps_lo, mps_hi, 0,
+        7, 0x05, ADDR_ECM_IN as u8, 0x02, mps_lo, mps_hi, 0, // Endpoint 2 OUT (Bulk) (7)
+        7, 0x05, ADDR_ECM_OUT as u8, 0x02, mps_lo, mps_hi, 0,
     ]
 }
 
+#[rustfmt::skip]
 fn config_desc(bulk_mps: u16, acm: bool) -> Vec<u8> {
     let ecm = build_config_desc(bulk_mps);
     if !acm {
@@ -450,11 +502,11 @@ fn config_desc(bulk_mps: u16, acm: bool) -> Vec<u8> {
         5, 0x24, 0, 0x10, 1, // Call management: data interface 3.
         5, 0x24, 1, 0, 3, // ACM: line coding/control state + SERIAL_STATE.
         4, 0x24, 2, 2, // Union: master 2, slave 3.
-        5, 0x24, 6, 2, 3, // Notification IN (EP4).
-        7, 5, 0x84, 3, 16, 0, 9, // Data interface, bulk IN/OUT (EP3).
-        9, 4, 3, 0, 2, 0x0a, 0, 0, 0, // EP3 IN.
-        7, 5, 0x83, 2, lo, hi, 0, // EP3 OUT.
-        7, 5, 0x03, 2, lo, hi, 0,
+        5, 0x24, 6, 2, 3, // Notification IN (EP6).
+        7, 5, ADDR_ACM_NOTIFY as u8, 3, 16, 0, 9, // Data interface, bulk IN/OUT (EP5).
+        9, 4, 3, 0, 2, 0x0a, 0, 0, 0, // EP5 IN.
+        7, 5, ADDR_ACM_IN as u8, 2, lo, hi, 0, // EP5 OUT.
+        7, 5, ADDR_ACM_OUT as u8, 2, lo, hi, 0,
     ]);
     let len = (out.len() as u16).to_le_bytes();
     out[2..4].copy_from_slice(&len);
@@ -540,7 +592,7 @@ struct Dwc2Inner {
     tx_buf: Vec<u8>,
     tx_queued: VecDeque<Vec<u8>>,
     flush: FlushState,
-    stats: [EndpointStats; 5],
+    stats: [EndpointStats; EP_COUNT],
     spurious_irqs: u64,
     missed_irqs: u64,
     next_stats_log: u64,
@@ -583,7 +635,7 @@ pub fn console_write(bytes: &[u8]) {
         .fetch_add((bytes.len() - n) as u64, Ordering::Relaxed);
     if n > 0 && inner.acm_in_flight.is_none() {
         // TXEMPTY is a level IRQ: unmasking an idle FIFO kicks the IRQ drain.
-        dev.tx_empty_irq(3, true);
+        dev.tx_empty_irq(EP_ACM_DATA, true);
     }
 }
 
@@ -595,9 +647,10 @@ impl AppleDwc2Net {
     }
 
     fn arm_acm_out(&self, mps: u16) {
-        self.regs.write32(doeptsiz(3), (1 << 19) | mps as u32);
+        self.regs
+            .write32(doeptsiz(EP_ACM_DATA), (1 << 19) | mps as u32);
         self.regs.write32(
-            doepctl(3),
+            doepctl(EP_ACM_DATA),
             EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (2 << 18) | mps as u32,
         );
     }
@@ -619,15 +672,19 @@ impl AppleDwc2Net {
         inner.ep0_line_data = None;
         inner.acm_notify_busy = false;
         inner.acm_notify_pending = inner.configured;
-        self.tx_empty_irq(3, false);
-        self.tx_empty_irq(4, false);
+        self.tx_empty_irq(EP_ACM_DATA, false);
+        self.tx_empty_irq(EP_ACM_NOTIFY, false);
         if bus_reset {
             // The bus reset and shared FIFO flush retire all active ACM transfers.
             return;
         }
         // Reconfiguration must retire old packets before resetting DATA0 or reusing a FIFO.
         // EPDIS completes asynchronously; neither EP0 nor the IRQ waits for it.
-        for reg in [diepctl(3), diepctl(4), doepctl(3)] {
+        for reg in [
+            diepctl(EP_ACM_DATA),
+            diepctl(EP_ACM_NOTIFY),
+            doepctl(EP_ACM_DATA),
+        ] {
             let ctl = self.regs.read32(reg);
             self.regs.write32(
                 reg,
@@ -648,9 +705,13 @@ impl AppleDwc2Net {
         if matches!(old, AcmReset::Idle | AcmReset::Failed) {
             return;
         }
-        let disabled = [diepctl(3), diepctl(4), doepctl(3)]
-            .iter()
-            .all(|reg| self.regs.read32(*reg) & EPCTL_EPENA == 0);
+        let disabled = [
+            diepctl(EP_ACM_DATA),
+            diepctl(EP_ACM_NOTIFY),
+            doepctl(EP_ACM_DATA),
+        ]
+        .iter()
+        .all(|reg| self.regs.read32(*reg) & EPCTL_EPENA == 0);
         inner.acm_reset = old.advance(
             disabled,
             self.regs.read32(GRSTCTL) & GRSTCTL_TXFFLSH != 0,
@@ -665,7 +726,7 @@ impl AppleDwc2Net {
                 .write32(GRSTCTL, GRSTCTL_TXFFLSH | ((ep as u32) << 6)),
             AcmReset::Idle => self.enable_acm(inner),
             AcmReset::Failed => {
-                inner.stats[3].errors += 1;
+                inner.stats[EP_ACM_DATA].errors += 1;
                 inner.stats_dirty = true;
             }
             AcmReset::Disable(_) => {}
@@ -673,28 +734,31 @@ impl AppleDwc2Net {
     }
 
     fn enable_acm(&self, inner: &mut Dwc2Inner) {
-        let mask = self.regs.read32(DAINTMSK) & !((1 << 3) | (1 << 4) | (1 << 19));
+        let acm_bits = in_bit(EP_ACM_DATA) | in_bit(EP_ACM_NOTIFY) | out_bit(EP_ACM_DATA);
+        let mask = self.regs.read32(DAINTMSK) & !acm_bits;
         if !inner.configured {
             self.regs.write32(DAINTMSK, mask);
             return;
         }
-        for (ep, kind, mps) in [(3, 2, inner.bulk_mps as u32), (4, 3, 16)] {
+        for (ep, fifo, kind, mps) in [
+            (EP_ACM_DATA, FIFO_ACM_DATA, 2, inner.bulk_mps as u32),
+            (EP_ACM_NOTIFY, FIFO_ACM_NOTIFY, 3, 16),
+        ] {
             self.regs.write32(diepint(ep), 0xffff_ffff);
             self.regs.write32(
                 diepctl(ep),
-                EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (ep as u32) << 22 | kind << 18 | mps,
+                EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | fifo << 22 | kind << 18 | mps,
             );
         }
-        self.regs.write32(doepint(3), 0xffff_ffff);
+        self.regs.write32(doepint(EP_ACM_DATA), 0xffff_ffff);
         self.regs.write32(
-            doepctl(3),
+            doepctl(EP_ACM_DATA),
             EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (2 << 18) | inner.bulk_mps as u32,
         );
-        self.regs
-            .write32(DAINTMSK, mask | (1 << 3) | (1 << 4) | (1 << 19));
+        self.regs.write32(DAINTMSK, mask | acm_bits);
         inner.acm_ready = true;
         self.arm_acm_out(inner.bulk_mps);
-        self.tx_empty_irq(4, true);
+        self.tx_empty_irq(EP_ACM_NOTIFY, true);
     }
 
     fn pump_acm_tx(&self, inner: &mut Dwc2Inner) {
@@ -704,8 +768,8 @@ impl AppleDwc2Net {
         if inner.acm_in_flight.is_none() {
             let n = inner.acm_tx.len.min(inner.bulk_mps as usize);
             if (n > 0 || inner.acm_zlp)
-                && self.regs.read32(dtxfsts(3)) & 0xffff >= n.div_ceil(4) as u32
-                && self.regs.read32(diepctl(3)) & EPCTL_STALL == 0
+                && self.regs.read32(dtxfsts(EP_ACM_DATA)) & 0xffff >= n.div_ceil(4) as u32
+                && self.regs.read32(diepctl(EP_ACM_DATA)) & EPCTL_STALL == 0
             {
                 let mut packet = [0; 512];
                 for (i, b) in packet[..n].iter_mut().enumerate() {
@@ -713,17 +777,18 @@ impl AppleDwc2Net {
                 }
                 inner.acm_in_flight = Some(n);
                 inner.acm_zlp = n == inner.bulk_mps as usize;
-                self.regs.write32(dieptsiz(3), (1 << 19) | n as u32);
+                self.regs
+                    .write32(dieptsiz(EP_ACM_DATA), (1 << 19) | n as u32);
                 self.regs.write32(
-                    diepctl(3),
+                    diepctl(EP_ACM_DATA),
                     EPCTL_EPENA
                         | EPCTL_CNAK
                         | EPCTL_USBACTEP
-                        | (3 << 22)
+                        | (FIFO_ACM_DATA << 22)
                         | (2 << 18)
                         | inner.bulk_mps as u32,
                 );
-                self.write_fifo(3, &packet[..n]);
+                self.write_fifo(EP_ACM_DATA, &packet[..n]);
             }
         }
         // A busy endpoint wakes us on completion; an empty/halted one needs no level IRQ.
@@ -731,38 +796,43 @@ impl AppleDwc2Net {
             3,
             inner.acm_in_flight.is_none()
                 && (inner.acm_tx.len > 0 || inner.acm_zlp)
-                && self.regs.read32(diepctl(3)) & EPCTL_STALL == 0,
+                && self.regs.read32(diepctl(EP_ACM_DATA)) & EPCTL_STALL == 0,
         );
         if inner.acm_notify_pending
             && !inner.acm_notify_busy
-            && self.regs.read32(dtxfsts(4)) & 0xffff >= 3
-            && self.regs.read32(diepctl(4)) & EPCTL_STALL == 0
+            && self.regs.read32(dtxfsts(EP_ACM_NOTIFY)) & 0xffff >= 3
+            && self.regs.read32(diepctl(EP_ACM_NOTIFY)) & EPCTL_STALL == 0
         {
             inner.acm_notify_pending = false;
             inner.acm_notify_busy = true;
-            self.regs.write32(dieptsiz(4), (1 << 19) | 10);
+            self.regs.write32(dieptsiz(EP_ACM_NOTIFY), (1 << 19) | 10);
             self.regs.write32(
-                diepctl(4),
-                EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (4 << 22) | (3 << 18) | 16,
+                diepctl(EP_ACM_NOTIFY),
+                EPCTL_EPENA
+                    | EPCTL_CNAK
+                    | EPCTL_USBACTEP
+                    | (FIFO_ACM_NOTIFY << 22)
+                    | (3 << 18)
+                    | 16,
             );
             // SERIAL_STATE: carrier present on the virtual console, control interface 2.
-            self.write_fifo(4, &[0xa1, 0x20, 0, 0, 2, 0, 2, 0, 3, 0]);
+            self.write_fifo(EP_ACM_NOTIFY, &[0xa1, 0x20, 0, 0, 2, 0, 2, 0, 3, 0]);
         }
         self.tx_empty_irq(
             4,
             inner.acm_notify_pending
                 && !inner.acm_notify_busy
-                && self.regs.read32(diepctl(4)) & EPCTL_STALL == 0,
+                && self.regs.read32(diepctl(EP_ACM_NOTIFY)) & EPCTL_STALL == 0,
         );
     }
 
     fn complete_acm_tx(&self, inner: &mut Dwc2Inner) {
-        if self.regs.read32(dieptsiz(3)) & 0x7ffff != 0 {
+        if self.regs.read32(dieptsiz(EP_ACM_DATA)) & 0x7ffff != 0 {
             return;
         }
         if let Some(n) = inner.acm_in_flight.take() {
             inner.acm_tx.consume(n);
-            inner.stats[3].tx_packets += 1;
+            inner.stats[EP_ACM_DATA].tx_packets += 1;
         }
         self.pump_acm_tx(inner);
     }
@@ -782,7 +852,11 @@ impl AppleDwc2Net {
         self.regs.write32(GINTMSK, GINT_USBRST);
         self.regs.write32(DAINTMSK, 0);
         self.regs.write32(DIEPEMPMSK, 0);
-        for ep in 0..if self.acm { 5 } else { 3 } {
+        for ep in 0..=if self.acm {
+            EP_ACM_NOTIFY
+        } else {
+            EP_ECM_NOTIFY
+        } {
             self.regs.write32(diepint(ep), 0xffff_ffff);
             self.regs.write32(doepint(ep), 0xffff_ffff);
         }
@@ -937,10 +1011,11 @@ impl AppleDwc2Net {
         self.regs.write32(diepctl(0), EPCTL_EPENA | EPCTL_CNAK);
     }
 
-    fn arm_ep1_out(&self, mps: u16) {
-        self.regs.write32(doeptsiz(1), (1 << 19) | (mps as u32));
+    fn arm_ecm_out(&self, mps: u16) {
+        self.regs
+            .write32(doeptsiz(EP_ECM_OUT), (1 << 19) | (mps as u32));
         let ctl = EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (2 << 18) | (mps as u32);
-        self.regs.write32(doepctl(1), ctl);
+        self.regs.write32(doepctl(EP_ECM_OUT), ctl);
     }
 
     fn enable_data_eps(&self, inner: &mut Dwc2Inner) {
@@ -949,30 +1024,39 @@ impl AppleDwc2Net {
         let dctl = self.regs.read32(DCTL);
         self.regs
             .write32(DCTL, dctl | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
-        // Clear any latched EP1/EP2 interrupts before enabling.
-        self.regs.write32(diepint(1), 0xffff_ffff);
-        self.regs.write32(diepint(2), 0xffff_ffff);
-        self.regs.write32(doepint(1), 0xffff_ffff);
-        // EP1 IN: Bulk (type 2), TXFNUM = 1, active, DATA0
+        // Clear any latched ECM endpoint interrupts before enabling.
+        self.regs.write32(diepint(EP_ECM_IN), 0xffff_ffff);
+        self.regs.write32(diepint(EP_ECM_NOTIFY), 0xffff_ffff);
+        self.regs.write32(doepint(EP_ECM_OUT), 0xffff_ffff);
+        // EP1 IN: Bulk (type 2), TX FIFO 1, active, DATA0
         self.regs.write32(
-            diepctl(1),
-            EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (1 << 22) | (2 << 18) | (mps as u32),
+            diepctl(EP_ECM_IN),
+            EPCTL_USBACTEP
+                | EPCTL_SETD0PID
+                | EPCTL_SNAK
+                | (FIFO_ECM_IN << 22)
+                | (2 << 18)
+                | (mps as u32),
         );
-        // EP2 IN: Interrupt (type 3), TXFNUM = 2, active, DATA0, MPS=16
+        // EP3 IN: Interrupt (type 3), TX FIFO 2, active, DATA0, MPS=16
         self.regs.write32(
-            diepctl(2),
-            EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (2 << 22) | (3 << 18) | 16,
+            diepctl(EP_ECM_NOTIFY),
+            EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (FIFO_ECM_NOTIFY << 22) | (3 << 18) | 16,
         );
-        // EP1 OUT: 2-step activation per DWC2 databook (activate + DATA0 first, then arm).
+        // EP2 OUT: 2-step activation per DWC2 databook (activate + DATA0 first, then arm).
         self.regs.write32(
-            doepctl(1),
+            doepctl(EP_ECM_OUT),
             EPCTL_USBACTEP | EPCTL_SETD0PID | EPCTL_SNAK | (2 << 18) | (mps as u32),
         );
-        self.arm_ep1_out(mps);
-        // Enable EP0 + EP1 IN/OUT interrupts
+        self.arm_ecm_out(mps);
+        // Enable EP0 + ECM bulk IN/OUT interrupts
         self.regs.write32(
             DAINTMSK,
-            self.regs.read32(DAINTMSK) | (1 << 0) | (1 << 1) | (1 << 16) | (1 << 17),
+            self.regs.read32(DAINTMSK)
+                | in_bit(0)
+                | out_bit(0)
+                | in_bit(EP_ECM_IN)
+                | out_bit(EP_ECM_OUT),
         );
         inner.ep1_tx_busy = false;
         inner.ep1_need_zlp = false;
@@ -982,7 +1066,11 @@ impl AppleDwc2Net {
     }
 
     fn disable_data_eps(&self, inner: &mut Dwc2Inner) {
-        for reg in [diepctl(1), diepctl(2), doepctl(1)] {
+        for reg in [
+            diepctl(EP_ECM_IN),
+            diepctl(EP_ECM_NOTIFY),
+            doepctl(EP_ECM_OUT),
+        ] {
             let v = self.regs.read32(reg);
             self.regs.write32(reg, (v & !EPCTL_EPENA) | EPCTL_SNAK);
         }
@@ -990,10 +1078,10 @@ impl AppleDwc2Net {
         inner.ep1_need_zlp = false;
         inner.ep1_tx.clear();
         inner.ep1_tx_off = 0;
-        self.tx_empty_irq(1, false);
+        self.tx_empty_irq(EP_ECM_IN, false);
         self.regs.write32(
             DAINTMSK,
-            self.regs.read32(DAINTMSK) & !((1 << 1) | (1 << 17)),
+            self.regs.read32(DAINTMSK) & !(in_bit(EP_ECM_IN) | out_bit(EP_ECM_OUT)),
         );
         inner.rx = RxFrame::default();
     }
@@ -1009,10 +1097,14 @@ impl AppleDwc2Net {
         if inner.ep1_need_zlp {
             inner.ep1_need_zlp = false;
             inner.ep1_tx_busy = true;
-            self.regs.write32(dieptsiz(1), 1 << 19);
-            let ctl =
-                EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (1 << 22) | (2 << 18) | (mps as u32);
-            self.regs.write32(diepctl(1), ctl);
+            self.regs.write32(dieptsiz(EP_ECM_IN), 1 << 19);
+            let ctl = EPCTL_EPENA
+                | EPCTL_CNAK
+                | EPCTL_USBACTEP
+                | (FIFO_ECM_IN << 22)
+                | (2 << 18)
+                | (mps as u32);
+            self.regs.write32(diepctl(EP_ECM_IN), ctl);
             return;
         }
         let Some(frame) = inner.tx_queued.pop_front() else {
@@ -1020,7 +1112,7 @@ impl AppleDwc2Net {
         };
         let len = frame.len();
         if len == 0 || len > MAX_FRAME {
-            inner.stats[1].errors += 1;
+            inner.stats[EP_ECM_IN].errors += 1;
             return;
         }
         let pkts = len.div_ceil(mps).max(1) as u32;
@@ -1028,9 +1120,15 @@ impl AppleDwc2Net {
         inner.ep1_need_zlp = (len % mps) == 0;
         inner.ep1_tx = frame;
         inner.ep1_tx_off = 0;
-        self.regs.write32(dieptsiz(1), (pkts << 19) | (len as u32));
-        let ctl = EPCTL_EPENA | EPCTL_CNAK | EPCTL_USBACTEP | (1 << 22) | (2 << 18) | (mps as u32);
-        self.regs.write32(diepctl(1), ctl);
+        self.regs
+            .write32(dieptsiz(EP_ECM_IN), (pkts << 19) | (len as u32));
+        let ctl = EPCTL_EPENA
+            | EPCTL_CNAK
+            | EPCTL_USBACTEP
+            | (FIFO_ECM_IN << 22)
+            | (2 << 18)
+            | (mps as u32);
+        self.regs.write32(diepctl(EP_ECM_IN), ctl);
         self.fill_ep1_fifo(inner);
     }
 
@@ -1040,30 +1138,30 @@ impl AppleDwc2Net {
             remaining,
             inner.bulk_mps as usize,
             self.ep1_fifo_words,
-            self.regs.read32(dtxfsts(1)) & 0xffff,
+            self.regs.read32(dtxfsts(EP_ECM_IN)) & 0xffff,
         );
         let end = inner.ep1_tx_off + chunk;
-        self.write_fifo(1, &inner.ep1_tx[inner.ep1_tx_off..end]);
+        self.write_fifo(EP_ECM_IN, &inner.ep1_tx[inner.ep1_tx_off..end]);
         inner.ep1_tx_off = end;
         // TXEMPTY is a level interrupt: mask it as soon as all bytes have been loaded.
-        self.tx_empty_irq(1, end < inner.ep1_tx.len());
+        self.tx_empty_irq(EP_ECM_IN, end < inner.ep1_tx.len());
     }
 
     fn complete_ep1_tx(&self, inner: &mut Dwc2Inner) {
         if !inner.ep1_tx_busy
             || inner.ep1_tx_off != inner.ep1_tx.len()
-            || self.regs.read32(dieptsiz(1)) & 0x7ffff != 0
+            || self.regs.read32(dieptsiz(EP_ECM_IN)) & 0x7ffff != 0
         {
-            inner.stats[1].errors += 1;
+            inner.stats[EP_ECM_IN].errors += 1;
             self.recover_endpoints(inner);
             return;
         }
-        inner.stats[1].tx_packets +=
+        inner.stats[EP_ECM_IN].tx_packets +=
             inner.ep1_tx.len().div_ceil(inner.bulk_mps as usize).max(1) as u64;
         inner.ep1_tx_busy = false;
         inner.ep1_tx.clear();
         inner.ep1_tx_off = 0;
-        self.tx_empty_irq(1, false);
+        self.tx_empty_irq(EP_ECM_IN, false);
         self.pump_ep1_tx(inner);
     }
 
@@ -1173,25 +1271,27 @@ impl AppleDwc2Net {
                     // ENDPOINT_HALT: clear STALL, reset DATA0 PID
                     let mps = inner.bulk_mps;
                     match w_idx & 0xff {
-                        0x81 => {
-                            let v = self.regs.read32(diepctl(1));
+                        ADDR_ECM_IN => {
+                            let v = self.regs.read32(diepctl(EP_ECM_IN));
                             self.regs
-                                .write32(diepctl(1), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
+                                .write32(diepctl(EP_ECM_IN), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
                         }
-                        0x01 => {
-                            let v = self.regs.read32(doepctl(1));
+                        ADDR_ECM_OUT => {
+                            let v = self.regs.read32(doepctl(EP_ECM_OUT));
                             self.regs
-                                .write32(doepctl(1), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
+                                .write32(doepctl(EP_ECM_OUT), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
                             if self.link_up.load(Ordering::Acquire) {
-                                self.arm_ep1_out(mps);
+                                self.arm_ecm_out(mps);
                             }
                         }
-                        0x82 => {
-                            let v = self.regs.read32(diepctl(2));
-                            self.regs
-                                .write32(diepctl(2), (v & !EPCTL_STALL) | EPCTL_SETD0PID);
+                        ADDR_ECM_NOTIFY => {
+                            let v = self.regs.read32(diepctl(EP_ECM_NOTIFY));
+                            self.regs.write32(
+                                diepctl(EP_ECM_NOTIFY),
+                                (v & !EPCTL_STALL) | EPCTL_SETD0PID,
+                            );
                         }
-                        0x83 | 0x84 | 0x03 => {
+                        ADDR_ACM_IN | ADDR_ACM_NOTIFY | ADDR_ACM_OUT => {
                             let ep = (w_idx & 15) as usize;
                             let reg = if w_idx & 0x80 != 0 {
                                 diepctl(ep)
@@ -1202,7 +1302,7 @@ impl AppleDwc2Net {
                                 reg,
                                 (self.regs.read32(reg) & !EPCTL_STALL) | EPCTL_SETD0PID,
                             );
-                            if w_idx == 3 && inner.acm_ready {
+                            if w_idx == ADDR_ACM_OUT && inner.acm_ready {
                                 self.arm_acm_out(mps);
                             }
                             self.pump_acm_tx(inner);
@@ -1294,33 +1394,43 @@ impl AppleDwc2Net {
             }
         }
         if inner.acm_ready && !inner.acm_suspended {
-            if needs_rearm(self.regs.read32(doepctl(3))) {
+            if needs_rearm(self.regs.read32(doepctl(EP_ACM_DATA))) {
                 self.arm_acm_out(inner.bulk_mps);
             }
             if inner.acm_in_flight.is_some() {
-                let ctl = self.regs.read32(diepctl(3));
-                match in_recovery(ctl, true, self.regs.read32(dieptsiz(3)) & 0x7ffff, true) {
+                let ctl = self.regs.read32(diepctl(EP_ACM_DATA));
+                match in_recovery(
+                    ctl,
+                    true,
+                    self.regs.read32(dieptsiz(EP_ACM_DATA)) & 0x7ffff,
+                    true,
+                ) {
                     InRecovery::Complete => {
-                        self.regs.write32(diepint(3), EPINT_XFERCOMPL);
+                        self.regs.write32(diepint(EP_ACM_DATA), EPINT_XFERCOMPL);
                         self.complete_acm_tx(inner);
                     }
                     InRecovery::Rearm => self
                         .regs
-                        .write32(diepctl(3), ctl | EPCTL_EPENA | EPCTL_CNAK),
+                        .write32(diepctl(EP_ACM_DATA), ctl | EPCTL_EPENA | EPCTL_CNAK),
                     InRecovery::None => {}
                 }
             }
             if inner.acm_notify_busy {
-                let ctl = self.regs.read32(diepctl(4));
-                match in_recovery(ctl, true, self.regs.read32(dieptsiz(4)) & 0x7ffff, true) {
+                let ctl = self.regs.read32(diepctl(EP_ACM_NOTIFY));
+                match in_recovery(
+                    ctl,
+                    true,
+                    self.regs.read32(dieptsiz(EP_ACM_NOTIFY)) & 0x7ffff,
+                    true,
+                ) {
                     InRecovery::Complete => {
-                        self.regs.write32(diepint(4), EPINT_XFERCOMPL);
+                        self.regs.write32(diepint(EP_ACM_NOTIFY), EPINT_XFERCOMPL);
                         inner.acm_notify_busy = false;
-                        inner.stats[4].tx_packets += 1;
+                        inner.stats[EP_ACM_NOTIFY].tx_packets += 1;
                     }
                     InRecovery::Rearm => self
                         .regs
-                        .write32(diepctl(4), ctl | EPCTL_EPENA | EPCTL_CNAK),
+                        .write32(diepctl(EP_ACM_NOTIFY), ctl | EPCTL_EPENA | EPCTL_CNAK),
                     InRecovery::None => {}
                 }
             }
@@ -1330,31 +1440,31 @@ impl AppleDwc2Net {
             inner.stats_dirty |= inner.stats != before;
             return;
         }
-        if needs_rearm(self.regs.read32(doepctl(1))) {
-            inner.stats[1].errors += 1;
+        if needs_rearm(self.regs.read32(doepctl(EP_ECM_OUT))) {
+            inner.stats[EP_ECM_OUT].errors += 1;
             inner.missed_irqs += 1;
             // An unaccounted OUT completion can hide a lost fragment or frame boundary.
             inner.rx.drop_partial();
-            self.arm_ep1_out(inner.bulk_mps);
+            self.arm_ecm_out(inner.bulk_mps);
         }
         if inner.ep1_tx_busy {
-            let ctl = self.regs.read32(diepctl(1));
+            let ctl = self.regs.read32(diepctl(EP_ECM_IN));
             let recovery = in_recovery(
                 ctl,
                 true,
-                self.regs.read32(dieptsiz(1)) & 0x7ffff,
+                self.regs.read32(dieptsiz(EP_ECM_IN)) & 0x7ffff,
                 inner.ep1_tx_off == inner.ep1_tx.len(),
             );
             if recovery != InRecovery::None {
-                inner.stats[1].errors += 1;
+                inner.stats[EP_ECM_IN].errors += 1;
                 inner.missed_irqs += 1;
                 if recovery == InRecovery::Complete {
-                    self.regs.write32(diepint(1), EPINT_XFERCOMPL);
+                    self.regs.write32(diepint(EP_ECM_IN), EPINT_XFERCOMPL);
                     self.complete_ep1_tx(inner);
                 } else {
                     // Retain both the residual transfer size and bytes already in the FIFO.
                     self.regs
-                        .write32(diepctl(1), ctl | EPCTL_EPENA | EPCTL_CNAK);
+                        .write32(diepctl(EP_ECM_IN), ctl | EPCTL_EPENA | EPCTL_CNAK);
                 }
             }
             self.fill_ep1_fifo(inner);
@@ -1429,8 +1539,8 @@ impl AppleDwc2Net {
 
             if pending & GINT_USBSUSP != 0 {
                 inner.acm_suspended = true;
-                self.tx_empty_irq(3, false);
-                self.tx_empty_irq(4, false);
+                self.tx_empty_irq(EP_ACM_DATA, false);
+                self.tx_empty_irq(EP_ACM_NOTIFY, false);
             }
             if pending & GINT_WKUP != 0 {
                 inner.acm_suspended = false;
@@ -1445,20 +1555,20 @@ impl AppleDwc2Net {
             }
 
             // Invalidate before draining: a tail must never be delivered before its error IRQ.
-            let out_errors = self.regs.read32(doepint(1)) & OUT_ERRORS;
+            let out_errors = self.regs.read32(doepint(EP_ECM_OUT)) & OUT_ERRORS;
             let acm_out_errors = if inner.acm_ready {
-                self.regs.read32(doepint(3)) & OUT_ERRORS
+                self.regs.read32(doepint(EP_ACM_DATA)) & OUT_ERRORS
             } else {
                 0
             };
             if out_errors != 0 {
                 inner.rx.drop_partial();
-                inner.stats[1].errors += 1;
+                inner.stats[EP_ECM_OUT].errors += 1;
                 if out_errors & EPINT_PKTDROP != 0 {
-                    inner.stats[1].overflows += 1;
+                    inner.stats[EP_ECM_OUT].overflows += 1;
                     self.rx_dropped.fetch_add(1, Ordering::Relaxed);
                 }
-                self.regs.write32(doepint(1), out_errors);
+                self.regs.write32(doepint(EP_ECM_OUT), out_errors);
                 wake_net = true;
             }
             if (pending & GINT_RXFLVL) != 0 {
@@ -1492,16 +1602,16 @@ impl AppleDwc2Net {
                             inner.stats[0].errors += 1;
                             self.stall_ep0();
                         }
-                        (1, PKTSTS_OUT_DATA) => {
+                        (EP_ECM_OUT, PKTSTS_OUT_DATA) => {
                             let mps = inner.bulk_mps as usize;
-                            let before = inner.stats[1].overflows;
+                            let before = inner.stats[EP_ECM_OUT].overflows;
                             let Dwc2Inner { rx, stats, .. } = &mut *inner;
-                            if rx.accept(bcnt, mps, &mut stats[1]) {
+                            if rx.accept(bcnt, mps, &mut stats[EP_ECM_OUT]) {
                                 self.read_fifo(&mut rx.bytes, bcnt);
                             } else {
                                 self.discard_fifo(bcnt);
                             }
-                            if inner.stats[1].overflows != before {
+                            if inner.stats[EP_ECM_OUT].overflows != before {
                                 self.rx_dropped.fetch_add(1, Ordering::Relaxed);
                                 wake_net = true;
                             }
@@ -1510,13 +1620,13 @@ impl AppleDwc2Net {
                                     inner.rx_queue.push_back(frame);
                                     wake_net = true;
                                 } else {
-                                    inner.stats[1].errors += 1;
-                                    inner.stats[1].overflows += 1;
+                                    inner.stats[EP_ECM_OUT].errors += 1;
+                                    inner.stats[EP_ECM_OUT].overflows += 1;
                                     self.rx_dropped.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
-                        (3, PKTSTS_OUT_DATA) if inner.acm_ready => {
+                        (EP_ACM_DATA, PKTSTS_OUT_DATA) if inner.acm_ready => {
                             // One packet, no allocation; share the UART's console input queue.
                             let mut packet = [0; 512];
                             for at in (0..bcnt).step_by(4) {
@@ -1529,11 +1639,11 @@ impl AppleDwc2Net {
                             if bcnt <= inner.bulk_mps as usize && acm_out_errors == 0 {
                                 let n = crate::fs::console::receive_input(&packet[..bcnt]);
                                 if n < bcnt {
-                                    inner.stats[3].overflows += 1;
+                                    inner.stats[EP_ACM_DATA].overflows += 1;
                                 }
-                                inner.stats[3].rx_packets += 1;
+                                inner.stats[EP_ACM_DATA].rx_packets += 1;
                             } else if bcnt > inner.bulk_mps as usize {
-                                inner.stats[3].errors += 1;
+                                inner.stats[EP_ACM_DATA].errors += 1;
                             }
                         }
                         (0, PKTSTS_OUT_DATA) if inner.ep0_line_pending => {
@@ -1596,9 +1706,9 @@ impl AppleDwc2Net {
                 }
                 if out_errors != 0
                     && self.link_up.load(Ordering::Acquire)
-                    && needs_rearm(self.regs.read32(doepctl(1)))
+                    && needs_rearm(self.regs.read32(doepctl(EP_ECM_OUT)))
                 {
-                    self.arm_ep1_out(inner.bulk_mps);
+                    self.arm_ecm_out(inner.bulk_mps);
                 }
                 if (daint & (1 << 0)) != 0 {
                     let o0 = self.regs.read32(doepint(0)) & self.regs.read32(DOEPMSK);
@@ -1619,27 +1729,27 @@ impl AppleDwc2Net {
                         }
                     }
                 }
-                if (daint & (1 << 1)) != 0 {
-                    let o1 = self.regs.read32(doepint(1)) & self.regs.read32(DOEPMSK);
-                    self.regs.write32(doepint(1), o1);
+                if (daint & (1 << EP_ECM_OUT)) != 0 {
+                    let o1 = self.regs.read32(doepint(EP_ECM_OUT)) & self.regs.read32(DOEPMSK);
+                    self.regs.write32(doepint(EP_ECM_OUT), o1);
                     if o1 == 0 && out_errors == 0 {
-                        inner.stats[1].errors += 1;
+                        inner.stats[EP_ECM_OUT].errors += 1;
                         inner.rx.drop_partial();
                         wake_net = true;
                     }
                     if self.link_up.load(Ordering::Acquire)
-                        && needs_rearm(self.regs.read32(doepctl(1)))
+                        && needs_rearm(self.regs.read32(doepctl(EP_ECM_OUT)))
                     {
-                        self.arm_ep1_out(inner.bulk_mps);
+                        self.arm_ecm_out(inner.bulk_mps);
                     }
                 }
-                if self.acm && daint & (1 << 3) != 0 {
-                    let status = self.regs.read32(doepint(3)) & self.regs.read32(DOEPMSK);
-                    self.regs.write32(doepint(3), status);
+                if self.acm && daint & (1 << EP_ACM_DATA) != 0 {
+                    let status = self.regs.read32(doepint(EP_ACM_DATA)) & self.regs.read32(DOEPMSK);
+                    self.regs.write32(doepint(EP_ACM_DATA), status);
                     if inner.acm_ready && status & OUT_ERRORS != 0 {
-                        inner.stats[3].errors += 1;
+                        inner.stats[EP_ACM_DATA].errors += 1;
                     }
-                    if inner.acm_ready && needs_rearm(self.regs.read32(doepctl(3))) {
+                    if inner.acm_ready && needs_rearm(self.regs.read32(doepctl(EP_ACM_DATA))) {
                         self.arm_acm_out(inner.bulk_mps);
                     }
                 }
@@ -1663,15 +1773,15 @@ impl AppleDwc2Net {
                         wake_net = true;
                     }
                 }
-                if (daint & (1 << 1)) != 0 {
+                if (daint & (1 << EP_ECM_IN)) != 0 {
                     let mask = self.regs.read32(DIEPMSK)
-                        | if self.regs.read32(DIEPEMPMSK) & (1 << 1) != 0 {
+                        | if self.regs.read32(DIEPEMPMSK) & (1 << EP_ECM_IN) != 0 {
                             EPINT_TXEMPTY
                         } else {
                             0
                         };
-                    let i1 = self.regs.read32(diepint(1)) & mask;
-                    self.regs.write32(diepint(1), i1 & !EPINT_TXEMPTY);
+                    let i1 = self.regs.read32(diepint(EP_ECM_IN)) & mask;
+                    self.regs.write32(diepint(EP_ECM_IN), i1 & !EPINT_TXEMPTY);
                     if (i1 & EPINT_XFERCOMPL) != 0 {
                         self.complete_ep1_tx(&mut inner);
                         wake_net = true;
@@ -1679,21 +1789,26 @@ impl AppleDwc2Net {
                         self.fill_ep1_fifo(&mut inner);
                     }
                     if i1 & IN_ERRORS != 0 || i1 == 0 {
-                        inner.stats[1].errors += 1;
+                        inner.stats[EP_ECM_IN].errors += 1;
                         self.recover_endpoints(&mut inner);
                         wake_net = true;
                     }
                 }
-                if daint & (1 << 2) != 0 {
-                    let i2 = self.regs.read32(diepint(2)) & self.regs.read32(DIEPMSK);
-                    self.regs.write32(diepint(2), i2);
+                if daint & (1 << EP_ECM_NOTIFY) != 0 {
+                    let i2 = self.regs.read32(diepint(EP_ECM_NOTIFY)) & self.regs.read32(DIEPMSK);
+                    self.regs.write32(diepint(EP_ECM_NOTIFY), i2);
                     if i2 & EPINT_XFERCOMPL != 0 {
-                        inner.stats[2].tx_packets += 1;
+                        inner.stats[EP_ECM_NOTIFY].tx_packets += 1;
                     } else {
-                        inner.stats[2].errors += 1;
+                        inner.stats[EP_ECM_NOTIFY].errors += 1;
                     }
                 }
-                for ep in 3..if self.acm { 5 } else { 3 } {
+                let acm_eps: &[usize] = if self.acm {
+                    &[EP_ACM_DATA, EP_ACM_NOTIFY]
+                } else {
+                    &[]
+                };
+                for &ep in acm_eps {
                     if daint & (1 << ep) == 0 {
                         continue;
                     }
@@ -1706,11 +1821,11 @@ impl AppleDwc2Net {
                     let status = self.regs.read32(diepint(ep)) & mask;
                     self.regs.write32(diepint(ep), status & !EPINT_TXEMPTY);
                     if status & EPINT_XFERCOMPL != 0 {
-                        if ep == 3 {
+                        if ep == EP_ACM_DATA {
                             self.complete_acm_tx(&mut inner);
                         } else {
                             inner.acm_notify_busy = false;
-                            inner.stats[4].tx_packets += 1;
+                            inner.stats[EP_ACM_NOTIFY].tx_packets += 1;
                         }
                     }
                     if inner.acm_ready && status & IN_ERRORS != 0 {
@@ -1779,9 +1894,9 @@ impl NetDevice for AppleDwc2Net {
     fn tx_commit(&self, len: usize) {
         let mut inner = self.inner.lock();
         if len == 0 || len > inner.tx_buf.len() || inner.tx_queued.len() >= RX_RING_CAP {
-            inner.stats[1].errors += 1;
+            inner.stats[EP_ECM_IN].errors += 1;
             if len > inner.tx_buf.len() || inner.tx_queued.len() >= RX_RING_CAP {
-                inner.stats[1].overflows += 1;
+                inner.stats[EP_ECM_IN].overflows += 1;
             }
             inner.stats_dirty = true;
             return;
@@ -2030,7 +2145,7 @@ pub fn init() {
             tx_buf: vec![0u8; MAX_FRAME],
             tx_queued: VecDeque::with_capacity(RX_RING_CAP),
             flush: FlushState::Idle,
-            stats: [EndpointStats::default(); 5],
+            stats: [EndpointStats::default(); EP_COUNT],
             spurious_irqs: 0,
             missed_irqs: 0,
             next_stats_log: 0,
@@ -2116,14 +2231,25 @@ crate::ktest!(
                             remaining_eps -= 1;
                             assert!(!endpoints[d[2] as usize]);
                             endpoints[d[2] as usize] = true;
+                            let addr = u16::from(d[2]);
                             assert!(matches!(
-                                (interface, d[2]),
-                                (0, 0x82) | (1, 0x81 | 0x01) | (2, 0x84) | (3, 0x83 | 0x03)
+                                (interface, addr),
+                                (0, ADDR_ECM_NOTIFY)
+                                    | (1, ADDR_ECM_IN | ADDR_ECM_OUT)
+                                    | (2, ADDR_ACM_NOTIFY)
+                                    | (3, ADDR_ACM_IN | ADDR_ACM_OUT)
                             ));
                             assert!(
-                                matches!(d[2], 0x81 | 0x01 | 0x82)
-                                    || acm && matches!(d[2], 0x83 | 0x03 | 0x84)
+                                matches!(addr, ADDR_ECM_IN | ADDR_ECM_OUT | ADDR_ECM_NOTIFY)
+                                    || acm
+                                        && matches!(
+                                            addr,
+                                            ADDR_ACM_IN | ADDR_ACM_OUT | ADDR_ACM_NOTIFY
+                                        )
                             );
+                            // The A8 core has no OUT on EP1/EP3 and no IN on EP2/EP4.
+                            assert!(hw_endpoint_exists(addr), "ep {:#x} missing in hw", addr);
+                            assert!(!matches!(addr, 0x01 | 0x03 | 0x82 | 0x84));
                             if d[3] == 2 {
                                 assert_eq!(u16::from_le_bytes([d[4], d[5]]), mps);
                                 bulk += 1;
@@ -2204,6 +2330,39 @@ crate::ktest!(
         assert!(valid_setup([0x81, 10, 0, 0, 3, 0, 1, 0], true, true));
         assert!(!valid_setup([0x01, 11, 1, 0, 3, 0, 0, 0], true, true));
         assert!(!valid_setup([0x21, 0x22, 4, 0, 2, 0, 0, 0], true, true));
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn dwc2_endpoints_respect_fixed_hardware_directions() {
+        // Hardware table measured on the A8 (DAINTMSK readback 0x01f501eb).
+        for (ep, dirs) in [(1u16, "in"), (2, "out"), (3, "in"), (4, "out")] {
+            assert_eq!(hw_endpoint_exists(0x80 | ep), dirs == "in");
+            assert_eq!(hw_endpoint_exists(ep), dirs == "out");
+        }
+        for ep in [0u16, 5, 6, 7, 8] {
+            assert!(hw_endpoint_exists(0x80 | ep) && hw_endpoint_exists(ep));
+        }
+        assert!(!hw_endpoint_exists(0x89));
+        // Old, nonexistent endpoints are rejected by SETUP validation.
+        for index in [0x01u8, 0x03, 0x82, 0x84] {
+            for acm in [false, true] {
+                assert!(!valid_setup([0x02, 1, 0, 0, index, 0, 0, 0], true, acm));
+            }
+        }
+        assert!(valid_setup([0x02, 1, 0, 0, 0x02, 0, 0, 0], true, false));
+        assert!(valid_setup([0x02, 1, 0, 0, 0x83, 0, 0, 0], true, false));
+        assert!(!valid_setup([0x02, 1, 0, 0, 0x85, 0, 0, 0], true, false));
+        for index in [0x05u8, 0x85, 0x86] {
+            assert!(valid_setup([0x02, 1, 0, 0, index, 0, 0, 0], true, true));
+        }
+        // TX FIFO indices are distinct from endpoint numbers where they diverge.
+        assert_eq!(
+            [FIFO_ECM_IN, FIFO_ECM_NOTIFY, FIFO_ACM_DATA, FIFO_ACM_NOTIFY],
+            [1, 2, 3, 4]
+        );
+        assert!(EP_ACM_NOTIFY < EP_COUNT);
     }
 );
 

@@ -28,7 +28,7 @@ Public branch: `port/iphone6-n61` at `https://github.com/robcqm-bot/vibeOS`.
 
 FIFO depths are words, not bytes. `GHWCFG3` supplies the actual total; optional
 `g-rx-fifo-size`, `g-np-tx-fifo-size`, and `g-tx-fifo-size` override the allocation.
-An invalid allocation keeps the gadget disconnected. EP1 needs space for one HS packet
+An invalid allocation keeps the gadget disconnected. EP1 IN (TX FIFO 1) needs space for one HS packet
 (128 words), rather than the whole Ethernet frame: FIFO-empty interrupts refill it in
 whole USB packets. The final short packet/ZLP still terminates the ECM frame.
 
@@ -59,12 +59,16 @@ remain necessary. No new tool or skill is warranted for this driver-specific cha
 
 ACM is enabled by default; `usbacm=off` restores the original ECM-only device and
 80-byte configuration descriptor. The composite device uses the IAD class triplet
-`ef/02/01`: ECM remains interfaces 0/1 with EP1 bulk IN/OUT and EP2 notification IN;
-ACM uses interfaces 2/3, EP3 bulk IN/OUT and EP4 notification IN. Its configuration
+`ef/02/01`: ECM remains interfaces 0/1 with EP1 bulk IN (`0x81`), EP2 bulk OUT (`0x02`) and EP3
+notification IN (`0x83`); ACM uses interfaces 2/3, EP5 bulk IN/OUT (`0x85`/`0x05`) and EP6
+notification IN (`0x86`). The A8 core fixes endpoint directions (EP1/EP3 IN only, EP2/EP4 OUT
+only, EP0 and EP5..EP8 bidirectional; measured `DAINTMSK` readback `0x01f501eb`), so no
+descriptor may use an OUT on EP1/EP3 or an IN on EP2/EP4. `DIEPCTL.TXFNUM` is the TX FIFO
+index (EP1 IN=1, EP3 IN=2, EP5 IN=3, EP6 IN=4), not the endpoint number. Its configuration
 descriptor is 154 bytes, with 64-byte FS / 512-byte HS bulk packets. The ACM function
 advertises line coding/control-state requests and SERIAL_STATE notifications.
 
-The FIFO allocator reserves 128 words for EP3 and 16 for EP4, then validates the
+The FIFO allocator reserves 128 words for TX FIFO 3 (ACM data, EP5) and 16 for TX FIFO 4 (ACM notify, EP6), then validates the
 whole allocation against `GHWCFG3`, including DT overrides. An invalid layout stays
 disconnected; it never silently overlaps the ECM FIFOs. The 2048-byte ACM TX ring
 is best-effort: full, suspended, unconfigured or contended writes are dropped and
