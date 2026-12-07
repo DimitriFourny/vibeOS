@@ -478,6 +478,8 @@ cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail
 cargo xtask fstest           # persistence across reboot + power-cut tests on scratch disk images
 cargo xtask disk ls /        # inspect the persistent disk image (target/vibeos/disk.img) from the host
+cargo xtask nbd-serve        # serve a disk image over NBD (`nbd=<ip>:<port>/<export>` boots with it as /data);
+                             # created and formatted when missing; `test` boots the /data kernel test against one
 cargo xtask image --check    # UEFI-bootable GPT disk image target/vibeos/<profile>/vibeos.img, re-read + host tools
 cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
 cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http://10.0.2.2:8787); keys from the

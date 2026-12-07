@@ -23,6 +23,7 @@ mod fat;
 mod fstest;
 mod gpt;
 mod image;
+mod nbdserve;
 mod netserve;
 mod qemu;
 mod qmp;
@@ -84,6 +85,11 @@ commands:
                         ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `--port N`, `--upstream URL`)
   disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`
                         tool: ls, cat, put, get, fsck, mkfs, ...; `cargo xtask disk help`)
+  nbd-serve             host NBD server for the kernel's client (`nbd=<ip>:<port>/<export>`):
+                        newstyle handshake, READ/WRITE/FLUSH/DISC, one client at a time;
+                        serves --disk FILE (created and formatted when missing), listening
+                        on --listen ADDR:PORT (default 0.0.0.0:10809), export --export NAME;
+                        `test` also boots the /data kernel test against one of these
 
 options:
   --release             release profile
@@ -862,6 +868,17 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
             f.auth_seen().len()
         );
     }
+    // The kernel's own /data test against the host's NBD server: a real boot over the
+    // network (skipped when the run is filtered or has no NIC — it needs both).
+    if verdict == Some(true)
+        && !o.no_net
+        && !o.append.contains("test=")
+        && !o.append.contains("utest=")
+        && let Err(e) = nbdserve::e2e_boot(o)
+    {
+        eprintln!("xtask: NBD-SERVE E2E FAILED: {e}");
+        verdict = Some(false);
+    }
     if !key_problems.is_empty() {
         for p in &key_problems {
             eprintln!("xtask: KEY CHECK FAILED: {p}");
@@ -944,6 +961,7 @@ fn main() -> ExitCode {
         "fstest" => Some(fstest::main(&args[1..])),
         "disk" => Some(disk::main(&args[1..])),
         "image" => Some(image_cmd(&args[1..])),
+        "nbd-serve" => Some(nbdserve::main(&args[1..])),
         "relay" => Some(relay::main(&args[1..])),
         _ => None,
     };
