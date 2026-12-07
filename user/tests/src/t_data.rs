@@ -490,18 +490,21 @@ fn hostile() {
     check_eq!(raw(nr::FILE_TRUNCATE, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
     check_eq!(raw(nr::FILE_WRITE_AT, [rh, byte.as_ptr() as u64, 1, 0, 0, 0]), err(E::ACCESS));
     check_eq!(raw(nr::FILE_SET_TIMES, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
-    // Unused numbers of the range (the secret store's calls follow FILE_SET_TIMES).
+    // The secret store's calls follow FILE_SET_TIMES; 90 and 91 remain unassigned.
     check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
-    for n in [nr::FS_SNAP_DELETE + 1, nr::FS_LAST] {
+    check_eq!(nr::FS_LAST, nr::FS_SNAP_DELETE);
+    for n in [90, 91] {
         check_eq!(raw(n, [0; 6]), err(E::NOSYS));
     }
     for n in [nr::SECRET_READ, nr::SECRET_WRITE, nr::SECRET_REMOVE] {
         check_eq!(raw(n, [0; 6]), err(E::BAD_HANDLE));
     }
     for n in [nr::FS_SNAP_CREATE, nr::FS_SNAP_RESTORE, nr::FS_SNAP_DELETE] {
-        check_eq!(raw(n, [0; 6]), err(E::INVALID));
-        check_eq!(raw_path(n, "bad/name"), err(E::INVALID));
-        check_eq!(raw(n, [1, 4, 0, 0, 0, 0]), err(E::FAULT));
+        check_eq!(raw(n, [0; 6]), err(E::ACCESS));
+        // Authority is checked before touching the name, including malformed handles.
+        for h in [rh, u64::MAX, 1u64 << 32] {
+            check_eq!(raw(n, [h, 1, 4, 0, 0, 0]), err(E::ACCESS));
+        }
     }
     check_eq!(raw(nr::FS_SNAP_LIST, [1, 64, 0, 0, 0, 0]), err(E::FAULT));
     // Path traversal never escapes: `..` above `/` stays at `/`.
@@ -1062,45 +1065,33 @@ fn run_snap(args: &[&str]) -> (i64, String) {
 
 fn snapshots() {
     let Some(d) = test_dir("snap") else { return };
-    let f_inline = path::join(&d, "note.txt");
-    let f_big = path::join(&d, "big.bin");
-    let f_del = path::join(&d, "gone.txt");
-    let f_extra = path::join(&d, "extra.txt");
-
-    let big_orig = pattern(24 * 1024, 7);
-    fs::write(&f_inline, b"original inline").unwrap();
-    fs::write(&f_big, &big_orig).unwrap();
-    fs::write(&f_del, b"keep in snap").unwrap();
-
-    let (code, out) = run_snap(&["create", "t-snap-1"]);
-    check_eq!(code, 0, "snap create failed: {}", out);
-
+    let res = crate::t_polish::resource().expect("init did not lend the suite a resource");
+    check_eq!(res.info().unwrap().rights & rights::MANAGE, 0);
+    let before = fs::snap_list().unwrap();
+    check!(before.iter().all(|s| s.nodes == 0));
+    // The suite's resource has no MANAGE, even though it carries other privileged rights.
+    check_eq!(fs::snap_create(res, "t-snap-1"), Err(Error::ACCESS));
+    check_eq!(fs::snap_restore(res, "t-snap-1"), Err(Error::ACCESS));
+    check_eq!(fs::snap_delete(res, "t-snap-1"), Err(Error::ACCESS));
+    for call in [nr::FS_SNAP_CREATE, nr::FS_SNAP_RESTORE, nr::FS_SNAP_DELETE] {
+        for h in [0, res.raw() as u64] {
+            let name = b"t-snap-1";
+            check_eq!(
+                raw(call, [h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0]),
+                err(E::ACCESS)
+            );
+            // No authority: invalid names and pointers must not change the error.
+            check_eq!(raw(call, [h, 1, 4, 0, 0, 0]), err(E::ACCESS));
+        }
+    }
+    // capture passes no resource to /bin/snap, as with an SSH shell's children.
+    for cmd in ["create", "restore", "delete"] {
+        let (code, out) = run_snap(&[cmd, "t-snap-1"]);
+        check_eq!(code, 1, "snap {}: {}", cmd, out);
+        check!(out.contains("requires a resource with MANAGE"), "{}", out);
+    }
     let (code, out) = run_snap(&["list"]);
     check_eq!(code, 0, "snap list failed: {}", out);
-    check!(out.contains("t-snap-1\t"), "missing snapshot in list: {}", out);
-
-    // Mutate, delete, and add post-snapshot files.
-    fs::write(&f_inline, b"mutated").unwrap();
-    fs::write(&f_big, b"shortened").unwrap();
-    fs::remove_file(&f_del).unwrap();
-    fs::write(&f_extra, b"should vanish").unwrap();
-    fs::sync().unwrap();
-
-    // Restore via /bin/snap and verify original contents.
-    let (code, out) = run_snap(&["restore", "t-snap-1"]);
-    check_eq!(code, 0, "snap restore failed: {}", out);
-
-    check_eq!(fs::read(&f_inline).unwrap(), b"original inline");
-    check_eq!(fs::read(&f_big).unwrap(), big_orig);
-    check_eq!(fs::read(&f_del).unwrap(), b"keep in snap");
-    check!(!fs::exists(&f_extra), "extra file survived restore");
-
-    let (code, out) = run_snap(&["delete", "t-snap-1"]);
-    check_eq!(code, 0, "snap delete failed: {}", out);
-    let (code, out) = run_snap(&["list"]);
-    check_eq!(code, 0);
-    check!(!out.contains("t-snap-1\t"), "deleted snapshot still listed: {}", out);
-
+    check_eq!(fs::snap_list().unwrap(), before);
     fs::remove_dir_all(&d).unwrap();
-    fs::sync().unwrap();
 }

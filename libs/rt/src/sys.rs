@@ -746,12 +746,12 @@ pub fn secret_remove(resource: u32, name: &[u8]) -> Result<u64> {
     ))
 }
 
-pub fn fs_snap_create(name: &str) -> Result<u64> {
+pub fn fs_snap_create(resource: u32, name: &str) -> Result<u64> {
     ret(raw(
         sys::FS_SNAP_CREATE,
+        resource as u64,
         name.as_ptr() as u64,
         name.len() as u64,
-        0,
         0,
         0,
         0,
@@ -770,24 +770,24 @@ pub fn fs_snap_list(buf: &mut [vibe_abi::SnapInfo]) -> Result<u64> {
     ))
 }
 
-pub fn fs_snap_restore(name: &str) -> Result<u64> {
+pub fn fs_snap_restore(resource: u32, name: &str) -> Result<u64> {
     ret(raw(
         sys::FS_SNAP_RESTORE,
+        resource as u64,
         name.as_ptr() as u64,
         name.len() as u64,
-        0,
         0,
         0,
         0,
     ))
 }
 
-pub fn fs_snap_delete(name: &str) -> Result<u64> {
+pub fn fs_snap_delete(resource: u32, name: &str) -> Result<u64> {
     ret(raw(
         sys::FS_SNAP_DELETE,
+        resource as u64,
         name.as_ptr() as u64,
         name.len() as u64,
-        0,
         0,
         0,
         0,

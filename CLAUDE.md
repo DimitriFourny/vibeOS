@@ -165,7 +165,9 @@ userspace).
 - **Filesystem**: read-only system image at `/` (loaded by QEMU `-initrd`, files mapped zero-copy) and the
   persistent `vibe-fs` volume on virtio-blk at `/data` (`kernel/src/fs/disk.rs`; copy-on-write, committed in
   the background, on sync and at power off). A small VFS with a mount table in the kernel. Userspace uses
-  the std-like API in `libs/rt/src/fs.rs`.
+  the std-like API in `libs/rt/src/fs.rs`. Named copy-on-write snapshots cover all of `/data`
+  (`/bin/snap`): create, restore and delete require a resource with `MANAGE` (init, the session,
+  the serial console shell; not SSH shells or `/bin/tests`). Listing names, times and sequences is public.
 - **Secret store** (`kernel/src/fs/secrets.rs`, `vibe_rt::secret`): records in `/data/.secrets`
   (`vibe_abi::fs::SECRETS_DIR` at the root of the data volume). No path-taking call reaches it: every path from
   userspace becomes a `fs::UserPath` (normalised lexically: `.`, `..`, repeated slashes; then the mount that serves
@@ -179,7 +181,8 @@ userspace).
   `SecretKeeper::from_startup` keeps the handle reduced to exactly
   `SECRETS` (it can be neither moved nor duplicated). Not protected: the disk image on the host (no encryption
   at rest), old blocks of a replaced or removed record (copy-on-write, no secure delete), and a kernel without
-  this guard booted on the same disk.
+  this guard booted on the same disk. A removed record survives in every snapshot taken while it existed
+  and comes back on restore.
 - **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): one virtio-net interface plus loopback, IPv4 only (TLS is
   userspace: see TLS below). The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
   time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).

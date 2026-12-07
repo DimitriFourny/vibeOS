@@ -668,12 +668,12 @@ pub fn sync() -> Result<()> {
     raw::sync()
 }
 
-/// Creates a named copy-on-write snapshot of `/data`.
-pub fn snap_create(name: &str) -> Result<()> {
-    sys::fs_snap_create(name).map(drop)
+/// Creates a named copy-on-write snapshot of `/data`; requires a resource with `MANAGE`.
+pub fn snap_create(resource: &Handle, name: &str) -> Result<()> {
+    sys::fs_snap_create(resource.raw(), name).map(drop)
 }
 
-/// Lists all named snapshots on `/data`.
+/// Lists snapshot names, creation times and sequences on `/data` without a capability.
 pub fn snap_list() -> Result<Vec<SnapInfo>> {
     let mut buf = alloc::vec![SnapInfo::empty(); vibe_abi::limits::SNAP_MAX];
     let total = sys::fs_snap_list(&mut buf)? as usize;
@@ -687,14 +687,14 @@ pub fn snap_list() -> Result<Vec<SnapInfo>> {
     Ok(buf)
 }
 
-/// Restores `/data` to the named copy-on-write snapshot (files only).
-pub fn snap_restore(name: &str) -> Result<()> {
-    sys::fs_snap_restore(name).map(drop)
+/// Restores all of `/data`, including settings and secrets; requires a resource with `MANAGE`.
+pub fn snap_restore(resource: &Handle, name: &str) -> Result<()> {
+    sys::fs_snap_restore(resource.raw(), name).map(drop)
 }
 
-/// Deletes the named snapshot on `/data`.
-pub fn snap_delete(name: &str) -> Result<()> {
-    sys::fs_snap_delete(name).map(drop)
+/// Deletes the named snapshot on `/data`; requires a resource with `MANAGE`.
+pub fn snap_delete(resource: &Handle, name: &str) -> Result<()> {
+    sys::fs_snap_delete(resource.raw(), name).map(drop)
 }
 
 /// Maps a whole file read-only for the rest of the process and returns its bytes: zero-copy

@@ -81,18 +81,21 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
             f.node().set_times(t(a[1]), t(a[2])).map(|_| 0)
         }
         sys::FS_SNAP_CREATE => {
-            let name = snap_name(a[0], a[1])?;
+            snap_authority(a[0])?;
+            let name = snap_name(a[1], a[2])?;
             let vol = fs::data_volume().ok_or(Error::NOT_FOUND)?;
             vol.snap_create(&name).map(|_| 0)
         }
         sys::FS_SNAP_LIST => snap_list(a[0], a[1]),
         sys::FS_SNAP_RESTORE => {
-            let name = snap_name(a[0], a[1])?;
+            snap_authority(a[0])?;
+            let name = snap_name(a[1], a[2])?;
             let vol = fs::data_volume().ok_or(Error::NOT_FOUND)?;
             vol.snap_restore(&name).map(|_| 0)
         }
         sys::FS_SNAP_DELETE => {
-            let name = snap_name(a[0], a[1])?;
+            snap_authority(a[0])?;
+            let name = snap_name(a[1], a[2])?;
             let vol = fs::data_volume().ok_or(Error::NOT_FOUND)?;
             vol.snap_delete(&name).map(|_| 0)
         }
@@ -192,6 +195,15 @@ fn secret_target(
     Ok((vol, name))
 }
 
+/// Volume-wide rollback and block pinning need the same authority as power off.
+fn snap_authority(res: u64) -> KResult<()> {
+    let res = u32::try_from(res).map_err(|_| Error::ACCESS)?;
+    proc::current()
+        .get::<Resource>(res, rights::MANAGE)
+        .map(|_| ())
+        .map_err(|_| Error::ACCESS)
+}
+
 fn snap_name(ptr: u64, len: u64) -> KResult<String> {
     let len = len as usize;
     if len == 0 {
@@ -214,7 +226,9 @@ fn snap_list(buf: u64, cap: u64) -> SysResult {
     let list = vol.snap_list()?;
     let n = list.len().min(cap / size_of::<SnapInfo>());
     for (i, item) in list.iter().take(n).enumerate() {
-        write_user(buf + i * size_of::<SnapInfo>(), item)?;
+        let mut info = *item;
+        info.nodes = 0; // The public listing exposes only names, times and sequences.
+        write_user(buf + i * size_of::<SnapInfo>(), &info)?;
     }
     Ok(list.len() as u64)
 }

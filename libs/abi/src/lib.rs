@@ -263,18 +263,23 @@ pub mod sys {
     /// `secret_remove(resource_h, name, name_len) -> 0`. Removes the record and commits the
     /// volume (**blocks**). Errors: `NOT_FOUND`, `READ_ONLY`, `IO`.
     pub const SECRET_REMOVE: u64 = 85;
-    /// `fs_snap_create(name, len) -> 0`. Creates a named copy-on-write snapshot of `/data`.
+    /// `fs_snap_create(resource_h, name, len) -> 0`. Creates a named CoW snapshot of `/data`.
+    /// Requires a `RESOURCE` with `MANAGE`; missing or insufficient authority returns `ACCESS`
+    /// before name validation. Commits the volume (**blocks**).
     pub const FS_SNAP_CREATE: u64 = 86;
-    /// `fs_snap_list(buf: *mut SnapInfo, cap_bytes) -> total_count`. Lists `/data` snapshots.
+    /// `fs_snap_list(buf: *mut SnapInfo, cap_bytes) -> total_count`. Unprivileged: lists only
+    /// snapshot names, creation times and sequence numbers (`SnapInfo::nodes` is zero).
     pub const FS_SNAP_LIST: u64 = 87;
-    /// `fs_snap_restore(name, len) -> 0`. Restores `/data` to the named snapshot.
+    /// `fs_snap_restore(resource_h, name, len) -> 0`. Restores all of `/data`, including
+    /// settings and secret records. Same authority check as `FS_SNAP_CREATE` (**blocks**).
     pub const FS_SNAP_RESTORE: u64 = 88;
-    /// `fs_snap_delete(name, len) -> 0`. Deletes the named snapshot on `/data`.
+    /// `fs_snap_delete(resource_h, name, len) -> 0`. Deletes the named snapshot on `/data`.
+    /// Same authority check as `FS_SNAP_CREATE`; releases unreferenced blocks (**blocks**).
     pub const FS_SNAP_DELETE: u64 = 89;
 
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
-    pub const FS_LAST: u64 = 91;
+    pub const FS_LAST: u64 = 89;
 
     // ---- system -----------------------------------------------------------------------------
     /// `sys_info(topic, buf, len) -> n`. `info::SYSTEM`: fills a `SysInfo`, returns its size.
@@ -1599,6 +1604,7 @@ pub struct StatFs {
 pub struct SnapInfo {
     pub seq: u64,
     pub created: u64,
+    /// Reserved in the userspace listing; always zero.
     pub nodes: u64,
     pub name_len: u32,
     pub _pad: u32,
