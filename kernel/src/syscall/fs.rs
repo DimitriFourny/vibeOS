@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec;
 use core::mem::size_of;
 
-use vibe_abi::{Stat, StatFs, fs as vfs, limits, rights, sys};
+use vibe_abi::{SnapInfo, Stat, StatFs, fs as vfs, limits, rights, sys};
 
 use super::SysResult;
 use crate::fs::{self, File, ops, secrets};
@@ -19,6 +19,8 @@ use crate::proc;
 unsafe impl Pod for Stat {}
 // SAFETY: as above.
 unsafe impl Pod for StatFs {}
+// SAFETY: as above.
+unsafe impl Pod for SnapInfo {}
 
 /// Bytes moved per filesystem call by the read/write syscalls: big enough for vibe-fs to do
 /// direct multi-block I/O, small enough that one call holds a volume's lock only briefly.
@@ -77,6 +79,22 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
                 v => Some(v),
             };
             f.node().set_times(t(a[1]), t(a[2])).map(|_| 0)
+        }
+        sys::FS_SNAP_CREATE => {
+            let name = snap_name(a[0], a[1])?;
+            let vol = fs::data_volume().ok_or(Error::NOT_FOUND)?;
+            vol.snap_create(&name).map(|_| 0)
+        }
+        sys::FS_SNAP_LIST => snap_list(a[0], a[1]),
+        sys::FS_SNAP_RESTORE => {
+            let name = snap_name(a[0], a[1])?;
+            let vol = fs::data_volume().ok_or(Error::NOT_FOUND)?;
+            vol.snap_restore(&name).map(|_| 0)
+        }
+        sys::FS_SNAP_DELETE => {
+            let name = snap_name(a[0], a[1])?;
+            let vol = fs::data_volume().ok_or(Error::NOT_FOUND)?;
+            vol.snap_delete(&name).map(|_| 0)
         }
         _ => Err(Error::NOSYS),
     }
@@ -172,6 +190,33 @@ fn secret_target(
     let name = String::from_utf8(v).map_err(|_| Error::INVALID)?;
     let vol = fs::secret_volume().ok_or(Error::NOT_FOUND)?;
     Ok((vol, name))
+}
+
+fn snap_name(ptr: u64, len: u64) -> KResult<String> {
+    let len = len as usize;
+    if len == 0 {
+        return Err(Error::INVALID);
+    }
+    if len > limits::SNAP_NAME_MAX {
+        return Err(Error::NAME_TOO_LONG);
+    }
+    let v = copy_vec_from_user(ptr as usize, len, limits::SNAP_NAME_MAX)?;
+    if !vfs::valid_snap_name(&v) {
+        return Err(Error::INVALID);
+    }
+    String::from_utf8(v).map_err(|_| Error::INVALID)
+}
+
+fn snap_list(buf: u64, cap: u64) -> SysResult {
+    let (buf, cap) = (buf as usize, cap as usize);
+    check_range(buf, cap)?;
+    let vol = fs::data_volume().ok_or(Error::NOT_FOUND)?;
+    let list = vol.snap_list()?;
+    let n = list.len().min(cap / size_of::<SnapInfo>());
+    for (i, item) in list.iter().take(n).enumerate() {
+        write_user(buf + i * size_of::<SnapInfo>(), item)?;
+    }
+    Ok(list.len() as u64)
 }
 
 fn secret_read(res: u64, name: u64, len: u64, buf: u64, cap: u64) -> SysResult {

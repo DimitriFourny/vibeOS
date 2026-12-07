@@ -172,6 +172,47 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
 
+        if r.nodes != self.nodes {
+            let found = r.nodes;
+            err(&mut r, format!("node count {} recorded, {found} found", self.nodes));
+        }
+
+        // Snapshot trees and pinned block set.
+        let mut expected_pinned = vec![0u64; total.div_ceil(64) as usize];
+        let mut snap_ok = true;
+        for s in self.snaps.clone() {
+            if s.seq > self.seq {
+                err(&mut r, format!("snapshot '{}' seq {} > live {}", s.to_info().name(), s.seq, self.seq));
+                snap_ok = false;
+                continue;
+            }
+            let mut snap_refs = vec![0u64; total.div_ceil(64) as usize];
+            match self.walk_tree_refs(s.root, s.root_level as usize, s.seq, s.nodes, &mut snap_refs) {
+                Ok(()) => {
+                    for (dst, &src) in expected_pinned.iter_mut().zip(snap_refs.iter()) {
+                        *dst |= src;
+                    }
+                    for (dst, &src) in refs.iter_mut().zip(snap_refs.iter()) {
+                        *dst |= src;
+                    }
+                }
+                Err(Error::Corrupt) => {
+                    err(&mut r, format!("snapshot '{}' tree invalid", s.to_info().name()));
+                    snap_ok = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if snap_ok {
+            if self.snaps.is_empty() {
+                if !self.snap_pinned.is_empty() {
+                    err(&mut r, String::from("snap_pinned non-empty with no snapshots"));
+                }
+            } else if self.snap_pinned != expected_pinned {
+                err(&mut r, String::from("snap_pinned does not match snapshot union"));
+            }
+        }
+
         // Space map.
         let pending: BTreeSet<u64> = self.space.pending.iter().flat_map(|&(s, l)| s..s + l).collect();
         let mut used = 0;
@@ -189,10 +230,6 @@ impl<D: BlockDevice> Fs<D> {
             err(&mut r, format!("used count {} != bitmap {}", self.space.used, used));
         }
         r.used_blocks = used;
-        if r.nodes != self.nodes {
-            let found = r.nodes;
-            err(&mut r, format!("node count {} recorded, {found} found", self.nodes));
-        }
 
         // Inodes.
         let mut named: BTreeMap<Ino, Vec<&Dent>> = BTreeMap::new();

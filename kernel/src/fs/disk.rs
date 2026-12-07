@@ -37,7 +37,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use vibe_abi::{DirEntry, Stat, StatFs, fs as vfs, limits};
+use vibe_abi::{DirEntry, SnapInfo, Stat, StatFs, fs as vfs, limits};
 use vibe_fs::{FormatOptions, Fs, Ino, Kind, MountOptions, Probe, ROOT_INO};
 
 use super::fairlock::{FairGuard, FairMutex};
@@ -471,6 +471,43 @@ impl FileSystem for DiskFs {
         put_name(&mut s.name, &self.label);
         Ok(s)
     }
+
+    fn snap_create(&self, name: &str) -> KResult<SnapInfo> {
+        let s = self.op_mut(|fs| fs.snapshot_create(name))?;
+        self.due.store(0, Ordering::Release);
+        info!("fs: {}: created snapshot '{}'", self.label, name);
+        Ok(to_snap_info(&s))
+    }
+
+    fn snap_list(&self) -> KResult<Vec<SnapInfo>> {
+        self.op(|fs| Ok(fs.snapshot_list().iter().map(to_snap_info).collect()))
+    }
+
+    fn snap_restore(&self, name: &str) -> KResult<()> {
+        self.op_mut(|fs| fs.snapshot_restore(name))?;
+        self.due.store(0, Ordering::Release);
+        info!("fs: {}: restored snapshot '{}'", self.label, name);
+        Ok(())
+    }
+
+    fn snap_delete(&self, name: &str) -> KResult<()> {
+        self.op_mut(|fs| fs.snapshot_delete(name))?;
+        self.due.store(0, Ordering::Release);
+        info!("fs: {}: deleted snapshot '{}'", self.label, name);
+        Ok(())
+    }
+}
+
+fn to_snap_info(s: &vibe_fs::SnapshotInfo) -> SnapInfo {
+    let mut out = SnapInfo::empty();
+    out.seq = s.seq;
+    out.created = s.created;
+    out.nodes = s.nodes;
+    let bytes = s.name().as_bytes();
+    let n = bytes.len().min(limits::SNAP_NAME_MAX);
+    out.name_len = n as u32;
+    out.name[..n].copy_from_slice(&bytes[..n]);
+    out
 }
 
 fn lookup_path(fs: &mut Fs<KDev>, comps: &[&str]) -> vibe_fs::Result<Ino> {

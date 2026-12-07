@@ -257,6 +257,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "snap"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "sort"
 version = "0.1.0"
 dependencies = [

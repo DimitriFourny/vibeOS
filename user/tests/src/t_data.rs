@@ -67,6 +67,10 @@ pub static TESTS: &[Test] = &[
         name: "data::fairness",
         f: fairness,
     },
+    Test {
+        name: "data::snapshots",
+        f: snapshots,
+    },
 ];
 
 /// A fresh, empty test directory `/data/t-<name>`, or `None` without `/data`.
@@ -488,12 +492,18 @@ fn hostile() {
     check_eq!(raw(nr::FILE_SET_TIMES, [rh, 0, 0, 0, 0, 0]), err(E::ACCESS));
     // Unused numbers of the range (the secret store's calls follow FILE_SET_TIMES).
     check_eq!(nr::SECRET_READ, nr::FILE_SET_TIMES + 1);
-    for n in [nr::SECRET_REMOVE + 1, nr::FS_LAST] {
+    for n in [nr::FS_SNAP_DELETE + 1, nr::FS_LAST] {
         check_eq!(raw(n, [0; 6]), err(E::NOSYS));
     }
     for n in [nr::SECRET_READ, nr::SECRET_WRITE, nr::SECRET_REMOVE] {
         check_eq!(raw(n, [0; 6]), err(E::BAD_HANDLE));
     }
+    for n in [nr::FS_SNAP_CREATE, nr::FS_SNAP_RESTORE, nr::FS_SNAP_DELETE] {
+        check_eq!(raw(n, [0; 6]), err(E::INVALID));
+        check_eq!(raw_path(n, "bad/name"), err(E::INVALID));
+        check_eq!(raw(n, [1, 4, 0, 0, 0, 0]), err(E::FAULT));
+    }
+    check_eq!(raw(nr::FS_SNAP_LIST, [1, 64, 0, 0, 0, 0]), err(E::FAULT));
     // Path traversal never escapes: `..` above `/` stays at `/`.
     check!(File::open("/data/../../../../bin/init").is_ok());
     check_eq!(
@@ -1031,4 +1041,66 @@ fn fairness() {
     );
     check!(worst < 150_000, "starved for {} us", worst);
     fs::remove_dir_all(&d).unwrap();
+}
+
+fn run_snap(args: &[&str]) -> (i64, String) {
+    let mut cmd = vibe_rt::process::Command::new("/bin/snap");
+    for a in args {
+        cmd = cmd.arg(a);
+    }
+    let c = vibe_rt::session::capture(
+        cmd,
+        b"",
+        64 * 1024,
+        Some(Instant::after(vibe_rt::time::Duration::from_secs(30))),
+    )
+    .unwrap();
+    check!(!c.timed_out, "snap {:?} timed out", args);
+    let out = String::from_utf8_lossy(&c.output).into_owned();
+    (c.code, out)
+}
+
+fn snapshots() {
+    let Some(d) = test_dir("snap") else { return };
+    let f_inline = path::join(&d, "note.txt");
+    let f_big = path::join(&d, "big.bin");
+    let f_del = path::join(&d, "gone.txt");
+    let f_extra = path::join(&d, "extra.txt");
+
+    let big_orig = pattern(24 * 1024, 7);
+    fs::write(&f_inline, b"original inline").unwrap();
+    fs::write(&f_big, &big_orig).unwrap();
+    fs::write(&f_del, b"keep in snap").unwrap();
+
+    let (code, out) = run_snap(&["create", "t-snap-1"]);
+    check_eq!(code, 0, "snap create failed: {}", out);
+
+    let (code, out) = run_snap(&["list"]);
+    check_eq!(code, 0, "snap list failed: {}", out);
+    check!(out.contains("t-snap-1\t"), "missing snapshot in list: {}", out);
+
+    // Mutate, delete, and add post-snapshot files.
+    fs::write(&f_inline, b"mutated").unwrap();
+    fs::write(&f_big, b"shortened").unwrap();
+    fs::remove_file(&f_del).unwrap();
+    fs::write(&f_extra, b"should vanish").unwrap();
+    fs::sync().unwrap();
+
+    // Restore via /bin/snap and verify original contents.
+    let (code, out) = run_snap(&["restore", "t-snap-1"]);
+    check_eq!(code, 0, "snap restore failed: {}", out);
+
+    check_eq!(fs::read(&f_inline).unwrap(), b"original inline");
+    check_eq!(fs::read(&f_big).unwrap(), big_orig);
+    check_eq!(fs::read(&f_del).unwrap(), b"keep in snap");
+    check!(!fs::exists(&f_extra), "extra file survived restore");
+
+    let (code, out) = run_snap(&["delete", "t-snap-1"]);
+    check_eq!(code, 0, "snap delete failed: {}", out);
+    let (code, out) = run_snap(&["list"]);
+    check_eq!(code, 0);
+    check!(!out.contains("t-snap-1\t"), "deleted snapshot still listed: {}", out);
+
+    fs::remove_dir_all(&d).unwrap();
+    fs::sync().unwrap();
 }

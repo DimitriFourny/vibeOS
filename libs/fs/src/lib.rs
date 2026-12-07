@@ -178,6 +178,7 @@ mod fsck;
 mod layout;
 mod mem;
 mod node;
+mod snap;
 mod space;
 mod tree;
 
@@ -198,10 +199,49 @@ pub const BLOCK_SIZE: usize = 4096;
 pub(crate) const BS: usize = BLOCK_SIZE;
 /// Longest file name in bytes (UTF-8).
 pub const NAME_MAX: usize = 255;
+/// Maximum snapshot name length in bytes.
+pub const SNAP_NAME_MAX: usize = 32;
+/// Maximum number of named snapshots stored in the superblock.
+pub const MAX_SNAPSHOTS: usize = 32;
 /// Files of at most this many bytes are stored inline in the metadata tree.
 pub const INLINE_MAX: usize = 1024;
 /// Inode number of the root directory.
 pub const ROOT_INO: Ino = 1;
+
+/// Metadata of one named copy-on-write snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// Commit sequence number captured by the snapshot.
+    pub seq: u64,
+    /// Creation time (caller's clock, nanoseconds).
+    pub created: u64,
+    /// Metadata tree root block of the snapshot.
+    pub root: u64,
+    /// Number of metadata tree nodes in the snapshot.
+    pub nodes: u64,
+    name_len: u8,
+    name: [u8; SNAP_NAME_MAX],
+}
+
+impl SnapshotInfo {
+    pub(crate) fn new(name: &[u8], seq: u64, created: u64, root: u64, nodes: u64) -> SnapshotInfo {
+        let mut out = SnapshotInfo {
+            seq,
+            created,
+            root,
+            nodes,
+            name_len: name.len() as u8,
+            name: [0; SNAP_NAME_MAX],
+        };
+        out.name[..name.len()].copy_from_slice(name);
+        out
+    }
+
+    /// Snapshot name (validated ASCII).
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
+    }
+}
 
 /// Inode number. Never reused within a volume.
 pub type Ino = u64;
