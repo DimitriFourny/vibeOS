@@ -95,6 +95,18 @@ serial traffic with ECM traffic in parallel, unplug/replug, suspend/resume and
 repeated configuration changes. No hardware binding or throughput is inferred from
 descriptor tests alone.
 
+#### P-03d: PCIe/Wi-Fi power policy
+
+On n61, PCIe/Wi-Fi is disabled by default because no Wi-Fi driver consumes the
+enumerated BCM4345 device. Use `pcie=on` for bring-up; `pcie=off` is explicit and
+logs `apple-pcie: disabled (pcie=off)`. The driver leaves firmware-owned PMGR
+domains unchanged because this tree does not establish a safe power-down protocol,
+but asserts the DT-described Wi-Fi `device-wake-gpios` and PCIe port
+`reset-gpios` when available. To verify on a phone, capture the `sn2400`/`bq27540`
+battery-current log lines for the same idle workload with `pcie=on` and
+`pcie=off`, after allowing several minutes for the readings to settle; compare
+the median current and record temperature, screen state, and USB connection.
+
 ## Build & Boot (via `m1n1` / `orchard`)
 Place your privately extracted `n61-fwstart.z2fw` in `local-firmware/apple/n61-fwstart.z2fw` (gitignored, never committed), then:
 ```bash
