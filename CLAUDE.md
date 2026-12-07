@@ -78,8 +78,8 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
                              ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
                              text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
                              diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
-                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and installed
-                             as /bin/<name> in the system image
+                             agent), sshd (the SSH server), irqtop (live IRQ and wake-up view), tests, gfxdemo;
+                             every crate here is built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 

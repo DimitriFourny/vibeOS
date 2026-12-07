@@ -5,15 +5,18 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use vibe_rt::abi::{
-    self, HandleInfo, WaitItem, err as E, info, limits, obj, rights, signals, sys as nr,
+    self, HandleInfo, IRQ_CPUS_MAX, IRQ_NAME_MAX, IRQ_STATS_MAX, IrqStats, WaitItem, err as E,
+    info, limits, obj, rights, signals, sys as nr,
 };
 use vibe_rt::channel::Channel;
 use vibe_rt::handle::{wait_item, wait_many};
+use vibe_rt::process::{self, Command};
+use vibe_rt::session::capture;
 use vibe_rt::sync::{Condvar, Mutex};
 use vibe_rt::sysinfo::{self, Timer};
 use vibe_rt::time::{Duration, Instant};
 use vibe_rt::vmo::Vmo;
-use vibe_rt::{AsHandle, Error, process, sys, thread};
+use vibe_rt::{AsHandle, Error, sys, thread};
 
 use crate::{Test, check, check_eq, err, raw};
 
@@ -73,6 +76,10 @@ pub static TESTS: &[Test] = &[
     Test {
         name: "basic::sysinfo",
         f: sysinfo_test,
+    },
+    Test {
+        name: "basic::irq_stats",
+        f: irq_stats_test,
     },
     Test {
         name: "basic::cpu_accounting",
@@ -586,6 +593,72 @@ fn sysinfo_test() {
     );
     // Zero-length list query returns the count without writing.
     check!(sys::sys_info(info::PROCESSES, core::ptr::null_mut(), 0).unwrap() >= 2);
+}
+
+fn read_irq_stats() -> IrqStats {
+    let mut s = IrqStats::zeroed();
+    let got = sys::sys_info(
+        info::IRQ_STATS,
+        (&mut s as *mut IrqStats).cast::<u8>(),
+        core::mem::size_of::<IrqStats>(),
+    )
+    .unwrap();
+    check_eq!(got as usize, core::mem::size_of::<IrqStats>());
+    s
+}
+
+fn find_timer_count(s: &IrqStats) -> Option<u64> {
+    let n = (s.irq_count as usize).min(IRQ_STATS_MAX);
+    s.irqs[..n].iter().find_map(|e| {
+        let len = (e.name_len as usize).min(IRQ_NAME_MAX);
+        (&e.name[..len] == b"timer").then_some(e.count)
+    })
+}
+
+fn irq_stats_test() {
+    check_eq!(
+        sys::sys_info(info::IRQ_STATS, core::ptr::null_mut(), 1),
+        Err(Error::BUFFER_TOO_SMALL)
+    );
+    check_eq!(
+        sys::sys_info(
+            info::IRQ_STATS,
+            core::ptr::null_mut(),
+            core::mem::size_of::<IrqStats>(),
+        ),
+        Err(Error::FAULT)
+    );
+
+    let a = read_irq_stats();
+    check!(a.cpu_count >= 1 && (a.cpu_count as usize) <= IRQ_CPUS_MAX);
+    check!((a.irq_count as usize) <= IRQ_STATS_MAX);
+    let ta = find_timer_count(&a).expect("timer entry missing in IRQ_STATS");
+    check!(ta > 0);
+
+    thread::sleep(Duration::from_millis(50));
+
+    let b = read_irq_stats();
+    check!(b.uptime_ns > a.uptime_ns);
+    let tb = find_timer_count(&b).expect("timer entry missing after sleep");
+    check!(tb > ta, "timer IRQ did not grow: before={ta}, after={tb}");
+    let cpus = (b.cpu_count as usize).min(IRQ_CPUS_MAX);
+    let cpu_tmr_a: u64 = a.cpus[..cpus].iter().map(|c| c.timer_irqs).sum();
+    let cpu_tmr_b: u64 = b.cpus[..cpus].iter().map(|c| c.timer_irqs).sum();
+    check!(cpu_tmr_b > cpu_tmr_a);
+
+    let c = capture(
+        Command::new("/bin/irqtop").arg("-1"),
+        b"",
+        64 * 1024,
+        Some(Instant::after(Duration::from_secs(10))),
+    )
+    .unwrap();
+    check!(!c.timed_out && c.code == 0, "irqtop -1 exited {}", c.code);
+    let out = core::str::from_utf8(&c.output).unwrap();
+    check!(out.contains("CPU") && out.contains("timer"), "{out:?}");
+    for line in out.lines() {
+        check!(line.len() <= 40, "line exceeds 40 cols ({}): {line:?}", line.len());
+    }
 }
 
 fn poweroff_denied() {
