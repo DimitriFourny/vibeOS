@@ -1,9 +1,7 @@
-//! [`Theme`]: colours, metrics and fonts, with the vibeOS light and dark presets.
+//! [`Theme`]: colours, metrics and fonts, with the Femboy OS purple visual language.
 //!
-//! The vibeOS look ("Lagoon"): calm cool-grey neutrals with a faint green cast, one deep teal
-//! accent, soft 6 px control corners, hairline borders, and focus shown as a two-pixel accent
-//! ring with a one-pixel gap around the control. Selected rows carry a small accent bar on
-//! their leading edge.
+//! Femboy OS supports two polished appearances: a bright white/purple mode and a deep
+//! black/purple mode. Both share the same typography, spacing and purple identity.
 
 use alloc::boxed::Box;
 
@@ -172,8 +170,8 @@ impl Default for Scale {
     }
 }
 
-/// Visual parameters of the toolkit. Build one with [`Theme::light`] or [`Theme::dark`] and
-/// tweak fields freely; apply changes with [`Ui::set_theme`](crate::Ui::set_theme).
+/// Visual parameters of the toolkit. Femboy OS keeps the same purple identity in both
+/// appearances while allowing the surfaces and contrast to switch between light and dark.
 ///
 /// The metric fields are physical pixels at [`Theme::scale`]: [`Theme::light`] /
 /// [`Theme::dark`] give the 100 % look and [`Theme::scaled`] derives every metric (font sizes
@@ -214,10 +212,10 @@ pub struct Theme {
     pub icon_size: i32,
 }
 
-/// The vibeOS teal accent (light variant).
-pub const ACCENT_LIGHT: Color = Color::hex(0x0C877C);
-/// The vibeOS teal accent (dark variant).
-pub const ACCENT_DARK: Color = Color::hex(0x2EBBAA);
+/// Femboy OS purple accent used by compatibility code.
+pub const ACCENT_LIGHT: Color = Color::hex(0x8B5CF6);
+/// Femboy OS bright purple accent.
+pub const ACCENT_DARK: Color = Color::hex(0xA78BFA);
 
 impl Theme {
     fn metrics(dark: bool, colors: Palette, fonts: Fonts) -> Theme {
@@ -228,15 +226,15 @@ impl Theme {
             fonts,
             font_size: 14.0,
             small_size: 12.5,
-            heading_size: 15.5,
-            title_size: 24.0,
+            heading_size: 16.0,
+            title_size: 26.0,
             mono_size: 13.0,
-            radius: 6.0,
-            radius_large: 10.0,
-            control_height: 32,
-            row_height: 30,
-            spacing: 8,
-            control_padding: 14,
+            radius: 8.0,
+            radius_large: 12.0,
+            control_height: 34,
+            row_height: 32,
+            spacing: 10,
+            control_padding: 15,
             icon_size: 16,
         }
     }
@@ -280,73 +278,71 @@ impl Theme {
         self.scale.line()
     }
 
-    /// The light preset.
+    /// The Femboy OS white-and-purple preset.
     pub fn light(fonts: Fonts) -> Theme {
-        let accent = ACCENT_LIGHT;
         let colors = Palette {
-            bg: Color::hex(0xF3F5F5),
+            bg: Color::hex(0xFAF8FF),
             surface: Color::hex(0xFFFFFF),
-            chrome: Color::hex(0xEAEEEE),
+            chrome: Color::hex(0xF3EFFA),
             input: Color::hex(0xFFFFFF),
-            control: Color::hex(0xE6EAEA),
-            control_hover: Color::hex(0xDCE1E1),
-            control_pressed: Color::hex(0xD0D6D6),
-            border: Color::hex(0xDCE1E1),
-            border_strong: Color::hex(0xA8B3B3),
-            text: Color::hex(0x172022),
-            text_dim: Color::hex(0x5E6C6D),
-            text_disabled: Color::hex(0xA5AEAE),
-            accent,
-            accent_hover: Color::hex(0x0A796F),
-            accent_pressed: Color::hex(0x086960),
+            control: Color::hex(0xF0EBF7),
+            control_hover: Color::hex(0xE8DFF5),
+            control_pressed: Color::hex(0xDDD0EF),
+            border: Color::hex(0xDDD5E8),
+            border_strong: Color::hex(0xB9A8D0),
+            text: Color::hex(0x211A2B),
+            text_dim: Color::hex(0x6E647A),
+            text_disabled: Color::hex(0xAAA1B4),
+            accent: ACCENT_LIGHT,
+            accent_hover: Color::hex(0x7C3AED),
+            accent_pressed: Color::hex(0x6D28D9),
             on_accent: Color::WHITE,
-            accent_soft: Color::hex(0xDCEFEC),
-            danger: Color::hex(0xC9354F),
-            danger_hover: Color::hex(0xB32C45),
+            accent_soft: Color::hex(0xEDE4FF),
+            danger: Color::hex(0xC83B70),
+            danger_hover: Color::hex(0xB12F61),
             on_danger: Color::WHITE,
-            success: Color::hex(0x2D9A58),
-            warning: Color::hex(0xCF8418),
-            hover: Color::rgba(20, 40, 40, 14),
-            pressed: Color::rgba(20, 40, 40, 28),
-            shadow: Color::rgba(10, 30, 30, 60),
-            scrollbar: Color::rgba(30, 45, 46, 90),
-            tooltip: Color::hex(0x243032),
-            on_tooltip: Color::hex(0xF0F4F4),
+            success: Color::hex(0x2F9B68),
+            warning: Color::hex(0xA96E00),
+            hover: Color::rgba(139, 92, 246, 20),
+            pressed: Color::rgba(139, 92, 246, 32),
+            shadow: Color::rgba(39, 20, 61, 55),
+            scrollbar: Color::rgba(139, 92, 246, 105),
+            tooltip: Color::hex(0x2A2136),
+            on_tooltip: Color::hex(0xFFFFFF),
         };
         Theme::metrics(false, colors, fonts)
     }
-
-    /// The dark preset.
+    /// The Femboy OS black-and-purple preset.
     pub fn dark(fonts: Fonts) -> Theme {
         let colors = Palette {
-            bg: Color::hex(0x161B1C),
-            surface: Color::hex(0x1D2324),
-            chrome: Color::hex(0x1A2021),
-            input: Color::hex(0x111617),
-            control: Color::hex(0x293132),
-            control_hover: Color::hex(0x313A3B),
-            control_pressed: Color::hex(0x384243),
-            border: Color::hex(0x2C3435),
-            border_strong: Color::hex(0x485354),
-            text: Color::hex(0xE3E9E9),
-            text_dim: Color::hex(0x92A0A0),
-            text_disabled: Color::hex(0x56615F),
+            bg: Color::hex(0x09070D),
+            surface: Color::hex(0x100C18),
+            chrome: Color::hex(0x0D0A12),
+            input: Color::hex(0x0B0910),
+            control: Color::hex(0x171022),
+            control_hover: Color::hex(0x211631),
+            control_pressed: Color::hex(0x2A1B3E),
+            border: Color::hex(0x2A2038),
+            border_strong: Color::hex(0x4A3766),
+            text: Color::hex(0xF5F3FF),
+            text_dim: Color::hex(0xA8A3B5),
+            text_disabled: Color::hex(0x5F596B),
             accent: ACCENT_DARK,
-            accent_hover: Color::hex(0x45C8B8),
-            accent_pressed: Color::hex(0x26A091),
-            on_accent: Color::hex(0x04201D),
-            accent_soft: Color::hex(0x173D3A),
-            danger: Color::hex(0xE0566E),
-            danger_hover: Color::hex(0xE86F84),
-            on_danger: Color::hex(0x2A0710),
-            success: Color::hex(0x47B874),
-            warning: Color::hex(0xE39B33),
-            hover: Color::rgba(220, 240, 240, 14),
-            pressed: Color::rgba(220, 240, 240, 26),
-            shadow: Color::rgba(0, 0, 0, 120),
-            scrollbar: Color::rgba(220, 235, 235, 80),
-            tooltip: Color::hex(0xDCE4E4),
-            on_tooltip: Color::hex(0x172022),
+            accent_hover: Color::hex(0xC4B5FD),
+            accent_pressed: Color::hex(0x8B5CF6),
+            on_accent: Color::hex(0x0B0810),
+            accent_soft: Color::hex(0x261642),
+            danger: Color::hex(0xE0568A),
+            danger_hover: Color::hex(0xF06AA0),
+            on_danger: Color::hex(0x220912),
+            success: Color::hex(0x58C98B),
+            warning: Color::hex(0xD9A441),
+            hover: Color::rgba(167, 139, 250, 18),
+            pressed: Color::rgba(167, 139, 250, 30),
+            shadow: Color::rgba(0, 0, 0, 150),
+            scrollbar: Color::rgba(167, 139, 250, 100),
+            tooltip: Color::hex(0x1B1428),
+            on_tooltip: Color::hex(0xF5F3FF),
         };
         Theme::metrics(true, colors, fonts)
     }

@@ -143,7 +143,7 @@ fn controls_page(b: &mut Builder<'_, Msg>, w: &mut Widgets) -> WidgetId {
             .on_select(Msg::Segment);
         b.row().spacing(8).children(|b| {
             b.label("Dropdown");
-            b.dropdown(&["Lagoon", "Ember", "Iris", "Moss", "Graphite"], 0)
+            b.dropdown(&["Femboy", "Midnight", "Iris", "Violet", "Graphite"], 0)
                 .width(160)
                 .on_select(Msg::Dropdown);
         });

@@ -1,5 +1,5 @@
-//! The desktop's look: colours and metrics of window frames, panel and overlays (derived
-//! from the vibe-ui "Lagoon" theme), the procedural wallpaper, and small geometry helpers.
+//! The Femboy OS desktop look: deep black surfaces, restrained purple accents, floating panels,
+//! and a subtle black-and-purple procedural wallpaper.
 
 use vibe_gfx::{Canvas, Color, GradientStop, LinearGradient, Path, Point, Rect, Size, Surface};
 use vibe_ui::{Fonts, Scale, Theme};
@@ -60,63 +60,39 @@ pub(crate) const PANEL_RESERVE: i32 = PANEL_H + 2 * PANEL_MARGIN;
 
 impl Look {
     pub fn new(fonts: Fonts, dark: bool, s: Scale) -> Look {
-        let ui = if dark { Theme::dark(fonts) } else { Theme::light(fonts) }.scaled(s);
+        // Keep the Femboy OS identity consistent while honoring the selected appearance.
+        let ui = if dark {
+            Theme::dark(fonts).scaled(s)
+        } else {
+            Theme::light(fonts).scaled(s)
+        };
         let c = &ui.colors;
         let (title_h, radius, line, reach) = (s.px(TITLE_H), s.px(RADIUS), s.line(), s.px(SHADOW_REACH));
-        if dark {
-            Look {
-                ui,
-                dark,
-                s,
-                title_h,
-                radius,
-                line,
-                reach,
-                border: Color::rgba(160, 200, 200, 40),
-                title_bg: Color::hex(0x222A2C),
-                title_bg_idle: Color::hex(0x1A2022),
-                title_fg: c.text,
-                title_fg_idle: Color::hex(0x7C8A8B),
-                title_sep: Color::rgba(0, 0, 0, 90),
-                content_bg: c.bg,
-                shadow_focus: Color::rgba(0, 0, 0, 150),
-                shadow_idle: Color::rgba(0, 0, 0, 100),
-                btn_hover: Color::rgba(220, 240, 240, 22),
-                btn_press: Color::rgba(220, 240, 240, 40),
-                panel_bg: Color::rgba(22, 29, 31, 214),
-                panel_border: Color::rgba(170, 210, 210, 34),
-                panel_shadow: Color::rgba(0, 0, 0, 110),
-                popup_bg: Color::hex(0x1E2527),
-                popup_border: Color::rgba(170, 210, 210, 36),
-                popup_shadow: Color::rgba(0, 0, 0, 150),
-            }
-        } else {
-            Look {
-                ui,
-                dark,
-                s,
-                title_h,
-                radius,
-                line,
-                reach,
-                border: Color::rgba(20, 50, 52, 46),
-                title_bg: Color::hex(0xFCFDFD),
-                title_bg_idle: Color::hex(0xEEF1F1),
-                title_fg: c.text,
-                title_fg_idle: Color::hex(0x7D8A8B),
-                title_sep: Color::rgba(20, 50, 52, 26),
-                content_bg: c.bg,
-                shadow_focus: Color::rgba(8, 36, 40, 112),
-                shadow_idle: Color::rgba(8, 36, 40, 64),
-                btn_hover: Color::rgba(20, 40, 40, 16),
-                btn_press: Color::rgba(20, 40, 40, 32),
-                panel_bg: Color::rgba(250, 252, 252, 206),
-                panel_border: Color::rgba(255, 255, 255, 150),
-                panel_shadow: Color::rgba(8, 36, 40, 60),
-                popup_bg: Color::hex(0xFDFEFE),
-                popup_border: Color::rgba(20, 50, 52, 30),
-                popup_shadow: Color::rgba(8, 36, 40, 90),
-            }
+        Look {
+            ui,
+            dark,
+            s,
+            title_h,
+            radius,
+            line,
+            reach,
+            border: c.border_strong.fade(if dark { 42 } else { 110 }),
+            title_bg: c.chrome,
+            title_bg_idle: c.surface,
+            title_fg: c.text,
+            title_fg_idle: c.text_dim,
+            title_sep: c.accent.fade(if dark { 55 } else { 85 }),
+            content_bg: c.bg,
+            shadow_focus: c.shadow,
+            shadow_idle: c.shadow.fade(if dark { 82 } else { 58 }),
+            btn_hover: c.hover,
+            btn_press: c.pressed,
+            panel_bg: c.chrome.fade(if dark { 238 } else { 248 }),
+            panel_border: c.border_strong.fade(if dark { 52 } else { 105 }),
+            panel_shadow: c.shadow.fade(if dark { 145 } else { 55 }),
+            popup_bg: c.surface,
+            popup_border: c.border_strong.fade(if dark { 58 } else { 110 }),
+            popup_shadow: c.shadow.fade(if dark { 180 } else { 65 }),
         }
     }
 
@@ -283,41 +259,46 @@ fn dither_px(p: u32, inc: u32) -> u32 {
     0xFF00_0000 | (t + (inc & !(full >> 7)))
 }
 
-/// Renders the "Lagoon" wallpaper: a calm vertical gradient, soft light glows and layered
-/// translucent swells, dithered against banding. Deterministic for a given size and theme.
+/// Renders the Femboy OS wallpaper in the selected appearance: white/purple for light mode,
+/// black/purple for dark mode.
 pub(crate) fn wallpaper(size: Size, dark: bool) -> Surface<'static> {
     let mut s = Surface::new(size.w, size.h);
     let (w, h) = (size.w as f32, size.h as f32);
     let full = Rect::new(0, 0, size.w, size.h);
-    if dark {
-        let stops = [
-            GradientStop::new(0.0, Color::hex(0x0D2830)),
-            GradientStop::new(0.55, Color::hex(0x0A1D24)),
-            GradientStop::new(1.0, Color::hex(0x07141A)),
-        ];
-        s.canvas().fill_gradient(full, &LinearGradient::vertical(full, &stops));
-        glow(&mut s, w * 0.18, h * 0.86, w * 0.55, h * 0.55, Color::rgba(30, 150, 136, 120));
-        glow(&mut s, w * 0.86, h * 0.12, w * 0.5, h * 0.6, Color::rgba(40, 80, 150, 100));
-        glow(&mut s, w * 0.62, h * 0.62, w * 0.35, h * 0.3, Color::rgba(46, 187, 170, 40));
-        let mut c = s.canvas();
-        wave(&mut c, size, h * 0.64, h * 0.035, 0.0, h * 0.5, Color::rgba(46, 187, 170, 18));
-        wave(&mut c, size, h * 0.74, h * 0.03, 2.3, h * 0.4, Color::rgba(46, 187, 170, 22));
-        wave(&mut c, size, h * 0.85, h * 0.025, 4.1, h * 0.3, Color::rgba(4, 16, 22, 90));
+    let stops = if dark {
+        [
+            GradientStop::new(0.0, Color::hex(0x0D0914)),
+            GradientStop::new(0.52, Color::hex(0x09070D)),
+            GradientStop::new(1.0, Color::hex(0x050408)),
+        ]
     } else {
-        let stops = [
-            GradientStop::new(0.0, Color::hex(0xD8EDF0)),
-            GradientStop::new(0.6, Color::hex(0xCDE6E3)),
-            GradientStop::new(1.0, Color::hex(0xB9DCD6)),
-        ];
-        s.canvas().fill_gradient(full, &LinearGradient::vertical(full, &stops));
-        glow(&mut s, w * 0.84, h * 0.08, w * 0.5, h * 0.55, Color::rgba(255, 255, 255, 190));
-        glow(&mut s, w * 0.12, h * 0.95, w * 0.55, h * 0.5, Color::rgba(40, 160, 146, 120));
-        glow(&mut s, w * 0.95, h * 0.95, w * 0.45, h * 0.45, Color::rgba(250, 236, 205, 150));
-        let mut c = s.canvas();
-        wave(&mut c, size, h * 0.62, h * 0.035, 0.0, h * 0.5, Color::rgba(255, 255, 255, 60));
-        wave(&mut c, size, h * 0.72, h * 0.03, 2.3, h * 0.4, Color::rgba(20, 140, 128, 34));
-        wave(&mut c, size, h * 0.84, h * 0.025, 4.1, h * 0.3, Color::rgba(10, 110, 100, 40));
+        [
+            GradientStop::new(0.0, Color::hex(0xFFFFFF)),
+            GradientStop::new(0.52, Color::hex(0xFAF8FF)),
+            GradientStop::new(1.0, Color::hex(0xF1ECF8)),
+        ]
+    };
+    s.canvas().fill_gradient(full, &LinearGradient::vertical(full, &stops));
+    if dark {
+        glow(&mut s, w * 0.18, h * 0.84, w * 0.50, h * 0.48, Color::rgba(91, 33, 182, 42));
+        glow(&mut s, w * 0.84, h * 0.14, w * 0.42, h * 0.50, Color::rgba(139, 92, 246, 34));
+        glow(&mut s, w * 0.62, h * 0.62, w * 0.30, h * 0.28, Color::rgba(167, 139, 250, 16));
+    } else {
+        glow(&mut s, w * 0.18, h * 0.84, w * 0.50, h * 0.48, Color::rgba(139, 92, 246, 20));
+        glow(&mut s, w * 0.84, h * 0.14, w * 0.42, h * 0.50, Color::rgba(124, 58, 237, 18));
+        glow(&mut s, w * 0.62, h * 0.62, w * 0.30, h * 0.28, Color::rgba(167, 139, 250, 12));
     }
+    let mut c = s.canvas();
+    if dark {
+        wave(&mut c, size, h * 0.66, h * 0.035, 0.0, h * 0.48, Color::rgba(139, 92, 246, 10));
+        wave(&mut c, size, h * 0.76, h * 0.028, 2.3, h * 0.38, Color::rgba(91, 33, 182, 14));
+        wave(&mut c, size, h * 0.86, h * 0.022, 4.1, h * 0.28, Color::rgba(3, 2, 6, 90));
+    } else {
+        wave(&mut c, size, h * 0.66, h * 0.035, 0.0, h * 0.48, Color::rgba(139, 92, 246, 7));
+        wave(&mut c, size, h * 0.76, h * 0.028, 2.3, h * 0.38, Color::rgba(124, 58, 237, 8));
+        wave(&mut c, size, h * 0.86, h * 0.022, 4.1, h * 0.28, Color::rgba(255, 255, 255, 100));
+    }
+
     // Ordered dither (±1 level) hides 8-bit gradient banding on large calm areas.
     const BAYER: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
     let stride = s.stride();

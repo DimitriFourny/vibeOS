@@ -1,0 +1,78 @@
+name: Femboy OS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - femboy-purple-theme
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm ovmf openssl pkg-config xorriso mtools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-uefi
+          components: rustfmt,llvm-tools
+
+      - name: Build Femboy OS
+        run: cargo xtask build --release
+
+      - name: Build UEFI disk image
+        run: cargo xtask image --release --check
+
+      - name: Build bootable ARM64 ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUT="target/vibeos/release"
+          ISO_ROOT="$OUT/iso-root"
+          ESP="$OUT/femboy-os-esp.img"
+
+          rm -rf "$ISO_ROOT"
+          mkdir -p "$ISO_ROOT/EFI/BOOT" "$ISO_ROOT/vibeos"
+
+          # Extract the 64 MiB EFI System Partition from the GPT disk image.
+          dd if="$OUT/vibeos.img" of="$ESP" bs=1M skip=1 count=64 status=none
+
+          mcopy -i "$ESP" ::/EFI/BOOT/BOOTAA64.EFI "$ISO_ROOT/EFI/BOOT/BOOTAA64.EFI"
+          mcopy -i "$ESP" ::/vibeos/kernel "$ISO_ROOT/vibeos/kernel"
+          mcopy -i "$ESP" ::/vibeos/system.img "$ISO_ROOT/vibeos/system.img"
+          mcopy -i "$ESP" ::/vibeos/cmdline.txt "$ISO_ROOT/vibeos/cmdline.txt"
+
+          # xorriso -e expects the boot image path inside the ISO tree, not the host filesystem.
+          cp "$ESP" "$ISO_ROOT/femboy-os-esp.img"
+
+          xorriso -as mkisofs \
+            -R -J \
+            -V "FEMBOY_OS" \
+            -e "/femboy-os-esp.img" \
+            -no-emul-boot \
+            -o "$OUT/femboy-os-aarch64.iso" \
+            "$ISO_ROOT"
+
+      - name: Upload Femboy OS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: femboy-os-release
+          if-no-files-found: error
+          path: |
+            target/vibeos/release/femboy-os-aarch64.iso
+            target/vibeos/release/vibeos.img
+            target/vibeos/release/kernel.bin
+            target/vibeos/release/system.img

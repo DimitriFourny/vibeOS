@@ -71,24 +71,17 @@ fn text_centered(c: &mut Canvas<'_>, g: &mut GlyphCache, st: &TextStyle<'_>, r: 
 }
 
 /// Soft tints for launcher tiles, picked by app index: (background, icon) per theme.
-fn tint(i: usize, dark: bool) -> (Color, Color) {
-    const LIGHT: [(u32, u32); 6] = [
-        (0xD5EEEA, 0x0C877C),
-        (0xDCE8F7, 0x2F6DB5),
-        (0xF6E8D3, 0xB86E12),
-        (0xF5DEE2, 0xB83A55),
-        (0xE6E1F4, 0x6650B0),
-        (0xDDEDDA, 0x3C8A3A),
+fn tint(i: usize, _dark: bool) -> (Color, Color) {
+    // Keep launcher tiles within the black/purple identity instead of rainbow accents.
+    const PURPLE: [(u32, u32); 6] = [
+        (0x24143A, 0xA78BFA),
+        (0x201235, 0x8B5CF6),
+        (0x2A1745, 0xC4B5FD),
+        (0x1C102F, 0xA78BFA),
+        (0x26163F, 0x8B5CF6),
+        (0x211432, 0xB39AFD),
     ];
-    const DARK: [(u32, u32); 6] = [
-        (0x173D3A, 0x4FD1C0),
-        (0x1B2E45, 0x7FB2EE),
-        (0x3A2E1C, 0xEAB062),
-        (0x3D2129, 0xEE8BA0),
-        (0x2B2642, 0xB3A2F0),
-        (0x203621, 0x8BD488),
-    ];
-    let (a, b) = if dark { DARK[i % 6] } else { LIGHT[i % 6] };
+    let (a, b) = PURPLE[i % PURPLE.len()];
     (Color::hex(a), Color::hex(b))
 }
 
@@ -577,7 +570,7 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
     c.stroke_rounded_rect(full, pxf(18.0), lw as f32, look.popup_border);
     // Search field.
     let field = Rect::new(px(L_PAD), px(24), size.w - 2 * px(L_PAD), px(44));
-    let field_bg = if look.dark { Color::hex(0x141A1B) } else { Color::hex(0xEEF2F2) };
+    let field_bg = Color::hex(0x0B0910);
     c.fill_rounded_rect(field, pxf(12.0), field_bg);
     c.stroke_rounded_rect(field, pxf(12.0), px(2) as f32, colors.accent);
     icons.draw_centered(&mut c, Icon::Search, Rect::new(field.x + px(12), field.y, px(20), field.h), px(18), colors.text_dim);
@@ -625,7 +618,7 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
     // Footer.
     let foot = px(L_FOOT);
     let fy = size.h - foot;
-    let foot_bg = if look.dark { Color::rgba(0, 0, 0, 40) } else { Color::rgba(20, 60, 60, 10) };
+    let foot_bg = Color::rgba(5, 4, 8, 120);
     c.set_clip(Rect::new(0, fy, size.w, foot));
     c.fill_rounded_rect(full, pxf(18.0), foot_bg);
     c.reset_clip();
@@ -636,8 +629,8 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
     c.fill_circle(avatar.x as f32 + ar, avatar.y as f32 + ar, ar, colors.accent);
     icons.draw_centered(&mut c, Icon::User, avatar, px(18), colors.on_accent);
     let n1 = style(look, 14.0, colors.text);
-    draw_text(&mut c, g, &n1, Point::new(avatar.right() + px(10), fy + px(26)), "vibeOS");
-    draw_text(&mut c, g, &style(look, 11.5, colors.text_dim), Point::new(avatar.right() + px(10), fy + px(43)), "Lagoon desktop");
+    draw_text(&mut c, g, &n1, Point::new(avatar.right() + px(10), fy + px(26)), "Femboy OS");
+    draw_text(&mut c, g, &style(look, 11.5, colors.text_dim), Point::new(avatar.right() + px(10), fy + px(43)), "Cute. Dark. Purple.");
     if hover == Some(LauncherHit::Power) {
         c.fill_rounded_rect(power, pxf(10.0), look.btn_hover);
     }
