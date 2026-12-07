@@ -570,7 +570,7 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
     c.stroke_rounded_rect(full, pxf(18.0), lw as f32, look.popup_border);
     // Search field.
     let field = Rect::new(px(L_PAD), px(24), size.w - 2 * px(L_PAD), px(44));
-    let field_bg = if look.dark { Color::hex(0x141A1B) } else { Color::hex(0xEEF2F2) };
+    let field_bg = Color::hex(0x0B0910);
     c.fill_rounded_rect(field, pxf(12.0), field_bg);
     c.stroke_rounded_rect(field, pxf(12.0), px(2) as f32, colors.accent);
     icons.draw_centered(&mut c, Icon::Search, Rect::new(field.x + px(12), field.y, px(20), field.h), px(18), colors.text_dim);
@@ -618,7 +618,7 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
     // Footer.
     let foot = px(L_FOOT);
     let fy = size.h - foot;
-    let foot_bg = if look.dark { Color::rgba(0, 0, 0, 40) } else { Color::rgba(20, 60, 60, 10) };
+    let foot_bg = Color::rgba(5, 4, 8, 120);
     c.set_clip(Rect::new(0, fy, size.w, foot));
     c.fill_rounded_rect(full, pxf(18.0), foot_bg);
     c.reset_clip();
@@ -629,8 +629,8 @@ pub(crate) fn render_launcher(l: &mut Launcher, apps: &[AppEntry], look: &Look, 
     c.fill_circle(avatar.x as f32 + ar, avatar.y as f32 + ar, ar, colors.accent);
     icons.draw_centered(&mut c, Icon::User, avatar, px(18), colors.on_accent);
     let n1 = style(look, 14.0, colors.text);
-    draw_text(&mut c, g, &n1, Point::new(avatar.right() + px(10), fy + px(26)), "vibeOS");
-    draw_text(&mut c, g, &style(look, 11.5, colors.text_dim), Point::new(avatar.right() + px(10), fy + px(43)), "Lagoon desktop");
+    draw_text(&mut c, g, &n1, Point::new(avatar.right() + px(10), fy + px(26)), "Femboy OS");
+    draw_text(&mut c, g, &style(look, 11.5, colors.text_dim), Point::new(avatar.right() + px(10), fy + px(43)), "Cute. Dark. Purple.");
     if hover == Some(LauncherHit::Power) {
         c.fill_rounded_rect(power, pxf(10.0), look.btn_hover);
     }
