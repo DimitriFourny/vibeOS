@@ -76,14 +76,16 @@ confirmed on the device.
 | **DMA** | Cache maintenance, DART IOMMU and `iommu-map` foundations for the A8 | Integrated |
 | **Crypto** | ARMv8 SHA-2 / AES / PMULL paths with runtime detection (software fallback kept); WPA2 primitives: SHA-1, PBKDF2, AES-KW, AES-CMAC, key derivation, with standard vectors | Integrated |
 | **Wi-Fi** | `vibe-brcm`: BCM4345 FullMAC PCIe protocol (NVRAM, chip bring-up, shared area, msgbuf, ioctl/events); kernel firmware loader (firmware never in the repo) | Library done; power-on, scan and WPA2 join in progress |
-| **Networking** | `vibe-net` with several interfaces (USB + Wi-Fi + loopback) | Library done; kernel side under review |
+| **Networking** | Up to 4 interfaces plus loopback: hot-plug, per-address ports, `NET_IFACES`, `ifconfig` lists every interface | Integrated (QEMU-tested with two NICs) |
 | **Bluetooth** | `vibe-bt`: H4, HCI, Broadcom patchram, host state machine, L2CAP, pairing, HID keyboard/mouse | Library done; UART driver in progress |
+| **Audio** | A8 MCA2 path at 48 kHz TDM 8x16 by PIO: a silent 10 s test tone (`audiotest=tone`) with the speaker amp held in reset | Integrated, phone test pending |
+| **Internal storage** | ANS1 discovery and read-only command encoding behind `ans=ro`; no request is sent yet and no write command exists in the code | Groundwork only |
 | **Touch UI** | Touch fixes in the compositor, phone mode decoupled from aspect ratio, on-screen keyboard fixes | Integrated |
 
 **In progress now:** Wi-Fi power (PMIC GPIO for WLAN REG_ON) and WPA2 join, Bluetooth UART, haptics (DRV2604), screen
-rotation, ambient light sensor, A2DP audio to Bluetooth headphones, audio core and FLAC/MP3 decoders, the I2S audio
-path, double-buffered display with vsync flips, constant-time P-256 for TLS, and a read-only reader for the internal
-storage (GPT + APFS). Writing to the internal NAND stays out of scope until it is explicitly decided.
+rotation, ambient light sensor, A2DP audio to Bluetooth headphones, audio core and FLAC/MP3 decoders, speaker output,
+double-buffered display with vsync flips, constant-time P-256 for TLS, and read-only access to the internal
+storage (driver + GPT/APFS reader). Writing to the internal NAND stays out of scope until it is explicitly decided.
 
 ---
 
