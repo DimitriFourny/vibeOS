@@ -1,5 +1,14 @@
-//! The stack: one Ethernet interface (optional) plus loopback, the socket table, demux,
-//! timers, transmit scheduling.
+//! The stack: up to [`MAX_IFACES`] Ethernet interfaces plus loopback, the socket table,
+//! demux, routing, timers, and transmit scheduling.
+//!
+//! ## Host model
+//!
+//! Receiving uses the **weak host model** (like Linux): an IPv4 packet addressed to any of
+//! this stack's configured interface addresses is accepted regardless of which Ethernet
+//! interface it arrived on. Replies and new outbound traffic follow the routing table
+//! (connected routes by longest prefix, then default routes by lowest metric and lowest
+//! [`IfaceId`]), and unbound sockets pick the address of the chosen outgoing interface.
+//! ARP and DHCP remain strictly isolated per interface.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
@@ -185,13 +194,47 @@ pub struct Counters {
     pub icmp_echo_replies: u64,
 }
 
-/// Interface state, for `NET_INFO`.
+/// Maximum number of Ethernet interfaces held simultaneously (plus loopback).
+pub const MAX_IFACES: usize = 4;
+
+/// Default route metric assigned to newly added Ethernet interfaces (lower wins).
+pub const DEFAULT_METRIC: u32 = 100;
+
+/// Identifier of an Ethernet interface slot (`0..MAX_IFACES`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IfaceId(pub u8);
+
+impl IfaceId {
+    /// The primary interface slot (used by the single-interface compatibility methods).
+    pub const PRIMARY: IfaceId = IfaceId(0);
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// One routing-table entry reported by [`Stack::routes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteEntry {
+    /// Network destination (`0.0.0.0` with `prefix == 0` for a default route).
+    pub dst: Ipv4Addr,
+    pub prefix: u8,
+    /// `None` for a directly connected subnet route, `Some(gw)` for a gateway route.
+    pub gateway: Option<Ipv4Addr>,
+    pub iface: IfaceId,
+    pub metric: u32,
+}
+
+/// Interface state, for `NET_INFO` and per-interface queries ([`Stack::iface_info`],
+/// [`Stack::ifaces`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IfaceInfo {
+    pub id: IfaceId,
     pub present: bool,
     pub link_up: bool,
     pub mac: MacAddr,
     pub mtu: usize,
+    pub metric: u32,
     pub addr: Option<(Ipv4Addr, u8)>,
     pub gateway: Option<Ipv4Addr>,
     pub dns: [Option<Ipv4Addr>; dhcp::MAX_DNS],
@@ -357,17 +400,82 @@ impl core::ops::IndexMut<usize> for Slots {
 /// A packet waiting to be sent (ICMP, UDP, DHCP, RSTs): `ipv4::HEADER_LEN` bytes of room
 /// for the IP header (loopback hands the buffer on as it is), then the transport packet.
 struct CtlPkt {
+    /// Pinned outgoing interface (used by per-interface DHCP); `None` routes normally.
+    iface: Option<IfaceId>,
     src: Ipv4Addr,
     dst: Ipv4Addr,
     proto: u8,
     data: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     Loopback,
-    Broadcast,
-    Via(Ipv4Addr),
+    Broadcast(IfaceId),
+    Via(IfaceId, Ipv4Addr),
+}
+
+/// One Ethernet interface: MAC, MTU, carrier state, IPv4 configuration, metric, isolated
+/// ARP cache, isolated DHCP client, and per-interface counters.
+///
+/// Every allocation owned by an `Iface` (`arp::Cache` entries/pending, `arp_out`) stays
+/// strictly below one 4 KiB page.
+struct Iface {
+    id: IfaceId,
+    mac: MacAddr,
+    mtu: usize,
+    link_up: bool,
+    metric: u32,
+    addr: Option<(Ipv4Addr, u8)>,
+    gateway: Option<Ipv4Addr>,
+    dns: [Option<Ipv4Addr>; dhcp::MAX_DNS],
+    mode: AddrMode,
+    dhcp: dhcp::Client,
+    arp: arp::Cache,
+    arp_out: VecDeque<wire::arp::Packet>,
+    counters: Counters,
+}
+
+const _: () = assert!(core::mem::size_of::<Iface>() <= PAGE);
+
+impl Iface {
+    fn new(id: IfaceId, mac: MacAddr, mtu: usize, metric: u32) -> Self {
+        Self {
+            id,
+            mac,
+            mtu,
+            link_up: true,
+            metric,
+            addr: None,
+            gateway: None,
+            dns: [None; dhcp::MAX_DNS],
+            mode: AddrMode::Static,
+            dhcp: dhcp::Client::new(mac),
+            arp: arp::Cache::new(),
+            arp_out: VecDeque::new(),
+            counters: Counters::default(),
+        }
+    }
+
+    fn info(&self, sockets: usize, tcp_connections: usize, buffer_bytes: usize) -> IfaceInfo {
+        IfaceInfo {
+            id: self.id,
+            present: true,
+            link_up: self.link_up,
+            mac: self.mac,
+            mtu: self.mtu,
+            metric: self.metric,
+            addr: self.addr,
+            gateway: self.gateway,
+            dns: self.dns,
+            dhcp: (self.mode == AddrMode::Dhcp).then_some(self.dhcp.state),
+            lease: self.dhcp.lease,
+            sockets,
+            tcp_connections,
+            buffer_bytes,
+            counters: self.counters,
+        }
+    }
 }
 
 const MAX_CTL: usize = 128;
@@ -392,14 +500,8 @@ enum AddrMode {
 pub struct Stack {
     cfg: Config,
     rng: Rng,
-    // interface
-    link_up: bool,
-    addr: Option<(Ipv4Addr, u8)>,
-    gateway: Option<Ipv4Addr>,
-    dns: [Option<Ipv4Addr>; dhcp::MAX_DNS],
-    mode: AddrMode,
-    dhcp: Option<dhcp::Client>,
-    arp: arp::Cache,
+    // interfaces (slot index == IfaceId.0)
+    ifaces: [Option<Iface>; MAX_IFACES],
     // sockets
     slots: Slots,
     free_slots: Vec<u16>,
@@ -411,15 +513,14 @@ pub struct Stack {
     ping_ids: BTreeMap<u16, u16>,
     timers: BTreeSet<(u64, u16)>,
     txq: VecDeque<u16>,
-    /// TCP sockets waiting for a neighbour to resolve.
-    arp_wait: Vec<(Ipv4Addr, u16)>,
+    /// TCP sockets waiting for a neighbour to resolve on a specific interface.
+    arp_wait: Vec<(IfaceId, Ipv4Addr, u16)>,
     changed: Vec<u16>,
     buffer_used: usize,
     port_counter: u32,
     // queues
     ctlq: VecDeque<CtlPkt>,
     ctl_bytes: usize,
-    arp_out: VecDeque<wire::arp::Packet>,
     loopq: VecDeque<Vec<u8>>,
     pub counters: Counters,
     scratch: Vec<Ipv4Addr>,
@@ -430,16 +531,14 @@ pub struct Stack {
 impl Stack {
     /// `seed`: the stack's randomness (see [`crate::rng`]); the caller erases its copy.
     pub fn new(cfg: Config, seed: &crate::rng::Seed, now: u64) -> Stack {
+        let mut ifaces: [Option<Iface>; MAX_IFACES] = [None, None, None, None];
+        if let Some(mac) = cfg.mac {
+            ifaces[0] = Some(Iface::new(IfaceId::PRIMARY, mac, cfg.mtu, DEFAULT_METRIC));
+        }
         Stack {
             cfg,
             rng: Rng::new(seed),
-            link_up: cfg.mac.is_some(),
-            addr: None,
-            gateway: None,
-            dns: [None; dhcp::MAX_DNS],
-            mode: AddrMode::Static,
-            dhcp: cfg.mac.map(dhcp::Client::new),
-            arp: arp::Cache::new(),
+            ifaces,
             slots: Slots::new(),
             free_slots: Vec::new(),
             live: 0,
@@ -456,7 +555,6 @@ impl Stack {
             port_counter: 0,
             ctlq: VecDeque::new(),
             ctl_bytes: 0,
-            arp_out: VecDeque::new(),
             loopq: VecDeque::new(),
             counters: Counters::default(),
             scratch: Vec::new(),
@@ -465,24 +563,165 @@ impl Stack {
     }
 
     // --------------------------------------------------------------------------------------
-    // Interface configuration
+    // Interface lifecycle and configuration
     // --------------------------------------------------------------------------------------
 
-    /// Starts DHCP (the default configuration method).
-    pub fn start_dhcp(&mut self, now: u64) {
-        self.mode = AddrMode::Dhcp;
-        if let Some(d) = &mut self.dhcp {
-            if self.link_up {
-                d.start(now, &mut self.rng);
-            } else {
-                d.state = dhcp::State::Init;
-            }
-        }
+    fn iface(&self, id: IfaceId) -> Option<&Iface> {
+        self.ifaces.get(id.index())?.as_ref()
     }
 
-    /// Static configuration (stops DHCP).
-    pub fn configure_static(
+    fn iface_mut(&mut self, id: IfaceId) -> Option<&mut Iface> {
+        self.ifaces.get_mut(id.index())?.as_mut()
+    }
+
+    fn has_any_iface(&self) -> bool {
+        self.ifaces.iter().any(Option::is_some)
+    }
+
+    fn has_any_link_up(&self) -> bool {
+        self.ifaces.iter().flatten().any(|i| i.link_up)
+    }
+
+    fn has_any_addr(&self) -> bool {
+        self.ifaces.iter().flatten().any(|i| i.addr.is_some())
+    }
+
+    /// Registers a new Ethernet interface at runtime (up to [`MAX_IFACES`]). Starts with
+    /// `link_up = true`, static unconfigured address, and [`DEFAULT_METRIC`].
+    pub fn add_iface(&mut self, mac: MacAddr, mtu: usize) -> Result<IfaceId, Error> {
+        if !mac.is_unicast() || !(68..=eth::MAX_FRAME - eth::HEADER_LEN).contains(&mtu) {
+            return Err(Error::Invalid);
+        }
+        let Some(slot) = self.ifaces.iter().position(Option::is_none) else {
+            return Err(Error::NoBuffers);
+        };
+        let id = IfaceId(slot as u8);
+        self.ifaces[slot] = Some(Iface::new(id, mac, mtu, DEFAULT_METRIC));
+        Ok(id)
+    }
+
+    /// Removes Ethernet interface `id`. Its connected and default routes disappear, its
+    /// queued interface-pinned packets and ARP waiters are cleaned up, and sockets bound to
+    /// its IPv4 address receive `Error::NetDown` (with `hangup` set, `PEER_CLOSED`-style).
+    pub fn remove_iface(&mut self, id: IfaceId) -> Result<(), Error> {
+        let Some(slot) = self.ifaces.get_mut(id.index()) else {
+            return Err(Error::Invalid);
+        };
+        let Some(old) = slot.take() else {
+            return Err(Error::Invalid);
+        };
+        // Drop control packets pinned specifically to this interface (e.g. its DHCP).
+        let mut k = 0;
+        while k < self.ctlq.len() {
+            if self.ctlq[k].iface == Some(id) {
+                self.drop_ctl(k);
+            } else {
+                k += 1;
+            }
+        }
+        // Detach TCP sockets waiting on ARP on the removed interface.
+        let waiting: Vec<u16> = self
+            .arp_wait
+            .iter()
+            .filter(|w| w.0 == id)
+            .map(|w| w.2)
+            .collect();
+        self.arp_wait.retain(|w| w.0 != id);
+        let now = self.clock;
+        for i in waiting {
+            let dst = match self.proto(i) {
+                Some(Proto::Tcp(TcpSock {
+                    mode: TcpMode::Conn(tcb),
+                    ..
+                })) => Some(tcb.remote.ip.v4()),
+                _ => None,
+            };
+            let reroutable = dst.is_some_and(|d| self.route(d).is_ok());
+            if !reroutable
+                && let Some(tcb) = self.tcb_mut(i)
+            {
+                if tcb.state == TcpState::SynSent {
+                    tcb.error = Some(Error::NetDown);
+                    let _ = tcb.abort();
+                } else {
+                    tcb.ensure_timer(now);
+                }
+            }
+            if reroutable
+                && let Some(s) = self.sock_mut(i)
+                && !s.in_txq
+            {
+                s.in_txq = true;
+                self.txq.push_back(i);
+            }
+            self.touched(i);
+        }
+        if let Some((old_ip, _)) = old.addr
+            && !self
+                .ifaces
+                .iter()
+                .flatten()
+                .any(|ifx| ifx.addr.is_some_and(|(a, _)| a == old_ip))
+        {
+            self.abort_removed_addr(old_ip);
+        }
+        Ok(())
+    }
+
+    /// Sets the route metric of interface `id` (lower metric wins for default routes and
+    /// tied connected routes).
+    pub fn set_metric(&mut self, id: IfaceId, metric: u32) -> Result<(), Error> {
+        let ifx = self.iface_mut(id).ok_or(Error::Invalid)?;
+        ifx.metric = metric;
+        Ok(())
+    }
+
+    /// Starts DHCP on interface `id`.
+    pub fn start_dhcp_on(&mut self, id: IfaceId, now: u64) -> Result<(), Error> {
+        self.clock = self.clock.max(now);
+        let Some(slot) = self.ifaces.get_mut(id.index()) else {
+            return Err(Error::Invalid);
+        };
+        let Some(ifx) = slot.as_mut() else {
+            return Err(Error::Invalid);
+        };
+        ifx.mode = AddrMode::Dhcp;
+        if ifx.link_up {
+            ifx.dhcp.start(now, &mut self.rng);
+        } else {
+            ifx.dhcp.state = dhcp::State::Init;
+        }
+        Ok(())
+    }
+
+    /// Static IPv4 configuration on interface `id` (stops DHCP on `id`).
+    pub fn configure_static_on(
         &mut self,
+        id: IfaceId,
+        addr: Option<(Ipv4Addr, u8)>,
+        gateway: Option<Ipv4Addr>,
+        dns: &[Ipv4Addr],
+    ) -> Result<(), Error> {
+        Self::validate_static_config(addr, gateway, dns)?;
+        if self.iface(id).is_none() {
+            return Err(Error::Invalid);
+        }
+        if let Some(ifx) = self.iface_mut(id) {
+            ifx.mode = AddrMode::Static;
+            ifx.dhcp.stop();
+        }
+        self.set_addr_on(id, addr);
+        if let Some(ifx) = self.iface_mut(id) {
+            ifx.gateway = gateway;
+            ifx.dns = [None; dhcp::MAX_DNS];
+            for (s, d) in ifx.dns.iter_mut().zip(dns) {
+                *s = Some(*d);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_static_config(
         addr: Option<(Ipv4Addr, u8)>,
         gateway: Option<Ipv4Addr>,
         dns: &[Ipv4Addr],
@@ -495,50 +734,86 @@ impl Stack {
         if gateway.is_some_and(|g| !g.is_unicast()) || dns.len() > dhcp::MAX_DNS {
             return Err(Error::Invalid);
         }
-        self.mode = AddrMode::Static;
-        if let Some(d) = &mut self.dhcp {
-            d.stop();
+        Ok(())
+    }
+
+    /// Link carrier state on interface `id`.
+    pub fn set_link_on(&mut self, id: IfaceId, up: bool, now: u64) -> Result<(), Error> {
+        self.clock = self.clock.max(now);
+        let Some(slot) = self.ifaces.get_mut(id.index()) else {
+            return Err(Error::Invalid);
+        };
+        let Some(ifx) = slot.as_mut() else {
+            return Err(Error::Invalid);
+        };
+        if up == ifx.link_up {
+            return Ok(());
         }
-        self.set_addr(addr);
-        self.gateway = gateway;
-        self.dns = [None; dhcp::MAX_DNS];
-        for (s, d) in self.dns.iter_mut().zip(dns) {
+        ifx.link_up = up;
+        if up {
+            ifx.arp.clear();
+            if ifx.mode == AddrMode::Dhcp {
+                ifx.dhcp.link_up(now, &mut self.rng);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets DNS servers on interface `id`.
+    pub fn set_dns_on(&mut self, id: IfaceId, dns: &[Ipv4Addr]) -> Result<(), Error> {
+        let ifx = self.iface_mut(id).ok_or(Error::Invalid)?;
+        ifx.dns = [None; dhcp::MAX_DNS];
+        for (s, d) in ifx.dns.iter_mut().zip(dns) {
             *s = Some(*d);
         }
         Ok(())
     }
 
-    /// Link state from the device (carrier).
+    /// Starts DHCP on interface 0 (single-interface compatibility wrapper).
+    pub fn start_dhcp(&mut self, now: u64) {
+        let _ = self.start_dhcp_on(IfaceId::PRIMARY, now);
+    }
+
+    /// Static configuration on interface 0 (single-interface compatibility wrapper).
+    pub fn configure_static(
+        &mut self,
+        addr: Option<(Ipv4Addr, u8)>,
+        gateway: Option<Ipv4Addr>,
+        dns: &[Ipv4Addr],
+    ) -> Result<(), Error> {
+        Self::validate_static_config(addr, gateway, dns)?;
+        if self.iface(IfaceId::PRIMARY).is_none() {
+            return Ok(());
+        }
+        self.configure_static_on(IfaceId::PRIMARY, addr, gateway, dns)
+    }
+
+    /// Link state on interface 0 (single-interface compatibility wrapper).
     pub fn set_link(&mut self, up: bool, now: u64) {
-        if self.cfg.mac.is_none() || up == self.link_up {
-            return;
-        }
-        self.link_up = up;
-        if up {
-            self.arp.clear();
-            if self.mode == AddrMode::Dhcp
-                && let Some(d) = &mut self.dhcp
-            {
-                d.link_up(now, &mut self.rng);
-            }
-        }
+        let _ = self.set_link_on(IfaceId::PRIMARY, up, now);
     }
 
+    /// DNS servers on interface 0 (single-interface compatibility wrapper).
     pub fn set_dns(&mut self, dns: &[Ipv4Addr]) {
-        self.dns = [None; dhcp::MAX_DNS];
-        for (s, d) in self.dns.iter_mut().zip(dns) {
-            *s = Some(*d);
-        }
+        let _ = self.set_dns_on(IfaceId::PRIMARY, dns);
     }
 
-    fn set_addr(&mut self, addr: Option<(Ipv4Addr, u8)>) {
-        if self.addr.map(|a| a.0) != addr.map(|a| a.0) {
-            // Connections bound to the old address cannot survive.
-            if let Some((old, _)) = self.addr {
-                self.abort_local_addr(old);
-            }
+    fn set_addr_on(&mut self, id: IfaceId, addr: Option<(Ipv4Addr, u8)>) {
+        let old = self.iface(id).and_then(|ifx| ifx.addr);
+        if let Some(ifx) = self.iface_mut(id) {
+            ifx.addr = addr;
         }
-        self.addr = addr;
+        if old.map(|a| a.0) != addr.map(|a| a.0)
+            && let Some((old_ip, _)) = old
+            && !self
+                .ifaces
+                .iter()
+                .flatten()
+                .any(|ifx| ifx.addr.is_some_and(|(a, _)| a == old_ip))
+        {
+            // Connections bound to the old address cannot survive.
+            self.abort_local_addr(old_ip);
+        }
     }
 
     fn abort_local_addr(&mut self, old: Ipv4Addr) {
@@ -559,28 +834,134 @@ impl Stack {
         }
     }
 
-    pub fn info(&self) -> IfaceInfo {
-        IfaceInfo {
-            present: self.cfg.mac.is_some(),
-            link_up: self.link_up,
-            mac: self.cfg.mac.unwrap_or_default(),
-            mtu: self.cfg.mtu,
-            addr: self.addr,
-            gateway: self.gateway,
-            dns: self.dns,
-            dhcp: (self.mode == AddrMode::Dhcp)
-                .then(|| self.dhcp.as_ref().map(|d| d.state))
-                .flatten(),
-            lease: self.dhcp.as_ref().and_then(|d| d.lease),
-            sockets: self.live,
-            tcp_connections: self.tcp_conns.len(),
-            buffer_bytes: self.buffer_used,
-            counters: self.counters,
+    /// Fails every socket bound to `old` (TCP connections, idle/listening TCP sockets, UDP
+    /// and ping sockets) with `Error::NetDown` when its interface is removed.
+    fn abort_removed_addr(&mut self, old: Ipv4Addr) {
+        self.abort_local_addr(old);
+        let bound: Vec<u16> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let s = slot.sock.as_ref()?;
+                let matches = match &s.proto {
+                    Proto::Tcp(t) => {
+                        !matches!(t.mode, TcpMode::Conn(_)) && t.local.ip == IpAddr::V4(old)
+                    }
+                    Proto::Dgram(_, d) => d.local.ip == IpAddr::V4(old),
+                };
+                matches.then_some(i as u16)
+            })
+            .collect();
+        for i in bound {
+            match self.proto_mut(i) {
+                Some(Proto::Tcp(t)) => {
+                    t.error = Some(Error::NetDown);
+                }
+                Some(Proto::Dgram(_, d)) => {
+                    d.error = Some(Error::NetDown);
+                }
+                None => continue,
+            }
+            self.touched(i);
         }
     }
 
+    /// State of interface 0 (single-interface compatibility wrapper, returning stack-wide
+    /// counters as before).
+    pub fn info(&self) -> IfaceInfo {
+        if let Some(ifx) = self.iface(IfaceId::PRIMARY) {
+            let mut info = ifx.info(self.live, self.tcp_conns.len(), self.buffer_used);
+            info.counters = self.counters;
+            info
+        } else {
+            IfaceInfo {
+                id: IfaceId::PRIMARY,
+                present: false,
+                mtu: self.cfg.mtu,
+                sockets: self.live,
+                tcp_connections: self.tcp_conns.len(),
+                buffer_bytes: self.buffer_used,
+                counters: self.counters,
+                ..IfaceInfo::default()
+            }
+        }
+    }
+
+    /// State and per-interface counters of interface `id`.
+    pub fn iface_info(&self, id: IfaceId) -> Option<IfaceInfo> {
+        self.iface(id)
+            .map(|ifx| ifx.info(self.live, self.tcp_conns.len(), self.buffer_used))
+    }
+
+    /// Lists every present Ethernet interface in ascending [`IfaceId`] order.
+    pub fn ifaces(&self, out: &mut Vec<IfaceInfo>) {
+        for ifx in self.ifaces.iter().flatten() {
+            if out.try_reserve(1).is_err() {
+                break;
+            }
+            out.push(ifx.info(self.live, self.tcp_conns.len(), self.buffer_used));
+        }
+    }
+
+    /// IPv4 address/prefix of interface 0 (single-interface compatibility wrapper).
     pub fn addr(&self) -> Option<(Ipv4Addr, u8)> {
-        self.addr
+        self.iface_addr(IfaceId::PRIMARY)
+    }
+
+    /// IPv4 address/prefix of interface `id`.
+    pub fn iface_addr(&self, id: IfaceId) -> Option<(Ipv4Addr, u8)> {
+        self.iface(id).and_then(|ifx| ifx.addr)
+    }
+
+    /// Lists active routes (connected routes of link-up configured interfaces, then default
+    /// routes ordered by `(metric, id)`).
+    pub fn routes(&self, out: &mut Vec<RouteEntry>) {
+        for ifx in self.ifaces.iter().flatten() {
+            if !ifx.link_up {
+                continue;
+            }
+            if let Some((a, p)) = ifx.addr {
+                if out.try_reserve(1).is_err() {
+                    return;
+                }
+                let net = Ipv4Addr::from_u32(a.to_u32() & Ipv4Addr::mask(p).to_u32());
+                out.push(RouteEntry {
+                    dst: net,
+                    prefix: p,
+                    gateway: None,
+                    iface: ifx.id,
+                    metric: ifx.metric,
+                });
+            }
+        }
+        let mut defaults: [Option<RouteEntry>; MAX_IFACES] = [None; MAX_IFACES];
+        let mut n = 0;
+        for ifx in self.ifaces.iter().flatten() {
+            if ifx.link_up
+                && ifx.addr.is_some()
+                && let Some(gw) = ifx.gateway
+            {
+                defaults[n] = Some(RouteEntry {
+                    dst: Ipv4Addr::UNSPECIFIED,
+                    prefix: 0,
+                    gateway: Some(gw),
+                    iface: ifx.id,
+                    metric: ifx.metric,
+                });
+                n += 1;
+            }
+        }
+        defaults[..n].sort_by_key(|r| {
+            let r = r.expect("filled");
+            (r.metric, r.iface)
+        });
+        for r in defaults[..n].iter().flatten() {
+            if out.try_reserve(1).is_err() {
+                return;
+            }
+            out.push(*r);
+        }
     }
 
     // --------------------------------------------------------------------------------------
@@ -679,7 +1060,7 @@ impl Stack {
             self.timers.remove(&(t, i));
         }
         self.buffer_used -= s.buf_bytes;
-        self.arp_wait.retain(|&(_, j)| j != i);
+        self.arp_wait.retain(|&(_, _, j)| j != i);
         match &mut s.proto {
             Proto::Tcp(t) => {
                 if t.port_held {
@@ -802,9 +1183,9 @@ impl Stack {
                     hangup: t.error.is_some(),
                 },
                 TcpMode::Listen(l) => Readiness {
-                    readable: !l.accept_q.is_empty(),
+                    readable: !l.accept_q.is_empty() || t.error.is_some(),
                     writable: false,
-                    hangup: false,
+                    hangup: t.error.is_some(),
                 },
                 TcpMode::Conn(tcb) => Readiness {
                     readable: tcb.readable(),
@@ -815,7 +1196,7 @@ impl Stack {
             Proto::Dgram(_, d) => Readiness {
                 readable: !d.rxq.is_empty() || d.error.is_some(),
                 writable: true,
-                hangup: false,
+                hangup: d.error == Some(Error::NetDown),
             },
         }
     }
@@ -968,7 +1349,13 @@ impl Stack {
 
     fn local_ip_ok(&self, ip: IpAddr) -> bool {
         let a = ip.v4();
-        a.is_unspecified() || a.is_loopback() || self.addr.is_some_and(|(x, _)| x == a)
+        a.is_unspecified()
+            || a.is_loopback()
+            || self
+                .ifaces
+                .iter()
+                .flatten()
+                .any(|ifx| ifx.addr.is_some_and(|(x, _)| x == a))
     }
 
     fn take_tcp_port(&mut self, port: u16) {
@@ -1111,52 +1498,147 @@ impl Stack {
         Ok(())
     }
 
-    /// Route MTU towards `dst`.
-    fn mtu_to(&self, dst: Ipv4Addr) -> usize {
-        match self.route(dst) {
-            Ok(Route::Loopback) => self.cfg.loopback_mtu,
-            _ => self.cfg.mtu,
+    /// Route MTU for a resolved [`Route`].
+    fn mtu_for_route(&self, route: Route) -> usize {
+        match route {
+            Route::Loopback => self.cfg.loopback_mtu,
+            Route::Broadcast(id) | Route::Via(id, _) => {
+                self.iface(id).map_or(self.cfg.mtu, |ifx| ifx.mtu)
+            }
         }
     }
 
+    /// Route MTU towards `dst`.
+    fn mtu_to(&self, dst: Ipv4Addr) -> usize {
+        match self.route(dst) {
+            Ok(r) => self.mtu_for_route(r),
+            Err(_) => self.cfg.mtu,
+        }
+    }
+
+    /// Routing table lookup:
+    /// 1. Loopback (`127.0.0.0/8` or any configured interface's own IPv4 address).
+    /// 2. Limited broadcast (`255.255.255.255`): lowest `(configured?, metric, id)` link-up iface.
+    /// 3. Connected subnet routes across link-up configured interfaces: longest prefix wins,
+    ///    then lowest metric, then lowest [`IfaceId`].
+    /// 4. Default routes across link-up configured interfaces with a gateway: lowest metric
+    ///    wins, then lowest [`IfaceId`].
     fn route(&self, dst: Ipv4Addr) -> Result<Route, Error> {
-        if dst.is_loopback() || self.addr.is_some_and(|(a, _)| a == dst) {
+        if dst.is_loopback()
+            || self
+                .ifaces
+                .iter()
+                .flatten()
+                .any(|ifx| ifx.addr.is_some_and(|(a, _)| a == dst))
+        {
             return Ok(Route::Loopback);
         }
-        if self.cfg.mac.is_none() {
-            return Err(Error::NetDown);
-        }
-        if !self.link_up {
+        if !self.has_any_iface() || !self.has_any_link_up() {
             return Err(Error::NetDown);
         }
         if dst.is_broadcast() {
-            return Ok(Route::Broadcast);
+            let best = self
+                .ifaces
+                .iter()
+                .flatten()
+                .filter(|ifx| ifx.link_up)
+                .min_by_key(|ifx| (ifx.addr.is_none(), ifx.metric, ifx.id))
+                .expect("at least one link-up interface");
+            return Ok(Route::Broadcast(best.id));
         }
-        let Some((a, p)) = self.addr else {
-            return Err(Error::Unreachable);
-        };
         if !dst.is_unicast() {
             return Err(Error::Unreachable);
         }
-        if a.same_net(dst, p) {
+        // Connected routes: longest prefix, then lowest metric, then lowest IfaceId.
+        let mut connected: Option<&Iface> = None;
+        for ifx in self.ifaces.iter().flatten() {
+            if !ifx.link_up {
+                continue;
+            }
+            let Some((a, p)) = ifx.addr else { continue };
+            if !a.same_net(dst, p) {
+                continue;
+            }
+            let better = match connected {
+                None => true,
+                Some(prev) => {
+                    let prev_p = prev.addr.map_or(0, |(_, pp)| pp);
+                    (core::cmp::Reverse(p), ifx.metric, ifx.id)
+                        < (core::cmp::Reverse(prev_p), prev.metric, prev.id)
+                }
+            };
+            if better {
+                connected = Some(ifx);
+            }
+        }
+        if let Some(ifx) = connected {
+            let (a, p) = ifx.addr.expect("checked above");
             let bcast = Ipv4Addr::from_u32(a.to_u32() | !Ipv4Addr::mask(p).to_u32());
             if dst == bcast {
-                return Ok(Route::Broadcast);
+                return Ok(Route::Broadcast(ifx.id));
             }
-            return Ok(Route::Via(dst));
+            return Ok(Route::Via(ifx.id, dst));
         }
-        match self.gateway {
-            Some(g) => Ok(Route::Via(g)),
+        // Default routes: lowest metric wins; tie: lowest IfaceId.
+        let default = self
+            .ifaces
+            .iter()
+            .flatten()
+            .filter(|ifx| ifx.link_up && ifx.addr.is_some() && ifx.gateway.is_some())
+            .min_by_key(|ifx| (ifx.metric, ifx.id));
+        match default {
+            Some(ifx) => Ok(Route::Via(ifx.id, ifx.gateway.expect("checked above"))),
             None => Err(Error::Unreachable),
         }
     }
 
-    /// Source address for packets to `dst`.
-    fn source_for(&self, dst: Ipv4Addr) -> Ipv4Addr {
-        if dst.is_loopback() {
-            return Ipv4Addr::LOCALHOST;
+    /// Routes a packet pinned to a specific interface (used for per-interface DHCP so
+    /// broadcasts and unicast renewals always leave on that interface).
+    fn route_on(&self, id: IfaceId, dst: Ipv4Addr) -> Result<Route, Error> {
+        let Some(ifx) = self.iface(id) else {
+            return Err(Error::NetDown);
+        };
+        if !ifx.link_up {
+            return Err(Error::NetDown);
         }
-        self.addr.map_or(Ipv4Addr::UNSPECIFIED, |a| a.0)
+        if dst.is_broadcast() {
+            return Ok(Route::Broadcast(id));
+        }
+        if !dst.is_unicast() {
+            return Err(Error::Unreachable);
+        }
+        let Some((a, p)) = ifx.addr else {
+            return Err(Error::Unreachable);
+        };
+        if a.same_net(dst, p) {
+            let bcast = Ipv4Addr::from_u32(a.to_u32() | !Ipv4Addr::mask(p).to_u32());
+            if dst == bcast {
+                return Ok(Route::Broadcast(id));
+            }
+            return Ok(Route::Via(id, dst));
+        }
+        match ifx.gateway {
+            Some(g) => Ok(Route::Via(id, g)),
+            None => Err(Error::Unreachable),
+        }
+    }
+
+    /// Source address for packets to `dst` via `route`: the outgoing interface's address
+    /// (or localhost / `dst` itself on loopback).
+    fn source_for(&self, dst: Ipv4Addr, route: Route) -> Ipv4Addr {
+        match route {
+            Route::Loopback => {
+                if dst.is_loopback() {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    dst
+                }
+            }
+            Route::Broadcast(id) | Route::Via(id, _) => self
+                .iface(id)
+                .and_then(|ifx| ifx.addr)
+                .map_or(Ipv4Addr::UNSPECIFIED, |a| a.0),
+        }
     }
 
     fn isn(&mut self, local: SocketAddr, remote: SocketAddr, now: u64) -> u32 {
@@ -1205,13 +1687,16 @@ impl Stack {
                 if !dst.is_unicast() || remote.port == 0 {
                     return Err(Error::Invalid);
                 }
-                self.route(dst)?;
+                if !bound.ip.is_unspecified() && !self.local_ip_ok(bound.ip) {
+                    return Err(Error::NetDown);
+                }
+                let route = self.route(dst)?;
                 let p = self.cfg.tcp;
                 if !self.charge(p.rx_buf + p.tx_buf) {
                     return Err(Error::NoBuffers);
                 }
                 let src = if bound.ip.is_unspecified() {
-                    IpAddr::V4(self.source_for(dst))
+                    IpAddr::V4(self.source_for(dst, route))
                 } else {
                     bound.ip
                 };
@@ -1231,7 +1716,7 @@ impl Stack {
                     return Err(Error::AddrInUse);
                 }
                 let iss = self.isn(local, remote, now);
-                let mss = (self.mtu_to(dst) - 40) as u32;
+                let mss = (self.mtu_for_route(route) - 40) as u32;
                 let mut tcb = Tcb::connect(local, remote, iss, p, mss);
                 let tcb = match tcb.alloc_buffers().then(|| TcbBox::new(tcb)).flatten() {
                     Some(t) => t,
@@ -1320,8 +1805,12 @@ impl Stack {
         let c = match self.proto_mut(i) {
             Some(Proto::Tcp(TcpSock {
                 mode: TcpMode::Listen(l),
+                error,
                 ..
-            })) => l.accept_q.pop_front().ok_or(Error::WouldBlock)?,
+            })) => match l.accept_q.pop_front() {
+                Some(c) => c,
+                None => return Err(error.unwrap_or(Error::WouldBlock)),
+            },
             Some(_) => return Err(Error::BadState),
             None => return Err(Error::BadSocket),
         };
@@ -1395,10 +1884,10 @@ impl Stack {
             return Err(Error::Invalid);
         }
         let route = self.route(dst)?;
-        let mtu = match route {
-            Route::Loopback => self.cfg.loopback_mtu,
-            _ => self.cfg.mtu,
-        };
+        let mtu = self.mtu_for_route(route);
+        if !local.ip.is_unspecified() && !self.local_ip_ok(local.ip) {
+            return Err(Error::NetDown);
+        }
         let local = if local.port == 0 {
             self.bind(id, SocketAddr::UNSPECIFIED)?;
             match self.proto(i) {
@@ -1409,7 +1898,7 @@ impl Stack {
             local
         };
         let src = if local.ip.is_unspecified() {
-            self.source_for(dst)
+            self.source_for(dst, route)
         } else {
             local.ip.v4()
         };
@@ -1461,10 +1950,8 @@ impl Stack {
             Some(Proto::Tcp(_)) => return Err(Error::Invalid),
             None => return Err(Error::BadSocket),
         };
-        let mtu = match self.route(to.ip.v4())? {
-            Route::Loopback => self.cfg.loopback_mtu,
-            _ => self.cfg.mtu,
-        };
+        let route = self.route(to.ip.v4())?;
+        let mtu = self.mtu_for_route(route);
         let hdr = ipv4::HEADER_LEN
             + if kind == Kind::Udp {
                 udp::HEADER_LEN
@@ -1719,66 +2206,113 @@ impl Stack {
     // Input
     // --------------------------------------------------------------------------------------
 
-    /// Handles one received Ethernet frame.
+    fn count_rx_dropped(&mut self, id: Option<IfaceId>) {
+        self.counters.rx_dropped += 1;
+        if let Some(ifx) = id.and_then(|id| self.iface_mut(id)) {
+            ifx.counters.rx_dropped += 1;
+        }
+    }
+
+    fn count_rx_error(&mut self, id: Option<IfaceId>) {
+        self.counters.rx_errors += 1;
+        if let Some(ifx) = id.and_then(|id| self.iface_mut(id)) {
+            ifx.counters.rx_errors += 1;
+        }
+    }
+
+    fn count_fragment_dropped(&mut self, id: Option<IfaceId>) {
+        self.counters.fragments_dropped += 1;
+        if let Some(ifx) = id.and_then(|id| self.iface_mut(id)) {
+            ifx.counters.fragments_dropped += 1;
+        }
+    }
+
+    fn count_arp_failure(&mut self, id: IfaceId) {
+        self.counters.arp_failures += 1;
+        if let Some(ifx) = self.iface_mut(id) {
+            ifx.counters.arp_failures += 1;
+        }
+    }
+
+    /// Handles one received Ethernet frame on interface 0 (single-interface compatibility
+    /// wrapper).
     pub fn ingest(&mut self, frame: &[u8], now: u64) {
+        self.ingest_on(IfaceId::PRIMARY, frame, now);
+    }
+
+    /// Handles one received Ethernet frame arriving on interface `id`.
+    ///
+    /// L2 destination MAC filtering, ARP, and DHCP are strictly scoped to `id`. IPv4
+    /// destination matching uses the weak host model (see module docs): a packet addressed to
+    /// any configured interface's IP is accepted even when it arrives on a different interface.
+    pub fn ingest_on(&mut self, id: IfaceId, frame: &[u8], now: u64) {
         self.clock = self.clock.max(now);
         self.counters.rx_frames += 1;
         self.counters.rx_bytes += frame.len() as u64;
-        let Some(mac) = self.cfg.mac else {
+        let Some(mac) = self.iface_mut(id).map(|ifx| {
+            ifx.counters.rx_frames += 1;
+            ifx.counters.rx_bytes += frame.len() as u64;
+            ifx.mac
+        }) else {
             self.counters.rx_dropped += 1;
             return;
         };
         let Some(f) = eth::parse(frame) else {
-            self.counters.rx_errors += 1;
+            self.count_rx_error(Some(id));
             return;
         };
         if f.dst != mac && !f.dst.is_broadcast() {
-            self.counters.rx_dropped += 1;
+            self.count_rx_dropped(Some(id));
             return;
         }
         match f.ethertype {
-            eth::TYPE_ARP => self.arp_input(f.payload, now),
-            eth::TYPE_IPV4 => self.ip_input(f.payload, false, now),
-            _ => self.counters.rx_dropped += 1,
+            eth::TYPE_ARP => self.arp_input(id, f.payload, now),
+            eth::TYPE_IPV4 => self.ip_input(Some(id), f.payload, now),
+            _ => self.count_rx_dropped(Some(id)),
         }
     }
 
-    fn arp_input(&mut self, b: &[u8], now: u64) {
+    fn arp_input(&mut self, id: IfaceId, b: &[u8], now: u64) {
         let Some(p) = wire::arp::parse(b) else {
-            self.counters.rx_errors += 1;
+            self.count_rx_error(Some(id));
             return;
         };
-        let (Some(mac), Some((me, _))) = (self.cfg.mac, self.addr) else {
-            return;
-        };
-        let resolved = if p.tpa == me {
-            let r = self.arp.insert(p.spa, p.sha, now);
-            if p.op == wire::arp::OP_REQUEST
-                && p.sha.is_unicast()
-                && self.arp_out.len() < MAX_ARP_OUT
-            {
-                self.arp_out.push_back(wire::arp::Packet {
-                    op: wire::arp::OP_REPLY,
-                    sha: mac,
-                    spa: me,
-                    tha: p.sha,
-                    tpa: p.spa,
-                });
+        let resolved = {
+            let Some(ifx) = self.iface_mut(id) else {
+                return;
+            };
+            let Some((me, _)) = ifx.addr else {
+                return;
+            };
+            if p.tpa == me {
+                let r = ifx.arp.insert(p.spa, p.sha, now);
+                if p.op == wire::arp::OP_REQUEST
+                    && p.sha.is_unicast()
+                    && ifx.arp_out.len() < MAX_ARP_OUT
+                {
+                    ifx.arp_out.push_back(wire::arp::Packet {
+                        op: wire::arp::OP_REPLY,
+                        sha: ifx.mac,
+                        spa: me,
+                        tha: p.sha,
+                        tpa: p.spa,
+                    });
+                }
+                r
+            } else {
+                ifx.arp.refresh(p.spa, p.sha, now)
             }
-            r
-        } else {
-            self.arp.refresh(p.spa, p.sha, now)
         };
         if resolved {
-            self.wake_arp_waiters(p.spa);
+            self.wake_arp_waiters(id, p.spa);
         }
     }
 
-    fn wake_arp_waiters(&mut self, ip: Ipv4Addr) {
+    fn wake_arp_waiters(&mut self, id: IfaceId, ip: Ipv4Addr) {
         let mut k = 0;
         while k < self.arp_wait.len() {
-            if self.arp_wait[k].0 == ip {
-                let (_, i) = self.arp_wait.swap_remove(k);
+            if self.arp_wait[k].0 == id && self.arp_wait[k].1 == ip {
+                let (_, _, i) = self.arp_wait.swap_remove(k);
                 if let Some(s) = self.sock_mut(i)
                     && !s.in_txq
                 {
@@ -1791,47 +2325,54 @@ impl Stack {
         }
     }
 
+    /// Weak host model: returns true if `dst` is limited broadcast, any configured
+    /// interface's own IPv4 address, or any configured interface's directed subnet broadcast.
     fn is_local_dst(&self, dst: Ipv4Addr) -> bool {
         if dst.is_broadcast() {
             return true;
         }
-        match self.addr {
+        self.ifaces.iter().flatten().any(|ifx| match ifx.addr {
             Some((a, p)) => {
                 dst == a || dst == Ipv4Addr::from_u32(a.to_u32() | !Ipv4Addr::mask(p).to_u32())
             }
             None => false,
-        }
+        })
     }
 
-    fn ip_input(&mut self, b: &[u8], from_loopback: bool, now: u64) {
+    fn ip_input(&mut self, rx_iface: Option<IfaceId>, b: &[u8], now: u64) {
+        let from_loopback = rx_iface.is_none();
         let (h, payload) = match ipv4::parse(b) {
             Ok(v) => v,
             Err(_) => {
-                self.counters.rx_errors += 1;
+                self.count_rx_error(rx_iface);
                 return;
             }
         };
         if h.fragment {
-            self.counters.fragments_dropped += 1;
+            self.count_fragment_dropped(rx_iface);
             return;
         }
+        let rx_unconfigured = rx_iface
+            .and_then(|id| self.iface(id))
+            .is_some_and(|ifx| ifx.addr.is_none());
         let for_us = if from_loopback {
             true
         } else {
-            // Before DHCP completes only broadcast traffic (the DHCP replies) is ours.
+            // Weak host model: accept packets for any of our configured addresses, plus
+            // unicast/broadcast UDP DHCP replies on an interface before DHCP completes.
             self.is_local_dst(h.dst)
-                || (self.addr.is_none() && h.proto == ipv4::PROTO_UDP && !h.dst.is_multicast())
+                || (rx_unconfigured && h.proto == ipv4::PROTO_UDP && !h.dst.is_multicast())
         };
         if !for_us || (!from_loopback && (h.src.is_loopback() || h.src.is_broadcast())) {
-            self.counters.rx_dropped += 1;
+            self.count_rx_dropped(rx_iface);
             return;
         }
         match h.proto {
-            ipv4::PROTO_ICMP => self.icmp_input(&h, payload, now),
-            ipv4::PROTO_UDP => self.udp_input(&h, payload, now),
-            ipv4::PROTO_TCP => self.tcp_input(&h, payload, now),
+            ipv4::PROTO_ICMP => self.icmp_input(rx_iface, &h, payload, now),
+            ipv4::PROTO_UDP => self.udp_input(rx_iface, &h, payload, now),
+            ipv4::PROTO_TCP => self.tcp_input(rx_iface, &h, payload, now),
             _ => {
-                self.counters.rx_dropped += 1;
+                self.count_rx_dropped(rx_iface);
                 if !h.dst.is_broadcast() {
                     self.icmp_error(&h, b, icmp::CODE_PROTO_UNREACHABLE);
                 }
@@ -1844,6 +2385,13 @@ impl Stack {
         if !h.src.is_unicast() || h.dst.is_broadcast() {
             return;
         }
+        let src = if h.dst.is_loopback() {
+            h.dst
+        } else if let Ok(r) = self.route(h.src) {
+            self.source_for(h.src, r)
+        } else {
+            return;
+        };
         let quote = orig.len().min(ipv4::HEADER_LEN + 8 + 40);
         let Some(mut pkt) = ctl_buf(icmp::HEADER_LEN + quote) else {
             return;
@@ -1851,18 +2399,13 @@ impl Stack {
         let t = &mut pkt[ipv4::HEADER_LEN..];
         t[icmp::HEADER_LEN..].copy_from_slice(&orig[..quote]);
         icmp::emit(t, icmp::DEST_UNREACHABLE, code, [0; 4], quote);
-        let src = if h.dst.is_loopback() {
-            h.dst
-        } else {
-            self.source_for(h.src)
-        };
         self.queue_ctl(src, h.src, ipv4::PROTO_ICMP, pkt);
     }
 
-    fn icmp_input(&mut self, h: &ipv4::Header, b: &[u8], now: u64) {
+    fn icmp_input(&mut self, rx_iface: Option<IfaceId>, h: &ipv4::Header, b: &[u8], now: u64) {
         let _ = now;
         let Some(m) = icmp::parse(b) else {
-            self.counters.rx_errors += 1;
+            self.count_rx_error(rx_iface);
             return;
         };
         match m.ty {
@@ -1949,24 +2492,25 @@ impl Stack {
         self.touched(i);
     }
 
-    fn udp_input(&mut self, h: &ipv4::Header, b: &[u8], now: u64) {
+    fn udp_input(&mut self, rx_iface: Option<IfaceId>, h: &ipv4::Header, b: &[u8], now: u64) {
         let Some(u) = udp::parse(b, h.src, h.dst) else {
-            self.counters.rx_errors += 1;
+            self.count_rx_error(rx_iface);
             return;
         };
         if u.dst_port == dhcp::CLIENT_PORT
             && u.src_port == dhcp::SERVER_PORT
-            && self.mode == AddrMode::Dhcp
-            && let Some(d) = &mut self.dhcp
+            && let Some(id) = rx_iface
+            && let Some(ifx) = self.iface_mut(id)
+            && ifx.mode == AddrMode::Dhcp
         {
-            let (out, ev) = d.input(u.payload, now);
-            self.dhcp_event(ev, now);
+            let (out, ev) = ifx.dhcp.input(u.payload, now);
+            self.dhcp_event(id, ev, now);
             if let Some(o) = out {
-                self.queue_dhcp(o);
+                self.queue_dhcp(id, o);
             }
             return;
         }
-        if self.addr.is_none() && !h.src.is_loopback() {
+        if rx_iface.is_some() && (!self.has_any_addr() || !self.is_local_dst(h.dst)) {
             return;
         }
         match self.udp_ports.get(&u.dst_port) {
@@ -2004,13 +2548,13 @@ impl Stack {
         }
     }
 
-    fn tcp_input(&mut self, h: &ipv4::Header, b: &[u8], now: u64) {
+    fn tcp_input(&mut self, rx_iface: Option<IfaceId>, h: &ipv4::Header, b: &[u8], now: u64) {
         let Some(seg) = wire::tcp::parse(b, h.src, h.dst) else {
-            self.counters.rx_errors += 1;
+            self.count_rx_error(rx_iface);
             return;
         };
         if !h.src.is_unicast() || h.dst.is_broadcast() || seg.src_port == 0 || seg.dst_port == 0 {
-            self.counters.rx_dropped += 1;
+            self.count_rx_dropped(rx_iface);
             return;
         }
         let local = SocketAddr::v4(h.dst, seg.dst_port);
@@ -2185,16 +2729,28 @@ impl Stack {
     // --------------------------------------------------------------------------------------
 
     fn queue_ctl(&mut self, src: Ipv4Addr, dst: Ipv4Addr, proto: u8, data: Vec<u8>) {
+        self.queue_ctl_on(None, src, dst, proto, data);
+    }
+
+    fn queue_ctl_on(
+        &mut self,
+        iface: Option<IfaceId>,
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        proto: u8,
+        data: Vec<u8>,
+    ) {
         if self.ctlq.len() >= MAX_CTL || self.ctl_bytes + data.len() > MAX_CTL_BYTES {
-            self.counters.tx_dropped += 1;
+            self.count_tx_dropped(iface);
             return;
         }
         if self.ctlq.try_reserve(1).is_err() {
-            self.counters.tx_dropped += 1;
+            self.count_tx_dropped(iface);
             return;
         }
         self.ctl_bytes += data.len();
         self.ctlq.push_back(CtlPkt {
+            iface,
             src,
             dst,
             proto,
@@ -2212,11 +2768,11 @@ impl Stack {
         self.queue_ctl(src, dst, ipv4::PROTO_TCP, pkt);
     }
 
-    fn queue_dhcp(&mut self, o: dhcp::Outgoing) {
+    fn queue_dhcp(&mut self, id: IfaceId, o: dhcp::Outgoing) {
         let src = if o.dst.is_broadcast() {
             Ipv4Addr::UNSPECIFIED
         } else {
-            self.addr.map_or(Ipv4Addr::UNSPECIFIED, |a| a.0)
+            self.iface_addr(id).map_or(Ipv4Addr::UNSPECIFIED, |a| a.0)
         };
         let Some(mut pkt) = ctl_buf(udp::HEADER_LEN + o.payload.len()) else {
             return;
@@ -2231,22 +2787,26 @@ impl Stack {
             dhcp::SERVER_PORT,
             o.payload.len(),
         );
-        self.queue_ctl(src, o.dst, ipv4::PROTO_UDP, pkt);
+        self.queue_ctl_on(Some(id), src, o.dst, ipv4::PROTO_UDP, pkt);
     }
 
-    fn dhcp_event(&mut self, ev: dhcp::Event, now: u64) {
+    fn dhcp_event(&mut self, id: IfaceId, ev: dhcp::Event, now: u64) {
         let _ = now;
         match ev {
             dhcp::Event::None => {}
             dhcp::Event::Bound(l) => {
-                self.set_addr(Some((l.addr, l.prefix)));
-                self.gateway = l.router;
-                self.dns = l.dns;
+                self.set_addr_on(id, Some((l.addr, l.prefix)));
+                if let Some(ifx) = self.iface_mut(id) {
+                    ifx.gateway = l.router;
+                    ifx.dns = l.dns;
+                }
             }
             dhcp::Event::Lost => {
-                self.set_addr(None);
-                self.gateway = None;
-                self.dns = [None; dhcp::MAX_DNS];
+                self.set_addr_on(id, None);
+                if let Some(ifx) = self.iface_mut(id) {
+                    ifx.gateway = None;
+                    ifx.dns = [None; dhcp::MAX_DNS];
+                }
             }
         }
     }
@@ -2264,23 +2824,23 @@ impl Stack {
     /// `buf[eth::HEADER_LEN + ipv4::HEADER_LEN..][..len]`; returns the frame length.
     fn finish_frame(
         &mut self,
+        id: IfaceId,
         buf: &mut [u8],
         dst_mac: MacAddr,
-        src: Ipv4Addr,
-        dst: Ipv4Addr,
+        addrs: (Ipv4Addr, Ipv4Addr),
         proto: u8,
         len: usize,
     ) -> usize {
-        let mac = self.cfg.mac.unwrap_or_default();
+        let mac = self.iface(id).map_or(MacAddr::ZERO, |ifx| ifx.mac);
         eth::emit(buf, dst_mac, mac, eth::TYPE_IPV4);
-        let id = self.next_ip_id();
+        let ip_id = self.next_ip_id();
         ipv4::emit(
             &mut buf[eth::HEADER_LEN..],
-            src,
-            dst,
+            addrs.0,
+            addrs.1,
             proto,
             ipv4::DEFAULT_TTL,
-            id,
+            ip_id,
             len,
         );
         let mut n = eth::HEADER_LEN + ipv4::HEADER_LEN + len;
@@ -2306,26 +2866,30 @@ impl Stack {
         self.loopq.push_back(p);
     }
 
-    /// Next-hop MAC for `nh`, or what to do instead.
-    fn neighbour(&mut self, nh: Ipv4Addr, now: u64) -> Option<MacAddr> {
-        match self.arp.resolve(nh, now) {
+    /// Next-hop MAC for `nh` on interface `id`, or queues an ARP request on `id`.
+    fn neighbour(&mut self, id: IfaceId, nh: Ipv4Addr, now: u64) -> Option<MacAddr> {
+        let res = self.iface_mut(id)?.arp.resolve(nh, now);
+        match res {
             Resolve::Known(m) => Some(m),
             Resolve::Request => {
-                self.arp_request(nh);
+                self.arp_request(id, nh);
                 None
             }
             Resolve::Wait | Resolve::Failed => None,
         }
     }
 
-    fn arp_request(&mut self, ip: Ipv4Addr) {
-        let (Some(mac), Some((me, _))) = (self.cfg.mac, self.addr) else {
+    fn arp_request(&mut self, id: IfaceId, ip: Ipv4Addr) {
+        let Some(ifx) = self.iface_mut(id) else {
             return;
         };
-        if self.arp_out.len() < MAX_ARP_OUT {
-            self.arp_out.push_back(wire::arp::Packet {
+        let Some((me, _)) = ifx.addr else {
+            return;
+        };
+        if ifx.arp_out.len() < MAX_ARP_OUT {
+            ifx.arp_out.push_back(wire::arp::Packet {
                 op: wire::arp::OP_REQUEST,
-                sha: mac,
+                sha: ifx.mac,
                 spa: me,
                 tha: MacAddr::ZERO,
                 tpa: ip,
@@ -2333,24 +2897,49 @@ impl Stack {
         }
     }
 
-    /// Sends what can be sent: ARP, queued control packets, then TCP segments. Stops when
-    /// the link is full.
+    fn route_ctl(&self, c: &CtlPkt) -> Result<Route, Error> {
+        match c.iface {
+            Some(pin) => self.route_on(pin, c.dst),
+            None => self.route(c.dst),
+        }
+    }
+
+    /// Sends what can be sent on interface 0 (single-interface compatibility wrapper).
     pub fn transmit(&mut self, link: &mut dyn Link, now: u64) {
-        // ARP first: everything else may be waiting for it.
-        if !self.flush_arp(link) {
+        self.transmit_on(IfaceId::PRIMARY, link, now);
+    }
+
+    /// Sends what can be sent on interface `id` (plus any queued loopback packets): ARP for
+    /// `id`, control packets routing via `id`, then TCP segments routing via `id`. Packets
+    /// destined for other interfaces stay queued for their own `transmit_on` call. Stops when
+    /// `link` is full.
+    pub fn transmit_on(&mut self, id: IfaceId, link: &mut dyn Link, now: u64) {
+        let has_ifx = self.iface(id).is_some();
+        // ARP first: everything else on this interface may be waiting for it.
+        if has_ifx && !self.flush_arp(id, link) {
             return;
         }
-        // Control packets, in order, except those waiting for ARP.
+        // Control packets, in order, skipping those for other interfaces or awaiting ARP.
         let mut k = 0;
         while k < self.ctlq.len() {
-            let (src, dst, proto) = {
+            let (pinned, src, dst, proto) = {
                 let c = &self.ctlq[k];
-                (c.src, c.dst, c.proto)
+                (c.iface, c.src, c.dst, c.proto)
             };
-            let route = match self.route(dst) {
+            if let Some(pin) = pinned
+                && pin != id
+            {
+                k += 1;
+                continue;
+            }
+            let route = match self.route_ctl(&self.ctlq[k]) {
                 Ok(r) => r,
-                Err(_) if dst.is_broadcast() && self.cfg.mac.is_some() && self.link_up => {
-                    Route::Broadcast
+                Err(_)
+                    if dst.is_broadcast()
+                        && pinned.unwrap_or(id) == id
+                        && self.iface(id).is_some_and(|ifx| ifx.link_up) =>
+                {
+                    Route::Broadcast(id)
                 }
                 Err(_) => {
                     self.drop_ctl(k);
@@ -2364,19 +2953,34 @@ impl Stack {
                     self.loop_push(c.data, src, dst, proto);
                     continue;
                 }
-                Route::Broadcast => MacAddr::BROADCAST,
-                Route::Via(nh) => match self.neighbour(nh, now) {
-                    Some(m) => m,
-                    None => {
-                        if self.arp.failed(nh, now) {
-                            self.counters.arp_failures += 1;
-                            self.drop_ctl(k);
-                        } else {
-                            k += 1;
-                        }
+                Route::Broadcast(out_id) => {
+                    if out_id != id {
+                        k += 1;
                         continue;
                     }
-                },
+                    MacAddr::BROADCAST
+                }
+                Route::Via(out_id, nh) => {
+                    if out_id != id {
+                        k += 1;
+                        continue;
+                    }
+                    match self.neighbour(id, nh, now) {
+                        Some(m) => m,
+                        None => {
+                            if self
+                                .iface(id)
+                                .is_some_and(|ifx| ifx.arp.failed(nh, now))
+                            {
+                                self.count_arp_failure(id);
+                                self.drop_ctl(k);
+                            } else {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
             };
             let Some(buf) = link.tx_buffer() else { return };
             let c = &self.ctlq[k];
@@ -2387,13 +2991,13 @@ impl Stack {
                 continue;
             }
             buf[off..off + len].copy_from_slice(&c.data[ipv4::HEADER_LEN..]);
-            let n = self.finish_frame(buf, mac, src, dst, proto, len);
+            let n = self.finish_frame(id, buf, mac, (src, dst), proto, len);
             link.commit(n);
-            self.count_tx(n);
+            self.count_tx(id, n);
             let c = self.ctlq.remove(k).expect("index valid");
             self.ctl_bytes -= c.data.len();
         }
-        // TCP.
+        // TCP: visit each queued socket at most once; requeue sockets for other interfaces.
         let mut rounds = self.txq.len();
         while rounds > 0 {
             rounds -= 1;
@@ -2403,9 +3007,18 @@ impl Stack {
             } else {
                 continue;
             }
-            match self.tcp_output(i, link, now) {
-                Ok(()) => {}
-                Err(()) => {
+            match self.tcp_output(i, id, link, now) {
+                TcpEmit::Done => {}
+                TcpEmit::OtherIface => {
+                    if let Some(s) = self.sock_mut(i)
+                        && !s.in_txq
+                    {
+                        s.in_txq = true;
+                        self.txq.push_back(i);
+                    }
+                    continue;
+                }
+                TcpEmit::LinkFull => {
                     // Link full: retry this socket first next time.
                     if let Some(s) = self.sock_mut(i)
                         && !s.in_txq
@@ -2420,12 +3033,17 @@ impl Stack {
             self.touched(i);
         }
         // Requests queued while routing the packets above.
-        self.flush_arp(link);
+        if has_ifx {
+            self.flush_arp(id, link);
+        }
     }
 
-    /// Sends queued ARP packets; `false` if the link filled up.
-    fn flush_arp(&mut self, link: &mut dyn Link) -> bool {
-        while let Some(p) = self.arp_out.front().copied() {
+    /// Sends queued ARP packets on interface `id`; `false` if the link filled up.
+    fn flush_arp(&mut self, id: IfaceId, link: &mut dyn Link) -> bool {
+        loop {
+            let Some(p) = self.iface(id).and_then(|ifx| ifx.arp_out.front().copied()) else {
+                return true;
+            };
             let Some(buf) = link.tx_buffer() else {
                 return false;
             };
@@ -2438,28 +3056,40 @@ impl Stack {
             wire::arp::emit(&mut buf[eth::HEADER_LEN..], &p);
             buf[eth::HEADER_LEN + wire::arp::LEN..60].fill(0);
             link.commit(60);
-            self.count_tx(60);
-            self.arp_out.pop_front();
+            self.count_tx(id, 60);
+            if let Some(ifx) = self.iface_mut(id) {
+                ifx.arp_out.pop_front();
+            }
         }
-        true
     }
 
     fn drop_ctl(&mut self, k: usize) {
         if let Some(c) = self.ctlq.remove(k) {
             self.ctl_bytes -= c.data.len();
-            self.counters.tx_dropped += 1;
+            self.count_tx_dropped(c.iface);
         }
     }
 
-    fn count_tx(&mut self, n: usize) {
+    fn count_tx(&mut self, id: IfaceId, n: usize) {
         self.counters.tx_frames += 1;
         self.counters.tx_bytes += n as u64;
+        if let Some(ifx) = self.iface_mut(id) {
+            ifx.counters.tx_frames += 1;
+            ifx.counters.tx_bytes += n as u64;
+        }
     }
 
-    /// Emits every segment socket `i` has for now. `Err` when the link is full.
-    fn tcp_output(&mut self, i: u16, link: &mut dyn Link, now: u64) -> Result<(), ()> {
+    fn count_tx_dropped(&mut self, id: Option<IfaceId>) {
+        self.counters.tx_dropped += 1;
+        if let Some(ifx) = id.and_then(|id| self.iface_mut(id)) {
+            ifx.counters.tx_dropped += 1;
+        }
+    }
+
+    /// Emits every segment socket `i` has for now on interface `id` (or loopback).
+    fn tcp_output(&mut self, i: u16, id: IfaceId, link: &mut dyn Link, now: u64) -> TcpEmit {
         let before = self.tcb_mut(i).map_or(0, |t| t.stats.retransmits);
-        let r = self.tcp_emit(i, link, now);
+        let r = self.tcp_emit(i, id, link, now);
         if let Some(t) = self.tcb_mut(i) {
             let n = t.stats.retransmits.wrapping_sub(before);
             self.counters.tcp_retransmits += n;
@@ -2467,12 +3097,12 @@ impl Stack {
         r
     }
 
-    fn tcp_emit(&mut self, i: u16, link: &mut dyn Link, now: u64) -> Result<(), ()> {
+    fn tcp_emit(&mut self, i: u16, id: IfaceId, link: &mut dyn Link, now: u64) -> TcpEmit {
         let Some(tcb) = self.tcb_mut(i) else {
-            return Ok(());
+            return TcpEmit::Done;
         };
         if !tcb.wants_output() {
-            return Ok(());
+            return TcpEmit::Done;
         }
         let (local, remote) = (tcb.local, tcb.remote);
         let (src, dst) = (local.ip.v4(), remote.ip.v4());
@@ -2487,7 +3117,7 @@ impl Stack {
                         tcb.ensure_timer(now);
                     }
                 }
-                return Ok(());
+                return TcpEmit::Done;
             }
         };
         let mut sent = 0;
@@ -2498,7 +3128,7 @@ impl Stack {
                         ipv4::HEADER_LEN + wire::tcp::HEADER_LEN + wire::tcp::MAX_OPTIONS;
                     let mtu = self.cfg.loopback_mtu;
                     let Some(tcb) = self.tcb_mut(i) else {
-                        return Ok(());
+                        return TcpEmit::Done;
                     };
                     // The packet is built in place, in one fallible allocation. When no block
                     // that large is free, segments shrink to fit a page rather than fail.
@@ -2512,10 +3142,10 @@ impl Stack {
                         // Not even a page: the retransmission timer tries again.
                         tcb.ensure_timer(now);
                         self.counters.tx_dropped += 1;
-                        return Ok(());
+                        return TcpEmit::Done;
                     };
                     let Some(out) = tcb.next_segment(now, max_len) else {
-                        return Ok(());
+                        return TcpEmit::Done;
                     };
                     let hl = wire::tcp::header_len(&out.repr.opts);
                     let total = ipv4::HEADER_LEN + hl + out.len;
@@ -2528,36 +3158,42 @@ impl Stack {
                     wire::tcp::emit(&mut p[ipv4::HEADER_LEN..], &out.repr, src, dst, out.len);
                     self.loop_push(p, src, dst, ipv4::PROTO_TCP);
                 }
-                Route::Broadcast => return Ok(()),
-                Route::Via(nh) => {
-                    let Some(mac) = self.neighbour(nh, now) else {
-                        if !self.arp_wait.iter().any(|&(_, j)| j == i)
+                Route::Broadcast(_) => return TcpEmit::Done,
+                Route::Via(out_id, nh) => {
+                    if out_id != id {
+                        return TcpEmit::OtherIface;
+                    }
+                    let Some(mac) = self.neighbour(id, nh, now) else {
+                        if !self
+                            .arp_wait
+                            .iter()
+                            .any(|&(wid, _, j)| wid == id && j == i)
                             && self.arp_wait.try_reserve(1).is_ok()
                         {
-                            self.arp_wait.push((nh, i));
+                            self.arp_wait.push((id, nh, i));
                         }
                         if let Some(tcb) = self.tcb_mut(i) {
                             tcb.ensure_timer(now);
                         }
-                        return Ok(());
+                        return TcpEmit::Done;
                     };
                     let Some(buf) = link.tx_buffer() else {
-                        return Err(());
+                        return TcpEmit::LinkFull;
                     };
                     // Borrow dance: the TCB fills the payload, then we add headers.
                     let Some(s) = self.slots.get_mut(i as usize).and_then(|s| s.sock.as_mut())
                     else {
-                        return Ok(());
+                        return TcpEmit::Done;
                     };
                     let Proto::Tcp(TcpSock {
                         mode: TcpMode::Conn(tcb),
                         ..
                     }) = &mut s.proto
                     else {
-                        return Ok(());
+                        return TcpEmit::Done;
                     };
                     let Some(out) = tcb.next_segment(now, usize::MAX) else {
-                        return Ok(());
+                        return TcpEmit::Done;
                     };
                     let off = eth::HEADER_LEN + ipv4::HEADER_LEN;
                     let hl = wire::tcp::header_len(&out.repr.opts);
@@ -2567,9 +3203,9 @@ impl Stack {
                     debug_assert_eq!(n, out.len);
                     wire::tcp::emit(&mut buf[off..], &out.repr, src, dst, out.len);
                     let len = hl + out.len;
-                    let frame = self.finish_frame(buf, mac, src, dst, ipv4::PROTO_TCP, len);
+                    let frame = self.finish_frame(id, buf, mac, (src, dst), ipv4::PROTO_TCP, len);
                     link.commit(frame);
-                    self.count_tx(frame);
+                    self.count_tx(id, frame);
                 }
             }
             sent += 1;
@@ -2581,7 +3217,7 @@ impl Stack {
                     s.in_txq = true;
                     self.txq.push_back(i);
                 }
-                return Ok(());
+                return TcpEmit::Done;
             }
         }
     }
@@ -2590,7 +3226,7 @@ impl Stack {
     // Time
     // --------------------------------------------------------------------------------------
 
-    /// Delivers looped-back packets and runs expired timers.
+    /// Delivers looped-back packets and runs expired timers across all interfaces.
     pub fn poll(&mut self, now: u64) {
         self.clock = self.clock.max(now);
         let mut n = 0;
@@ -2598,7 +3234,7 @@ impl Stack {
             let Some(p) = self.loopq.pop_front() else {
                 break;
             };
-            self.ip_input(&p, true, now);
+            self.ip_input(None, &p, now);
             n += 1;
         }
         while let Some(&(t, i)) = self.timers.first() {
@@ -2619,9 +3255,17 @@ impl Stack {
             }
             self.touched(i);
         }
-        // ARP retries and failures.
-        if self.arp.next_deadline().is_some_and(|d| d <= now) {
-            // Next hops something is waiting for.
+        // Per-interface ARP retries and failures.
+        for slot in 0..MAX_IFACES {
+            let id = IfaceId(slot as u8);
+            let due_now = self
+                .iface(id)
+                .and_then(|ifx| ifx.arp.next_deadline())
+                .is_some_and(|d| d <= now);
+            if !due_now {
+                continue;
+            }
+            // Next hops something is waiting for on this interface.
             // (If this list cannot be had, the due entries are forgotten: a later send asks
             // again.)
             let mut hops: Vec<Ipv4Addr> = Vec::new();
@@ -2629,9 +3273,16 @@ impl Stack {
                 .try_reserve_exact(self.arp_wait.len() + self.ctlq.len())
                 .is_ok()
             {
-                hops.extend(self.arp_wait.iter().map(|w| w.0));
+                hops.extend(
+                    self.arp_wait
+                        .iter()
+                        .filter(|w| w.0 == id)
+                        .map(|w| w.1),
+                );
                 for c in &self.ctlq {
-                    if let Ok(Route::Via(nh)) = self.route(c.dst) {
+                    if let Ok(Route::Via(out_id, nh)) = self.route_ctl(c)
+                        && out_id == id
+                    {
                         hops.push(nh);
                     }
                 }
@@ -2639,61 +3290,76 @@ impl Stack {
             hops.sort_unstable();
             hops.dedup();
             let mut due = Vec::new();
-            self.arp.due(now, &mut due);
+            if let Some(ifx) = self.iface(id) {
+                ifx.arp.due(now, &mut due);
+            }
             for nh in due {
                 if hops.binary_search(&nh).is_ok() {
-                    if self.arp.resolve(nh, now) == Resolve::Request {
-                        self.arp_request(nh);
+                    let req = self
+                        .iface_mut(id)
+                        .is_some_and(|ifx| ifx.arp.resolve(nh, now) == Resolve::Request);
+                    if req {
+                        self.arp_request(id, nh);
                     }
-                } else {
-                    self.arp.forget(nh); // nobody waits for it any more
+                } else if let Some(ifx) = self.iface_mut(id) {
+                    ifx.arp.forget(nh); // nobody waits for it any more
                 }
             }
             let mut failed = core::mem::take(&mut self.scratch);
-            self.arp.take_failures(now, &mut failed);
+            if let Some(ifx) = self.iface_mut(id) {
+                ifx.arp.take_failures(now, &mut failed);
+            }
             for &ip in &failed {
-                self.counters.arp_failures += 1;
-                self.arp_failed(ip, now);
+                self.count_arp_failure(id);
+                self.arp_failed(id, ip, now);
             }
             failed.clear();
             self.scratch = failed;
         }
-        // DHCP.
-        if self.mode == AddrMode::Dhcp
-            && self.link_up
-            && let Some(d) = &mut self.dhcp
-            && d.next_deadline().is_some_and(|t| t <= now)
-        {
-            let (out, ev) = d.poll(now, &mut self.rng);
-            self.dhcp_event(ev, now);
+        // Per-interface DHCP.
+        for slot in 0..MAX_IFACES {
+            let id = IfaceId(slot as u8);
+            let run = self.iface(id).is_some_and(|ifx| {
+                ifx.mode == AddrMode::Dhcp
+                    && ifx.link_up
+                    && ifx.dhcp.next_deadline().is_some_and(|t| t <= now)
+            });
+            if !run {
+                continue;
+            }
+            let (out, ev) = {
+                let ifx = self.ifaces[slot].as_mut().expect("checked above");
+                ifx.dhcp.poll(now, &mut self.rng)
+            };
+            self.dhcp_event(id, ev, now);
             if let Some(o) = out {
-                self.queue_dhcp(o);
+                self.queue_dhcp(id, o);
             }
         }
     }
 
-    fn arp_failed(&mut self, ip: Ipv4Addr, now: u64) {
-        // Queued datagrams for it are dropped.
+    fn arp_failed(&mut self, id: IfaceId, ip: Ipv4Addr, now: u64) {
+        // Queued datagrams for `(id, ip)` are dropped.
         let mut k = 0;
         while k < self.ctlq.len() {
-            let via = match self.route(self.ctlq[k].dst) {
-                Ok(Route::Via(nh)) => nh == ip,
-                _ => false,
-            };
+            let via = matches!(
+                self.route_ctl(&self.ctlq[k]),
+                Ok(Route::Via(out_id, nh)) if out_id == id && nh == ip
+            );
             if via {
                 self.drop_ctl(k);
             } else {
                 k += 1;
             }
         }
-        // Connections waiting for it: a connect fails, others keep their timers.
+        // Connections waiting for `(id, ip)`: a connect fails, others keep their timers.
         let waiting: Vec<u16> = self
             .arp_wait
             .iter()
-            .filter(|w| w.0 == ip)
-            .map(|w| w.1)
+            .filter(|w| w.0 == id && w.1 == ip)
+            .map(|w| w.2)
             .collect();
-        self.arp_wait.retain(|w| w.0 != ip);
+        self.arp_wait.retain(|w| !(w.0 == id && w.1 == ip));
         for i in waiting {
             if let Some(tcb) = self.tcb_mut(i) {
                 if tcb.state == TcpState::SynSent {
@@ -2708,7 +3374,8 @@ impl Stack {
         }
     }
 
-    /// When `poll` must run next (`None`: only on input or API calls).
+    /// Earliest time `poll` must run next across all sockets and all interfaces
+    /// (`None`: only on input or API calls).
     pub fn next_deadline(&self) -> Option<u64> {
         let mut d = self.timers.first().map(|&(t, _)| t);
         let mut take = |x: Option<u64>| {
@@ -2716,9 +3383,11 @@ impl Stack {
                 d = Some(d.map_or(x, |y: u64| y.min(x)));
             }
         };
-        take(self.arp.next_deadline());
-        if self.mode == AddrMode::Dhcp && self.link_up {
-            take(self.dhcp.as_ref().and_then(|c| c.next_deadline()));
+        for ifx in self.ifaces.iter().flatten() {
+            take(ifx.arp.next_deadline());
+            if ifx.mode == AddrMode::Dhcp && ifx.link_up {
+                take(ifx.dhcp.next_deadline());
+            }
         }
         if !self.loopq.is_empty() {
             take(Some(0));
@@ -2726,19 +3395,79 @@ impl Stack {
         d
     }
 
-    /// True if output is queued that a `transmit` could send.
+    /// True if output is queued on any interface (or loopback) that a `transmit` could send.
     pub fn has_output(&self) -> bool {
-        !self.arp_out.is_empty() || !self.ctlq.is_empty() || !self.txq.is_empty()
+        self.ifaces
+            .iter()
+            .flatten()
+            .any(|ifx| !ifx.arp_out.is_empty())
+            || !self.ctlq.is_empty()
+            || !self.txq.is_empty()
     }
 
-    /// Runs timers, loopback and transmission until nothing more can be done now.
+    /// True if output is queued for interface `id` (or loopback).
+    pub fn has_output_on(&self, id: IfaceId) -> bool {
+        if self.iface(id).is_some_and(|ifx| !ifx.arp_out.is_empty()) {
+            return true;
+        }
+        if self.ctlq.iter().any(|c| match self.route_ctl(c) {
+            Ok(Route::Loopback) => true,
+            Ok(Route::Broadcast(o) | Route::Via(o, _)) => o == id,
+            Err(_) => c.iface.is_none_or(|p| p == id),
+        }) {
+            return true;
+        }
+        self.txq.iter().any(|&i| {
+            let Some(Proto::Tcp(TcpSock {
+                mode: TcpMode::Conn(tcb),
+                ..
+            })) = self.proto(i)
+            else {
+                return false;
+            };
+            match self.route(tcb.remote.ip.v4()) {
+                Ok(Route::Loopback) => true,
+                Ok(Route::Via(o, _)) => o == id,
+                _ => false,
+            }
+        })
+    }
+
+    /// Runs timers, loopback and transmission on interface 0 (single-interface compatibility
+    /// wrapper).
     pub fn process(&mut self, link: &mut dyn Link, now: u64) {
+        self.process_on(IfaceId::PRIMARY, link, now);
+    }
+
+    /// Runs timers, loopback and transmission for interface `id` until nothing more can be
+    /// done on `id` or loopback now.
+    pub fn process_on(&mut self, id: IfaceId, link: &mut dyn Link, now: u64) {
         for _ in 0..64 {
             self.poll(now);
-            self.transmit(link, now);
+            self.transmit_on(id, link, now);
             if self.loopq.is_empty() {
                 break;
             }
         }
     }
+
+    /// Runs timers, loopback and transmission across all supplied `(IfaceId, Link)` pairs
+    /// until loopback drains.
+    pub fn process_all(&mut self, links: &mut [(IfaceId, &mut dyn Link)], now: u64) {
+        for _ in 0..64 {
+            self.poll(now);
+            for (id, link) in links.iter_mut() {
+                self.transmit_on(*id, *link, now);
+            }
+            if self.loopq.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
+enum TcpEmit {
+    Done,
+    OtherIface,
+    LinkFull,
 }
