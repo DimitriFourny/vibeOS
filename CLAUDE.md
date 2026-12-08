@@ -514,6 +514,7 @@ through EDK2 from the disk image; `--no-rng` boots without virtio-rng (the CSPRN
 `--gpu virtio|ramfb|none` picks the display device; `--ca-bundle FILE` picks the CA bundle the image's trust
 store is built from; `--bus pci` puts the
 virtio devices on PCI (`--bus mixed`: some on each bus).
+`--brcm-fw DIR` on `build`/`run`/`image` packs n61 BCM4345 firmware from that external directory into the image only.
 `run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
 Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless `--no-net`.

@@ -133,6 +133,8 @@ options:
   --ca-bundle FILE      build: the PEM CA bundle the image's trust store (/etc/ssl/roots.bin)
                         is made from (default: the host's, e.g. /etc/ssl/cert.pem)
                         (`test` adds `norng` to the command line so the suite expects it)
+  --brcm-fw DIR         build/run/image: copy the n61 BCM4345 firmware and board NVRAM from DIR
+                        into the image at /lib/firmware/brcm (never stored in the repository)
   --hostfwd RULE        run: forward a host port to the guest (QEMU syntax, repeatable),
                         e.g. --hostfwd tcp::8080-:80
   --relay               run: also start the agent's relay (`cargo xtask relay`) on 127.0.0.1:8787
@@ -191,6 +193,8 @@ struct Opts {
     agent_key: Option<String>,
     /// `run --agent-origin`: where that key may be sent (default: the provider's API).
     agent_origin: Option<String>,
+    /// External directory containing proprietary n61 BCM4345 firmware blobs.
+    brcm_fw: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -221,6 +225,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         ssh_key: None,
         agent_key: None,
         agent_origin: None,
+        brcm_fw: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -259,6 +264,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 }
                 let _ = tlsserve::CA_BUNDLE.set(v);
             }
+            "--brcm-fw" => o.brcm_fw = Some(val("--brcm-fw")?),
             "--bus" => {
                 let v = val("--bus")?;
                 o.bus =
@@ -356,7 +362,7 @@ fn build(o: &Opts) -> Result<PathBuf, String> {
         "kernel.bin"
     });
     std::fs::write(&out, &flat).map_err(|e| e.to_string())?;
-    userland::build(&root, o.release)?;
+    userland::build(&root, o.release, o.brcm_fw.as_deref())?;
     eprintln!(
         "xtask: kernel image {} ({} KiB)",
         out.display(),

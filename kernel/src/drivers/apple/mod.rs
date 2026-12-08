@@ -4,8 +4,10 @@
 
 pub mod audio_probe;
 pub mod backlight;
+pub mod brcmfmac;
 pub mod buttons;
 pub mod cpufreq;
+pub mod d2186_gpio;
 pub mod dart;
 pub mod dwc2;
 pub mod i2c;
@@ -40,7 +42,11 @@ pub fn init_early() {
     sn2400::init();
     spi::init();
     dwc2::init();
-    pcie::init();
+    let wifi_requested = brcmfmac::requested();
+    let wifi_powered = brcmfmac::prepare();
+    if !wifi_requested || wifi_powered || crate::bootargs::value("pcie") == Some("on") {
+        pcie::init();
+    }
     audio_probe::init();
 }
 
@@ -51,4 +57,5 @@ pub fn init_late() {
     z2::init();
     sio::init();
     mca::init();
+    brcmfmac::init_late();
 }
