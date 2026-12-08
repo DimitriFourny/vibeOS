@@ -24,7 +24,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 use core::time::Duration;
 
-use crate::arch::cpu::dcache_clean_poc;
+use crate::arch::cpu::{
+    dcache_clean_invalidate_poc, dcache_clean_poc, dcache_invalidate_poc, dcache_line_size,
+};
 use crate::arch::timer;
 use crate::drivers::virtio::dma::DmaBuf;
 use crate::dtb::{self, Node};
@@ -199,6 +201,8 @@ struct Inflight {
     tag: u8,
     first_slot: usize,
     slots: usize,
+    pa: u64,
+    len: usize,
 }
 
 struct Inner {
@@ -304,7 +308,10 @@ impl Inner {
     /// Makes `n` slots starting at `first` visible to the IOP.
     fn desc0_clean(&self, first: usize, n: usize) {
         let off = first * DESC0_SLOT_BYTES;
-        dcache_clean_poc(self.desc0.va(off), n * DESC0_SLOT_BYTES);
+        let line = dcache_line_size();
+        let start = off & !(line - 1);
+        let end = (off + n * DESC0_SLOT_BYTES + line - 1) & !(line - 1);
+        dcache_clean_invalidate_poc(self.desc0.va(start), end - start);
     }
 
     /// Handles a message nobody is waiting for (`apple_sio_dispatch`, unmatched branch plus the
@@ -324,6 +331,10 @@ impl Inner {
         match (op, pos) {
             (OP_DMA_COMPLETE, Some(i)) => {
                 let f = self.inflight.swap_remove(i);
+                if matches!(ep, 0x29 | 0x2f) {
+                    let va = crate::mm::layout::DIRECT_MAP_BASE + f.pa as usize;
+                    dcache_invalidate_poc(va, f.len);
+                }
                 self.tag_free(ep, tag);
                 self.desc0_free(f.first_slot, f.slots);
                 self.done.push((ep, tag, msg_data(m)));
@@ -532,6 +543,12 @@ impl Sio {
             return Err(Error::InvalidArgument);
         }
         let nsegs = nsegs as usize;
+        if matches!(endpoint, 0x29 | 0x2f) {
+            let va = crate::mm::layout::DIRECT_MAP_BASE
+                .checked_add(pa as usize)
+                .ok_or(Error::InvalidArgument)?;
+            dcache_clean_invalidate_poc(va, len);
+        }
         let slots = HDR_SLOTS + nsegs;
 
         let mut s = self.inner.lock();
@@ -559,6 +576,8 @@ impl Sio {
             tag,
             first_slot: first,
             slots,
+            pa,
+            len,
         });
         if let Err(e) = s.send(msg(endpoint, tag, OP_SUBMIT, 0, first as u32)) {
             s.inflight.pop();
@@ -578,6 +597,14 @@ impl Sio {
         let i = s.done.iter().position(|d| d.0 == endpoint)?;
         let (_, tag, bytes) = s.done.remove(i);
         Some((tag, bytes))
+    }
+
+    /// Whether the endpoint still has transfers submitted and not completed, or completions not
+    /// yet taken with `poll_complete`.
+    pub fn busy(&self, endpoint: u8) -> bool {
+        let mut s = self.inner.lock();
+        s.drain();
+        s.inflight.iter().any(|f| f.ep == endpoint) || s.done.iter().any(|d| d.0 == endpoint)
     }
 
     /// Stops the endpoint (op 8); every queued command then completes and shows up in

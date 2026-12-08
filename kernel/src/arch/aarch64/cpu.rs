@@ -257,8 +257,7 @@ pub fn dcache_line_size() -> usize {
     4 << ((ctr >> 16) & 0xf)
 }
 
-/// Cleans `[addr, addr+len)` to the point of coherency, so a CPU running with its MMU off (or a
-/// non-coherent observer) sees the data.
+/// Cleans `[addr, addr+len)` to the point of coherency before starting CPU-to-device DMA.
 pub fn dcache_clean_poc(addr: usize, len: usize) {
     let line = dcache_line_size();
     let mut p = addr & !(line - 1);
@@ -266,6 +265,36 @@ pub fn dcache_clean_poc(addr: usize, len: usize) {
         // SAFETY: cache maintenance by VA on mapped kernel memory has no architectural effect
         // on memory contents.
         unsafe { asm!("dc cvac, {0}", in(reg) p, options(nostack, preserves_flags)) };
+        p += line;
+    }
+    // SAFETY: barrier only.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+/// Invalidates `[addr, addr+len)` before the CPU reads data written by a non-coherent device.
+pub fn dcache_invalidate_poc(addr: usize, len: usize) {
+    dcache_maintain_poc(addr, len, "ivac");
+}
+
+/// Cleans and invalidates a bidirectional DMA range before handing it to a device.
+pub fn dcache_clean_invalidate_poc(addr: usize, len: usize) {
+    dcache_maintain_poc(addr, len, "civac");
+}
+
+fn dcache_maintain_poc(addr: usize, len: usize, op: &str) {
+    let line = dcache_line_size();
+    let mut p = addr & !(line - 1);
+    while p < addr.saturating_add(len) {
+        match op {
+            "ivac" => {
+                // SAFETY: caller supplies a mapped range; invalidate does not access memory.
+                unsafe { asm!("dc ivac, {0}", in(reg) p, options(nostack, preserves_flags)) };
+            }
+            _ => {
+                // SAFETY: caller supplies a mapped range; cache maintenance does not access memory.
+                unsafe { asm!("dc civac, {0}", in(reg) p, options(nostack, preserves_flags)) };
+            }
+        }
         p += line;
     }
     // SAFETY: barrier only.
