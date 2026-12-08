@@ -613,14 +613,23 @@ impl Stack {
         Ok(idx)
     }
 
-    /// Frees the oldest TIME-WAIT connection (the table is full).
+    /// Frees the oldest closed TIME-WAIT connection (the table is full).
     fn reclaim_time_wait(&mut self) {
         let victim = self
             .tcp_conns
             .values()
             .copied()
             .filter(|&i| {
-                matches!(self.proto(i), Some(Proto::Tcp(TcpSock { mode: TcpMode::Conn(t), .. })) if t.state == TcpState::TimeWait)
+                self.slots[i as usize].sock.as_ref().is_some_and(|s| {
+                    !s.open
+                        && matches!(
+                            &s.proto,
+                            Proto::Tcp(TcpSock {
+                                mode: TcpMode::Conn(t),
+                                ..
+                            }) if t.state == TcpState::TimeWait
+                        )
+                })
             })
             .min_by_key(|&i| self.slots[i as usize].sock.as_ref().and_then(|s| s.timer).unwrap_or(0));
         if let Some(i) = victim {

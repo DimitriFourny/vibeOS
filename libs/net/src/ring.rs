@@ -413,4 +413,22 @@ impl Assembler {
         self.n -= 1;
         e
     }
+
+    /// Advances the contiguous front by at least `len` bytes, coalescing any leading out-of-order
+    /// ranges that touch or overlap `[0, end)` and rebasing the remaining ranges. Unlike
+    /// `add(0, len)` + `take_front()`, this cannot fail when `MAX_RANGES` out-of-order ranges
+    /// are already buffered.
+    pub fn advance_front(&mut self, len: u32) -> u32 {
+        let mut end = len;
+        let mut drop_n = 0;
+        while drop_n < self.n && self.ranges[drop_n].0 <= end {
+            end = end.max(self.ranges[drop_n].1);
+            drop_n += 1;
+        }
+        for i in drop_n..self.n {
+            self.ranges[i - drop_n] = (self.ranges[i].0 - end, self.ranges[i].1 - end);
+        }
+        self.n -= drop_n;
+        end
+    }
 }
