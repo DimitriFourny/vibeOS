@@ -498,7 +498,7 @@ fn to_stat(s: &vibe_fs::Stat) -> Stat {
     Stat {
         ino: s.ino,
         size: if dir { s.entries } else { s.size },
-        alloc_bytes: s.blocks * vibe_fs::BLOCK_SIZE as u64,
+        alloc_bytes: s.blocks.saturating_mul(vibe_fs::BLOCK_SIZE as u64),
         crtime: s.crtime,
         mtime: s.mtime,
         kind: kind_of(s.kind),

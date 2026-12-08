@@ -142,6 +142,7 @@ impl Super {
             && self.nodes >= 1
             && self.nodes <= self.used
             && self.seq > 0
+            && self.seq < u64::MAX
             && self.next_ino > crate::ROOT_INO
     }
 }
@@ -243,7 +244,12 @@ impl Inode {
             flags: get32(b, 56),
         };
         let ok = match i.kind {
-            KIND_FILE => i.size <= MAX_FILE_SIZE && (i.flags & F_INLINE == 0 || i.size <= crate::INLINE_MAX as u64),
+            KIND_FILE => {
+                i.size <= MAX_FILE_SIZE
+                    && i.blocks <= MAX_FILE_SIZE / BS as u64 + 1
+                    && (i.flags & F_INLINE == 0
+                        || (i.size <= crate::INLINE_MAX as u64 && i.blocks == 0))
+            }
             KIND_DIR => i.flags == 0 && i.size == 0 && i.blocks == 0,
             _ => false,
         };

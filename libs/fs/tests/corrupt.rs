@@ -320,3 +320,24 @@ fn io_errors_poison_but_never_corrupt() {
         assert_eq!(fs.read_file("/keep").unwrap(), b"committed");
     }
 }
+
+#[test]
+fn superblock_seq_max_rejected() {
+    let mut fs = new_fs(2 * MIB);
+    fs.write_file("/a", b"ok").unwrap();
+    fs.sync().unwrap();
+    let mut img = fs.unmount().unwrap().into_image();
+    // Copy slot 0 into slot 1 with seq = u64::MAX and a valid CRC, and zero slot 0 so
+    // mount must evaluate slot 1 instead of falling back.
+    let bs = vibe_fs::BLOCK_SIZE;
+    let mut sb = img[0..bs].to_vec();
+    sb[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+    let crc = crc32c(&sb[..bs - 4]);
+    sb[bs - 4..bs].copy_from_slice(&crc.to_le_bytes());
+    img[0..bs].fill(0);
+    img[bs..2 * bs].copy_from_slice(&sb);
+    assert_eq!(
+        Fs::mount(MemDevice::from_image(img), MountOptions::default()).err(),
+        Some(Error::Corrupt)
+    );
+}
