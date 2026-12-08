@@ -16,54 +16,39 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install host dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm ovmf openssl pkg-config xorriso mtools
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
           targets: aarch64-unknown-none,aarch64-unknown-none-softfloat,aarch64-unknown-uefi
           components: rustfmt,llvm-tools
-
       - name: Build Femboy OS
         run: cargo xtask build --release
-
       - name: Build UEFI disk image
         run: cargo xtask image --release --check
-
       - name: Build bootable ARM64 ISO
         shell: bash
         run: |
           set -euo pipefail
-
           OUT="target/vibeos/release"
           ISO_ROOT="$OUT/iso-root"
           ESP="$OUT/femboy-os-esp.img"
-
           rm -rf "$ISO_ROOT"
           mkdir -p "$ISO_ROOT/EFI/BOOT" "$ISO_ROOT/vibeos"
-
           dd if="$OUT/vibeos.img" of="$ESP" bs=1M skip=1 count=64 status=none
-
           mcopy -i "$ESP" ::/EFI/BOOT/BOOTAA64.EFI "$ISO_ROOT/EFI/BOOT/BOOTAA64.EFI"
           mcopy -i "$ESP" ::/vibeos/kernel "$ISO_ROOT/vibeos/kernel"
           mcopy -i "$ESP" ::/vibeos/system.img "$ISO_ROOT/vibeos/system.img"
           mcopy -i "$ESP" ::/vibeos/cmdline.txt "$ISO_ROOT/vibeos/cmdline.txt"
-
           cp "$ESP" "$ISO_ROOT/femboy-os-esp.img"
-
           xorriso -as mkisofs \
-            -R -J \
-            -V "FEMBOY_OS" \
-            -e "/femboy-os-esp.img" \
-            -no-emul-boot \
-            -o "$OUT/femboy-os-aarch64.iso" \
-            "$ISO_ROOT"
-
+            -R -J -V "FEMBOY_OS" \
+            -e "/femboy-os-esp.img" -no-emul-boot \
+            -o "$OUT/femboy-os-aarch64.iso" "$ISO_ROOT"
       - name: Upload ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -81,68 +66,54 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install x86_64 UEFI image tools
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf xorriso mtools dosfstools
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
           targets: x86_64-unknown-uefi
           components: rustfmt,llvm-tools
-
       - name: Build x86_64 UEFI target
         run: |
           cargo build -p vibe-efi --bin vibe-efi-x86 \
             --target x86_64-unknown-uefi --release
-
       - name: Build VMware-compatible x86_64 ISO
         shell: bash
         run: |
           set -euo pipefail
-
           OUT="target/vibeos/x86_64"
           ESP="$OUT/esp.img"
           ISO_ROOT="$OUT/iso-root"
-
           rm -rf "$OUT"
           mkdir -p "$ISO_ROOT/EFI/BOOT"
-
           truncate -s 64M "$ESP"
           mkfs.fat -F 32 -n FEMBOY_OS "$ESP"
-
           mmd -i "$ESP" ::/EFI
           mmd -i "$ESP" ::/EFI/BOOT
-          mcopy -i "$ESP"             target/x86_64-unknown-uefi/release/vibe-efi-x86.efi             ::/EFI/BOOT/BOOTX64.EFI
-
+          mcopy -i "$ESP" target/x86_64-unknown-uefi/release/vibe-efi-x86.efi ::/EFI/BOOT/BOOTX64.EFI
           cp "$ESP" "$ISO_ROOT/femboy-os-x86_64-esp.img"
-
           xorriso -as mkisofs \
-            -R -J \
-            -V "FEMBOY_OS_X64" \
-            -e "/femboy-os-x86_64-esp.img" \
-            -no-emul-boot \
-            -o "$OUT/femboy-os-x86_64.iso" \
-            "$ISO_ROOT"
-
+            -R -J -V "FEMBOY_OS_X64" \
+            -e "/femboy-os-x86_64-esp.img" -no-emul-boot \
+            -o "$OUT/femboy-os-x86_64.iso" "$ISO_ROOT"
+          cp "$ESP" "$OUT/femboy-os-x86_64-esp.img"
       - name: Smoke-test x86_64 ISO with QEMU/OVMF
         shell: bash
         run: |
           set -euo pipefail
           OVMF_CODE="$(find /usr/share/OVMF /usr/share/edk2 -type f \( -name 'OVMF_CODE_4M.fd' -o -name 'OVMF_CODE.fd' \) 2>/dev/null | head -n1)"
           test -n "$OVMF_CODE"
+          set +e
           timeout 8s qemu-system-x86_64 \
-            -machine q35 \
-            -m 512M \
-            -bios "$OVMF_CODE" \
+            -machine q35 -m 512M -bios "$OVMF_CODE" \
             -cdrom target/vibeos/x86_64/femboy-os-x86_64.iso \
-            -display none \
-            -serial none \
-            -monitor none || test $? -eq 124
-
+            -display none -serial none -monitor none
+          code=$?
+          set -e
+          test "$code" -eq 124
       - name: Upload VMware x86_64 artifact
         uses: actions/upload-artifact@v4
         with:
