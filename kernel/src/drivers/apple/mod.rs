@@ -13,6 +13,7 @@ pub mod dwc2;
 pub mod i2c;
 pub mod max98721;
 pub mod mca;
+pub mod mca_t7000;
 pub mod nco;
 pub mod pcie;
 pub mod pinctrl;
@@ -57,5 +58,6 @@ pub fn init_late() {
     z2::init();
     sio::init();
     mca::init();
+    mca_t7000::init();
     brcmfmac::init_late();
 }
