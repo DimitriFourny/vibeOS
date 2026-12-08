@@ -159,11 +159,10 @@ pub fn load(vm: &Vm, img: &Image) -> KResult<usize> {
         let page_off = s.vaddr % PAGE_SIZE;
         let va = s.vaddr - page_off;
         let len = (page_off + s.memsz).next_multiple_of(PAGE_SIZE);
-        let file_pages_len = (page_off + s.filesz).next_multiple_of(PAGE_SIZE);
         // Segment protections are final: `vm_protect` may only remove rights from them.
         match &img.vmo {
             // Read-only segment fully backed by the file: share the file's pages.
-            Some(file) if p & prot::WRITE == 0 && file_pages_len == len => {
+            Some(file) if p & prot::WRITE == 0 && s.filesz == s.memsz => {
                 vm.map(
                     file.clone(),
                     s.offset - page_off,

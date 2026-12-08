@@ -263,6 +263,14 @@ fn protect() {
     check!(m.protect(vmo::READ).is_ok());
     // SAFETY: readable again, contents preserved.
     unsafe { check_eq!(m.as_ptr().read_volatile(), 9) };
+    // Sparse large mapping: protecting skips unmapped subtrees without hanging IRQs.
+    let sparse = Vmo::create(256 << 20).unwrap();
+    let sm = sparse.map(0, 256 << 20, vmo::READ | vmo::WRITE).unwrap();
+    // SAFETY: first page of our mapping.
+    unsafe { sm.as_mut_ptr().write_volatile(42) };
+    check!(sm.protect(vmo::READ).is_ok());
+    // SAFETY: still readable after protect.
+    unsafe { check_eq!(sm.as_ptr().read_volatile(), 42) };
 }
 
 fn vmo_lifetime() {

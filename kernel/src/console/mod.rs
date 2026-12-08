@@ -159,6 +159,9 @@ static QUEUED: AtomicUsize = AtomicUsize::new(0);
 static TX_BUSY: AtomicBool = AtomicBool::new(false);
 /// The TX interrupt fired since the drain thread armed it.
 static TX_IRQ: AtomicBool = AtomicBool::new(false);
+/// Mirror of [`Console::drain_asleep`]: set and cleared under the console lock so
+/// [`drain_thread`] cannot sleep on [`DRAIN`] with `drain_asleep` already cleared.
+static DRAIN_ASLEEP: AtomicBool = AtomicBool::new(false);
 /// The drain thread waits here (for output, or for the TX interrupt).
 static DRAIN: WaitQueue = WaitQueue::new();
 /// The first userspace writer in line waits here for room in the ring ([`ROOM_LEVEL`]).
@@ -348,6 +351,7 @@ impl Console {
             return;
         }
         self.drain_asleep = false;
+        DRAIN_ASLEEP.store(false, Ordering::Release);
         if let Some(uart) = self.uart {
             self.imsc |= INT_TX;
             uart.set_imsc(self.imsc);
@@ -357,7 +361,12 @@ impl Console {
     /// Whether the drain thread is asleep and the caller must wake it (`DRAIN`, once the lock is
     /// released): it is counted awake from now on.
     fn wake_drain(&mut self) -> bool {
-        core::mem::replace(&mut self.drain_asleep, false)
+        if !self.drain_asleep {
+            return false;
+        }
+        self.drain_asleep = false;
+        DRAIN_ASLEEP.store(false, Ordering::Release);
+        true
     }
 
     /// Takes one FIFO burst off the ring into `out` (LF -> CRLF); returns its length.
@@ -1168,6 +1177,7 @@ fn drain_thread() {
                         }
                         _ => {
                             c.drain_asleep = true;
+                            DRAIN_ASLEEP.store(true, Ordering::Release);
                             Next::Sleep
                         }
                     },
@@ -1191,7 +1201,7 @@ fn drain_thread() {
             room_made();
         }
         room_made();
-        DRAIN.wait_until(|| QUEUED.load(Ordering::Acquire) != 0);
+        DRAIN.wait_until(|| !DRAIN_ASLEEP.load(Ordering::Acquire));
     }
 }
 

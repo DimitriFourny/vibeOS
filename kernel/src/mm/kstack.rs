@@ -60,7 +60,7 @@ impl KernelStack {
                 }
             }
         };
-        let release = |slot| SLOTS.lock().free.push(slot);
+        let release = |slot| release_slot(slot);
         let mut pages = [PhysAddr::new(0); PAGES];
         for i in 0..PAGES {
             match kpage::alloc(Use::Stack) {
@@ -117,6 +117,13 @@ impl Drop for KernelStack {
         self.pages
             .iter()
             .for_each(|&pa| kpage::free(pa, Use::Stack));
-        SLOTS.lock().free.push(self.slot);
+        release_slot(self.slot);
+    }
+}
+
+fn release_slot(slot: usize) {
+    let mut s = SLOTS.lock();
+    if s.free.try_reserve(1).is_ok() {
+        s.free.push(slot);
     }
 }

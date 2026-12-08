@@ -109,6 +109,11 @@ struct CursorCmd {
     hot: (u32, u32),
 }
 
+enum CursorOp {
+    Update { res: u32, hot: (u32, u32) },
+    Move { x: u32, y: u32 },
+}
+
 struct Cursor {
     buf: DmaBuf,
     /// Bit i set = command slot i free.
@@ -539,13 +544,36 @@ impl VirtioGpu {
     /// (the device drains the cursor queue asynchronously), the command is kept as `pending`,
     /// coalesced with later ones (a move updates a pending update's position; an update
     /// replaces anything pending), and the cursor-queue interrupt is armed to send it.
-    fn cursor_cmd(&self, mut cmd: CursorCmd) -> Result<(), DisplayError> {
+    fn cursor_op(&self, op: CursorOp) -> Result<(), DisplayError> {
         let mut cs = self.cursor.lock();
-        cs.x = cmd.x;
-        cs.y = cmd.y;
-        if cmd.ty == cmd::UPDATE_CURSOR {
-            cs.visible = cmd.res != 0;
-        }
+        let mut cmd = match op {
+            CursorOp::Update { res, hot } => {
+                cs.visible = res != 0;
+                CursorCmd {
+                    ty: cmd::UPDATE_CURSOR,
+                    x: cs.x,
+                    y: cs.y,
+                    res,
+                    hot,
+                }
+            }
+            CursorOp::Move { x, y } => {
+                cs.x = x;
+                cs.y = y;
+                let res = if cs.visible {
+                    self.cursor_res.load(Ordering::Relaxed)
+                } else {
+                    0
+                };
+                CursorCmd {
+                    ty: cmd::MOVE_CURSOR,
+                    x,
+                    y,
+                    res,
+                    hot: (0, 0),
+                }
+            }
+        };
         if let Some(p) = cs.pending.take()
             && p.ty == cmd::UPDATE_CURSOR
             && cmd.ty == cmd::MOVE_CURSOR
@@ -684,6 +712,10 @@ impl DisplayDevice for VirtioGpu {
         self.inflight.lock()[bi] = (seq, last);
         self.ctrlq.defer_irq_to_last();
         self.ctrlq.kick();
+        drop(c);
+        if self.track_presented() {
+            self.observer.notify();
+        }
         Ok(seq)
     }
 
@@ -714,30 +746,16 @@ impl DisplayDevice for VirtioGpu {
         let full = Rect::new(0, 0, CURSOR_SIZE, CURSOR_SIZE);
         let cres = c.cursor_res;
         self.transfer_sync(&mut c, cres, full, 0)?;
-        let (x, y) = {
-            let cs = self.cursor.lock();
-            (cs.x, cs.y)
-        };
         let res = c.cursor_res;
         drop(c);
-        self.cursor_cmd(CursorCmd {
-            ty: cmd::UPDATE_CURSOR,
-            x,
-            y,
+        self.cursor_op(CursorOp::Update {
             res,
             hot: (hot_x, hot_y),
         })
     }
 
     fn hide_cursor(&self) -> Result<(), DisplayError> {
-        let (x, y) = {
-            let cs = self.cursor.lock();
-            (cs.x, cs.y)
-        };
-        self.cursor_cmd(CursorCmd {
-            ty: cmd::UPDATE_CURSOR,
-            x,
-            y,
+        self.cursor_op(CursorOp::Update {
             res: 0,
             hot: (0, 0),
         })
@@ -745,18 +763,7 @@ impl DisplayDevice for VirtioGpu {
 
     fn move_cursor(&self, x: u32, y: u32) -> Result<(), DisplayError> {
         // QEMU treats MOVE_CURSOR's resource id as "visible": pass the current state along.
-        let res = if self.cursor.lock().visible {
-            self.cursor_res.load(Ordering::Relaxed)
-        } else {
-            0
-        };
-        self.cursor_cmd(CursorCmd {
-            ty: cmd::MOVE_CURSOR,
-            x,
-            y,
-            res,
-            hot: (0, 0),
-        })
+        self.cursor_op(CursorOp::Move { x, y })
     }
 
     fn set_mode(&self, width: u32, height: u32) -> Result<ModeInfo, DisplayError> {

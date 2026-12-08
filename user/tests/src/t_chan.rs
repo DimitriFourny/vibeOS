@@ -249,6 +249,17 @@ fn too_small() {
         ),
         0
     );
+    // A fault copying out received handles must close them instead of leaking into our table.
+    let (x, y) = Channel::create().unwrap();
+    a.write(b"h", &mut vec![x.into_handle()]).unwrap();
+    check_eq!(
+        raw(
+            nr::CHANNEL_READ,
+            [br as u64, big.as_mut_ptr() as u64, 16, limits::USER_MIN as u64, 1, 0]
+        ),
+        err(Error::FAULT.0)
+    );
+    check!(y.as_handle().signals().unwrap() & signals::PEER_CLOSED != 0);
 }
 
 fn flood() {

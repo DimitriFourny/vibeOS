@@ -504,19 +504,26 @@ impl PageTable {
         let attrs = self.leaf_attrs(flags);
         let npages = len / PAGE_SIZE;
         let mut v = start;
+        let mut changed = 0usize;
+        let mut result = Ok(());
         while v < end {
             match self.walk(v) {
-                None => return Err(MapError::NotMapped),
+                None => {
+                    result = Err(MapError::NotMapped);
+                    break;
+                }
                 Some((table, idx, level)) => {
                     let size = PAGE_SIZE << (9 * (3 - level));
                     if v & (size - 1) != 0 || v + size > end {
-                        return Err(MapError::BlockConflict);
+                        result = Err(MapError::BlockConflict);
+                        break;
                     }
                     let e = read_entry(table, idx);
                     // Permission/attribute-only change on the same output address: allowed
                     // without break-before-make for permissions; memory type changes on live
                     // mappings are the caller's responsibility.
                     write_entry(table, idx, (e & (ADDR_MASK | DESC_TYPE_MASK)) | attrs);
+                    changed += 1;
                     if npages <= TLB_FLUSH_ALL_THRESHOLD {
                         self.flush_page(v);
                     }
@@ -524,11 +531,60 @@ impl PageTable {
                 }
             }
         }
-        if npages > TLB_FLUSH_ALL_THRESHOLD {
+        if changed > 0 {
+            if npages > TLB_FLUSH_ALL_THRESHOLD {
+                self.flush_all();
+            }
+            tlb_sync();
+        }
+        result
+    }
+
+    /// Changes the attributes of every currently mapped page in `[va, va+len)`, skipping unmapped
+    /// subtrees whole.
+    pub fn protect_mapped(
+        &mut self,
+        va: VirtAddr,
+        len: usize,
+        flags: MapFlags,
+    ) -> Result<(), MapError> {
+        let (start, end) = (va.as_usize(), va.as_usize() + len);
+        if (start | len) & (PAGE_SIZE - 1) != 0 {
+            return Err(MapError::Misaligned);
+        }
+        let attrs = self.leaf_attrs(flags);
+        let mut v = start;
+        let mut flushed = 0usize;
+        let mut flush_all = false;
+        let mut result = Ok(());
+        while v < end {
+            match self.walk_or_hole(v) {
+                Err(span) => v = (v & !(span - 1)).saturating_add(span),
+                Ok((table, idx, level)) => {
+                    let size = PAGE_SIZE << (9 * (3 - level));
+                    if v & (size - 1) != 0 || v + size > end {
+                        result = Err(MapError::BlockConflict);
+                        break;
+                    }
+                    let e = read_entry(table, idx);
+                    write_entry(table, idx, (e & (ADDR_MASK | DESC_TYPE_MASK)) | attrs);
+                    if flushed < TLB_FLUSH_ALL_THRESHOLD {
+                        self.flush_page(v);
+                        flushed += 1;
+                    } else {
+                        flush_all = true;
+                    }
+                    v += size;
+                }
+            }
+        }
+        if flush_all {
             self.flush_all();
         }
-        tlb_sync();
-        Ok(())
+        if flushed > 0 {
+            tlb_sync();
+        }
+        result
     }
 
     /// Number of 4 KiB pages mapped in `[va, va+len)` (empty subtrees skipped whole).
