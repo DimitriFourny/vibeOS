@@ -43,7 +43,9 @@ pub struct WifiPciDevice {
     pub device_id: u16,
     pub class_rev: u32,
     pub bar0: u64,
+    pub bar0_size: u64,
     pub bar2: u64,
+    pub bar2_size: u64,
 }
 
 // Fallback when the Wi-Fi node is not nested under its root port.
@@ -67,16 +69,39 @@ fn gpio_pin(prop: &[u8]) -> Option<(u32, bool)> {
 
 /// Whether the PCIe/Wi-Fi block should be brought up for this board and command line.
 /// T7000 is the iPhone 6 (n61) tree; it stays off until a Wi-Fi driver exists.
-fn should_enable(root_t7000: bool, arg: Option<&str>) -> bool {
+fn should_enable(root_t7000: bool, arg: Option<&str>, wifi: Option<&str>) -> bool {
     match arg {
         Some("on") => true,
         Some("off") => false,
-        _ => !root_t7000,
+        _ => wifi == Some("on") || !root_t7000,
     }
 }
 
 pub fn wifi_device() -> Option<&'static WifiPciDevice> {
     WIFI_PCI.get()
+}
+
+/// Asserts/deasserts the Wi-Fi endpoint's DT-described PERST# GPIO.
+pub fn set_wifi_perst(asserted: bool) -> bool {
+    let fdt = dtb::get();
+    let Some(pcie) = fdt.find_compatible("apple,t7000-pcie").next() else {
+        return false;
+    };
+    let port = pcie
+        .children()
+        .find(|n| n.children().any(|c| c.is_compatible("pci14e4,43ab")))
+        .or_else(|| {
+            LEGACY_PORTS
+                .iter()
+                .find(|(compat, _)| pcie.is_compatible(compat))
+                .and_then(|(_, path)| fdt.find_path(path))
+        });
+    let Some((pin, active_low)) = port.and_then(|n| n.prop("reset-gpios").and_then(gpio_pin))
+    else {
+        return false;
+    };
+    super::pinctrl::set_output(pin, if asserted { !active_low } else { active_low });
+    true
 }
 
 pub fn init() {
@@ -88,7 +113,11 @@ pub fn init() {
     let root_t7000 = fdt
         .root()
         .is_some_and(|root| root.is_compatible("apple,t7000"));
-    if !should_enable(root_t7000, crate::bootargs::value("pcie")) {
+    if !should_enable(
+        root_t7000,
+        crate::bootargs::value("pcie"),
+        crate::bootargs::value("wifi"),
+    ) {
         // Firmware may have left the PMGR domains on.  The power-down protocol is not
         // documented by this driver, so leave those domains untouched rather than guessing.
         let mut perst_gpio = None;
@@ -245,13 +274,17 @@ pub fn init() {
             PCI_COMMAND,
             (cmd | PCI_COMMAND_MEMORY) & !PCI_COMMAND_MASTER,
         );
+        let bar0_size = read_bar_size(ep, PCI_BAR0);
+        let bar2_size = read_bar_size(ep, PCI_BAR2);
 
         let dev = WifiPciDevice {
             vendor_id,
             device_id,
             class_rev,
             bar0,
+            bar0_size,
             bar2,
+            bar2_size,
         };
         let _ = WIFI_PCI.set(dev);
         info!(
@@ -264,13 +297,14 @@ pub fn init() {
 #[cfg(feature = "selftest")]
 crate::ktest!(
     fn apple_pcie_bootarg_policy() {
-        assert!(!should_enable(true, None));
-        assert!(should_enable(true, Some("on")));
-        assert!(!should_enable(true, Some("off")));
-        assert!(should_enable(false, None));
-        assert!(!should_enable(false, Some("off")));
-        assert!(should_enable(false, Some("on")));
-        assert!(!should_enable(true, Some("bogus")));
+        assert!(!should_enable(true, None, None));
+        assert!(should_enable(true, Some("on"), None));
+        assert!(!should_enable(true, Some("off"), Some("on")));
+        assert!(should_enable(true, None, Some("on")));
+        assert!(should_enable(false, None, None));
+        assert!(!should_enable(false, Some("off"), None));
+        assert!(should_enable(false, Some("on"), None));
+        assert!(!should_enable(true, Some("bogus"), None));
     }
 );
 
@@ -283,4 +317,33 @@ fn read_bar(cfg: crate::mm::mmio::MmioRegion, off: usize) -> u64 {
         0
     };
     (u64::from(hi) << 32) | u64::from(lo & !0xf)
+}
+
+/// Probes a PCI memory BAR's length with memory decoding disabled, then restores its value.
+fn read_bar_size(cfg: crate::mm::mmio::MmioRegion, off: usize) -> u64 {
+    let command = cfg.read32(PCI_COMMAND);
+    let low = cfg.read32(off);
+    if low & 1 != 0 {
+        return 0;
+    }
+    let wide = low & 0x6 == 0x4;
+    let high = if wide { cfg.read32(off + 4) } else { 0 };
+    cfg.write32(PCI_COMMAND, command & !PCI_COMMAND_MEMORY);
+    cfg.write32(off, u32::MAX);
+    if wide {
+        cfg.write32(off + 4, u32::MAX);
+    }
+    let mask_lo = cfg.read32(off) & !0xf;
+    let mask_hi = if wide { cfg.read32(off + 4) } else { 0 };
+    if wide {
+        cfg.write32(off + 4, high);
+    }
+    cfg.write32(off, low);
+    cfg.write32(PCI_COMMAND, command);
+    let mask = (u64::from(mask_hi) << 32) | u64::from(mask_lo);
+    if mask == 0 {
+        0
+    } else {
+        (!mask).wrapping_add(1)
+    }
 }
