@@ -1,0 +1,6 @@
+[package]
+name = "vibe-brcm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -37,6 +37,7 @@ libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, 
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
+libs/brcm/     vibe-brcm     BCM4345 FullMAC PCIe Wi-Fi protocol (pure library: NVRAM, CR4 bring-up, shared area, msgbuf, ioctl/events)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and
                              push), server-sent events (pure library)
 libs/json/     vibe-json     strict JSON (RFC 8259) parser and serializer (pure library)
@@ -83,7 +84,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `brcm`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -494,7 +495,7 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
                              # in the data disk (target/vibeos/disk.img unless --disk)
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
+                             # vibe-fs, vibe-net, vibe-brcm, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
                              # vibe-tls, vibe-flate, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
