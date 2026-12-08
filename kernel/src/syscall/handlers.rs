@@ -451,9 +451,7 @@ fn channel_create(out: u64) -> SysResult {
     check_range(usize_arg(out), 8)?;
     let (a, b) = Channel::create();
     let (ha, hb) = p.with_handles(|t| {
-        if !t.has_room(2) {
-            return Err(Error::LIMIT);
-        }
+        t.try_reserve(2)?;
         let ha = t.insert(HandleEntry::new(a, CHANNEL_RIGHTS))?;
         let hb = t.insert(HandleEntry::new(b, CHANNEL_RIGHTS))?;
         Ok((ha, hb))
@@ -523,19 +521,19 @@ fn channel_read(h: u32, buf: u64, cap: u64, hbuf: u64, hcap: u64, actual: u64) -
         let mut msg = ch.read_if(|nb, nh| {
             if nb > cap || nh > hcap {
                 Err(Error::BUFFER_TOO_SMALL)
-            } else if !t.has_room(nh) {
-                Err(Error::LIMIT)
             } else {
-                Ok(())
+                t.try_reserve(nh)
             }
         })?;
-        let mut values = Vec::with_capacity(msg.handles.len());
+        let mut values = [0u32; limits::MSG_HANDLES_MAX];
+        let mut nvalues = 0usize;
         for e in core::mem::take(&mut msg.handles) {
-            values.push(t.insert(e).expect("room checked"));
+            values[nvalues] = t.insert(e).expect("room and capacity reserved");
+            nvalues += 1;
         }
-        Ok((msg, values))
+        Ok((msg, values, nvalues))
     });
-    let (msg, values) = match r {
+    let (msg, values, nvalues) = match r {
         Ok(v) => v,
         Err(Error::BUFFER_TOO_SMALL) => {
             if actual != 0
@@ -553,16 +551,25 @@ fn channel_read(h: u32, buf: u64, cap: u64, hbuf: u64, hcap: u64, actual: u64) -
         }
         Err(e) => return Err(e),
     };
-    copy_to_user(usize_arg(buf), &msg.data)?;
-    copy_to_user(usize_arg(hbuf), slice_bytes(&values))?;
-    if actual != 0 {
-        write_user(
-            usize_arg(actual),
-            &ReadResult {
-                bytes: msg.data.len() as u32,
-                handles: values.len() as u32,
-            },
-        )?;
+    let copy_res = (|| -> KResult<()> {
+        copy_to_user(usize_arg(buf), &msg.data)?;
+        copy_to_user(usize_arg(hbuf), slice_bytes(&values[..nvalues]))?;
+        if actual != 0 {
+            write_user(
+                usize_arg(actual),
+                &ReadResult {
+                    bytes: msg.data.len() as u32,
+                    handles: nvalues as u32,
+                },
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        for &hv in &values[..nvalues] {
+            let _ = p.close_handle(hv);
+        }
+        return Err(e);
     }
     Ok(0)
 }

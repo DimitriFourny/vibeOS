@@ -86,6 +86,19 @@ impl HandleTable {
         self.count + n <= self.limit
     }
 
+    /// Checks the handle limit and reserves backing slot capacity for `n` more handles so
+    /// subsequent `insert` calls cannot fail with `NO_MEMORY`.
+    pub fn try_reserve(&mut self, n: usize) -> KResult<()> {
+        if !self.has_room(n) {
+            return Err(Error::LIMIT);
+        }
+        let need = n.saturating_sub(self.free.len());
+        if need > 0 && self.slots.try_reserve(need).is_err() {
+            return Err(Error::NO_MEMORY);
+        }
+        Ok(())
+    }
+
     fn value(index: usize, generation: u16) -> u32 {
         ((generation as u32 & GEN_MASK) << 16) | (index as u32 + 1)
     }

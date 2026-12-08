@@ -509,13 +509,10 @@ impl Vm {
                 g.regions.get_mut(&k).expect("region").resident = 0;
                 continue;
             }
-            let flags = page_flags(p, &r.vmo);
-            let a = g.aspace()?;
-            for i in 0..r.len / PAGE_SIZE {
-                let va = VirtAddr::new(k + i * PAGE_SIZE);
-                if a.translate(va).is_some() {
-                    let _ = a.protect(va, PAGE_SIZE, flags);
-                }
+            if r.resident > 0 {
+                let flags = page_flags(p, &r.vmo);
+                let a = g.aspace()?;
+                let _ = a.protect_mapped(VirtAddr::new(k), r.len, flags);
             }
             if r.vmo.is_physical() {
                 let (n, res) = g.map_pages_now(k, &r);

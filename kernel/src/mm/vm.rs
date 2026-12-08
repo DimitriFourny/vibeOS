@@ -141,6 +141,16 @@ impl AddressSpace {
         self.pt.protect(va, len, flags)
     }
 
+    pub fn protect_mapped(
+        &mut self,
+        va: VirtAddr,
+        len: usize,
+        flags: MapFlags,
+    ) -> Result<(), MapError> {
+        Self::check(va, len)?;
+        self.pt.protect_mapped(va, len, flags)
+    }
+
     pub fn translate(&self, va: VirtAddr) -> Option<(PhysAddr, MapFlags)> {
         self.pt.translate(va)
     }
