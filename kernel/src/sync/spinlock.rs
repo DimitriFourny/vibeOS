@@ -81,7 +81,7 @@ impl<T: ?Sized> SpinLock<T> {
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let saved = cpu::irq_save();
         let mark = Mark::now(saved);
-        let ticket = self.serving.load(Ordering::Relaxed);
+        let ticket = self.serving.load(Ordering::Acquire);
         if self
             .next
             .compare_exchange(
