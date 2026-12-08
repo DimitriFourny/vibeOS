@@ -1271,3 +1271,97 @@ fn transfer_with_buffer_pages_running_out() {
     n.s(0).check_consistency().unwrap();
     n.s(1).check_consistency().unwrap();
 }
+
+#[test]
+fn in_order_segment_advances_when_ooo_table_is_full() {
+    let mut n = Net::new(2, 29);
+    n.keep_log = true;
+    let (c, _s, _l) = n.connect_pair(0, 1, 80);
+    let (src, dst, seq, ack, flags, _) = n
+        .log
+        .iter()
+        .rev()
+        .find(|(_, from, f)| *from == 1 && parse_tcp(f).is_some())
+        .map(|(_, _, f)| parse_tcp(f).unwrap())
+        .unwrap();
+    let base_seq = seq.wrapping_add((flags & wtcp::SYN != 0) as u32);
+    // Fill all 8 out-of-order assembler slots ahead of rcv_nxt.
+    for k in 0..8u32 {
+        let off = 200 + k * 200;
+        let f = tcp_frame(
+            mac(2),
+            mac(1),
+            src,
+            dst,
+            base_seq.wrapping_add(off),
+            ack,
+            wtcp::ACK,
+            &[0xaa; 10],
+        );
+        n.inject(0, f);
+    }
+    // Now deliver an in-order segment that does not touch the first OOO range.
+    let head = [0x55u8; 100];
+    let f = tcp_frame(mac(2), mac(1), src, dst, base_seq, ack, wtcp::ACK, &head);
+    n.inject(0, f);
+    let mut got = [0u8; 100];
+    assert_eq!(n.s(0).recv(c, &mut got), Ok(head.len()));
+    assert_eq!(got, head);
+    n.s(0).check_consistency().unwrap();
+}
+
+#[test]
+fn data_with_fin_after_shutdown_read_transitions_state() {
+    let mut n = Net::new(2, 30);
+    n.keep_log = true;
+    let (c, _s, _l) = n.connect_pair(0, 1, 80);
+    let (src, dst, seq, ack, flags, _) = n
+        .log
+        .iter()
+        .rev()
+        .find(|(_, from, f)| *from == 1 && parse_tcp(f).is_some())
+        .map(|(_, _, f)| parse_tcp(f).unwrap())
+        .unwrap();
+    let base_seq = seq.wrapping_add((flags & wtcp::SYN != 0) as u32);
+    n.s(0).shutdown(c, Shutdown::Read).unwrap();
+    let f = tcp_frame(
+        mac(2),
+        mac(1),
+        src,
+        dst,
+        base_seq,
+        ack,
+        wtcp::ACK | wtcp::FIN,
+        b"tail",
+    );
+    n.inject(0, f);
+    assert_eq!(state(&mut n, 0, c), Some(State::CloseWait));
+    n.s(0).check_consistency().unwrap();
+}
+
+#[test]
+fn reclaim_time_wait_does_not_evict_open_socket() {
+    let mut n = Net::new(2, 31);
+    let (c, s, _l) = n.connect_pair(0, 1, 80);
+    // Enter TIME-WAIT on host 0 while `c` is still open and has unread bytes in rx.
+    let now = n.now;
+    n.s(0).shutdown(c, Shutdown::Write).unwrap();
+    n.s(1).send(s, b"keep-me", now).unwrap();
+    n.s(1).shutdown(s, Shutdown::Write).unwrap();
+    n.run_for(200 * MS);
+    assert_eq!(state(&mut n, 0, c), Some(State::TimeWait));
+
+    // Exhaust the socket table on host 0 so alloc_slot invokes reclaim_time_wait.
+    let mut fillers = Vec::new();
+    while let Ok(u) = n.s(0).socket(Kind::Udp) {
+        fillers.push(u);
+    }
+    assert_eq!(n.s(0).socket(Kind::Udp), Err(Error::NoBuffers));
+
+    // Open TIME-WAIT socket `c` must still exist and preserve its unread payload.
+    assert_eq!(state(&mut n, 0, c), Some(State::TimeWait));
+    let mut buf = [0u8; 16];
+    assert_eq!(n.s(0).recv(c, &mut buf), Ok(7));
+    assert_eq!(&buf[..7], b"keep-me");
+    n.s(0).check_consistency().unwrap();
+}

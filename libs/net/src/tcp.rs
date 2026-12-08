@@ -1023,6 +1023,7 @@ impl Tcb {
             // After our reader is gone, data is accepted and discarded.
             if !data.is_empty() && self.rd_shut && off == 0 {
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(data.len() as u32);
+                seq = self.rcv_nxt;
                 self.ack_now = true;
             }
             data = &[];
@@ -1035,8 +1036,7 @@ impl Tcb {
                     self.ack_now = true;
                     return;
                 }
-                let _ = self.asm.add(0, data.len() as u32);
-                let n = self.asm.take_front();
+                let n = self.asm.advance_front(data.len() as u32);
                 self.rx.commit(n as usize);
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(n);
                 if !self.asm.is_empty() || n as usize > data.len() {
