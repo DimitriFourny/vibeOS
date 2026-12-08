@@ -400,6 +400,10 @@ name = "vibe-brcm"
 version = "0.1.0"
 
 [[package]]
+name = "vibe-bt"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-crypto"
 version = "0.1.0"
 dependencies = [
