@@ -184,20 +184,24 @@ userspace).
   at rest), old blocks of a replaced or removed record (copy-on-write, no secure delete), and a kernel without
   this guard booted on the same disk. A removed record survives in every snapshot taken while it existed
   and comes back on restore.
-- **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): one virtio-net interface plus loopback, IPv4 only (TLS is
-  userspace: see TLS below). The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
-  time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
-  Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
-  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`. Name
-  resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. Whoever shows
-  the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes, never for traffic)
-  instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in `vibe_http::netconf`;
-  written by Settings, applied by init): defaults (DHCP) < the file < the command line. Memory: no network
-  allocation needs a block above one page except a datagram's own bytes (fallible: refused or dropped, counted).
-  TCP buffers (`vibe_net::ring`) have a fixed capacity charged to the buffer budget at setup but hold 4 KiB pages
-  only while data sits in them (an idle connection: none); a page that cannot be had refuses a send
-  (`NO_MEMORY`) or drops a segment (resent). Syscalls move stream data a page at a time; the socket table,
-  readiness batches and `NET_SOCKETS` work in page-sized pieces; loopback segments shrink to a page when no
+- **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): up to 4 Ethernet interfaces (boot-registered or hot-plugged
+  via `drivers::net::register`/`unregister`) plus loopback, IPv4 only (TLS is userspace: see TLS below). The `vibe-net`
+  stack runs behind one mutex; a `net` kernel thread synchronises devices, drains every NIC (`ingest_on`), and runs
+  timers and transmission across all interfaces in one pass (`process_all`) on a single earliest one-shot deadline (an
+  idle network takes no wakeups). Socket binds are per-`(ip, port)` (`0.0.0.0:port` conflicts with any specific bind on
+  that port). Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net`
+  documents the model; `NET_INFO`/`NET_CONFIGURE` keep targeting interface 0, `NET_IFACES` lists every interface as
+  `NetIfaceInfo`, `NET_CONFIGURE_IFACE` configures any interface including metric). DHCP in the background by default;
+  kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` (interface 0) or `net=off`. Name resolution is userspace
+  (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`; `/bin/ifconfig` shows every interface.
+  Whoever shows interfaces waits on a net watch (`NET_WATCH`, signalled on link, configuration, metric, or hot-plug
+  changes on any interface, never for traffic) instead of polling. The saved configuration is `/data/etc/net.conf`
+  (format and checks in `vibe_http::netconf`; written by Settings, applied to interface 0 by init): defaults (DHCP) <
+  the file < the command line. Memory: no network allocation needs a block above one page except a datagram's own bytes
+  (fallible: refused or dropped, counted). TCP buffers (`vibe_net::ring`) have a fixed capacity charged to the buffer
+  budget at setup but hold 4 KiB pages only while data sits in them (an idle connection: none); a page that cannot be
+  had refuses a send (`NO_MEMORY`) or drops a segment (resent). Syscalls move stream data a page at a time; the socket
+  table, readiness batches and `NET_SOCKETS` work in page-sized pieces; loopback segments shrink to a page when no
   larger block is free.
 - **Randomness** (`kernel/src/random.rs`): one kernel CSPRNG (`vibe_crypto::rand::Csprng`, ChaCha20 with
   fast key erasure) seeded from virtio-rng (`drivers/entropy.rs`) on first use and reseeded at most once a

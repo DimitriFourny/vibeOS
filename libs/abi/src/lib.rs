@@ -447,6 +447,16 @@ pub mod sys {
     /// `NET_INFO` is called with it. `NetInfo::generation` counts those changes. Waiting on a
     /// watch costs nothing while the network is quiet. Errors: `LIMIT`, `NO_MEMORY`.
     pub const NET_WATCH: u64 = 154;
+    /// `net_ifaces(out: *mut NetIfaceInfo, cap, watch_h) -> total`. Lists every present
+    /// network interface (sorted by `id`), filling up to `cap` records and returning the
+    /// total number of present interfaces. `watch_h`: 0, or a `NET_WATCH` handle (`READ`)
+    /// cleared *before* the snapshot is taken.
+    pub const NET_IFACES: u64 = 155;
+    /// `net_configure_iface(resource_h, iface_id, cfg: *const NetConfig, len) -> 0`. Same
+    /// authority and request struct as `NET_CONFIGURE`, targeting interface `iface_id`
+    /// (`NET_CONFIGURE` targets interface 0). Also supports `net::CONFIG_METRIC` (metric in
+    /// `cfg.prefix`). Errors: `ACCESS`, `NOT_FOUND` (no such interface), `NET_DOWN`, `INVALID`.
+    pub const NET_CONFIGURE_IFACE: u64 = 156;
     /// First and last numbers of the network range (`NOSYS` for unassigned ones).
     pub const NET_FIRST: u64 = 140;
     pub const NET_LAST: u64 = 159;
@@ -967,14 +977,19 @@ const _: () = assert!(
 /// Network constants (`SOCKET_*`, `NET_*` syscalls).
 ///
 /// # Model
-/// One Ethernet interface (virtio-net) plus loopback (127.0.0.0/8 and the interface's own
-/// address, which work even without a NIC). IPv4 only today: every address crosses the ABI
-/// as a [`SockAddr`] with a `family` field and 16 address bytes, so IPv6 needs no new calls.
-/// Configured by DHCP at boot unless the kernel command line says `ip=ADDR/PREFIX,GATEWAY[,DNS]`
-/// (static) or `net=off`. The kernel does not resolve names: `vibe_rt::net` reads the DNS
-/// servers from `NET_INFO` and resolves in userspace. `NET_CONFIGURE` needs `MANAGE` or
-/// `rights::NET_ADMIN` on a resource; whoever shows the interface follows it with a net watch
-/// (`sys::NET_WATCH`, signalled on link and configuration changes) rather than polling.
+/// Up to `net::IFACES_MAX` Ethernet interfaces (e.g. virtio-net, USB CDC-ECM, Wi-Fi —
+/// registered at boot or hot-plugged later) plus loopback (127.0.0.0/8 and every
+/// configured interface's own address, which work even without a NIC). IPv4 only today:
+/// every address crosses the ABI as a [`SockAddr`] with a `family` field and 16 address
+/// bytes, so IPv6 needs no new calls. Configured by DHCP at boot unless the kernel command
+/// line says `ip=ADDR/PREFIX,GATEWAY[,DNS]` (static on interface 0) or `net=off`. The
+/// kernel does not resolve names: `vibe_rt::net` reads DNS servers from the interfaces and
+/// resolves in userspace. `NET_INFO` and `NET_CONFIGURE` continue to target interface 0;
+/// `NET_IFACES` lists every interface (`NetIfaceInfo`), and `NET_CONFIGURE_IFACE` targets
+/// a specific interface id. `NET_CONFIGURE` / `NET_CONFIGURE_IFACE` need `MANAGE` or
+/// `rights::NET_ADMIN` on a resource; whoever shows interfaces follows them with a net watch
+/// (`sys::NET_WATCH`, signalled on link, address, configuration, metric, or hot-plug changes
+/// on *any* interface, never for traffic) rather than polling.
 ///
 /// Sockets are ordinary handles: wait on them with `OBJECT_WAIT_MANY` together with anything
 /// else (see [`super::signals`]); every blocking call takes an absolute `deadline`
@@ -1031,11 +1046,17 @@ pub mod net {
     pub const DHCP_RENEWING: u32 = 4;
     pub const DHCP_REBINDING: u32 = 5;
     pub const DNS_MAX: usize = 3;
+    /// Maximum network interfaces supported by the stack.
+    pub const IFACES_MAX: usize = 4;
+    /// Maximum UTF-8 bytes in `NetIfaceInfo::name`.
+    pub const IFACE_NAME_MAX: usize = 16;
     /// `NetConfig::op`.
     pub const CONFIG_DHCP: u32 = 1;
     pub const CONFIG_STATIC: u32 = 2;
     pub const CONFIG_LINK_DOWN: u32 = 3;
     pub const CONFIG_LINK_UP: u32 = 4;
+    /// Set the target interface's routing metric (value in `NetConfig::prefix`; lower wins).
+    pub const CONFIG_METRIC: u32 = 5;
     /// `NetSocket::flags`: no handle refers to it any more (closing in the background).
     pub const SOCK_ORPHAN: u32 = 1 << 0;
     /// `NetSocket::flags`: established by a listener, not accepted yet.
@@ -1196,6 +1217,53 @@ pub struct NetConfig {
     pub dns: [SockAddr; net::DNS_MAX],
 }
 
+/// `NET_IFACES` record (288 bytes): per-interface state, routing metric, and counters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetIfaceInfo {
+    /// Stable interface slot index (`0..net::IFACES_MAX`).
+    pub id: u32,
+    /// `net::FLAG_*`.
+    pub flags: u32,
+    /// UTF-8 interface name in `name[..name_len]` (e.g. `"eth0"`, `"eth1"`, `"usb0"`).
+    pub name: [u8; net::IFACE_NAME_MAX],
+    pub name_len: u32,
+    /// Routing metric (lower wins for default and tied routes).
+    pub metric: u32,
+    pub mtu: u32,
+    /// `net::DHCP_*`.
+    pub dhcp_state: u32,
+    /// MAC address in `mac[..6]`.
+    pub mac: [u8; 8],
+    pub addr: SockAddr,
+    pub prefix: u32,
+    /// DHCP lease duration (s); 0 without a lease.
+    pub lease_secs: u32,
+    pub gateway: SockAddr,
+    /// Unused entries have family 0.
+    pub dns: [SockAddr; net::DNS_MAX],
+    /// Remaining DHCP lease time (ns); 0 without a lease.
+    pub lease_remaining_ns: u64,
+    /// Monotonic time (ns) this interface got its current address, 0 if none.
+    pub configured_ns: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_dropped: u64,
+    pub tx_dropped: u64,
+    /// Network-wide change generation (see `sys::NET_WATCH`).
+    pub generation: u32,
+    pub _reserved: u32,
+}
+
+impl NetIfaceInfo {
+    pub fn name(&self) -> &str {
+        let n = (self.name_len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("?")
+    }
+}
+
 const _: () = assert!(
     core::mem::size_of::<SockAddr>() == 32
         && core::mem::size_of::<DatagramInfo>() == 40
@@ -1203,6 +1271,7 @@ const _: () = assert!(
         && core::mem::size_of::<NetInfo>() == 280
         && core::mem::size_of::<NetConfig>() == 168
         && core::mem::size_of::<NetSocket>() == 112
+        && core::mem::size_of::<NetIfaceInfo>() == 288
 );
 
 /// `OBJECT_INFO` / `SYS_INFO` topics.

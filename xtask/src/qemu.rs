@@ -133,6 +133,9 @@ pub struct QemuConfig {
     /// host loopback 10.0.2.2, DNS proxy 10.0.2.3), with `hostfwd` rules such as
     /// `tcp::8080-:80`. `None`: no NIC.
     pub net: Option<Vec<String>>,
+    /// Attach a second virtio-net NIC on a second user network (`10.0.3.0/24`, guest
+    /// `10.0.3.15`, gateway/host `10.0.3.2`, DNS `10.0.3.3`).
+    pub net2: bool,
     pub bus: Bus,
     /// A virtio-rng entropy device (`--no-rng` removes it to test the kernel failing closed).
     pub rng: bool,
@@ -196,6 +199,14 @@ impl QemuConfig {
                 "-device".into(),
                 format!("{},netdev=n0", self.virtio("net", true)),
             ]);
+            if self.net2 {
+                d.extend([
+                    "-netdev".into(),
+                    "user,id=n1,net=10.0.3.0/24".into(),
+                    "-device".into(),
+                    format!("{},netdev=n1", self.virtio("net", true)),
+                ]);
+            }
         }
         for (i, drv) in self.drives.iter().enumerate() {
             let ro = if drv.read_only { ",readonly=on" } else { "" };
