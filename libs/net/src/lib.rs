@@ -7,13 +7,13 @@
 //!
 //! | layer | what |
 //! |---|---|
-//! | Ethernet II, ARP | neighbour cache with expiry and request rate limiting ([`arp`]) |
-//! | IPv4 | no options sent, DF always set and IP ID 0 (RFC 6864: atomic datagrams), **no fragmentation**: fragments are dropped (counted) |
+//! | Ethernet II, ARP | up to [`MAX_IFACES`] Ethernet interfaces, each with its own MAC, MTU, link state, IPv4 config, neighbour cache ([`arp`]) and DHCP client ([`dhcp`]) |
+//! | IPv4 | no options sent, DF always set and IP ID 0 (RFC 6864: atomic datagrams), **no fragmentation**: fragments are dropped (counted); connected + metric-ordered default routing; weak host model on receive |
 //! | ICMP | echo replies, echo "ping sockets", destination-unreachable to sockets |
 //! | UDP | datagram sockets, port-unreachable replies |
 //! | TCP | full state machine ([`tcp`]): MSS, window scaling, RFC 6298 RTO, NewReno, SACK-less OOO reassembly, zero-window probes, TIME-WAIT, RST/challenge ACKs, bounded listen backlog and half-open queue |
-//! | DHCPv4 | client ([`dhcp`]) |
-//! | loopback | 127.0.0.0/8 and the interface's own address |
+//! | DHCPv4 | client ([`dhcp`]), one per Ethernet interface |
+//! | loopback | 127.0.0.0/8 and every interface's own address |
 //!
 //! ## Driving it (no polling)
 //!
@@ -45,8 +45,8 @@ pub mod wire;
 
 pub use addr::{IpAddr, Ipv4Addr, MacAddr, SocketAddr};
 pub use stack::{
-    Config, Counters, DatagramMeta, IfaceInfo, Kind, Link, NoLink, Readiness, Shutdown, SocketId,
-    SocketInfo, SocketSummary, Stack,
+    Config, Counters, DEFAULT_METRIC, DatagramMeta, IfaceId, IfaceInfo, Kind, Link, MAX_IFACES,
+    NoLink, Readiness, RouteEntry, Shutdown, SocketId, SocketInfo, SocketSummary, Stack,
 };
 
 /// Errors of socket and configuration calls.
