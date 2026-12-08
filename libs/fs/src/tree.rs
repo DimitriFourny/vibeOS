@@ -236,6 +236,9 @@ impl<D: BlockDevice> Fs<D> {
             }
             let si = if pi + 1 < pn { pi + 1 } else { pi - 1 };
             let sib = node::child(&self.cache.buf(j)[..], si);
+            if sib == blk {
+                return Err(Error::Corrupt);
+            }
             let s = self.nget(sib, level, self.txn)?;
             let sb = &self.cache.buf(s)[..];
             let (sused, sgen) = (node::used(sb), node::txn(sb));
@@ -268,7 +271,11 @@ impl<D: BlockDevice> Fs<D> {
         while self.root_level > 0 {
             let i = self.nget(self.root, self.root_level, self.txn)?;
             let b = &self.cache.buf(i)[..];
-            if node::nitems(b) != 1 {
+            let n = node::nitems(b);
+            if n == 0 {
+                return Err(Error::Corrupt);
+            }
+            if n != 1 {
                 break;
             }
             let (c, g) = (node::child(b, 0), node::txn(b));

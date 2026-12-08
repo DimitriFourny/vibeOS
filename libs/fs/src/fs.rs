@@ -435,6 +435,9 @@ impl<D: BlockDevice> Fs<D> {
 
     fn commit_inner(&mut self) -> Result<()> {
         let s = self.txn;
+        if s == u64::MAX {
+            return Err(Error::Corrupt);
+        }
         self.space.release_pending()?;
         self.cache.writeback(&self.disk)?;
         let region = self.bm_start[(s % 2) as usize];
@@ -672,25 +675,50 @@ impl<D: BlockDevice> Fs<D> {
     /// because the orphan item keeps the inode accounted for. Without it the caller
     /// guaranteed enough space for the whole removal.
     pub(crate) fn reclaim(&mut self, ino: Ino, orphan: bool) -> Result<()> {
+        let mut freed = 0u64;
         while let Some(e) = self.first_extent(ino)? {
-            if orphan && self.space.free() < self.meta_bound(2, 0) {
+            let need = self.meta_bound(3, 0);
+            if orphan && self.space.free() < need {
+                if freed > 0 {
+                    let mut inode = self.inode(ino)?;
+                    inode.blocks = inode.blocks.saturating_sub(freed);
+                    self.put_inode(ino, &inode)?;
+                    freed = 0;
+                }
                 if self.space.pending_n == 0 {
                     self.stalled = true;
                     return Ok(());
                 }
                 self.commit()?;
+                if self.space.free() < self.meta_bound(3, 0) {
+                    self.stalled = true;
+                    return Ok(());
+                }
             }
             if !self.tree_del(&k_ext(ino, e.fb))? {
                 return Err(Error::Corrupt);
             }
             self.free_blocks(e.disk, e.len, e.txn)?;
+            if orphan {
+                freed += e.len;
+            }
         }
-        if orphan && self.space.free() < self.meta_bound(3, 0) {
+        let need = self.meta_bound(3, 0);
+        if orphan && self.space.free() < need {
+            if freed > 0 {
+                let mut inode = self.inode(ino)?;
+                inode.blocks = inode.blocks.saturating_sub(freed);
+                self.put_inode(ino, &inode)?;
+            }
             if self.space.pending_n == 0 {
                 self.stalled = true;
                 return Ok(());
             }
             self.commit()?;
+            if self.space.free() < self.meta_bound(3, 0) {
+                self.stalled = true;
+                return Ok(());
+            }
         }
         self.tree_del(&k_inline(ino))?;
         self.tree_del(&k_inode(ino))?;
