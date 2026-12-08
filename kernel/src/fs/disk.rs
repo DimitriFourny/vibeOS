@@ -12,7 +12,7 @@
 //!
 //! `nbd=<ip>:<port>[/<export>]` comes before all of that: the NBD export it names (see
 //! [`crate::drivers::nbd`]) is the only candidate, and boot waits until it is connected (or
-//! [`crate::drivers::nbd::BOOT_TIMEOUT`] passes: then there is no `/data`). `data=none` still
+//! [`crate::drivers::nbd::BOOT_TIMEOUT`], or `nbdwait=SECS`, passes: then there is no `/data`). `data=none` still
 //! means no data disk at all.
 //!
 //! # Locking

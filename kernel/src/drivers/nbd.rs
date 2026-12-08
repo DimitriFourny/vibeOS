@@ -657,6 +657,22 @@ impl Default for Tuning {
 /// configured and the server must answer within this time, or there is no `/data` at all.
 pub const BOOT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The longest `nbdwait=SECS` may extend that wait.
+const BOOT_TIMEOUT_MAX: Duration = Duration::from_secs(600);
+
+/// [`BOOT_TIMEOUT`], or `nbdwait=SECS` (1..=600) when the link to the server comes up late:
+/// a USB gadget only gets its host-side address after the host has enumerated it.
+fn boot_timeout() -> Duration {
+    match crate::bootargs::value("nbdwait").map(str::parse::<u64>) {
+        None => BOOT_TIMEOUT,
+        Some(Ok(s)) if s > 0 => Duration::from_secs(s).min(BOOT_TIMEOUT_MAX),
+        Some(_) => {
+            warn!("nbd: nbdwait= expects seconds, using {} s", BOOT_TIMEOUT.as_secs());
+            BOOT_TIMEOUT
+        }
+    }
+}
+
 /// Counters (diagnostics and self-tests).
 #[derive(Default)]
 pub struct Stats {
@@ -1070,18 +1086,20 @@ impl Drop for NbdBlock {
     }
 }
 
-/// The device `nbd=<ip>:<port>[/<export>]` asks for, connected within [`BOOT_TIMEOUT`].
+/// The device `nbd=<ip>:<port>[/<export>]` asks for, connected within [`BOOT_TIMEOUT`]
+/// (or `nbdwait=`).
 /// `None` — said in the log — for a bad argument or a server that does not answer.
 pub fn create_from_bootargs(spec: &'static str) -> Option<Arc<dyn BlockDevice>> {
     let Some(target) = parse_target(spec) else {
         warn!("nbd: nbd={spec}: expected <ip>:<port>[/<export>], ignored");
         return None;
     };
+    let timeout = boot_timeout();
     match NbdBlock::open(
         "nbd0",
         target,
         Tuning::default(),
-        Instant::now() + BOOT_TIMEOUT,
+        Instant::now() + timeout,
     ) {
         Ok(dev) => Some(dev),
         Err(e) => {
@@ -1092,7 +1110,7 @@ pub fn create_from_bootargs(spec: &'static str) -> Option<Arc<dyn BlockDevice>> 
             };
             warn!(
                 "nbd: nbd={spec}: no connection within {} s ({e}){hint}",
-                BOOT_TIMEOUT.as_secs()
+                timeout.as_secs()
             );
             None
         }
