@@ -793,7 +793,7 @@ impl AppleDwc2Net {
         }
         // A busy endpoint wakes us on completion; an empty/halted one needs no level IRQ.
         self.tx_empty_irq(
-            3,
+            EP_ACM_DATA,
             inner.acm_in_flight.is_none()
                 && (inner.acm_tx.len > 0 || inner.acm_zlp)
                 && self.regs.read32(diepctl(EP_ACM_DATA)) & EPCTL_STALL == 0,
@@ -819,7 +819,7 @@ impl AppleDwc2Net {
             self.write_fifo(EP_ACM_NOTIFY, &[0xa1, 0x20, 0, 0, 2, 0, 2, 0, 3, 0]);
         }
         self.tx_empty_irq(
-            4,
+            EP_ACM_NOTIFY,
             inner.acm_notify_pending
                 && !inner.acm_notify_busy
                 && self.regs.read32(diepctl(EP_ACM_NOTIFY)) & EPCTL_STALL == 0,
