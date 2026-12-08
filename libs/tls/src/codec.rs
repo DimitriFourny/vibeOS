@@ -92,6 +92,7 @@ pub(crate) fn begin(out: &mut Vec<u8>, n: usize) -> usize {
 /// Fills in the `n`-byte length prefix of the vector started at `start`.
 pub(crate) fn end(out: &mut [u8], start: usize, n: usize) {
     let len = out.len() - start;
+    debug_assert!(n < 8 && len < (1usize << (8 * n)));
     for i in 0..n {
         out[start - 1 - i] = (len >> (8 * i)) as u8;
     }

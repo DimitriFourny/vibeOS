@@ -312,7 +312,11 @@ pub fn local_data_start(local: &[u8], offset: u64) -> Result<u64, Error> {
     if local.len() < LOCAL_HEADER || local[..4] != *b"PK\x03\x04" {
         return Err(Error::Invalid("bad local header"));
     }
-    Ok(offset + LOCAL_HEADER as u64 + u16le(local, 26) as u64 + u16le(local, 28) as u64)
+    offset
+        .checked_add(LOCAL_HEADER as u64)
+        .and_then(|v| v.checked_add(u16le(local, 26) as u64))
+        .and_then(|v| v.checked_add(u16le(local, 28) as u64))
+        .ok_or(Error::Invalid("local header offset overflow"))
 }
 
 /// A name as text: UTF-8 when flagged (`None` if it is not), otherwise ASCII or valid UTF-8
@@ -425,5 +429,13 @@ mod tests {
                 "more entries than the central directory holds"
             ))
         );
+    }
+
+    #[test]
+    fn local_data_start_overflow() {
+        let mut local = [0u8; LOCAL_HEADER];
+        local[..4].copy_from_slice(b"PK\x03\x04");
+        local[26..28].copy_from_slice(&100u16.to_le_bytes());
+        assert!(local_data_start(&local, u64::MAX - 50).is_err());
     }
 }

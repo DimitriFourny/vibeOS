@@ -185,13 +185,13 @@ fn pss_params(p: Option<der::Tlv<'_>>) -> Result<HashAlg, CertError> {
     }
     let bad = |_| CertError::BadEncoding;
     let mut r = Reader::new(p.value);
-    let hash_ai = Reader::new(r.read(der::context(0)).map_err(bad)?)
-        .read(der::SEQUENCE)
-        .map_err(bad)?;
+    let mut h = Reader::new(r.read(der::context(0)).map_err(bad)?);
+    let hash_ai = h.read(der::SEQUENCE).map_err(bad)?;
+    h.finish().map_err(bad)?;
     let hash = pss_hash(hash_ai)?;
-    let mgf_ai = Reader::new(r.read(der::context(1)).map_err(bad)?)
-        .read(der::SEQUENCE)
-        .map_err(bad)?;
+    let mut m = Reader::new(r.read(der::context(1)).map_err(bad)?);
+    let mgf_ai = m.read(der::SEQUENCE).map_err(bad)?;
+    m.finish().map_err(bad)?;
     let (mgf, mgf_params) = algorithm_identifier(mgf_ai)?;
     if mgf != MGF1 {
         return Err(CertError::UnsupportedAlgorithm);

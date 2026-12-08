@@ -264,7 +264,7 @@ impl Client {
         {
             hs.share_sent = false;
         }
-        let ch = c.client_hello();
+        let ch = c.client_hello()?;
         c.tx.push(HANDSHAKE, &ch)?;
         c.tx.plain_version = 0x0303;
         if let Some(hs) = c.hs.as_mut() {
@@ -653,7 +653,7 @@ impl Client {
             .ok_or(Error::Internal("handshake state gone"))
     }
 
-    fn client_hello(&self) -> Vec<u8> {
+    fn client_hello(&self) -> Result<Vec<u8>> {
         let hs = self.hs.as_deref().expect("handshake state");
         let mut m = vec![CLIENT_HELLO];
         let body = begin(&mut m, 3);
@@ -711,6 +711,9 @@ impl Client {
             end(&mut m, e, 2);
         }
         if let Some(c) = &hs.cookie {
+            if c.len() > u16::MAX as usize - 2 {
+                return Err(Error::decode("HelloRetryRequest cookie too large"));
+            }
             put_u16(&mut m, EXT_COOKIE);
             let e = begin(&mut m, 2);
             let l = begin(&mut m, 2);
@@ -718,9 +721,12 @@ impl Client {
             end(&mut m, l, 2);
             end(&mut m, e, 2);
         }
+        if m.len() - exts > u16::MAX as usize {
+            return Err(Error::decode("ClientHello extensions exceed 65535 bytes"));
+        }
         end(&mut m, exts, 2);
         end(&mut m, body, 3);
-        m
+        Ok(m)
     }
 
     /// Did our ClientHello carry this extension?
@@ -925,7 +931,7 @@ impl Client {
         hs.hrr_suite = Some(suite);
         hs.share_sent = true;
         self.saw_hrr = true;
-        let ch2 = self.client_hello();
+        let ch2 = self.client_hello()?;
         let hs = self.hs()?;
         t.update(&ch2);
         hs.transcript = Some(t);
