@@ -76,3 +76,5 @@ jobs:
             target/vibeos/release/vibeos.img
             target/vibeos/release/kernel.bin
             target/vibeos/release/system.img
+
+# Release-build trigger marker.
