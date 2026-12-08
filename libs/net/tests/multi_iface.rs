@@ -744,3 +744,130 @@ fn weak_host_model_accepts_packet_for_iface_a_arriving_on_iface_b() {
         "reply to 10.2.0.20 must leave via iface B, not iface A"
     );
 }
+
+#[test]
+fn per_ip_ports_tcp_and_udp_with_wildcard_conflict() {
+    let mut dn = DualNet::new(60);
+
+    // 1. Two TCP listeners can bind the exact same port on two different interface IPs.
+    let la = dn.dut.socket(Kind::Tcp).unwrap();
+    let lb = dn.dut.socket(Kind::Tcp).unwrap();
+    dn.dut.bind(la, SocketAddr::v4(ip_a(10), 8080)).unwrap();
+    dn.dut.listen(la, 4).unwrap();
+    dn.dut.bind(lb, SocketAddr::v4(ip_b(10), 8080)).unwrap();
+    dn.dut.listen(lb, 4).unwrap();
+
+    // Duplicate on the same IP fails; wildcard 0.0.0.0:8080 conflicts with any specific bind.
+    let dup = dn.dut.socket(Kind::Tcp).unwrap();
+    assert_eq!(
+        dn.dut.bind(dup, SocketAddr::v4(ip_a(10), 8080)),
+        Err(Error::AddrInUse)
+    );
+    assert_eq!(
+        dn.dut.bind(dup, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 8080)),
+        Err(Error::AddrInUse)
+    );
+
+    // Wildcard first, then specific on either IP fails.
+    let wild = dn.dut.socket(Kind::Tcp).unwrap();
+    dn.dut
+        .bind(wild, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 8081))
+        .unwrap();
+    dn.dut.listen(wild, 4).unwrap();
+    assert_eq!(
+        dn.dut.bind(dup, SocketAddr::v4(ip_a(10), 8081)),
+        Err(Error::AddrInUse)
+    );
+    assert_eq!(
+        dn.dut.bind(dup, SocketAddr::v4(ip_b(10), 8081)),
+        Err(Error::AddrInUse)
+    );
+
+    // Peer A connects to 10.1.0.10:8080 -> lands on `la`; Peer B connects to 10.2.0.10:8080 -> `lb`.
+    let ca = dn.peer_a.socket(Kind::Tcp).unwrap();
+    let cb = dn.peer_b.socket(Kind::Tcp).unwrap();
+    let now = dn.now;
+    dn.peer_a
+        .connect(ca, SocketAddr::v4(ip_a(10), 8080), now)
+        .unwrap();
+    dn.peer_b
+        .connect(cb, SocketAddr::v4(ip_b(10), 8080), now)
+        .unwrap();
+    assert!(dn.run_until(3 * S, |dn| {
+        dn.dut.readiness(la).readable && dn.dut.readiness(lb).readable
+    }));
+    let (sa, peer_from_a) = dn.dut.accept(la).unwrap();
+    let (sb, peer_from_b) = dn.dut.accept(lb).unwrap();
+    assert_eq!(peer_from_a.ip, vibe_net::IpAddr::V4(ip_a(20)));
+    assert_eq!(peer_from_b.ip, vibe_net::IpAddr::V4(ip_b(20)));
+
+    // 2. Two UDP sockets can bind the exact same port on two interface IPs; wildcard conflicts.
+    let ua = dn.dut.socket(Kind::Udp).unwrap();
+    let ub = dn.dut.socket(Kind::Udp).unwrap();
+    let uc = dn.dut.socket(Kind::Udp).unwrap();
+    dn.dut.bind(ua, SocketAddr::v4(ip_a(10), 5353)).unwrap();
+    dn.dut.bind(ub, SocketAddr::v4(ip_b(10), 5353)).unwrap();
+    assert_eq!(
+        dn.dut.bind(uc, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 5353)),
+        Err(Error::AddrInUse)
+    );
+    assert_eq!(
+        dn.dut.bind(uc, SocketAddr::v4(ip_a(10), 5353)),
+        Err(Error::AddrInUse)
+    );
+
+    // Wildcard UDP first, then specific fails.
+    dn.dut
+        .bind(uc, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 5354))
+        .unwrap();
+    let ud = dn.dut.socket(Kind::Udp).unwrap();
+    assert_eq!(
+        dn.dut.bind(ud, SocketAddr::v4(ip_b(10), 5354)),
+        Err(Error::AddrInUse)
+    );
+
+    // Deliver datagrams independently to each bound IP on port 5353.
+    let pa = dn.peer_a.socket(Kind::Udp).unwrap();
+    let pb = dn.peer_b.socket(Kind::Udp).unwrap();
+    let now = dn.now;
+    dn.peer_a
+        .send_to(pa, b"to-iface-a", SocketAddr::v4(ip_a(10), 5353), now)
+        .unwrap();
+    dn.peer_b
+        .send_to(pb, b"to-iface-b", SocketAddr::v4(ip_b(10), 5353), now)
+        .unwrap();
+    assert!(dn.run_until(2 * S, |dn| {
+        dn.dut.readiness(ua).readable && dn.dut.readiness(ub).readable
+    }));
+    let mut buf = [0u8; 32];
+    let (na, ma) = dn.dut.recv_from(ua, &mut buf).unwrap();
+    assert_eq!(&buf[..na], b"to-iface-a");
+    assert_eq!(ma.from.ip, vibe_net::IpAddr::V4(ip_a(20)));
+    let (nb, mb) = dn.dut.recv_from(ub, &mut buf).unwrap();
+    assert_eq!(&buf[..nb], b"to-iface-b");
+    assert_eq!(mb.from.ip, vibe_net::IpAddr::V4(ip_b(20)));
+
+    // 3. Binding 0.0.0.0:port then connecting migrates tcp_ports cleanly (check_consistency).
+    let cli = dn.dut.socket(Kind::Tcp).unwrap();
+    dn.dut
+        .bind(cli, SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 44444))
+        .unwrap();
+    let srv_a = dn.peer_a.socket(Kind::Tcp).unwrap();
+    dn.peer_a
+        .bind(srv_a, SocketAddr::v4(ip_a(20), 9999))
+        .unwrap();
+    dn.peer_a.listen(srv_a, 2).unwrap();
+    let now = dn.now;
+    dn.dut
+        .connect(cli, SocketAddr::v4(ip_a(20), 9999), now)
+        .unwrap();
+    assert!(dn.run_until(3 * S, |dn| {
+        dn.dut.connect_status(cli).is_ok()
+    }));
+    dn.dut.check_consistency().unwrap();
+
+    for s in [la, lb, sa, sb, dup, wild, ua, ub, uc, ud, cli] {
+        dn.dut.close(s, dn.now);
+    }
+    dn.dut.check_consistency().unwrap();
+}

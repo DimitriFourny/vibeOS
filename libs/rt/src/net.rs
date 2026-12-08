@@ -28,7 +28,8 @@ use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use vibe_abi::{
-    DEADLINE_INFINITE, DatagramInfo, NetConfig, NetInfo, SockAddr, SocketInfo, net as nabi,
+    DEADLINE_INFINITE, DatagramInfo, NetConfig, NetIfaceInfo, NetInfo, SockAddr, SocketInfo,
+    net as nabi, sys as abi_sys,
 };
 use vibe_http::dns;
 
@@ -594,6 +595,17 @@ pub fn interface() -> Result<Interface> {
     Ok(decode(n))
 }
 
+fn decode_dhcp(flags: u32, dhcp_state: u32) -> Option<&'static str> {
+    (flags & nabi::FLAG_DHCP != 0).then_some(match dhcp_state {
+        nabi::DHCP_SELECTING => "selecting",
+        nabi::DHCP_REQUESTING => "requesting",
+        nabi::DHCP_BOUND => "bound",
+        nabi::DHCP_RENEWING => "renewing",
+        nabi::DHCP_REBINDING => "rebinding",
+        _ => "off",
+    })
+}
+
 fn decode(n: NetInfo) -> Interface {
     let mut mac = [0u8; 6];
     mac.copy_from_slice(&n.mac[..6]);
@@ -608,18 +620,101 @@ fn decode(n: NetInfo) -> Interface {
             .flatten(),
         gateway: ip_of(&n.gateway),
         dns: n.dns.iter().filter_map(ip_of).collect(),
-        dhcp: (n.flags & nabi::FLAG_DHCP != 0).then_some(match n.dhcp_state {
-            nabi::DHCP_SELECTING => "selecting",
-            nabi::DHCP_REQUESTING => "requesting",
-            nabi::DHCP_BOUND => "bound",
-            nabi::DHCP_RENEWING => "renewing",
-            nabi::DHCP_REBINDING => "rebinding",
-            _ => "off",
-        }),
+        dhcp: decode_dhcp(n.flags, n.dhcp_state),
         lease_secs: n.lease_secs,
         lease_remaining: Duration::from_nanos(n.lease_remaining_ns),
         raw: n,
     }
+}
+
+/// One network interface as `NET_IFACES` reports it.
+#[derive(Clone, Debug)]
+pub struct Iface {
+    pub id: u32,
+    pub name: String,
+    pub present: bool,
+    pub link_up: bool,
+    pub mac: [u8; 6],
+    pub mtu: u32,
+    pub metric: u32,
+    pub addr: Option<(Ipv4Addr, u8)>,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+    /// `None` for a static (or no) configuration.
+    pub dhcp: Option<&'static str>,
+    pub lease_secs: u32,
+    pub lease_remaining: Duration,
+    /// Raw ABI record, counters included.
+    pub raw: NetIfaceInfo,
+}
+
+fn decode_iface(n: NetIfaceInfo) -> Iface {
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&n.mac[..6]);
+    Iface {
+        id: n.id,
+        name: String::from(n.name()),
+        present: n.flags & nabi::FLAG_PRESENT != 0,
+        link_up: n.flags & nabi::FLAG_LINK_UP != 0,
+        mac,
+        mtu: n.mtu,
+        metric: n.metric,
+        addr: (n.flags & nabi::FLAG_CONFIGURED != 0)
+            .then(|| ip_of(&n.addr).map(|a| (a, n.prefix as u8)))
+            .flatten(),
+        gateway: ip_of(&n.gateway),
+        dns: n.dns.iter().filter_map(ip_of).collect(),
+        dhcp: decode_dhcp(n.flags, n.dhcp_state),
+        lease_secs: n.lease_secs,
+        lease_remaining: Duration::from_nanos(n.lease_remaining_ns),
+        raw: n,
+    }
+}
+
+fn raw_ret(r: i64) -> Result<u64> {
+    if r < 0 { Err(Error(-r)) } else { Ok(r as u64) }
+}
+
+fn net_ifaces_raw(out: &mut [NetIfaceInfo], watch: u32) -> Result<usize> {
+    raw_ret(sys::syscall(
+        abi_sys::NET_IFACES,
+        [
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+            watch as u64,
+            0,
+            0,
+            0,
+        ],
+    ))
+    .map(|v| v as usize)
+}
+
+fn net_configure_iface_raw(resource: u32, iface_id: u32, cfg: &NetConfig) -> Result<()> {
+    raw_ret(sys::syscall(
+        abi_sys::NET_CONFIGURE_IFACE,
+        [
+            resource as u64,
+            iface_id as u64,
+            cfg as *const _ as u64,
+            core::mem::size_of::<NetConfig>() as u64,
+            0,
+            0,
+        ],
+    ))
+    .map(|_| ())
+}
+
+/// Lists every present network interface (`NET_IFACES`), sorted by `id`.
+pub fn interfaces() -> Result<Vec<Iface>> {
+    interfaces_watched(0)
+}
+
+fn interfaces_watched(watch: u32) -> Result<Vec<Iface>> {
+    let mut buf = [NetIfaceInfo::default(); nabi::IFACES_MAX];
+    let total = net_ifaces_raw(&mut buf, watch)?;
+    let n = total.min(buf.len());
+    Ok(buf[..n].iter().copied().map(decode_iface).collect())
 }
 
 /// Every socket the network stack holds (all processes, plus connections closing in the
@@ -677,11 +772,18 @@ impl Watch {
         })
     }
 
-    /// The current state; clears the signal first, so a change after this read fires again.
+    /// The current state of interface 0; clears the signal first, so a change after this read
+    /// fires again.
     pub fn interface(&self) -> Result<Interface> {
         let mut n = NetInfo::default();
         sys::net_info_watched(&mut n, self.h.raw())?;
         Ok(decode(n))
+    }
+
+    /// All present interfaces; clears the signal first, so a change on any interface after
+    /// this read fires again.
+    pub fn interfaces(&self) -> Result<Vec<Iface>> {
+        interfaces_watched(self.h.raw())
     }
 }
 
@@ -722,7 +824,7 @@ pub fn configure(
     sys::net_configure(resource.raw(), &c).map(|_| ())
 }
 
-/// Administratively takes the link down or up (root resource).
+/// Administratively takes interface 0's link down or up (root resource).
 pub fn set_link(resource: &Handle, up: bool) -> Result<()> {
     let c = NetConfig {
         op: if up {
@@ -733,6 +835,60 @@ pub fn set_link(resource: &Handle, up: bool) -> Result<()> {
         ..Default::default()
     };
     sys::net_configure(resource.raw(), &c).map(|_| ())
+}
+
+/// Reconfigures a specific interface (`iface_id` from [`interfaces`]). Same authority as
+/// [`configure`].
+pub fn configure_iface(
+    resource: &Handle,
+    iface_id: u32,
+    dhcp: bool,
+    addr: Option<(Ipv4Addr, u8)>,
+    gateway: Option<Ipv4Addr>,
+    dns: &[Ipv4Addr],
+) -> Result<()> {
+    let mut c = NetConfig {
+        op: if dhcp {
+            nabi::CONFIG_DHCP
+        } else {
+            nabi::CONFIG_STATIC
+        },
+        ..Default::default()
+    };
+    if let Some((a, p)) = addr {
+        c.addr = SockAddr::v4(a.0, 0);
+        c.prefix = p as u32;
+    }
+    if let Some(g) = gateway {
+        c.gateway = SockAddr::v4(g.0, 0);
+    }
+    for (s, d) in c.dns.iter_mut().zip(dns) {
+        *s = SockAddr::v4(d.0, 53);
+    }
+    net_configure_iface_raw(resource.raw(), iface_id, &c)
+}
+
+/// Administratively takes a specific interface's link down or up.
+pub fn set_link_iface(resource: &Handle, iface_id: u32, up: bool) -> Result<()> {
+    let c = NetConfig {
+        op: if up {
+            nabi::CONFIG_LINK_UP
+        } else {
+            nabi::CONFIG_LINK_DOWN
+        },
+        ..Default::default()
+    };
+    net_configure_iface_raw(resource.raw(), iface_id, &c)
+}
+
+/// Sets the routing metric of a specific interface (lower wins for default routes).
+pub fn set_metric_iface(resource: &Handle, iface_id: u32, metric: u32) -> Result<()> {
+    let c = NetConfig {
+        op: nabi::CONFIG_METRIC,
+        prefix: metric,
+        ..Default::default()
+    };
+    net_configure_iface_raw(resource.raw(), iface_id, &c)
 }
 
 // ---- saved configuration ------------------------------------------------------------------
@@ -815,16 +971,29 @@ pub struct Lookup {
 static QUERY_ID: AtomicU32 = AtomicU32::new(0);
 
 impl Resolver {
-    /// The system configuration: servers from the interface, `/etc/hosts`.
+    /// The system configuration: DNS servers across configured interfaces (lowest metric
+    /// first), `/etc/hosts`.
     pub fn system() -> Resolver {
-        let servers = interface()
-            .map(|i| {
-                i.dns
-                    .iter()
-                    .map(|d| SocketAddr::v4(*d, dns::PORT))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut servers: Vec<SocketAddr> = Vec::new();
+        if let Ok(mut list) = interfaces() {
+            list.sort_by_key(|i| (i.metric, i.id));
+            for i in list {
+                if !i.link_up {
+                    continue;
+                }
+                for d in i.dns {
+                    let sa = SocketAddr::v4(d, dns::PORT);
+                    if !servers.contains(&sa) {
+                        servers.push(sa);
+                    }
+                }
+            }
+        }
+        if servers.is_empty()
+            && let Ok(i) = interface()
+        {
+            servers.extend(i.dns.iter().map(|d| SocketAddr::v4(*d, dns::PORT)));
+        }
         Resolver {
             servers,
             timeout: Duration::from_millis(1000),

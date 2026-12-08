@@ -177,6 +177,8 @@ struct Opts {
     uefi: bool,
     /// No virtio-net NIC.
     no_net: bool,
+    /// Second virtio-net NIC on 10.0.3.0/24 (`--net2`).
+    net2: bool,
     /// No virtio-rng.
     no_rng: bool,
     /// `--bus`: where the virtio devices sit.
@@ -217,6 +219,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         gpu: Gpu::Virtio,
         uefi: false,
         no_net: false,
+        net2: false,
         no_rng: false,
         bus: Bus::Mmio,
         hostfwd: Vec::new(),
@@ -256,6 +259,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-disk" => o.no_disk = true,
             "--uefi" => o.uefi = true,
             "--no-net" => o.no_net = true,
+            "--net2" => o.net2 = true,
             "--no-rng" => o.no_rng = true,
             "--ca-bundle" => {
                 let v = val("--ca-bundle")?;
@@ -541,6 +545,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         gpu: o.gpu,
         uefi,
         net: (!o.no_net).then(|| o.hostfwd.clone()),
+        net2: !o.no_net && o.net2,
         bus: o.bus,
         rng: !o.no_rng,
     }

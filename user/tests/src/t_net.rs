@@ -106,6 +106,10 @@ pub static TESTS: &[Test] = &[
         name: "net::conf_file",
         f: conf_file,
     },
+    Test {
+        name: "net::multi_iface",
+        f: multi_iface,
+    },
 ];
 
 const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -592,12 +596,18 @@ fn hostile() {
         check_eq!(raw(nr::NET_INFO, [p, 280, 0, 0, 0, 0]), -err::FAULT);
         if p != 0 {
             check_eq!(raw(nr::NET_SOCKETS, [p, 4, 0, 0, 0, 0]), -err::FAULT);
+            check_eq!(raw(nr::NET_IFACES, [p, 4, 0, 0, 0, 0]), -err::FAULT);
         }
     }
     // A zero-capacity listing only counts; a huge one is refused before any copy.
     check!(raw(nr::NET_SOCKETS, [0, 0, 0, 0, 0, 0]) >= 2);
     check_eq!(
         raw(nr::NET_SOCKETS, [bp, u64::MAX, 0, 0, 0, 0]),
+        -err::FAULT
+    );
+    check!(raw(nr::NET_IFACES, [0, 0, 0, 0, 0, 0]) >= 0);
+    check_eq!(
+        raw(nr::NET_IFACES, [bp, u64::MAX, 0, 0, 0, 0]),
         -err::FAULT
     );
     // Huge lengths.
@@ -633,6 +643,14 @@ fn hostile() {
     );
     check_eq!(
         raw(nr::NET_CONFIGURE, [0, ga, 168, 0, 0, 0]),
+        -err::BAD_HANDLE
+    );
+    check_eq!(
+        raw(nr::NET_CONFIGURE_IFACE, [chh, 0, ga, 168, 0, 0]),
+        -err::WRONG_TYPE
+    );
+    check_eq!(
+        raw(nr::NET_CONFIGURE_IFACE, [0, 0, ga, 168, 0, 0]),
         -err::BAD_HANDLE
     );
     // Bad families, kinds, reserved arguments, flags.
@@ -707,9 +725,12 @@ fn hostile() {
     let pool = [h, th, chh, 0, u64::MAX, ga, bp, 4, 1, 2, 3];
     for _ in 0..20_000 {
         let n = nr::NET_FIRST + next() % (nr::NET_LAST - nr::NET_FIRST + 1);
-        // (Reconfiguring needs root; a socket listing into our own stack buffer would
-        // legitimately overwrite it.)
-        if n == nr::NET_CONFIGURE || n == nr::NET_SOCKETS {
+        // (Reconfiguring needs root; a socket/interface listing into our own 64-byte stack
+        // buffer would legitimately overwrite our stack frame.)
+        if matches!(
+            n,
+            nr::NET_CONFIGURE | nr::NET_CONFIGURE_IFACE | nr::NET_SOCKETS | nr::NET_IFACES
+        ) {
             continue;
         }
         let mut a = [0u64; 6];
@@ -1476,4 +1497,192 @@ fn conf_file() {
         );
     }
     vibe_rt::fs::remove_file(conf::PATH).unwrap();
+}
+
+/// Lists interfaces via `NET_IFACES`, checks `/bin/ifconfig`, and when two NICs are present
+/// (`--net2`), verifies DHCP on both subnets, ping to each gateway, TCP echo over each NIC,
+/// per-IP port binding, default route selection by metric, and `ifconfig` output.
+fn multi_iface() {
+    use vibe_rt::process::Command;
+    use vibe_rt::session::capture;
+
+    let ifaces = net::interfaces().unwrap();
+    let primary = net::interface().unwrap();
+    if !primary.present {
+        check!(ifaces.is_empty(), "expected 0 interfaces without a NIC");
+        println!("  skipped: no network device");
+        return;
+    }
+    check!(!ifaces.is_empty(), "NET_IFACES returned empty with NIC present");
+    check_eq!(ifaces[0].id, 0);
+    check_eq!(ifaces[0].name, "eth0");
+    check_eq!(ifaces[0].mac, primary.mac);
+
+    // `ifconfig` and `ifconfig eth0` work with 1 or 2 NICs.
+    let cap_all = capture(
+        Command::new("/bin/ifconfig"),
+        b"",
+        64 * 1024,
+        Some(Instant::after(Duration::from_secs(10))),
+    )
+    .unwrap();
+    check_eq!(cap_all.code, 0);
+    let out_all = core::str::from_utf8(&cap_all.output).unwrap_or("");
+    check!(out_all.contains("eth0:"), "ifconfig missing eth0:\n{out_all}");
+    check!(out_all.contains("lo:"), "ifconfig missing lo:\n{out_all}");
+
+    if ifaces.len() < 2 {
+        println!("  1 NIC ({}); 2-NIC checks skipped", ifaces[0].name);
+        return;
+    }
+
+    // Wait via Watch until both eth0 (10.0.2.x) and eth1 (10.0.3.x) obtain DHCP leases.
+    let w = net::Watch::new().unwrap();
+    let end = Instant::after(Duration::from_secs(15));
+    let mut cur = w.interfaces().unwrap();
+    let both_bound = |list: &[net::Iface]| {
+        list.len() >= 2
+            && list[0].addr.is_some()
+            && list[0].gateway.is_some()
+            && list[1].addr.is_some()
+            && list[1].gateway.is_some()
+    };
+    while !both_bound(&cur) && Instant::now() < end {
+        let mut it = [wait_item(&w, net::Watch::SIGNAL)];
+        let _ = wait_many(&mut it, Some(end));
+        cur = w.interfaces().unwrap();
+    }
+    check!(
+        both_bound(&cur),
+        "both NICs did not bind DHCP in time: {:?}",
+        cur
+    );
+    let (ip0, p0) = cur[0].addr.unwrap();
+    let (ip1, p1) = cur[1].addr.unwrap();
+    let gw0 = cur[0].gateway.unwrap();
+    let gw1 = cur[1].gateway.unwrap();
+    check_eq!(cur[0].name, "eth0");
+    check_eq!(cur[1].name, "eth1");
+    check_eq!((ip0, p0, gw0), (Ipv4Addr::new(10, 0, 2, 15), 24, Ipv4Addr::new(10, 0, 2, 2)));
+    check_eq!((ip1, p1, gw1), (Ipv4Addr::new(10, 0, 3, 15), 24, Ipv4Addr::new(10, 0, 3, 2)));
+    check!(cur[0].mac != cur[1].mac, "eth0 and eth1 share a MAC");
+    check!(cur[0].metric < cur[1].metric, "eth0 metric {} !< eth1 {}", cur[0].metric, cur[1].metric);
+
+    // 1. Ping each gateway.
+    for (gw, tag) in [(gw0, b"gw0".as_slice()), (gw1, b"gw1".as_slice())] {
+        let p = PingSocket::new().unwrap();
+        p.send_echo(gw, 1, tag).unwrap();
+        let r = p
+            .recv_echo(Some(Instant::after(Duration::from_secs(3))))
+            .unwrap();
+        check_eq!(r.from, gw);
+        check_eq!(r.payload.as_slice(), tag);
+    }
+
+    // 2. TCP echo to host over each NIC (SLIRP maps host 127.0.0.1 to 10.0.2.2 and 10.0.3.2).
+    if let Some((_, tcp_port, _, _)) = servers() {
+        for (gw, expected_local, msg) in [
+            (gw0, ip0, b"hello-via-eth0".as_slice()),
+            (gw1, ip1, b"hello-via-eth1".as_slice()),
+        ] {
+            let mut s = TcpStream::connect_timeout(
+                &SocketAddr::v4(gw, tcp_port),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            check_eq!(s.local_addr().unwrap().ip, net::IpAddr::V4(expected_local));
+            s.set_read_timeout(Some(Duration::from_secs(5)));
+            s.write_all(msg).unwrap();
+            let mut buf = [0u8; 32];
+            let mut got = 0;
+            while got < msg.len() {
+                let n = s.read(&mut buf[got..]).unwrap();
+                check!(n > 0, "early EOF from TCP echo over {gw}");
+                got += n;
+            }
+            check_eq!(&buf[..got], msg);
+        }
+    }
+
+    // 3. Per-IP binds on the exact same port across the two interface addresses.
+    {
+        let la = TcpListener::bind(SocketAddr::v4(ip0, 18080)).unwrap();
+        let lb = TcpListener::bind(SocketAddr::v4(ip1, 18080)).unwrap();
+        check_eq!(
+            TcpListener::bind(SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 18080)).err(),
+            Some(Error::ADDR_IN_USE)
+        );
+        check_eq!(
+            TcpListener::bind(SocketAddr::v4(ip0, 18080)).err(),
+            Some(Error::ADDR_IN_USE)
+        );
+        drop((la, lb));
+
+        let ua = UdpSocket::bind(SocketAddr::v4(ip0, 18081)).unwrap();
+        let ub = UdpSocket::bind(SocketAddr::v4(ip1, 18081)).unwrap();
+        check_eq!(
+            UdpSocket::bind(SocketAddr::v4(Ipv4Addr::UNSPECIFIED, 18081)).err(),
+            Some(Error::ADDR_IN_USE)
+        );
+        drop((ua, ub));
+    }
+
+    // 4. Default route by metric: probe source IP selected for an off-subnet destination.
+    let probe_default_src = || -> Ipv4Addr {
+        let h = sys::socket_create(nabi::FAMILY_IPV4, nabi::KIND_STREAM).unwrap();
+        let dst = SocketAddr::v4(Ipv4Addr::new(198, 51, 100, 1), 80).to_abi();
+        // Non-blocking connect starts SYN synchronously and assigns local source IP from route.
+        let r = sys::socket_connect(h, &dst, 0);
+        check_eq!(r, Err(Error::SHOULD_WAIT));
+        let mut si = vibe_rt::abi::SocketInfo::default();
+        sys::socket_info(h, &mut si).unwrap();
+        let _ = sys::handle_close(h);
+        let net::IpAddr::V4(v) = SocketAddr::from_abi(&si.local).unwrap().ip;
+        v
+    };
+    let Some(res) = crate::t_polish::resource() else {
+        check!(false, "no resource");
+        return;
+    };
+    let base_metric0 = cur[0].metric;
+    let base_metric1 = cur[1].metric;
+    check_eq!(probe_default_src(), ip0);
+
+    // Make eth1 preferred (lower metric) -> watch fires and default route switches to eth1.
+    let _ = w.interfaces().unwrap();
+    net::set_metric_iface(res, 1, base_metric0.saturating_sub(50)).unwrap();
+    check!(fired(&w, 2000), "watch did not fire on metric change");
+    let after_m = w.interfaces().unwrap();
+    check_eq!(after_m[1].metric, base_metric0.saturating_sub(50));
+    check_eq!(probe_default_src(), ip1);
+
+    // Restore original metric -> default route returns to eth0.
+    net::set_metric_iface(res, 1, base_metric1).unwrap();
+    check!(fired(&w, 2000), "watch did not fire restoring metric");
+    check_eq!(probe_default_src(), ip0);
+
+    // 5. Verify `ifconfig` lists both eth0 and eth1, and `ifconfig eth1` lists only eth1.
+    let cap_both = capture(
+        Command::new("/bin/ifconfig"),
+        b"",
+        64 * 1024,
+        Some(Instant::after(Duration::from_secs(10))),
+    )
+    .unwrap();
+    check_eq!(cap_both.code, 0);
+    let out_both = core::str::from_utf8(&cap_both.output).unwrap_or("");
+    check!(out_both.contains("eth0:") && out_both.contains("10.0.2.15/24"), "ifconfig missing eth0:\n{out_both}");
+    check!(out_both.contains("eth1:") && out_both.contains("10.0.3.15/24"), "ifconfig missing eth1:\n{out_both}");
+
+    let cap_one = capture(
+        Command::new("/bin/ifconfig").arg("eth1"),
+        b"",
+        64 * 1024,
+        Some(Instant::after(Duration::from_secs(10))),
+    )
+    .unwrap();
+    check_eq!(cap_one.code, 0);
+    let out_one = core::str::from_utf8(&cap_one.output).unwrap_or("");
+    check!(out_one.contains("eth1:") && !out_one.contains("eth0:"), "ifconfig eth1 bad output:\n{out_one}");
+    println!("  2 NICs verified: eth0={ip0}/24 eth1={ip1}/24");
 }

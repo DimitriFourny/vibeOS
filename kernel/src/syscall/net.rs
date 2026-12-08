@@ -9,10 +9,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use vibe_abi::{
-    DEADLINE_INFINITE, DatagramInfo, NetConfig, NetInfo, NetSocket, SockAddr, SocketInfo,
-    net as nabi, rights, signals, sys,
+    DEADLINE_INFINITE, DatagramInfo, NetConfig, NetIfaceInfo, NetInfo, NetSocket, SockAddr,
+    SocketInfo, net as nabi, rights, signals, sys,
 };
-use vibe_net::{Error as NErr, IpAddr, Ipv4Addr, Kind, Shutdown, SocketAddr, Stack, tcp};
+use vibe_net::{Error as NErr, IfaceId, IpAddr, Ipv4Addr, Kind, Shutdown, SocketAddr, Stack, tcp};
 
 use super::SysResult;
 use crate::net::{self, NetWatch, Socket};
@@ -37,6 +37,8 @@ unsafe impl Pod for NetInfo {}
 unsafe impl Pod for NetConfig {}
 // SAFETY: as above.
 unsafe impl Pod for NetSocket {}
+// SAFETY: as above.
+unsafe impl Pod for NetIfaceInfo {}
 
 const SOCKET_RIGHTS: u32 = rights::BASIC | rights::READ | rights::WRITE;
 /// Bytes moved per stack call by send/recv (the TCP buffer size: more cannot fit anyway).
@@ -59,6 +61,8 @@ pub fn call(nr: u64, a: &[u64; 6]) -> SysResult {
         sys::NET_CONFIGURE => net_configure(hv(a[0])?, a[1], a[2]),
         sys::NET_SOCKETS => net_sockets(a[0], a[1]),
         sys::NET_WATCH => net_watch(),
+        sys::NET_IFACES => net_ifaces(a[0], a[1], hv(a[2])?),
+        sys::NET_CONFIGURE_IFACE => net_configure_iface(hv(a[0])?, a[1], a[2], a[3]),
         _ => Err(Error::NOSYS),
     }
 }
@@ -600,15 +604,56 @@ fn require_net_admin(res: u32) -> KResult<()> {
     Ok(())
 }
 
+fn net_ifaces(out: u64, cap: u64, watch: u32) -> SysResult {
+    let cap = usize::try_from(cap).map_err(|_| Error::INVALID)?;
+    let rec = core::mem::size_of::<NetIfaceInfo>();
+    check_range(out as usize, cap.checked_mul(rec).ok_or(Error::FAULT)?)?;
+    if watch != 0 {
+        // Cleared before the snapshot: a change made after it asserts the signal again.
+        proc::current()
+            .get::<NetWatch>(watch, rights::READ)?
+            .clear();
+    }
+    let Some(n) = net::get() else {
+        return Ok(0);
+    };
+    let snaps = n.iface_snapshots();
+    let k = snaps.len().min(cap);
+    if k > 0 {
+        copy_to_user(out as usize, crate::proc::usercopy::slice_bytes(&snaps[..k]))?;
+    }
+    Ok(snaps.len() as u64)
+}
+
 fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {
+    configure_target(res, IfaceId::PRIMARY, cfg, len, Error::NET_DOWN)
+}
+
+fn net_configure_iface(res: u32, iface_id: u64, cfg: u64, len: u64) -> SysResult {
+    require_net_admin(res)?;
+    let id = u8::try_from(iface_id)
+        .ok()
+        .filter(|&v| (v as usize) < vibe_net::MAX_IFACES)
+        .map(IfaceId)
+        .ok_or(Error::NOT_FOUND)?;
+    configure_target(res, id, cfg, len, Error::NOT_FOUND)
+}
+
+fn configure_target(
+    res: u32,
+    id: IfaceId,
+    cfg: u64,
+    len: u64,
+    missing_err: Error,
+) -> SysResult {
     require_net_admin(res)?;
     if (len as usize) < core::mem::size_of::<NetConfig>() {
         return Err(Error::INVALID);
     }
     let c: NetConfig = read_user(cfg as usize)?;
     let n = net::get().ok_or(Error::NET_DOWN)?;
-    if n.device().is_none() {
-        return Err(Error::NET_DOWN);
+    if !n.has_iface(id) {
+        return Err(missing_err);
     }
     let opt = |s: &SockAddr| -> KResult<Option<Ipv4Addr>> {
         if s.family == 0 {
@@ -619,7 +664,7 @@ fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {
     };
     match c.op {
         nabi::CONFIG_DHCP => {
-            with(|st, now| st.start_dhcp(now))?;
+            with(|st, now| st.start_dhcp_on(id, now))?.map_err(map_err)?;
         }
         nabi::CONFIG_STATIC => {
             let addr = opt(&c.addr)?.map(|a| (a, c.prefix.min(255) as u8));
@@ -630,10 +675,15 @@ fn net_configure(res: u32, cfg: u64, len: u64) -> SysResult {
                     dns.push(a);
                 }
             }
-            with(|st, _| st.configure_static(addr, gw, &dns))?.map_err(map_err)?;
+            with(|st, _| st.configure_static_on(id, addr, gw, &dns))?.map_err(map_err)?;
         }
         nabi::CONFIG_LINK_DOWN | nabi::CONFIG_LINK_UP => {
-            n.set_admin_down(c.op == nabi::CONFIG_LINK_DOWN);
+            if !n.set_admin_down_on(id, c.op == nabi::CONFIG_LINK_DOWN) {
+                return Err(missing_err);
+            }
+        }
+        nabi::CONFIG_METRIC => {
+            with(|st, _| st.set_metric(id, c.prefix))?.map_err(map_err)?;
         }
         _ => return Err(Error::INVALID),
     }

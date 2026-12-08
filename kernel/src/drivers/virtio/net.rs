@@ -14,8 +14,9 @@
 //!   network thread once room is back. Frames are built in place (zero copy from the stack's
 //!   point of view) and one doorbell covers a batch.
 
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::drivers::net::{self, NetDevice};
 use crate::info;
@@ -50,7 +51,10 @@ struct TxState {
     queued: u32,
 }
 
+static NEXT_UNIT: AtomicU32 = AtomicU32::new(0);
+
 struct VirtioNet {
+    name: String,
     t: Transport,
     rxq: Virtqueue,
     txq: Virtqueue,
@@ -70,6 +74,8 @@ fn read_link(t: &Transport, has_status: bool) -> bool {
 }
 
 fn probe(mut t: Transport) -> Result<(), VirtioError> {
+    let unit = NEXT_UNIT.fetch_add(1, Ordering::Relaxed);
+    let name = alloc::format!("eth{unit}");
     let feats = t.negotiate(F_MAC | F_STATUS | feature::RING_EVENT_IDX)?;
     let mut mac = [0u8; 6];
     if feats & F_MAC != 0 {
@@ -79,8 +85,8 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
             }
         });
     } else {
-        // No MAC from the device: a locally administered one.
-        mac = [0x02, 0x56, 0x49, 0x42, 0x45, 0x01];
+        // No MAC from the device: a locally administered one, distinct per instance.
+        mac = [0x02, 0x56, 0x49, 0x42, 0x45, 0x01u8.wrapping_add(unit as u8)];
     }
     let has_status = feats & F_STATUS != 0;
     let rxq = t.setup_queue(0, RX_SLOTS)?;
@@ -90,6 +96,7 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
     let ntx = txq.size();
     let link = read_link(&t, has_status);
     let d = leak(VirtioNet {
+        name,
         t,
         rxq,
         txq,
@@ -118,7 +125,8 @@ fn probe(mut t: Transport) -> Result<(), VirtioError> {
     d.rxq.kick();
     net::register(d);
     info!(
-        "virtio-net: {} link {}, {} rx / {} tx buffers",
+        "virtio-net: {} ({}) link {}, {} rx / {} tx buffers",
+        d.name,
         d.mac_string(),
         if link { "up" } else { "down" },
         d.rxq.size(),
@@ -166,7 +174,7 @@ fn net_irq(_intid: u32, ctx: usize) {
 
 impl NetDevice for VirtioNet {
     fn name(&self) -> &str {
-        "eth0"
+        &self.name
     }
 
     fn mac(&self) -> [u8; 6] {

@@ -37,8 +37,45 @@ pub trait NetDevice: Send + Sync {
 
 static DEVICES: SpinLock<Vec<&'static dyn NetDevice>> = SpinLock::new(Vec::new());
 
+fn same_device(a: &'static dyn NetDevice, b: &'static dyn NetDevice) -> bool {
+    core::ptr::eq(
+        a as *const dyn NetDevice as *const (),
+        b as *const dyn NetDevice as *const (),
+    )
+}
+
+/// Registers a network device and notifies the network subsystem (supports hot-plug after boot).
 pub fn register(dev: &'static dyn NetDevice) {
-    DEVICES.lock().push(dev);
+    let added = {
+        let mut list = DEVICES.lock();
+        if list.iter().any(|&d| same_device(d, dev)) {
+            false
+        } else {
+            list.push(dev);
+            true
+        }
+    };
+    if added {
+        crate::net::devices_changed();
+    }
+}
+
+/// Unregisters a previously registered network device and notifies the network subsystem.
+pub fn unregister(dev: &'static dyn NetDevice) {
+    let removed = {
+        let mut list = DEVICES.lock();
+        let before = list.len();
+        list.retain(|&d| !same_device(d, dev));
+        list.len() != before
+    };
+    if removed {
+        crate::net::devices_changed();
+    }
+}
+
+/// Snapshot of all currently registered network devices in registration order.
+pub fn all() -> Vec<&'static dyn NetDevice> {
+    DEVICES.lock().clone()
 }
 
 /// The first network device, if any.

@@ -507,9 +507,9 @@ pub struct Stack {
     free_slots: Vec<u16>,
     live: usize,
     tcp_conns: BTreeMap<(SocketAddr, SocketAddr), u16>,
-    tcp_listen: BTreeMap<u16, u16>,
-    tcp_ports: BTreeMap<u16, u32>,
-    udp_ports: BTreeMap<u16, u16>,
+    tcp_listen: BTreeMap<(u16, IpAddr), u16>,
+    tcp_ports: BTreeMap<(u16, IpAddr), u32>,
+    udp_ports: BTreeMap<(u16, IpAddr), u16>,
     ping_ids: BTreeMap<u16, u16>,
     timers: BTreeSet<(u64, u16)>,
     txq: VecDeque<u16>,
@@ -1064,7 +1064,7 @@ impl Stack {
         match &mut s.proto {
             Proto::Tcp(t) => {
                 if t.port_held {
-                    self.release_tcp_port(t.local.port);
+                    self.release_tcp_port(t.local.ip, t.local.port);
                 }
                 match &mut t.mode {
                     TcpMode::Conn(tcb) => {
@@ -1073,8 +1073,8 @@ impl Stack {
                         }
                     }
                     TcpMode::Listen(l) => {
-                        if self.tcp_listen.get(&t.local.port) == Some(&i) {
-                            self.tcp_listen.remove(&t.local.port);
+                        if self.tcp_listen.get(&(t.local.port, t.local.ip)) == Some(&i) {
+                            self.tcp_listen.remove(&(t.local.port, t.local.ip));
                         }
                         let children: Vec<u16> =
                             l.accept_q.drain(..).chain(l.half_open.drain(..)).collect();
@@ -1096,13 +1096,12 @@ impl Stack {
                 }
             }
             Proto::Dgram(k, d) => {
-                let map = if *k == Kind::Udp {
-                    &mut self.udp_ports
-                } else {
-                    &mut self.ping_ids
-                };
-                if map.get(&d.local.port) == Some(&i) {
-                    map.remove(&d.local.port);
+                if *k == Kind::Udp {
+                    if self.udp_ports.get(&(d.local.port, d.local.ip)) == Some(&i) {
+                        self.udp_ports.remove(&(d.local.port, d.local.ip));
+                    }
+                } else if self.ping_ids.get(&d.local.port) == Some(&i) {
+                    self.ping_ids.remove(&d.local.port);
                 }
             }
         }
@@ -1259,18 +1258,18 @@ impl Stack {
     ///   and every connection is there.
     /// * A child not yet accepted is in its listener's accept or half-open queue.
     pub fn check_consistency(&self) -> Result<(), &'static str> {
-        let mut held: BTreeMap<u16, u32> = BTreeMap::new();
+        let mut held: BTreeMap<(u16, IpAddr), u32> = BTreeMap::new();
         let mut conns = 0;
         for (i, slot) in self.slots.iter().enumerate() {
             let Some(s) = &slot.sock else { continue };
             let Proto::Tcp(t) = &s.proto else { continue };
             if t.port_held {
-                *held.entry(t.local.port).or_insert(0) += 1;
+                *held.entry((t.local.port, t.local.ip)).or_insert(0) += 1;
             }
             match &t.mode {
                 TcpMode::Idle => {}
                 TcpMode::Listen(_) => {
-                    if self.tcp_listen.get(&t.local.port) != Some(&(i as u16)) {
+                    if self.tcp_listen.get(&(t.local.port, t.local.ip)) != Some(&(i as u16)) {
                         return Err("listener missing from tcp_listen");
                     }
                     if !t.port_held {
@@ -1282,8 +1281,8 @@ impl Stack {
                     if self.tcp_conns.get(&(tcb.local, tcb.remote)) != Some(&(i as u16)) {
                         return Err("connection missing from tcp_conns");
                     }
-                    if t.port_held && t.local.port != tcb.local.port {
-                        return Err("connection holds another port than its own");
+                    if t.port_held && t.local != tcb.local {
+                        return Err("connection holds another address/port than its own");
                     }
                 }
             }
@@ -1306,10 +1305,14 @@ impl Stack {
         if conns != self.tcp_conns.len() {
             return Err("tcp_conns has entries no connection owns");
         }
-        if self.tcp_listen.iter().any(|(&port, &i)| {
-            !matches!(self.proto(i), Some(Proto::Tcp(TcpSock { mode: TcpMode::Listen(_), local, .. })) if local.port == port)
+        if self.tcp_listen.iter().any(|(&(port, ip), &i)| {
+            !matches!(
+                self.proto(i),
+                Some(Proto::Tcp(TcpSock { mode: TcpMode::Listen(_), local, .. }))
+                    if local.port == port && local.ip == ip
+            )
         }) {
-            return Err("tcp_listen entry is not a listener on that port");
+            return Err("tcp_listen entry is not a listener on that address/port");
         }
         Ok(())
     }
@@ -1358,15 +1361,31 @@ impl Stack {
                 .any(|ifx| ifx.addr.is_some_and(|(x, _)| x == a))
     }
 
-    fn take_tcp_port(&mut self, port: u16) {
-        *self.tcp_ports.entry(port).or_insert(0) += 1;
+    fn port_conflicts<V>(map: &BTreeMap<(u16, IpAddr), V>, ip: IpAddr, port: u16) -> bool {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        if ip.is_unspecified() {
+            map.range((port, any)..=(port, IpAddr::V4(Ipv4Addr::BROADCAST)))
+                .next()
+                .is_some()
+        } else {
+            map.contains_key(&(port, ip)) || map.contains_key(&(port, any))
+        }
     }
 
-    fn release_tcp_port(&mut self, port: u16) {
-        if let Some(c) = self.tcp_ports.get_mut(&port) {
+    fn tcp_port_conflicts(&self, ip: IpAddr, port: u16) -> bool {
+        Self::port_conflicts(&self.tcp_ports, ip, port)
+            || Self::port_conflicts(&self.tcp_listen, ip, port)
+    }
+
+    fn take_tcp_port(&mut self, ip: IpAddr, port: u16) {
+        *self.tcp_ports.entry((port, ip)).or_insert(0) += 1;
+    }
+
+    fn release_tcp_port(&mut self, ip: IpAddr, port: u16) {
+        if let Some(c) = self.tcp_ports.get_mut(&(port, ip)) {
             *c -= 1;
             if *c == 0 {
-                self.tcp_ports.remove(&port);
+                self.tcp_ports.remove(&(port, ip));
             }
         }
     }
@@ -1376,10 +1395,10 @@ impl Stack {
         hi.saturating_sub(lo) as u32 + 1
     }
 
-    /// A free ephemeral port for `kind` (random start, linear probe).
-    fn ephemeral(&mut self, kind: Kind) -> Result<u16, Error> {
+    /// A free ephemeral port for `kind` on `ip` (random start, linear probe).
+    fn ephemeral(&mut self, kind: Kind, ip: IpAddr) -> Result<u16, Error> {
         let start = self.rng.below(self.ephemeral_span() as u64) as u32;
-        self.ephemeral_from(kind, start, None)
+        self.ephemeral_from(kind, ip, start, None)
     }
 
     /// Port for a connection to `remote` (RFC 6056 algorithm 3: a keyed hash of the
@@ -1404,7 +1423,7 @@ impl Stack {
         let span = self.ephemeral_span();
         let offset = (self.rng.hash(&k) % span as u64) as u32;
         let start = (offset + self.port_counter % span) % span;
-        let r = self.ephemeral_from(Kind::Tcp, start, Some((src, remote)));
+        let r = self.ephemeral_from(Kind::Tcp, src, start, Some((src, remote)));
         // `ephemeral_from` takes `start + k` after k busy ports: the next search starts
         // after the port it returned (a failed one tried the whole range).
         let tried = match r {
@@ -1415,11 +1434,12 @@ impl Stack {
         r
     }
 
-    /// First port from `start` (an offset in the range) that no socket of `kind` holds and,
-    /// with `conn`, that leaves the 4-tuple `(conn.0:port, conn.1)` unused.
+    /// First port from `start` (an offset in the range) that no conflicting socket of `kind`
+    /// holds on `ip` and, with `conn`, that leaves the 4-tuple `(conn.0:port, conn.1)` unused.
     fn ephemeral_from(
         &self,
         kind: Kind,
+        ip: IpAddr,
         start: u32,
         conn: Option<(IpAddr, SocketAddr)>,
     ) -> Result<u16, Error> {
@@ -1432,13 +1452,12 @@ impl Stack {
                 .wrapping_add(((start + k) % span) as u16);
             let used = match kind {
                 Kind::Tcp => {
-                    self.tcp_ports.contains_key(&p)
-                        || self.tcp_listen.contains_key(&p)
-                        || conn.is_some_and(|(ip, r)| {
-                            self.tcp_conns.contains_key(&(SocketAddr::new(ip, p), r))
+                    self.tcp_port_conflicts(ip, p)
+                        || conn.is_some_and(|(cip, r)| {
+                            self.tcp_conns.contains_key(&(SocketAddr::new(cip, p), r))
                         })
                 }
-                Kind::Udp => self.udp_ports.contains_key(&p),
+                Kind::Udp => Self::port_conflicts(&self.udp_ports, ip, p),
                 Kind::Ping => self.ping_ids.contains_key(&p),
             };
             if !used {
@@ -1459,13 +1478,13 @@ impl Stack {
                     return Err(Error::BadState);
                 }
                 let port = match addr.port {
-                    0 => self.ephemeral(Kind::Tcp)?,
-                    p if self.tcp_ports.contains_key(&p) || self.tcp_listen.contains_key(&p) => {
+                    0 => self.ephemeral(Kind::Tcp, addr.ip)?,
+                    p if self.tcp_port_conflicts(addr.ip, p) => {
                         return Err(Error::AddrInUse);
                     }
                     p => p,
                 };
-                self.take_tcp_port(port);
+                self.take_tcp_port(addr.ip, port);
                 if let Some(Proto::Tcp(t)) = self.proto_mut(i) {
                     t.local = SocketAddr::new(addr.ip, port);
                     t.port_held = true;
@@ -1477,18 +1496,20 @@ impl Stack {
                     return Err(Error::BadState);
                 }
                 let port = match addr.port {
-                    0 => self.ephemeral(k)?,
+                    0 => self.ephemeral(k, addr.ip)?,
                     p => p,
                 };
-                let map = if k == Kind::Udp {
-                    &mut self.udp_ports
+                if k == Kind::Udp {
+                    if Self::port_conflicts(&self.udp_ports, addr.ip, port) {
+                        return Err(Error::AddrInUse);
+                    }
+                    self.udp_ports.insert((port, addr.ip), i);
                 } else {
-                    &mut self.ping_ids
-                };
-                if map.contains_key(&port) {
-                    return Err(Error::AddrInUse);
+                    if self.ping_ids.contains_key(&port) {
+                        return Err(Error::AddrInUse);
+                    }
+                    self.ping_ids.insert(port, i);
                 }
-                map.insert(port, i);
                 if let Some(Proto::Dgram(_, d)) = self.proto_mut(i) {
                     d.local = SocketAddr::new(addr.ip, port);
                 }
@@ -1704,14 +1725,14 @@ impl Stack {
                     bound.port
                 } else {
                     let p = self.ephemeral_for(src, remote)?;
-                    self.take_tcp_port(p);
+                    self.take_tcp_port(src, p);
                     p
                 };
                 let local = SocketAddr::new(src, port);
                 // Only for a port the application chose (`ephemeral_for` avoided it).
                 if self.tcp_conns.contains_key(&(local, remote)) {
                     if !held {
-                        self.release_tcp_port(port);
+                        self.release_tcp_port(src, port);
                     }
                     return Err(Error::AddrInUse);
                 }
@@ -1722,11 +1743,15 @@ impl Stack {
                     Some(t) => t,
                     None => {
                         if !held {
-                            self.release_tcp_port(port);
+                            self.release_tcp_port(src, port);
                         }
                         return Err(Error::NoMemory);
                     }
                 };
+                if held && bound.ip != src {
+                    self.release_tcp_port(bound.ip, bound.port);
+                    self.take_tcp_port(src, port);
+                }
                 if let Some(Proto::Tcp(t)) = self.proto_mut(i) {
                     t.local = local;
                     t.port_held = true;
@@ -1784,11 +1809,11 @@ impl Stack {
         if !t.port_held {
             return Err(Error::BadState); // bind first (port 0 picks one)
         }
-        let port = t.local.port;
-        if self.tcp_listen.contains_key(&port) {
+        let local = t.local;
+        if Self::port_conflicts(&self.tcp_listen, local.ip, local.port) {
             return Err(Error::AddrInUse);
         }
-        self.tcp_listen.insert(port, i);
+        self.tcp_listen.insert((local.port, local.ip), i);
         if let Some(Proto::Tcp(t)) = self.proto_mut(i) {
             t.mode = TcpMode::Listen(Listener {
                 backlog,
@@ -2451,7 +2476,15 @@ impl Stack {
                         }
                     }
                     ipv4::PROTO_UDP => {
-                        if let Some(&i) = self.udp_ports.get(&sport)
+                        let target = self
+                            .udp_ports
+                            .get(&(sport, IpAddr::V4(qsrc)))
+                            .or_else(|| {
+                                self.udp_ports
+                                    .get(&(sport, IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+                            })
+                            .copied();
+                        if let Some(i) = target
                             && let Some(Proto::Dgram(_, d)) = self.proto_mut(i)
                             && d.remote.is_some_and(|r| r == SocketAddr::v4(qdst, dport))
                         {
@@ -2513,19 +2546,30 @@ impl Stack {
         if rx_iface.is_some() && (!self.has_any_addr() || !self.is_local_dst(h.dst)) {
             return;
         }
-        match self.udp_ports.get(&u.dst_port) {
-            Some(&i) => {
-                let local_ok = match self.proto(i) {
-                    Some(Proto::Dgram(_, d)) => {
-                        d.local.ip.is_unspecified()
-                            || d.local.ip.v4() == h.dst
-                            || h.dst.is_broadcast()
-                    }
-                    _ => false,
-                };
-                if local_ok {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        if h.dst.is_broadcast() {
+            let recipients: Vec<u16> = self
+                .udp_ports
+                .range((u.dst_port, any)..=(u.dst_port, IpAddr::V4(Ipv4Addr::BROADCAST)))
+                .map(|(_, &i)| i)
+                .collect();
+            if recipients.is_empty() {
+                self.counters.udp_no_port += 1;
+            } else {
+                for i in recipients {
                     self.deliver_dgram(i, SocketAddr::v4(h.src, u.src_port), h.ttl, u.payload);
                 }
+            }
+            return;
+        }
+        let target = self
+            .udp_ports
+            .get(&(u.dst_port, IpAddr::V4(h.dst)))
+            .or_else(|| self.udp_ports.get(&(u.dst_port, any)))
+            .copied();
+        match target {
+            Some(i) => {
+                self.deliver_dgram(i, SocketAddr::v4(h.src, u.src_port), h.ttl, u.payload);
             }
             None => {
                 self.counters.udp_no_port += 1;
@@ -2577,9 +2621,12 @@ impl Stack {
                 return;
             }
         }
-        let listener = self.tcp_listen.get(&local.port).copied().filter(|&l| {
-            matches!(self.proto(l), Some(Proto::Tcp(t)) if t.local.ip.is_unspecified() || t.local.ip == local.ip)
-        });
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let listener = self
+            .tcp_listen
+            .get(&(local.port, local.ip))
+            .or_else(|| self.tcp_listen.get(&(local.port, any)))
+            .copied();
         if let Some(l) = listener {
             self.tcp_listen_input(l, local, remote, &seg, now);
             return;
@@ -3452,12 +3499,24 @@ impl Stack {
     }
 
     /// Runs timers, loopback and transmission across all supplied `(IfaceId, Link)` pairs
-    /// until loopback drains.
+    /// until loopback drains. Works with an empty `links` slice (loopback-only mode).
     pub fn process_all(&mut self, links: &mut [(IfaceId, &mut dyn Link)], now: u64) {
+        struct NullLink;
+        impl Link for NullLink {
+            fn tx_buffer(&mut self) -> Option<&mut [u8]> {
+                None
+            }
+            fn commit(&mut self, _: usize) {}
+        }
         for _ in 0..64 {
             self.poll(now);
-            for (id, link) in links.iter_mut() {
-                self.transmit_on(*id, *link, now);
+            if links.is_empty() {
+                let mut null = NullLink;
+                self.transmit_on(IfaceId::PRIMARY, &mut null, now);
+            } else {
+                for (id, link) in links.iter_mut() {
+                    self.transmit_on(*id, *link, now);
+                }
             }
             if self.loopq.is_empty() {
                 break;
