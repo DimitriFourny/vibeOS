@@ -88,11 +88,8 @@ const CHANNELS: u32 = 2;
 /// Version 1 runs the NCO at twice SCLK (`nco_per_sclk`).
 const BITCLK_HZ: u32 = RATE * FRAME_BITS * 2;
 const WIDTH_CODE: u32 = 1; // 16-bit slots
-const FRAME_CFG: u32 = (SYNC_BITS - 1) << 24
-    | WIDTH_CODE << 20
-    | (SLOTS - 1) << 12
-    | FRAME_POL
-    | FRAME_MASTER; // 0x0f107005
+const FRAME_CFG: u32 =
+    (SYNC_BITS - 1) << 24 | WIDTH_CODE << 20 | (SLOTS - 1) << 12 | FRAME_POL | FRAME_MASTER; // 0x0f107005
 const SAMPLE_CFG: u32 = (32 - 16) << 8 | (32 - 16);
 const PAD_CFG: u32 = FRAME_BITS - SLOT_BITS * SLOTS;
 const TX_CFG: u32 = 0x109;
@@ -182,11 +179,16 @@ impl Wiring {
     /// Reads the MCA3 node and what it points to, powers the blocks and maps them.
     fn from_dt() -> Option<Wiring> {
         let fdt = dtb::get();
-        let node = fdt.find_compatible("apple,t7001-mca").next()?;
+        let node = fdt.find_compatible("apple,t7001-mca").find(|n| {
+            n.prop_str("status")
+                .is_none_or(|s| s == "okay" || s == "ok")
+        })?;
         // clocks = <&nco CHANNEL>, dmas = <&sio ENDPOINT>, apple,i2s-switch = <&sw AUD PIN>
         let nco_node = fdt.find_phandle(cell(&node, "clocks", 0)?)?;
         let nco_channel = cell(&node, "clocks", 1)? as usize;
-        let endpoint = cell(&node, "dmas", 1)? as u8;
+        let names = node.prop_strs("dma-names").collect::<alloc::vec::Vec<_>>();
+        let tx_index = names.iter().position(|name| name.contains("tx"))?;
+        let endpoint = cell(&node, "dmas", tx_index * 2 + 1)? as u8;
         let sw_node = fdt.find_phandle(cell(&node, "apple,i2s-switch", 0)?)?;
         let (sw_aud, sw_pin) = (
             cell(&node, "apple,i2s-switch", 1)?,
@@ -226,7 +228,11 @@ impl Wiring {
 fn tx_depth(fifo_tx: u32) -> u32 {
     let per_ms = (RATE * CHANNELS / 2000).next_multiple_of(4);
     let min = (CHANNELS * 2 + 3) & 0x3fc;
-    let depth = if per_ms < min { min } else { per_ms.min(fifo_tx - 3) };
+    let depth = if per_ms < min {
+        min
+    } else {
+        per_ms.min(fifo_tx - 3)
+    };
     (depth & !3).max(4)
 }
 
@@ -324,10 +330,8 @@ impl Wiring {
     fn stop_tx(&self) {
         let m = &self.mca;
         m.wr(Reg::TxCfg, 0);
+        // Version 1 RESET_TX is sticky until Flush; prepare() waits for that flush instead.
         m.wr(Reg::Reset, RESET_TX);
-        if !m.wait_clear(Reg::Reset, RESET_TX) {
-            warn!("apple-mca: TX reset timed out");
-        }
     }
 
     /// `mca_hw_free` (last stream): interrupts masked, frame stopped, route and bit clock off.
@@ -401,6 +405,7 @@ struct Stream {
     prepared: bool,
     queued: bool,
     running: bool,
+    ring: Option<DmaBuf>,
 }
 
 impl Stream {
@@ -412,6 +417,16 @@ impl Stream {
         if self.queued {
             if let Err(e) = self.sio.stop(self.hw.endpoint) {
                 warn!("apple-mca: SmartIO stop failed: {:?}", e);
+            }
+            let deadline = time::now_ns() + DRAIN_NS;
+            // The ring must not go back to the allocator while the IOP may still DMA from it:
+            // wait until every submitted transfer on the endpoint has completed (bounded).
+            while time::now_ns() < deadline {
+                while self.sio.poll_complete(self.hw.endpoint).is_some() {}
+                if !self.sio.busy(self.hw.endpoint) {
+                    break;
+                }
+                sched::sleep(Duration::from_millis(1));
             }
             self.queued = false;
         }
@@ -454,7 +469,10 @@ fn parse_options() -> Option<Options> {
         Some("right") => alloc::vec![Side::Right],
         Some("both") => alloc::vec![Side::Left, Side::Right],
         Some(other) => {
-            warn!("apple-mca: audioamp={} is not left|right|both, not starting", other);
+            warn!(
+                "apple-mca: audioamp={} is not left|right|both, not starting",
+                other
+            );
             return None;
         }
     };
@@ -476,7 +494,11 @@ fn log_progress(s: &Stream, t0: u64, periods: u64, bytes: u64) {
         periods,
         bytes,
         raw,
-        if raw & (IRQ_TX_UNDERFLOW | IRQ_TX_OVERFLOW) != 0 { " (TX FIFO ERROR)" } else { "" },
+        if raw & (IRQ_TX_UNDERFLOW | IRQ_TX_OVERFLOW) != 0 {
+            " (TX FIFO ERROR)"
+        } else {
+            ""
+        },
         m.rd(Reg::TxCfg),
         m.rd(Reg::Frame),
         s.sio.errors()
@@ -504,22 +526,25 @@ fn play(hw: Wiring, sio: &'static Sio, opts: Options) {
         prepared: false,
         queued: false,
         running: false,
+        ring: None,
     };
 
     let Some(ring) = DmaBuf::new(PERIODS * PERIOD_BYTES) else {
         warn!("apple-mca: cannot allocate the DMA ring");
         return;
     };
+    s.ring = Some(ring);
+    let ring = s.ring.as_ref().expect("just assigned");
     let mut tone = Tone::new(opts.hz, opts.ms);
     for i in 0..PERIODS {
         tone.fill(&ring, i * PERIOD_BYTES);
     }
 
-    s.prepared = true;
     if let Err(why) = s.hw.prepare() {
         warn!("apple-mca: MCA3 setup failed: {}", why);
         return;
     }
+    s.prepared = true;
     let cfg = DmaConfig::mca_tx(2, RATE, CHANNELS);
     if let Err(e) = sio.configure(ep, &cfg) {
         warn!("apple-mca: SmartIO configure failed: {:?}", e);
@@ -542,15 +567,20 @@ fn play(hw: Wiring, sio: &'static Sio, opts: Options) {
         }
     }
 
+    let errors_at_start = sio.errors();
+    s.hw.start_tx();
+    s.running = true;
     for amp in s.amps.iter_mut() {
-        info!("apple-mca: enabling {} amplifier, gain {}", amp.side().name(), amp.gain());
+        info!(
+            "apple-mca: enabling {} amplifier, gain {}",
+            amp.side().name(),
+            amp.gain()
+        );
         if !amp.enable() {
             warn!("apple-mca: amplifier enable failed, aborting");
             return;
         }
     }
-    s.hw.start_tx();
-    s.running = true;
     info!(
         "apple-mca: streaming {} Hz for {} ms, {} amplifier(s)",
         opts.hz,
@@ -569,7 +599,7 @@ fn play(hw: Wiring, sio: &'static Sio, opts: Options) {
             failed = true;
             break;
         }
-        if sio.errors() != 0 {
+        if sio.errors() != errors_at_start {
             warn!("apple-mca: SmartIO reported a transfer error, stopping");
             failed = true;
             break;
