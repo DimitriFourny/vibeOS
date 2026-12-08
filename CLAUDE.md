@@ -47,8 +47,9 @@ libs/html/     vibe-html     reading web pages (pure library): a tolerant HTML t
 libs/agent/    vibe-agent    the agent's core: provider wire formats (Anthropic Messages, DeepSeek Chat Completions),
                              the loop as a state machine, tools, sessions, agent.conf (pure library; also the
                              scripted fake model the tests use)
-libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, HMAC, HKDF, ChaCha20, Poly1305,
-                             ChaCha20-Poly1305, AES-128/256-GCM (bitsliced, constant time), X25519, Ed25519,
+libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, SHA-1 (legacy), HMAC, HKDF, PBKDF2,
+                             ChaCha20, Poly1305, AES-KW, AES-CMAC, WPA2 key derivation, ChaCha20-Poly1305,
+                             AES-128/256-GCM (bitsliced, constant time), X25519, Ed25519,
                              verify-only ECDSA P-256/P-384 and RSA PKCS#1 v1.5/PSS, constant-time helpers,
                              zeroization, and the ChaCha20 fast-key-erasure `Csprng` the kernel uses; vectors in
                              libs/crypto/tests/vectors

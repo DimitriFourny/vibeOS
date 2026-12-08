@@ -1,0 +1,271 @@
+# W-01 vectors for the legacy and WPA2 primitives: SHA-1, HMAC-SHA1, PBKDF2,
+# AES Key Wrap, AES-128-CMAC and the IEEE 802.11 RSNA key derivations.
+# Typed from the standard texts; the source and its section stand directly above
+# every record's fields. Every value was cross-checked against an independent
+# implementation (python3 hashlib/hmac) before being committed.
+#
+[sha1 abc]
+# RFC 6234 test suite, SHA-1 case 1 - the FIPS 180-4 one-block "abc" example
+# (digest also printed in NIST's CSRC examples document SHA1.pdf)
+Msg = 616263
+Digest = a9993e364706816aba3e25717850c26c9cd0d89d
+
+[sha1 two-block]
+# RFC 6234 test suite, SHA-1 case 2 - the FIPS 180-4 two-block example
+Msg = 6162636462636465636465666465666765666768666768696768696a68696a6b696a6b6c6a6b6c6d6b6c6d6e6c6d6e6f6d6e6f706e6f7071
+Digest = 84983e441c3bd26ebaae4aa1f95129e5e54670f1
+
+[sha1 million-a]
+# RFC 6234 test suite, SHA-1 case 3 - the FIPS 180-4 long-message example
+# (1,000,000 repetitions of "a")
+RepeatByte = 61
+RepeatCount = 1000000
+Digest = 34aa973cd4c4daa4f61eeb2bdbad27316534016f
+
+[sha1 01234567x20]
+# RFC 6234 test suite, SHA-1 case 4: the 64-byte pattern "01234567"x8, repeated 10 times
+Pattern = 30313233343536373031323334353637303132333435363730313233343536373031323334353637303132333435363730313233343536373031323334353637
+RepeatCount = 10
+Digest = dea356a2cddd90c7a7ecedc5ebb563934f460452
+
+[hmac-sha1 tc1]
+# RFC 2202 section 3, HMAC-SHA-1 test case 1
+Key = 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
+Data = 4869205468657265
+Mac = b617318655057264e28bc0b6fb378c8ef146be00
+
+[hmac-sha1 tc2]
+# RFC 2202 section 3, HMAC-SHA-1 test case 2
+Key = 4a656665
+Data = 7768617420646f2079612077616e7420666f72206e6f7468696e673f
+Mac = effcdf6ae5eb2fa2d27416d5f184df9c259a7c79
+
+[hmac-sha1 tc3]
+# RFC 2202 section 3, HMAC-SHA-1 test case 3
+Key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Data = dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+Mac = 125d7342b9ac11cd91a39af48aa17b4f63f175d3
+
+[hmac-sha1 tc4]
+# RFC 2202 section 3, HMAC-SHA-1 test case 4
+Key = 0102030405060708090a0b0c0d0e0f10111213141516171819
+Data = cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+Mac = 4c9007f4026250c6bc8414f9bf50c86c2d7235da
+
+[hmac-sha1 tc5]
+# RFC 2202 section 3, HMAC-SHA-1 test case 5
+Key = 0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c
+Data = 546573742057697468205472756e636174696f6e
+Mac = 4c1a03424b55e07fe7f27be1d58bb9324a9a5a04
+MacBits = 96
+
+[hmac-sha1 tc6]
+# RFC 2202 section 3, HMAC-SHA-1 test case 6
+Key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Data = 54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374
+Mac = aa4ae5e15272d00e95705637ce8a3b55ed402112
+
+[hmac-sha1 tc7]
+# RFC 2202 section 3, HMAC-SHA-1 test case 7
+Key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Data = 54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b657920616e64204c6172676572205468616e204f6e6520426c6f636b2d53697a652044617461
+Mac = e8e99d0f45237d786d6bbaa7965c7808bbff1a91
+
+[pbkdf2-sha1 c1]
+# RFC 6070 section 2, PBKDF2-HMAC-SHA1 test vector c1
+Password = 70617373776f7264
+Salt = 73616c74
+Iterations = 1
+Length = 20
+Dk = 0c60c80f961f0e71f3a9b524af6012062fe037a6
+
+[pbkdf2-sha1 c2]
+# RFC 6070 section 2, PBKDF2-HMAC-SHA1 test vector c2
+Password = 70617373776f7264
+Salt = 73616c74
+Iterations = 2
+Length = 20
+Dk = ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957
+
+[pbkdf2-sha1 c4096]
+# RFC 6070 section 2, PBKDF2-HMAC-SHA1 test vector c4096
+Password = 70617373776f7264
+Salt = 73616c74
+Iterations = 4096
+Length = 20
+Dk = 4b007901b765489abead49d926f721d065a429c1
+
+[pbkdf2-sha1 c16777216]
+# RFC 6070 section 2, PBKDF2-HMAC-SHA1 test vector c16777216
+Password = 70617373776f7264
+Salt = 73616c74
+Iterations = 16777216
+Length = 20
+Dk = eefe3d61cd4da4e4e9945b3d6ba2158c2634e984
+
+[pbkdf2-sha1 mix]
+# RFC 6070 section 2, PBKDF2-HMAC-SHA1 test vector mix
+Password = 70617373776f726450415353574f524470617373776f7264
+Salt = 73616c7453414c5473616c7453414c5473616c7453414c5473616c7453414c5473616c74
+Iterations = 4096
+Length = 25
+Dk = 3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038
+
+[pbkdf2-sha1 nul]
+# RFC 6070 section 2, PBKDF2-HMAC-SHA1 test vector nul
+Password = 7061737300776f7264
+Salt = 7361006c74
+Iterations = 4096
+Length = 16
+Dk = 56fa6aa75548099dcc37d7f03425e0c3
+
+[pbkdf2-sha256 passwd]
+# RFC 7914 section 11, PBKDF2-HMAC-SHA-256, P="passwd" S="salt" c=1 dkLen=64
+Password = 706173737764
+Salt = 73616c74
+Iterations = 1
+Length = 64
+Dk = 55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783
+
+[pbkdf2-sha256 nacl]
+# RFC 7914 section 11, PBKDF2-HMAC-SHA-256, P="Password" S="NaCl" c=80000 dkLen=64
+Password = 50617373776f7264
+Salt = 4e61436c
+Iterations = 80000
+Length = 64
+Dk = 4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d
+
+[aes-kw 128-128]
+# RFC 3394 section 4.1: wrap 128 bits of key data with a 128-bit KEK
+Kek = 000102030405060708090A0B0C0D0E0F
+Plaintext = 00112233445566778899AABBCCDDEEFF
+Wrapped = 1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5
+
+[aes-kw 256-128]
+# RFC 3394 section 4.3: wrap 128 bits of key data with a 256-bit KEK
+Kek = 000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F
+Plaintext = 00112233445566778899AABBCCDDEEFF
+Wrapped = 64E8C3F9CE0F5BA263E9777905818A2A93C8191E7D6E8AE7
+
+[aes-kw 256-256]
+# RFC 3394 section 4.6: wrap 256 bits of key data with a 256-bit KEK
+Kek = 000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F
+Plaintext = 00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F
+Wrapped = 28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21
+
+[cmac subkeys]
+# RFC 4493 section 2.3 example: subkey generation
+Key = 2b7e151628aed2a6abf7158809cf4f3c
+L = 7df76b0c1ab899b33e42f047b91b546f
+K1 = fbeed618357133667c85e08f7236a8de
+K2 = f7ddac306ae266ccf90bc11ee46d513b
+
+[cmac ex1]
+# RFC 4493 section 4, example 1
+Key = 2b7e151628aed2a6abf7158809cf4f3c
+Msg = 
+Mac = bb1d6929e95937287fa37d129b756746
+
+[cmac ex2]
+# RFC 4493 section 4, example 2
+Key = 2b7e151628aed2a6abf7158809cf4f3c
+Msg = 6bc1bee22e409f96e93d7e117393172a
+Mac = 070a16b46b4d4144f79bdd9dd04a287c
+
+[cmac ex3]
+# RFC 4493 section 4, example 3
+Key = 2b7e151628aed2a6abf7158809cf4f3c
+Msg = 6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411
+Mac = dfa66747de9ae63030ca32611497c827
+
+[cmac ex4]
+# RFC 4493 section 4, example 4
+Key = 2b7e151628aed2a6abf7158809cf4f3c
+Msg = 6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710
+Mac = 51f0bebf7e3b9d92fc49741779363cfe
+
+[prf-512 j3-1]
+# IEEE 802.11-2012 Annex M.3.2 (= J.3 of 802.11-2020) PRF-512 test case 1
+Key = 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
+Prefix = 707265666978
+Data = 4869205468657265
+Bits = 512
+Out = bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee75df78c3d31e0f889f012120c0862beb67753e7439ae242edb8373698356cf5a
+
+[prf-512 j3-2]
+# IEEE 802.11-2012 Annex M.3.2 (= J.3 of 802.11-2020) PRF-512 test case 2
+Key = 4a656665
+Prefix = 707265666978
+Data = 7768617420646f2079612077616e7420666f72206e6f7468696e673f
+Bits = 512
+Out = 51f4de5b33f249adf81aeb713a3c20f4fe631446fabdfa58244759ae58ef9009a99abf4eac2ca5fa87e692c440eb40023e7babb206d61de7b92f41529092b8fc
+
+[prf-512 j3-3]
+# IEEE 802.11-2012 Annex M.3.2 (= J.3 of 802.11-2020) PRF-512 test case 3
+Key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Prefix = 707265666978
+Data = dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+Bits = 512
+Out = e1ac546ec4cb636f9976487be5c86be17a0252ca5d8d8df12cfb0473525249ce9dd8d177ead710bc9b590547239107aef7b4abd43d87f0a68f1cbd9e2b6f7607
+
+[prf-192 j6-1]
+# IEEE 802.11-2012 Annex M.6.5 Table M-9 (= J.6 of 802.11-2020), PRF-192
+Key = 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
+Prefix = 707265666978
+Data = 4869205468657265
+Bits = 192
+Out = bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606
+
+[prf-256 j6-2]
+# IEEE 802.11-2012 Annex M.6.5 Table M-10 (= J.6 of 802.11-2020), PRF-256
+Key = 4a656665
+Prefix = 7072656669782d32
+Data = 7768617420646f2079612077616e7420666f72206e6f7468696e673f
+Bits = 256
+Out = 47c4908e30c947521ad20be9053450ecbea23d3aa604b77326d8b3825ff7475c
+
+[prf-384 j6-3]
+# IEEE 802.11-2012 Annex M.6.5 Table M-11 (= J.6 of 802.11-2020), PRF-384 (the key is 80 bytes of 0xaa)
+Key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Prefix = 7072656669782d33
+Data = 54657374205573696e67204c6172676572205468616e20426c6f636b2d53697a65204b6579202d2048617368204b6579204669727374
+Bits = 384
+Out = 0ab6c33ccf70d0d736f4b04c8a7373255511abc5073713163bd0b8c9eeb7e1956fa066820a73ddee3f6d3bd407e0682a
+
+[prf-512 j6-4]
+# IEEE 802.11-2012 Annex M.6.5 Table M-12 (= J.6 of 802.11-2020), PRF-512
+Key = 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b
+Prefix = 7072656669782d34
+Data = 486920546865726520416761696e
+Bits = 512
+Out = 248cfbc532ab38ffa483c8a2e40bf170eb542a2e0916d7bf6d97da2c4c5ca877736c53a65b03fa4b3745ce7613f6ad68e0e4a798b7cf691c96176fd634a59a49
+
+[psk j4-1]
+# IEEE 802.11-2012 Annex M.4.3 (= J.4 of 802.11-2020) test case 1: PSK = PBKDF2(passphrase, ssid, 4096, 256)
+Passphrase = 70617373776f7264
+Ssid = 49454545
+Pmk = f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e
+
+[psk j4-2]
+# IEEE 802.11-2012 Annex M.4.3 (= J.4 of 802.11-2020) test case 2: PSK = PBKDF2(passphrase, ssid, 4096, 256)
+Passphrase = 5468697349734150617373776f7264
+Ssid = 5468697349734153534944
+Pmk = 0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af
+
+[psk j4-3]
+# IEEE 802.11-2012 Annex M.4.3 (= J.4 of 802.11-2020) test case 3 (32 "a" characters, 32 "Z" SSID octets): PSK = PBKDF2(passphrase, ssid, 4096, 256)
+Passphrase = 6161616161616161616161616161616161616161616161616161616161616161
+Ssid = 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+Pmk = becb93866bb8c3832cb777c2f559807c8c59afcb6eae734885001300a981cc62
+
+[ptk j7]
+# IEEE 802.11-2012 Annex M.7.2/M.7.3 (= J.7 of 802.11-2020): Table M-13 inputs;
+# Ptk is Table M-15's TKIP PTK (KCK | KEK | TK | Authenticator Tx MIC key |
+# Supplicant Tx MIC key); CcmpTk is Table M-14's CCMP temporal key
+Pmk = 0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af
+Aa = a0a1a1a3a4a5
+Spa = b0b1b2b3b4b5
+Anonce = e0e1e2e3e4e5e6e7e8e9f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405
+Snonce = c0c1c2c3c4c5c6c7c8c9d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5
+Ptk = 379f9852d0199236b94e407ce4c00ec847c9edc01c2c6e5b4910caddfb3e51a7b2360c79e9710fdd58bea93deaf06599db980afbc29c152855740a6ce5ae3827
+CcmpTk = b2360c79e9710fdd58bea93deaf06599

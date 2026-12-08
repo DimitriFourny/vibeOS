@@ -231,12 +231,21 @@ fn aes_gcm_vectors(features: vibe_crypto::cipher::aes::Features) {
     let mut b = hex_n::<16>("00112233445566778899aabbccddeeff");
     Aes128::new(&hex_n("000102030405060708090a0b0c0d0e0f")).encrypt_block(&mut b);
     check_eq!(b.to_vec(), hex("69c4e0d86a7b0430d8cdb78070b4c55a"));
+    // InvCipher on the detected path (AESD/AESIMC where the CPU has them): only the
+    // guest runs it, host tests take the bitsliced one.
+    Aes128::new(&hex_n("000102030405060708090a0b0c0d0e0f")).decrypt_block(&mut b);
+    check_eq!(b.to_vec(), hex("00112233445566778899aabbccddeeff"));
     let mut b = hex_n::<16>("00112233445566778899aabbccddeeff");
     Aes256::new(&hex_n(
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
     ))
     .encrypt_block(&mut b);
     check_eq!(b.to_vec(), hex("8ea2b7ca516745bfeafc49904b496089"));
+    Aes256::new(&hex_n(
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    ))
+    .decrypt_block(&mut b);
+    check_eq!(b.to_vec(), hex("00112233445566778899aabbccddeeff"));
     // The GCM specification, test case 4 (AES-128) and 16 (AES-256): 60 bytes, 20 of AAD.
     let k = hex_n::<16>("feffe9928665731c6d6a8f9467308308");
     let iv = hex_n::<12>("cafebabefacedbaddecaf888");

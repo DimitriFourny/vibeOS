@@ -8,7 +8,7 @@ use std::path::Path;
 
 use vibe_crypto::hash::{Hash, Sha256};
 
-const DIRS: [&str; 4] = ["wycheproof", "speccheck", "nist", "rfc"];
+const DIRS: [&str; 5] = ["wycheproof", "speccheck", "nist", "rfc", "standard"];
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -36,5 +36,5 @@ fn fetched_vectors_match_the_manifest() {
         }
     }
     assert_eq!(present, listed, "files and manifest differ");
-    assert_eq!(listed.len(), 70);
+    assert_eq!(listed.len(), 71);
 }

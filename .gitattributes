@@ -1,0 +1,2 @@
+# Test vectors are pinned by SHA-256 (tests/vectors/SHA256SUMS): keep their bytes exact on every checkout.
+libs/crypto/tests/vectors/** -text

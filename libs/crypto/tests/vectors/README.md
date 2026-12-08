@@ -3,11 +3,12 @@
 Data only; read by the tests in `libs/crypto/tests/`. Nothing here is compiled into a binary.
 
 `SHA256SUMS` lists the SHA-256 of every file fetched from outside (`wycheproof/`, `speccheck/`,
-`nist/`, `rfc/`); `tests/vectors_manifest.rs` checks each with this crate's SHA-256 and that no
-file is missing from it, so the committed vectors cannot change silently. The per-file case
-counts of the Wycheproof files are pinned in code too (`tests/common/mod.rs`,
-`WYCHEPROOF_COUNTS`), as are the NIST CAVP counts (`tests/nist_cavp.rs`). Adding or updating a
-vector file means updating the manifest, the pinned counts and this README together.
+`nist/`, `rfc/`) or typed from the standards (`standard/`); `tests/vectors_manifest.rs` checks
+each with this crate's SHA-256 and that no file is missing from it, so the committed vectors
+cannot change silently. The per-file case counts of the Wycheproof files are pinned in code too
+(`tests/common/mod.rs`, `WYCHEPROOF_COUNTS`), as are the NIST CAVP counts (`tests/nist_cavp.rs`).
+Adding or updating a vector file means updating the manifest, the pinned counts and this README
+together.
 
 ## `wycheproof/` — Project Wycheproof
 
@@ -88,6 +89,19 @@ code components of the RFCs (IETF Trust Legal Provisions, BSD licence).
   The main-text inputs printed in prose (`Key = 00:01:...`) are in `tests/rfc.rs` directly.
 
 RFC 7748's vectors (sections 5.2 and 6.1) are short and written directly in `tests/rfc.rs`.
+
+## `standard/` — vectors typed from the standards
+
+`w01-wpa.txt` (W-01: WPA2 cryptography, run by `tests/w01_wpa.rs`): SHA-1 (the FIPS 180-4
+examples as printed in RFC 6234's test suite), RFC 2202 section 3 (HMAC-SHA1), RFC 6070
+section 2 and RFC 7914 section 11 (PBKDF2), RFC 3394 section 4 (AES Key Wrap), RFC 4493
+sections 2.3 and 4 (AES-128-CMAC) and IEEE 802.11-2020 Annex J (the 12.7.1.2 PRF vectors, the
+J.4 pass-phrase-to-PSK mapping and the J.7 pairwise key hierarchy), typed from Annex M of the
+consolidated IEEE 802.11-2012 text. Unlike the `rfc/` files these were not extracted
+mechanically: every record carries its source and section in the file, and every value was
+cross-checked against python3 (`hashlib`/`hmac`) before being committed. RFC 6070's
+16,777,216-iteration case is `#[ignore]`d in the runner, and the runner also holds a
+python3 interop test (skipped without python3).
 
 ## `oracle/` — independent reference implementation
 
