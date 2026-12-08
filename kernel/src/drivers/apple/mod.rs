@@ -3,6 +3,7 @@
 //! All drivers probe strictly via device-tree `compatible` strings and are no-ops on QEMU.
 
 pub mod audio_probe;
+pub mod ans;
 pub mod backlight;
 pub mod brcmfmac;
 pub mod buttons;
@@ -59,5 +60,6 @@ pub fn init_late() {
     sio::init();
     mca::init();
     mca_t7000::init();
+    ans::init();
     brcmfmac::init_late();
 }
