@@ -109,6 +109,8 @@ impl Request {
             || self.method.contains(' ')
             || !ok(&self.url.path)
             || self.url.path.contains(' ')
+            || (!self.has("host") && !ok(&self.url.host))
+            || (!self.has("user-agent") && !ok(user_agent))
         {
             return Err(Error::BadRequestHeader);
         }
@@ -358,11 +360,16 @@ impl<C: Conn> Response<C> {
 
     /// Reads the head (skipping interim 1xx responses).
     fn read_head(&mut self) -> Result<Head, Error<C::Error>> {
+        let mut stray = 0usize;
         for _ in 0..8 {
             let mut raw = Vec::new();
             loop {
                 let l = self.line(MAX_LINE)?;
                 if raw.is_empty() && l.is_empty() {
+                    stray += 1;
+                    if stray > 8 {
+                        return Err(Error::BadResponse("too many empty lines before status"));
+                    }
                     continue; // tolerate stray CRLFs before the status line
                 }
                 raw.extend_from_slice(l.as_bytes());

@@ -47,6 +47,8 @@ pub struct ResponseDecoder {
     state: State,
     /// Head bytes, then the current chunk-size / CRLF / trailer line.
     line: Vec<u8>,
+    stray_bytes: usize,
+    interims: u8,
     trailer_bytes: usize,
     head: Option<Head>,
     head_request: bool,
@@ -60,6 +62,8 @@ impl ResponseDecoder {
         ResponseDecoder {
             state: State::Head,
             line: Vec::new(),
+            stray_bytes: 0,
+            interims: 0,
             trailer_bytes: 0,
             head: None,
             head_request,
@@ -196,8 +200,12 @@ impl ResponseDecoder {
         let mut used = 0;
         for &b in data {
             used += 1;
-            // Stray line breaks before the status line are tolerated.
+            // Stray line breaks before the status line are tolerated, up to a small bound.
             if self.line.is_empty() && (b == b'\r' || b == b'\n') {
+                self.stray_bytes += 1;
+                if self.stray_bytes > 16 {
+                    return Err(PushError::BadResponse("too many empty lines before status"));
+                }
                 continue;
             }
             self.line.push(b);
@@ -212,6 +220,10 @@ impl ResponseDecoder {
                 let raw = core::mem::take(&mut self.line);
                 let head = parse_head(&normalize(&raw)).map_err(PushError::BadResponse)?;
                 if (100..200).contains(&head.status) && head.status != 101 {
+                    self.interims += 1;
+                    if self.interims >= 8 {
+                        return Err(PushError::BadResponse("too many interim responses"));
+                    }
                     continue; // an interim response: the real one follows
                 }
                 self.start_body(head)?;
@@ -265,4 +277,36 @@ impl Head {
 pub fn text_snippet(body: &[u8], max: usize) -> String {
     let b = &body[..body.len().min(max)];
     String::from_utf8_lossy(b).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Request;
+    use crate::url::Url;
+
+    #[test]
+    fn encode_rejects_crlf_in_user_agent_and_host() {
+        let url = Url::parse("http://example.com/").unwrap();
+        let req = Request::get(url.clone());
+        assert!(req.encode("ok/1.0").is_ok());
+        assert!(req.encode("bad/1.0\r\nX-Injected: 1").is_err());
+        let mut bad_url = url;
+        bad_url.host.push_str("\r\nX-Injected: 1");
+        assert!(Request::get(bad_url).encode("ok/1.0").is_err());
+    }
+
+    #[test]
+    fn push_decoder_bounds_stray_crlf_and_interims() {
+        let mut dec = ResponseDecoder::new(false);
+        let mut body = Vec::new();
+        assert!(dec.feed(&[b'\r', b'\n'].repeat(10), &mut body).is_err());
+
+        let mut dec = ResponseDecoder::new(false);
+        let mut interims = Vec::new();
+        for _ in 0..8 {
+            interims.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        assert!(dec.feed(&interims, &mut body).is_err());
+    }
 }

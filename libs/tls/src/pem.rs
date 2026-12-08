@@ -57,7 +57,7 @@ fn value(c: u8) -> Option<u8> {
 
 /// Strict base64 (RFC 4648 section 4) with whitespace skipped; `None` if malformed.
 pub fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut out = Vec::with_capacity((text.len() / 4 * 3).min(MAX_DER + 3));
     let mut acc = 0u32;
     let mut n = 0usize; // sextets in the current quantum
     let mut pad = 0usize;
@@ -102,6 +102,9 @@ pub fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
         }
         _ => return None,
     }
+    if out.len() > MAX_DER {
+        return None;
+    }
     Some(out)
 }
 
@@ -121,6 +124,10 @@ mod tests {
         assert!(base64_decode(b"a===").is_none());
         assert!(base64_decode(b"aGk*").is_none());
         assert_eq!(base64_decode(b"").unwrap(), b"");
+        // Final (3, 1) quantum must not bypass MAX_DER (21845 * 3 + 2 = 65537 > 65536).
+        let mut over = std::vec![b'A'; 21_845 * 4];
+        over.extend_from_slice(b"AAA=");
+        assert!(base64_decode(&over).is_none());
     }
 
     #[test]

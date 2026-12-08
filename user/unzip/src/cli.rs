@@ -381,7 +381,11 @@ impl Unzip {
                         pos = 0;
                     }
                     // One byte past the declared size is enough to know it lies.
-                    let room = (e.size - produced + 1).min(outbuf.len() as u64) as usize;
+                    let room = e
+                        .size
+                        .saturating_sub(produced)
+                        .saturating_add(1)
+                        .min(outbuf.len() as u64) as usize;
                     let p = match inf.inflate(&inbuf[pos..n], &mut outbuf[..room]) {
                         Ok(p) => p,
                         Err(err) => {
