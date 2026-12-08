@@ -22,6 +22,7 @@ vibe-json = { path = "libs/json" }
 vibe-agent = { path = "libs/agent" }
 vibe-net = { path = "libs/net" }
 vibe-brcm = { path = "libs/brcm" }
+vibe-bt = { path = "libs/bt" }
 vibe-crypto = { path = "libs/crypto" }
 vibe-ssh = { path = "libs/ssh" }
 vibe-tls = { path = "libs/tls" }
