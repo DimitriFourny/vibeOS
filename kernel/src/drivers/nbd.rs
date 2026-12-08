@@ -667,7 +667,10 @@ fn boot_timeout() -> Duration {
         None => BOOT_TIMEOUT,
         Some(Ok(s)) if s > 0 => Duration::from_secs(s).min(BOOT_TIMEOUT_MAX),
         Some(_) => {
-            warn!("nbd: nbdwait= expects seconds, using {} s", BOOT_TIMEOUT.as_secs());
+            warn!(
+                "nbd: nbdwait= expects seconds, using {} s",
+                BOOT_TIMEOUT.as_secs()
+            );
             BOOT_TIMEOUT
         }
     }
@@ -1095,12 +1098,7 @@ pub fn create_from_bootargs(spec: &'static str) -> Option<Arc<dyn BlockDevice>> 
         return None;
     };
     let timeout = boot_timeout();
-    match NbdBlock::open(
-        "nbd0",
-        target,
-        Tuning::default(),
-        Instant::now() + timeout,
-    ) {
+    match NbdBlock::open("nbd0", target, Tuning::default(), Instant::now() + timeout) {
         Ok(dev) => Some(dev),
         Err(e) => {
             let hint = if matches!(e, Fail::Net(NErr::NetDown)) {

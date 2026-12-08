@@ -679,12 +679,13 @@ impl AppleDwc2Net {
             return;
         }
         // Reconfiguration must retire old packets before resetting DATA0 or reusing a FIFO.
-        // EPDIS completes asynchronously; neither EP0 nor the IRQ waits for it.
-        for reg in [
-            diepctl(EP_ACM_DATA),
-            diepctl(EP_ACM_NOTIFY),
-            doepctl(EP_ACM_DATA),
-        ] {
+        // EPDIS completes asynchronously; neither EP0 nor the IRQ waits for it. Only the IN
+        // endpoints own FIFOs. An armed OUT endpoint ignores EPDIS unless global OUT NAK is in
+        // effect (a host's bus reset + SET_CONFIGURATION leaves EP5 OUT armed), so it is only
+        // NAKed here and reprogrammed by `enable_acm`, as the ECM OUT endpoint is.
+        let out = doepctl(EP_ACM_DATA);
+        self.regs.write32(out, self.regs.read32(out) | EPCTL_SNAK);
+        for reg in [diepctl(EP_ACM_DATA), diepctl(EP_ACM_NOTIFY)] {
             let ctl = self.regs.read32(reg);
             self.regs.write32(
                 reg,
@@ -705,13 +706,9 @@ impl AppleDwc2Net {
         if matches!(old, AcmReset::Idle | AcmReset::Failed) {
             return;
         }
-        let disabled = [
-            diepctl(EP_ACM_DATA),
-            diepctl(EP_ACM_NOTIFY),
-            doepctl(EP_ACM_DATA),
-        ]
-        .iter()
-        .all(|reg| self.regs.read32(*reg) & EPCTL_EPENA == 0);
+        let disabled = [diepctl(EP_ACM_DATA), diepctl(EP_ACM_NOTIFY)]
+            .iter()
+            .all(|reg| self.regs.read32(*reg) & EPCTL_EPENA == 0);
         inner.acm_reset = old.advance(
             disabled,
             self.regs.read32(GRSTCTL) & GRSTCTL_TXFFLSH != 0,
@@ -726,6 +723,12 @@ impl AppleDwc2Net {
                 .write32(GRSTCTL, GRSTCTL_TXFFLSH | ((ep as u32) << 6)),
             AcmReset::Idle => self.enable_acm(inner),
             AcmReset::Failed => {
+                warn!(
+                    "apple-dwc2: ACM reset stuck in {old:?} (DIEPCTL5={:#x} DIEPCTL6={:#x} GRSTCTL={:#x}); console off until the next configuration",
+                    self.regs.read32(diepctl(EP_ACM_DATA)),
+                    self.regs.read32(diepctl(EP_ACM_NOTIFY)),
+                    self.regs.read32(GRSTCTL),
+                );
                 inner.stats[EP_ACM_DATA].errors += 1;
                 inner.stats_dirty = true;
             }
