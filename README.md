@@ -59,6 +59,34 @@ When running on a portrait display (`height > width`), the compositor automatica
 
 ---
 
+## Progress: December 2026 (branch `dev/overnight`)
+
+Goal: every block of the iPhone 6 working from Rust, each one powered only while it is in use. Everything below is
+pure Rust (no C, no external assembly), host- and QEMU-tested; items marked *phone test pending* have not yet been
+confirmed on the device.
+
+| Area | What landed | Status |
+|---|---|---|
+| **SMP** | Both Typhoon cores started with Apple's method (no PSCI on Apple SoCs) | Integrated, phone test pending |
+| **Power** | Idle-activity cuts, cpufreq governor, PMGR failure handling, PCIe/Wi-Fi powered off when unused, GPIO interrupts for buttons instead of polling, display blanking on inactivity | Integrated; battery measurements ongoing |
+| **USB** | DWC2 fixes and endpoint rework; CDC-ACM serial console next to CDC-ECM networking | Integrated, phone test pending |
+| **Storage over USB** | `/data` in RAM, or a network block device (NBD) served by the PC (`cargo xtask nbd-serve`) | Integrated |
+| **Snapshots** | Named copy-on-write snapshots of `/data` (`/bin/snap`) | Integrated |
+| **Observability** | Kernel log ring + `/bin/dmesg`, `/bin/irqtop` (live IRQ and wake-up view), klog dump | Integrated |
+| **DMA** | Cache maintenance, DART IOMMU and `iommu-map` foundations for the A8 | Integrated |
+| **Crypto** | ARMv8 SHA-2 / AES / PMULL paths with runtime detection (software fallback kept); WPA2 primitives: SHA-1, PBKDF2, AES-KW, AES-CMAC, key derivation, with standard vectors | Integrated |
+| **Wi-Fi** | `vibe-brcm`: BCM4345 FullMAC PCIe protocol (NVRAM, chip bring-up, shared area, msgbuf, ioctl/events); kernel firmware loader (firmware never in the repo) | Library done; power-on, scan and WPA2 join in progress |
+| **Networking** | `vibe-net` with several interfaces (USB + Wi-Fi + loopback) | Library done; kernel side under review |
+| **Bluetooth** | `vibe-bt`: H4, HCI, Broadcom patchram, host state machine, L2CAP, pairing, HID keyboard/mouse | Library done; UART driver in progress |
+| **Touch UI** | Touch fixes in the compositor, phone mode decoupled from aspect ratio, on-screen keyboard fixes | Integrated |
+
+**In progress now:** Wi-Fi power (PMIC GPIO for WLAN REG_ON) and WPA2 join, Bluetooth UART, haptics (DRV2604), screen
+rotation, ambient light sensor, A2DP audio to Bluetooth headphones, audio core and FLAC/MP3 decoders, the I2S audio
+path, double-buffered display with vsync flips, constant-time P-256 for TLS, and a read-only reader for the internal
+storage (GPT + APFS). Writing to the internal NAND stays out of scope until it is explicitly decided.
+
+---
+
 ## How Light It Is
 
 - **Zero third-party crates** — kernel, libraries, 45 user programs, and build tool depend only on Rust `core` / `alloc` (and `std` on host).
@@ -112,10 +140,12 @@ cargo xtask e2e                   # end-to-end display/input pixel tests
 
 ## Current Limits (iPhone 6 `n61`)
 
-- Runs in RAM (no internal NAND/ANS write driver yet — intentionally safe for existing installs).
-- IPv4 only over USB CDC-ECM (`usb0`); no Broadcom PCIe Wi-Fi, Bluetooth, audio, camera ISP, or 3D GPU drivers yet.
-- Single CPU (`cpu@0` boosted to 1.392 GHz); secondary Typhoon core (`cpu@1`) SMP bring-up not yet enabled.
-- Built-in cryptography is tested against standard vectors (Wycheproof / NIST CAVP) but unaudited — do not use for sensitive secrets.
+- Runs in RAM: nothing is written to the internal NAND (intentionally safe for existing installs).
+- IPv4 only. Networking today goes over USB CDC-ECM (`usb0`); Wi-Fi and Bluetooth are libraries plus drivers in
+  progress, not usable yet. No audio output, camera ISP, cellular modem or 3D GPU yet.
+- New drivers and the second CPU core are integrated but still waiting for their test on the phone.
+- Built-in cryptography is tested against standard vectors (Wycheproof / NIST CAVP) but unaudited: do not use it for
+  sensitive secrets.
 
 ## Licence
 

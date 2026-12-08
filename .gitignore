@@ -7,3 +7,8 @@
 /local-firmware
 *.merge-conflict
 !/docs/screenshots/*.png
+
+# Agent working files (kept in the private workspace, never in this public fork)
+/REPORT-*.md
+/BRIEF.md
+/PHONE-TEST-*.md
