@@ -28,13 +28,18 @@ const MAX_TRACKED_PEERS: usize = 64;
 /// Controls the BCM4345B0 `BT_REG_ON` / shutdown PMIC GPIO line.
 fn power(line: u32, active_low: bool, on: bool) -> Result<(), &'static str> {
     let high = if active_low { !on } else { on };
-    // TODO: Wire `super::d2186_gpio::set_output(line, high)` once Codex's D2186 PMIC GPIO PR lands.
-    let _ = (line, high);
-    if on {
-        Err("d2186_gpio::set_output not yet wired")
-    } else {
-        Ok(())
-    }
+    super::d2186_gpio::set_output(line, high).map_err(|e| match e {
+        super::d2186_gpio::GpioError::InvalidLine => "d2186_gpio: invalid line",
+        super::d2186_gpio::GpioError::ReservedLine => "d2186_gpio: reserved line",
+        super::d2186_gpio::GpioError::MissingController => "d2186_gpio: missing controller",
+        super::d2186_gpio::GpioError::MissingPmic => "d2186_gpio: missing PMIC",
+        super::d2186_gpio::GpioError::MissingReservedRanges => {
+            "d2186_gpio: missing reserved ranges"
+        }
+        super::d2186_gpio::GpioError::ReadFailed => "d2186_gpio: read failed",
+        super::d2186_gpio::GpioError::WriteFailed => "d2186_gpio: write failed",
+        super::d2186_gpio::GpioError::ReadbackMismatch => "d2186_gpio: readback mismatch",
+    })
 }
 
 /// Starts Bluetooth bring-up on a dedicated kernel thread when `bt=on` is present in bootargs.
@@ -522,8 +527,8 @@ crate::ktest!(
             Ok("BCM.apple,n61-USI.hcd")
         );
         assert!(hcd::select_hcd_filename("BAD").is_err());
-        assert_eq!(power(8, false, true), Err("d2186_gpio::set_output not yet wired"));
-        assert_eq!(power(8, false, false), Ok(()));
+        assert_eq!(power(8, false, true), Err("d2186_gpio: missing controller"));
+        assert_eq!(power(8, false, false), Err("d2186_gpio: missing controller"));
 
         const UCON: usize = 0x04;
         const UTRSTAT: usize = 0x10;
