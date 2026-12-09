@@ -39,6 +39,9 @@ struct State {
     done: u64,
     flips: u64,
     missed: u64,
+    /// VBIs seen while the current flip is pending. The FIFO latches the new base at a
+    /// frame boundary, so one VBI per flip is the normal case; only later ones are misses.
+    vbis: u32,
     consecutive_timeouts: u32,
     front: u8,
     faulted: bool,
@@ -131,10 +134,9 @@ fn try_probe() -> Result<(), &'static str> {
         .any(|(b, s)| simple.base >= b && simple.base.saturating_add(bytes) <= b.saturating_add(s));
     let front = Framebuffer::firmware(simple.base, simple.mode, in_ram)
         .map_err(|_| "cannot map firmware framebuffer")?;
-    let back = Framebuffer::new(simple.mode.width, simple.mode.height, simple.mode.format)
-        .ok_or("cannot allocate scanout buffer")?;
-    let draw = Framebuffer::new(simple.mode.width, simple.mode.height, simple.mode.format)
-        .ok_or("cannot allocate compositor buffer")?;
+    let back = Framebuffer::new_with_mode(simple.mode).ok_or("cannot allocate scanout buffer")?;
+    let draw =
+        Framebuffer::new_with_mode(simple.mode).ok_or("cannot allocate compositor buffer")?;
     if scanout_iova(simple.base).is_none() {
         return Err("firmware framebuffer PA is outside DART alias window");
     }
@@ -153,6 +155,7 @@ fn try_probe() -> Result<(), &'static str> {
             done: 0,
             flips: 0,
             missed: 0,
+            vbis: 0,
             consecutive_timeouts: 0,
             front: 0,
             faulted: false,
@@ -204,6 +207,12 @@ fn try_probe() -> Result<(), &'static str> {
 }
 
 fn copy_all(src: &Framebuffer, dst: &Framebuffer) {
+    assert_eq!(
+        src.mode(),
+        dst.mode(),
+        "display-pipe framebuffer mode mismatch"
+    );
+    assert!(src.size_bytes() <= dst.page_count() * mm::PAGE_SIZE);
     let words = src.size_bytes() / 4;
     let src_ptr = src.as_ptr();
     let dst_ptr = dst.as_ptr();
@@ -220,6 +229,9 @@ fn copy_all(src: &Framebuffer, dst: &Framebuffer) {
 }
 
 fn copy_rect(src: &Framebuffer, dst: &Framebuffer, r: Rect, mode: ModeInfo) {
+    if src.mode() != mode || dst.mode() != mode {
+        return;
+    }
     let Some(r) = r.clip(mode.width, mode.height) else {
         return;
     };
@@ -262,15 +274,34 @@ fn irq_handler(_id: u32, ctx: usize) {
         return;
     }
     p.regs.write32(IRQ_STATUS, status);
-    let mut s = p.state.lock();
-    if status & VBI != 0 && s.pending {
-        s.missed = s.missed.saturating_add(1);
-    }
-    if status & PACKET_DONE != 0 && s.pending {
-        s.pending = false;
-        s.flips = s.flips.saturating_add(1);
-        s.front ^= 1;
+    if p.state.lock().on_irq(status) {
         p.event.set();
+    }
+}
+
+impl State {
+    /// Accounts one interrupt's `VBI`/`PACKET_DONE` bits; returns true when a pending flip
+    /// completed. A VBI without `PACKET_DONE` in the same interrupt is the frame boundary the
+    /// flip latches at; only a further VBI with the flip still pending means a missed vblank.
+    fn on_irq(&mut self, status: u32) -> bool {
+        if !self.pending {
+            return false;
+        }
+        let done = status & PACKET_DONE != 0;
+        if status & VBI != 0 && !done {
+            self.vbis = self.vbis.saturating_add(1);
+            if self.vbis > 1 {
+                self.missed = self.missed.saturating_add(1);
+            }
+        }
+        if !done {
+            return false;
+        }
+        self.pending = false;
+        self.vbis = 0;
+        self.flips = self.flips.saturating_add(1);
+        self.front ^= 1;
+        true
     }
 }
 
@@ -325,12 +356,14 @@ impl DisplayDevice for Pipe {
             self.regs.write32(FIFO, addr);
             s.seq = s.seq.wrapping_add(1);
             s.pending = true;
+            s.vbis = 0;
             s.seq
         };
         if !self.event.wait_timeout(Duration::from_millis(100)) {
             let (timeouts, faulted) = {
                 let mut state = self.state.lock();
                 state.pending = false;
+                state.vbis = 0;
                 state.missed = state.missed.saturating_add(1);
                 state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
                 if state.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
@@ -425,5 +458,82 @@ crate::ktest!(
             .next()
             .unwrap();
         assert_eq!(find_dart_phandle(&node_legacy), Some(7));
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn apple_display_pipe_preserves_padded_stride() {
+        let mode = ModeInfo {
+            width: 750,
+            height: 8,
+            stride: 3072,
+            format: crate::drivers::display::PixelFormat::Xrgb8888,
+        };
+        let src = Framebuffer::new_with_mode(mode).expect("padded src fb");
+        let dst = Framebuffer::new_with_mode(mode).expect("padded dst fb");
+        assert_eq!(src.mode().stride, 3072);
+        assert_eq!(src.size_bytes(), 3072 * 8);
+        assert!(dst.page_count() * mm::PAGE_SIZE >= src.size_bytes());
+
+        src.fill_rect(Rect::new(0, 0, 750, 8), 0x000d_1117);
+        src.put(749, 7, 0x00ab_cdef);
+        copy_all(&src, &dst);
+
+        let pitch = (mode.stride / 4) as usize;
+        // SAFETY: `dst` backs `size_bytes() / 4` pixels (`8 * 768` u32s).
+        let pixels = unsafe { core::slice::from_raw_parts(dst.as_ptr(), dst.size_bytes() / 4) };
+        assert_eq!(pixels[0], 0x000d_1117);
+        assert_eq!(pixels[7 * pitch + 749], 0x00ab_cdef);
+
+        assert!(
+            Framebuffer::new_with_mode(ModeInfo {
+                stride: 2996,
+                ..mode
+            })
+            .is_none()
+        );
+        assert!(
+            Framebuffer::new_with_mode(ModeInfo {
+                stride: 3074,
+                ..mode
+            })
+            .is_none()
+        );
+    }
+);
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn apple_display_pipe_counts_only_extra_vblanks_as_missed() {
+        let mut s = State {
+            pending: true,
+            seq: 1,
+            done: 0,
+            flips: 0,
+            missed: 0,
+            vbis: 0,
+            consecutive_timeouts: 0,
+            front: 0,
+            faulted: false,
+        };
+        // Normal flip: the latching VBI, then PACKET_DONE.
+        assert!(!s.on_irq(VBI));
+        assert!(s.on_irq(PACKET_DONE));
+        assert_eq!((s.flips, s.missed, s.front, s.pending), (1, 0, 1, false));
+        // Both bits in one interrupt: no miss.
+        s.pending = true;
+        assert!(s.on_irq(VBI | PACKET_DONE));
+        assert_eq!((s.flips, s.missed), (2, 0));
+        // Idle VBIs are ignored.
+        assert!(!s.on_irq(VBI));
+        assert_eq!(s.missed, 0);
+        // Two extra frame boundaries before completion: two misses.
+        s.pending = true;
+        assert!(!s.on_irq(VBI));
+        assert!(!s.on_irq(VBI));
+        assert!(!s.on_irq(VBI));
+        assert!(s.on_irq(PACKET_DONE));
+        assert_eq!((s.flips, s.missed, s.vbis), (3, 2, 0));
     }
 );
