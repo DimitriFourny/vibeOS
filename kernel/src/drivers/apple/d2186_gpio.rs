@@ -112,7 +112,7 @@ fn validate_line(line: u32, ranges: Option<&[u8]>) -> Result<(), GpioError> {
     if ranges.len() % 8 != 0 {
         return Err(GpioError::MissingReservedRanges);
     }
-    for pair in ranges.chunks_exact(8) {
+    for pair in ranges.as_chunks::<8>().0 {
         let start = be32(pair, 0).ok_or(GpioError::MissingReservedRanges)?;
         let count = be32(pair, 4).ok_or(GpioError::MissingReservedRanges)?;
         if line >= start && line < start.saturating_add(count) {
