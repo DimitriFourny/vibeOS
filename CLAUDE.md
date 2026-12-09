@@ -249,6 +249,7 @@ userspace).
   them into physical pixels (the rounding and hairline rule lives there), so layout, damage and drawing stay in
   integer pixels and text/icons are rasterized at the scaled size. The wire protocol and the compositor are
   physical; custom canvases scale their own lengths with `CanvasDraw::px`. At 100 % output is unchanged.
+- **Screen rotation** (`0`/`90`/`180`/`270`° clockwise, a desktop setting applied live): the compositor engine lays out windows and shells in logical space (swapping width and height at 90°/270°), blits damaged rectangles into the physical framebuffer (zero-overhead direct path at 0°, software cursor fallback when rotated), and inverse-transforms absolute pointer and touch coordinates.
 
 ## Command line
 

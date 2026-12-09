@@ -69,6 +69,7 @@ pub enum Msg {
     OpenAbout,
     Resolution(usize),
     Scale(usize),
+    Orientation(usize),
     Net(network::NetMsg),
     Remote(remote::RemoteMsg),
     Dialog(DialogMsg),
@@ -256,6 +257,7 @@ impl SettingsApp {
     fn apply_display(&mut self, ui: &mut Ui<Msg>) {
         let s = &self.settings;
         let res = s.resolution;
+        let logical = res.rotated(s.rotation);
         let modes = s.resolution_choices();
         if modes != self.modes {
             let names: alloc::vec::Vec<String> =
@@ -267,15 +269,21 @@ impl SettingsApp {
         if let Some(k) = self.modes.iter().position(|m| *m == res) {
             ui.set_selected(self.ids.resolution, Some(k));
         }
+        if let Some(k) = vibe_proto::ROTATIONS
+            .iter()
+            .position(|&r| r == s.rotation)
+        {
+            ui.set_selected(self.ids.orientation, Some(k));
+        }
         // Scales that would leave less than the minimum logical screen are disabled.
-        let allowed = pages::SCALES.map(|p| vibe_proto::scale_allowed(res, p));
+        let allowed = pages::SCALES.map(|p| vibe_proto::scale_allowed(logical, p));
         ui.set_items_enabled(self.ids.scale, &allowed);
         if let Some(k) = pages::SCALES.iter().position(|&p| p == s.scale) {
             ui.set_selected(self.ids.scale, Some(k));
         }
         let (lw, lh) = (
-            res.width as u32 * 100 / s.scale.max(1) as u32,
-            res.height as u32 * 100 / s.scale.max(1) as u32,
+            logical.width as u32 * 100 / s.scale.max(1) as u32,
+            logical.height as u32 * 100 / s.scale.max(1) as u32,
         );
         ui.set_text(
             self.ids.looks_like,
@@ -289,13 +297,18 @@ impl SettingsApp {
             .min();
         match blocked {
             Some(p) => {
-                let need_w = vibe_proto::MIN_LOGICAL_W * p as u32 / 100;
-                let need_h = vibe_proto::MIN_LOGICAL_H * p as u32 / 100;
+                let (min_w, min_h) = if logical.height > logical.width {
+                    (360u32, 600u32)
+                } else {
+                    (vibe_proto::MIN_LOGICAL_W, vibe_proto::MIN_LOGICAL_H)
+                };
+                let need_w = min_w * p as u32 / 100;
+                let need_h = min_h * p as u32 / 100;
                 ui.set_text(
                     self.ids.scale_note,
                     &format!(
                         "{} % and above need a screen of at least {} \u{d7} {}, so that it stays at least {} \u{d7} {} at that size.",
-                        p, need_w, need_h, vibe_proto::MIN_LOGICAL_W, vibe_proto::MIN_LOGICAL_H
+                        p, need_w, need_h, min_w, min_h
                     ),
                 );
                 ui.set_visible(self.ids.scale_note, true);
@@ -510,6 +523,14 @@ impl App for SettingsApp {
                 {
                     vibe_rt::println!("settings: scale {} requested", p);
                     self.set(Setting::Scale(p));
+                }
+            }
+            Msg::Orientation(i) => {
+                if let Some(&deg) = vibe_proto::ROTATIONS.get(i)
+                    && deg != self.settings.rotation
+                {
+                    vibe_rt::println!("settings: orientation {} requested", deg);
+                    self.set(Setting::Rotation(deg));
                 }
             }
             Msg::Net(m) => {

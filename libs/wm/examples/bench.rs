@@ -73,6 +73,19 @@ fn main() {
         });
         println!("{w}x{h}  full composite (5 windows, panel)      {full:8.0} µs");
 
+        let mut s90 = desktop(w, h);
+        s90.eng.set_rotation(vibe_wm::Rotation::R90);
+        s90.pump();
+        let mut fb90 = Surface::new(w, h);
+        s90.eng.render_surface(s90.now, &mut fb90);
+        let full90 = time(30, || {
+            s90.eng.damage_all();
+            s90.now += 16;
+            let r: Region = s90.eng.render_surface(s90.now, &mut fb90);
+            assert!(!r.is_empty());
+        });
+        println!("{w}x{h}  full composite 90 deg                    {full90:8.0} µs");
+
         // A small commit end to end: copy 200×20 from client memory + composite + FrameDone.
         let c = vibe_wm::ClientId(999);
         let mut e2 = vibe_wm::Engine::new(Config { screen: Size::new(w, h), ..Config::default() }, fonts());

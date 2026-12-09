@@ -39,6 +39,7 @@ pub struct Ids {
     pub prefs_text: WidgetId,
     pub resolution: WidgetId,
     pub scale: WidgetId,
+    pub orientation: WidgetId,
     pub looks_like: WidgetId,
     pub scale_note: WidgetId,
     pub display_error: WidgetId,
@@ -214,6 +215,10 @@ fn display(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId {
     let labels = SCALES.map(|p| format!("{p} %"));
     let scale_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let current = SCALES.iter().position(|&p| p == s.scale).unwrap_or(0);
+    let rot_idx = vibe_proto::ROTATIONS
+        .iter()
+        .position(|&r| r == s.rotation)
+        .unwrap_or(0);
     page(
         b,
         "Display",
@@ -251,6 +256,17 @@ fn display(b: &mut Builder<'_, Msg>, ids: &mut Ids, s: &Settings) -> WidgetId {
                     .wrap()
                     .visible(false)
                     .bind(&mut ids.scale_note);
+            });
+            b.card().spacing(10).children(|b| {
+                b.heading("Orientation");
+                b.caption("Rotate the screen clockwise in 90\u{b0} steps.")
+                    .wrap();
+                b.segmented(
+                    &["0\u{b0}", "90\u{b0}", "180\u{b0}", "270\u{b0}"],
+                    rot_idx,
+                )
+                .on_select(Msg::Orientation)
+                .bind(&mut ids.orientation);
             });
         },
     )
