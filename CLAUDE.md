@@ -68,6 +68,7 @@ libs/archive/  vibe-archive  tar (ustar, pax, GNU long names) read/write, zip re
 libs/text/     vibe-text     text processing (pure library): linear-time regular expressions (Pike VM; POSIX ERE/BRE
                              plus `\d \w \s \b`), diff (Myers, bounded work), unified-patch parsing and applying (path
                              checks), sed's parser and executor, tr, sort keys and field lists, a line reader
+libs/audio/    vibe-audio    pure audio core: PCM/WAV formats, TPDF dither, polyphase resampler, mixer, volume, tones (pure library)
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
                              std-like sockets and the DNS resolver (`net`), TLS streams and the trust store
                              (`tls`), command-line plumbing (`cli`),
@@ -88,7 +89,7 @@ xtask/                       host build tool: build, image packing, run/test/e2e
 ```
 
 Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `brcm`, `bt`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
-`tls`, `flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
+`tls`, `flate`, `archive`, `text`, `audio`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -507,7 +508,7 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
                              # vibe-fs, vibe-net, vibe-brcm, vibe-bt, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
-                             # vibe-tls, vibe-flate, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
+                             # vibe-tls, vibe-flate, vibe-archive, vibe-text, vibe-audio; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed

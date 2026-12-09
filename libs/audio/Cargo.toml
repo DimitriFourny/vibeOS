@@ -1,0 +1,9 @@
+[package]
+name = "vibe-audio"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]

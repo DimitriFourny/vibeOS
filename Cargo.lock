@@ -396,6 +396,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-audio"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-brcm"
 version = "0.1.0"
 dependencies = [
