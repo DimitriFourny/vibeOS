@@ -467,8 +467,8 @@ fn build_config_desc(bulk_mps: u16) -> [u8; 80] {
     let mps_lo = (bulk_mps & 0xff) as u8;
     let mps_hi = (bulk_mps >> 8) as u8;
     [
-        // Configuration Descriptor (9)
-        9, 0x02, 80, 0, 2, 1, 0, 0xc0, 50, // Interface 0: CDC Control / ECM (9)
+        // Configuration Descriptor (9): bus-powered (0x80), 500 mA (bMaxPower = 250 * 2 mA)
+        9, 0x02, 80, 0, 2, 1, 0, 0x80, 250, // Interface 0: CDC Control / ECM (9)
         9, 0x04, 0, 0, 1, 0x02, 0x06, 0x00, 0, // CDC Header Functional Descriptor (5)
         5, 0x24, 0x00, 0x10, 0x01, // CDC Union Functional Descriptor (5): control=0, data=1
         5, 0x24, 0x06, 0, 1,
@@ -884,15 +884,8 @@ impl AppleDwc2Net {
                 self.regs
                     .write32(DOEPMSK, EPINT_XFERCOMPL | EPINT_SETUP | OUT_ERRORS);
                 self.arm_ep0_out();
-                self.regs.write32(
-                    GINTMSK,
-                    IRQ_MASK
-                        | if self.acm {
-                            GINT_USBSUSP | GINT_WKUP
-                        } else {
-                            0
-                        },
-                );
+                self.regs
+                    .write32(GINTMSK, IRQ_MASK | GINT_USBSUSP | GINT_WKUP);
                 self.regs.write32(
                     DCTL,
                     (self.regs.read32(DCTL) & !DCTL_SFTDISCON) | DCTL_CGOUTNAK | DCTL_CGNPINNAK,
@@ -1244,6 +1237,7 @@ impl AppleDwc2Net {
                 self.link_up.store(false, Ordering::Release);
                 self.disable_data_eps(inner);
                 self.configure_acm(inner, false);
+                super::sn2400::set_usb_grant(if inner.configured { 500 } else { 100 }, inner.configured);
                 wake_net = true;
                 self.ep0_send_zlp(inner);
             }
@@ -1318,7 +1312,7 @@ impl AppleDwc2Net {
             (0x00, 0x00) => {
                 // GET_STATUS
                 let status = if bm_req == 0x80 {
-                    1 // Self-powered, matching bmAttributes in the configuration descriptor.
+                    0 // Bus-powered, matching bmAttributes in the configuration descriptor.
                 } else if bm_req == 0x82 {
                     let ep = (w_idx & 0xf) as usize;
                     let reg = if w_idx & 0x80 != 0 {
@@ -1531,6 +1525,7 @@ impl AppleDwc2Net {
                 self.regs
                     .write32(DCTL, dctl | DCTL_CGOUTNAK | DCTL_CGNPINNAK);
                 self.regs.write32(GINTSTS, GINT_USBRST);
+                super::sn2400::set_usb_grant(100, false);
                 self.start_flush(&mut inner);
                 drop(inner);
                 net::wake();
@@ -1541,13 +1536,24 @@ impl AppleDwc2Net {
             }
 
             if pending & GINT_USBSUSP != 0 {
-                inner.acm_suspended = true;
-                self.tx_empty_irq(EP_ACM_DATA, false);
-                self.tx_empty_irq(EP_ACM_NOTIFY, false);
+                self.regs.write32(GINTSTS, GINT_USBSUSP);
+                super::sn2400::set_usb_grant(2, inner.configured);
+                if self.acm {
+                    inner.acm_suspended = true;
+                    self.tx_empty_irq(EP_ACM_DATA, false);
+                    self.tx_empty_irq(EP_ACM_NOTIFY, false);
+                }
             }
             if pending & GINT_WKUP != 0 {
-                inner.acm_suspended = false;
-                self.pump_acm_tx(&mut inner);
+                self.regs.write32(GINTSTS, GINT_WKUP);
+                super::sn2400::set_usb_grant(
+                    if inner.configured { 500 } else { 100 },
+                    inner.configured,
+                );
+                if self.acm {
+                    inner.acm_suspended = false;
+                    self.pump_acm_tx(&mut inner);
+                }
             }
 
             if (pending & GINT_ENUMDONE) != 0 {
@@ -2411,6 +2417,12 @@ crate::ktest!(
         assert_eq!(off, cfg.len());
         // config, ECM iface, 3 functional, notify EP, 2 data alts, bulk IN, bulk OUT.
         assert_eq!(count, 10);
+        // Bus-powered (0x80) requesting 500 mA (bMaxPower = 250 * 2 mA) in both ECM and ECM+ACM.
+        for acm in [false, true] {
+            let full = config_desc(512, acm);
+            assert_eq!(full[7], 0x80);
+            assert_eq!(full[8], 250);
+        }
     }
 );
 

@@ -13,6 +13,7 @@ pub mod d2186_gpio;
 pub mod dart;
 pub mod drv2604;
 pub mod dwc2;
+pub mod hdq;
 pub mod i2c;
 pub mod max98721;
 pub mod mca;
@@ -44,6 +45,7 @@ pub fn init_early() {
     buttons::init();
     i2c::init();
     pmic_rtc::init();
+    hdq::init();
     sn2400::init();
     drv2604::init();
     spi::init();
