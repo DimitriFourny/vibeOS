@@ -379,6 +379,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-apfs"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-app"
 version = "0.1.0"
 dependencies = [

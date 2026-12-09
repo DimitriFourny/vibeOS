@@ -34,6 +34,7 @@ libs/proto/    vibe-proto    client <-> compositor wire protocol (no deps)
 libs/wm/       vibe-wm       compositor engine + desktop shell as a pure library (host-testable)
 libs/term/     vibe-term     terminal emulator core: VT parser, screen model, renderer (host-testable)
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
+libs/apfs/     vibe-apfs     read-only GPT + APFS reader (pure library, host-tested)
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
@@ -88,7 +89,7 @@ user/*/                      userspace programs: init, sh, compositor, the apps 
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `brcm`, `bt`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `apfs`, `net`, `brcm`, `bt`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
 `tls`, `flate`, `archive`, `text`, `audio`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
@@ -507,7 +508,7 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
                              # in the data disk (target/vibeos/disk.img unless --disk)
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-brcm, vibe-bt, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
+                             # vibe-fs, vibe-apfs, vibe-net, vibe-brcm, vibe-bt, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
                              # vibe-tls, vibe-flate, vibe-archive, vibe-text, vibe-audio; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
