@@ -21,3 +21,4 @@ vibe-fdt = { workspace = true }
 vibe-net = { workspace = true }
 vibe-crypto = { workspace = true }
 vibe-brcm = { workspace = true }
+vibe-bt = { workspace = true }

@@ -225,20 +225,25 @@ pub fn build(root: &Path, release: bool, brcm_fw: Option<&str>) -> Result<PathBu
 /// Reads only the requested n61 firmware filenames into the generated image; source files stay external.
 fn collect_brcm_firmware(dir: &Path, files: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
     const PREFIX: &str = "brcmfmac4345-pcie.apple,tempranillo";
+    const BT_PREFIX: &str = "BCM.apple,n61-";
     const FIXED: [&str; 3] = [
         "brcmfmac4345-pcie.apple,tempranillo.bin",
         "brcmfmac4345-pcie.apple,tempranillo.clm_blob",
         "brcmfmac4345-pcie.apple,tempranillo.txcap_blob",
     ];
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let include = FIXED.contains(&name.as_str())
-            || (name.starts_with(&format!("{PREFIX}-")) && name.ends_with(".txt"));
+            || (name.starts_with(&format!("{PREFIX}-")) && name.ends_with(".txt"))
+            || (name.starts_with(BT_PREFIX) && name.ends_with(".hcd"));
         if !include {
             continue;
         }
