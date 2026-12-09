@@ -11,6 +11,7 @@ pub mod buttons;
 pub mod cpufreq;
 pub mod d2186_gpio;
 pub mod dart;
+pub mod display_pipe;
 pub mod drv2604;
 pub mod dwc2;
 pub mod hdq;
