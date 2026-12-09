@@ -18,6 +18,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use vibe_fs::host;
 
@@ -90,17 +91,19 @@ fn within(offset: u64, len: u32, size: u64) -> bool {
     offset.saturating_add(len as u64) <= size
 }
 
-/// Serves one client connection until `NBD_CMD_DISC` or the stream ends. Returns the bytes
-/// served (read, written) and the number of requests answered.
+/// Serves one client connection until `NBD_CMD_DISC`, stream EOF, or replacement by a newly
+/// arrived peer while idle. Returns `(read_bytes, written, requests, replacement_stream)`.
 fn serve_connection(
+    listener: &TcpListener,
     stream: &mut TcpStream,
     file: &mut File,
     size: u64,
     export: &str,
-) -> io::Result<(u64, u64, u64)> {
+) -> io::Result<(u64, u64, u64, Option<TcpStream>)> {
     let mut read_bytes = 0u64;
     let mut written = 0u64;
     let mut requests = 0u64;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
 
     // Handshake: greeting with our handshake flags, then the client's (it must speak the
     // fixed newstyle, as the kernel's client does).
@@ -119,7 +122,7 @@ fn serve_connection(
     loop {
         let Some((option, data)) = read_option(stream)? else {
             // The client hung up during the handshake; nothing was served.
-            return Ok((0, 0, 0));
+            return Ok((0, 0, 0, None));
         };
         match option {
             OPT_GO => {
@@ -148,19 +151,44 @@ fn serve_connection(
             // The client gave up negotiating: acknowledge and end the session.
             OPT_ABORT => {
                 reply_option(stream, option, REP_ACK, &[])?;
-                return Ok((0, 0, 0));
+                return Ok((0, 0, 0, None));
             }
             _ => reply_option(stream, option, ERR_UNSUP, &[])?,
         }
     }
 
     // Transmission: one request at a time, each answered (simple replies only, like the
-    // client sends).
+    // client sends). Poll with a short timeout between requests so a new boot replaces an
+    // abruptly abandoned TCP peer instead of waiting forever on a silent socket.
     loop {
         let mut h = [0u8; REQUEST_LEN];
-        if stream.read_exact(&mut h).is_err() {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        loop {
+            match stream.read(&mut h[..1]) {
+                Ok(0) => return Ok((read_bytes, written, requests, None)),
+                Ok(_) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    match listener.accept() {
+                        Ok((next, _)) => {
+                            let _ = file.sync_all();
+                            return Ok((read_bytes, written, requests, Some(next)));
+                        }
+                        Err(ae) if ae.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(_) => continue,
+                    }
+                }
+                Err(_) => return Ok((read_bytes, written, requests, None)),
+            }
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        if stream.read_exact(&mut h[1..]).is_err() {
             // The client is gone without a DISC (crash, reset): the session is over.
-            return Ok((read_bytes, written, requests));
+            return Ok((read_bytes, written, requests, None));
         }
         if h[..4] != REQUEST_MAGIC.to_be_bytes() {
             return Err(proto("bad magic in a request"));
@@ -218,7 +246,7 @@ fn serve_connection(
                 reply(stream, 0, handle, None)?;
             }
             // No reply, by the protocol; the summary goes out and the next client is accepted.
-            CMD_DISC => return Ok((read_bytes, written, requests)),
+            CMD_DISC => return Ok((read_bytes, written, requests, None)),
             _ => reply(stream, EINVAL, handle, None)?,
         }
     }
@@ -347,8 +375,19 @@ pub(crate) fn spawn(image: &Path, bytes: u64, export: &str) -> Result<u16, Strin
 
 /// Accepts clients one at a time until the listener is gone (the process ends).
 fn accept_loop(listener: TcpListener, file: File, size: u64, export: &str) {
-    for stream in listener.incoming() {
-        let Ok(mut s) = stream else { continue };
+    let mut pending: Option<TcpStream> = None;
+    loop {
+        let mut s = match pending.take() {
+            Some(s) => s,
+            None => {
+                let _ = listener.set_nonblocking(false);
+                let Ok((s, _)) = listener.accept() else {
+                    continue;
+                };
+                s
+            }
+        };
+        let _ = s.set_nonblocking(false);
         let peer = s
             .peer_addr()
             .map(|a| a.to_string())
@@ -362,10 +401,19 @@ fn accept_loop(listener: TcpListener, file: File, size: u64, export: &str) {
             }
         };
         eprintln!("nbd-serve: {peer}: connected");
-        match serve_connection(&mut s, &mut f, size, export) {
-            Ok((r, w, n)) => eprintln!(
-                "nbd-serve: {peer}: disconnected: {r} bytes read, {w} bytes written, {n} requests"
-            ),
+        let _ = listener.set_nonblocking(true);
+        match serve_connection(&listener, &mut s, &mut f, size, export) {
+            Ok((r, w, n, next)) => {
+                let reason = if next.is_some() {
+                    "replaced by new connection"
+                } else {
+                    "disconnected"
+                };
+                eprintln!(
+                    "nbd-serve: {peer}: {reason}: {r} bytes read, {w} bytes written, {n} requests"
+                );
+                pending = next;
+            }
             Err(e) => eprintln!("nbd-serve: {peer}: {e}"),
         }
     }
@@ -729,5 +777,22 @@ mod tests {
         let (port, _) = server("wrongexport", 4);
         let r = Client::connect(port, "no-such-export").unwrap();
         assert_eq!(r.unwrap_err(), ERR_UNKNOWN);
+    }
+
+    #[test]
+    fn stale_idle_client_is_replaced_by_new_connection() {
+        let (port, image) = server("stale-replace", 4);
+        let mut stale = Client::connect(port, "disk.img").unwrap().unwrap();
+        stale.write(4096, b"from-first-boot").unwrap().unwrap();
+        // Keep `stale` open and silent (simulating a hard phone reset without TCP FIN).
+        let mut next = Client::connect(port, "disk.img").unwrap().unwrap();
+        next.s
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let back = next.read(4096, 15).unwrap().unwrap();
+        assert_eq!(&back, b"from-first-boot");
+        drop(next);
+        drop(stale);
+        let _ = std::fs::remove_file(&image);
     }
 }
