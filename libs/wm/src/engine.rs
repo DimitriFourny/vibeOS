@@ -865,6 +865,10 @@ impl Engine {
             if self.phone_mode {
                 self.phone.status_dirty = true;
                 self.damage.add(self.phone.status_rect);
+                if !self.has_visible_window() {
+                    self.phone.home_dirty = true;
+                    self.damage.add(self.phone.home_rect);
+                }
             }
         }
     }

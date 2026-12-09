@@ -148,15 +148,27 @@ impl PhoneShell {
         Rect::new(pad + idx * slot, pad, slot, (self.nav_rect.h - 2 * pad).max(1))
     }
 
+    fn is_landscape_home(&self) -> bool {
+        self.home_rect.w > self.home_rect.h
+    }
+
     pub fn home_app_rect(&self, index: usize) -> Rect {
-        let cols = 3i32;
+        let pad_x = self.s.px(16);
+        let (cols, grid_y, cell_h) = if self.is_landscape_home() {
+            let cols = if self.home_rect.w >= self.s.px(540) { 6i32 } else { 4i32 };
+            let rows = (12 + cols - 1) / cols;
+            let header_h = self.s.px(52);
+            let pad_y = self.s.px(6);
+            let avail_h = (self.home_rect.h - header_h - pad_y).max(rows);
+            let cell_h = (avail_h / rows).clamp(self.s.px(74), self.s.px(108));
+            (cols, header_h, cell_h)
+        } else {
+            (3i32, self.s.px(136), self.s.px(108))
+        };
         let col = (index as i32) % cols;
         let row = (index as i32) / cols;
-        let pad_x = self.s.px(16);
         let grid_w = (self.home_rect.w - 2 * pad_x).max(cols);
         let cell_w = grid_w / cols;
-        let cell_h = self.s.px(108);
-        let grid_y = self.s.px(136);
         Rect::new(pad_x + col * cell_w, grid_y + row * cell_h, cell_w, cell_h)
     }
 
@@ -379,37 +391,74 @@ pub(crate) fn render_phone_home(
     let count = st.apps.len().min(12);
     let app_rects: alloc::vec::Vec<Rect> = (0..count).map(|i| p.home_app_rect(i)).collect();
     let pressed_hit = p.pressed;
+    let landscape = p.is_landscape_home();
     let mut c = p.home_cache.canvas();
     c.clear(Color::TRANSPARENT);
 
-    // Hero Clock & Date
     let (l1, l2) = st.clock.lines();
-    let clock_r = Rect::new(px(16), px(22), size.w - px(32), px(58));
-    text_centered(&mut c, g, &style(look, 48.0, colors.text), clock_r, l1.as_str());
-
-    let mut sub: Buf<64> = Buf::new();
-    let _ = write!(sub, "{}  \u{2022}  vibeOS n61", l2.as_str());
-    let sub_r = Rect::new(px(16), px(82), size.w - px(32), px(22));
-    text_centered(&mut c, g, &style(look, 14.0, colors.text_dim), sub_r, sub.as_str());
-
-    // Subtle frosted hardware pill
-    let pill_w = px(236);
-    let pill = Rect::new((size.w - pill_w) / 2, px(108), pill_w, px(22));
+    let mem_pct = (st.status.mem_used.min(st.status.mem_total).saturating_mul(100))
+        .checked_div(st.status.mem_total)
+        .unwrap_or(0);
+    let mut pill_buf: Buf<48> = Buf::new();
+    if st.status.mem_total == 0 && st.status.cpu == 0 {
+        let _ = write!(pill_buf, "vibeOS");
+    } else {
+        let _ = write!(
+            pill_buf,
+            "vibeOS  \u{2022}  CPU {}%  \u{2022}  RAM {}%",
+            st.status.cpu.min(100),
+            mem_pct
+        );
+    }
     let pill_bg = if look.dark {
         Color::rgba(255, 255, 255, 16)
     } else {
         Color::rgba(0, 40, 44, 14)
     };
-    c.fill_rounded_rect(pill, pxf(11.0), pill_bg);
-    text_centered(
-        &mut c,
-        g,
-        &style(look, 10.5, colors.text_dim),
-        pill,
-        "vibeOS",
-    );
 
-    // 3x3 App Grid
+    if landscape {
+        // Compact single-row header inside y = 0..px(52) so all rows fit in landscape.
+        let clock_st = style(look, 26.0, colors.text);
+        let clock_r = Rect::new(px(16), px(8), px(94), px(36));
+        draw_text_elided(
+            &mut c,
+            g,
+            &clock_st,
+            Point::new(clock_r.x, baseline(&clock_st, clock_r.y, clock_r.h)),
+            l1.as_str(),
+            clock_r.w as f32,
+        );
+        let date_st = style(look, 13.0, colors.text_dim);
+        let pill_w = px(224).min((size.w - px(210)).max(px(120)));
+        let date_w = (size.w - px(138) - pill_w).max(px(60));
+        let date_r = Rect::new(px(114), px(12), date_w, px(28));
+        draw_text_elided(
+            &mut c,
+            g,
+            &date_st,
+            Point::new(date_r.x, baseline(&date_st, date_r.y, date_r.h)),
+            l2.as_str(),
+            date_r.w as f32,
+        );
+        let pill = Rect::new(size.w - px(16) - pill_w, px(15), pill_w, px(22));
+        c.fill_rounded_rect(pill, pxf(11.0), pill_bg);
+        text_centered(&mut c, g, &style(look, 10.5, colors.text_dim), pill, pill_buf.as_str());
+    } else {
+        // Hero Clock & Date
+        let clock_r = Rect::new(px(16), px(22), size.w - px(32), px(58));
+        text_centered(&mut c, g, &style(look, 48.0, colors.text), clock_r, l1.as_str());
+
+        let sub_r = Rect::new(px(16), px(82), size.w - px(32), px(22));
+        text_centered(&mut c, g, &style(look, 14.0, colors.text_dim), sub_r, l2.as_str());
+
+        // Subtle frosted status pill
+        let pill_w = px(236);
+        let pill = Rect::new((size.w - pill_w) / 2, px(108), pill_w, px(22));
+        c.fill_rounded_rect(pill, pxf(11.0), pill_bg);
+        text_centered(&mut c, g, &style(look, 10.5, colors.text_dim), pill, pill_buf.as_str());
+    }
+
+    // Responsive App Grid (3x4 portrait, 6x2 or 4x3 landscape)
     for (i, cell) in app_rects.into_iter().enumerate() {
         let a = &st.apps[i];
         let hit_r = cell.inset(px(4), px(4));
@@ -417,8 +466,9 @@ pub(crate) fn render_phone_home(
             c.fill_rounded_rect(hit_r, pxf(18.0), look.btn_press);
         }
         let (bg, fg) = app_tint(i, look.dark);
-        let bs = px(62);
-        let badge = Rect::new(cell.x + (cell.w - bs) / 2, cell.y + px(8), bs, bs);
+        let bs = (cell.h - px(36)).clamp(px(36), px(62));
+        let top_pad = if cell.h < px(90) { px(4) } else { px(8) };
+        let badge = Rect::new(cell.x + (cell.w - bs) / 2, cell.y + top_pad, bs, bs);
         c.fill_rounded_rect(badge, pxf(18.0), bg);
         c.stroke_rounded_rect(
             badge,
@@ -430,9 +480,11 @@ pub(crate) fn render_phone_home(
                 Color::rgba(0, 40, 44, 22)
             },
         );
-        icons.draw_centered(&mut c, a.icon, badge, px(30), fg);
+        let icon_px = (bs / 2).max(px(18));
+        icons.draw_centered(&mut c, a.icon, badge, icon_px, fg);
 
-        let lbl_r = Rect::new(cell.x + px(4), badge.bottom() + px(7), cell.w - px(8), px(20));
+        let lbl_gap = if cell.h < px(90) { px(4) } else { px(7) };
+        let lbl_r = Rect::new(cell.x + px(4), badge.bottom() + lbl_gap, cell.w - px(8), px(20));
         text_centered(&mut c, g, &style(look, 12.5, colors.text), lbl_r, &a.name);
     }
 }

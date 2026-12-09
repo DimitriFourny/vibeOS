@@ -181,5 +181,41 @@ fn generic_library_has_no_device_names() {
         let path = e.unwrap().path();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("iPhone"), "{} hard-codes a device name", path.display());
+        assert!(!text.contains("n61"), "{} hard-codes a board name", path.display());
     }
+}
+
+#[test]
+fn landscape_phone_home_fits_all_twelve_apps_and_launches_last() {
+    let parsed = vibe_wm::apps::parse(include_str!("../../../assets/etc/apps.conf"));
+    assert!(parsed.entries.len() >= 12, "expected 12 apps in apps.conf");
+    let last_cmd = parsed.entries[11].command.clone();
+    let cfg = Config {
+        screen: Size::new(1334, 750),
+        dark: true,
+        scale: 200,
+        form_factor: FormFactor::Phone,
+        software_cursor: false,
+        reduce_motion: true,
+        apps: parsed.entries,
+        ..Config::default()
+    };
+    let mut r = Raw::with(cfg);
+    // In landscape 1334x750, clamp_scale steps 200 -> 150 (MIN_LOGICAL_W=800, MIN_LOGICAL_H=480).
+    assert_eq!(r.eng.scale().percent(), 150);
+    r.eng.set_wall_clock(r.now, Some(1_796_396_220_000));
+    r.eng.set_status(Status { cpu: 24, mem_used: 128, mem_total: 512 });
+    r.eng.render(r.now, &mut r.fb.canvas());
+
+    // Landscape 1334x750 @150% uses a 6x2 grid inside home_rect (y = 51..660):
+    // pad_x = 24, grid_w = 1286, cell_w = 214, header_h = 78, cell_h = 162.
+    // Slot 11 (row 1, col 5) center in screen coordinates:
+    let tap_x = 24 + 5 * 214 + 107;
+    let tap_y = 51 + 78 + 162 + 81;
+    r.click(tap_x, tap_y);
+    assert!(
+        r.actions.iter().any(|a| matches!(a, HostAction::Launch { command, .. } if command == &last_cmd)),
+        "expected landscape phone home slot 11 to launch {last_cmd}, got {:?}",
+        r.actions
+    );
 }
