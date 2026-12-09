@@ -12,7 +12,7 @@ use core::time::Duration;
 
 use crate::drivers::apple::{d2186_gpio, pcie};
 use crate::mm::mmio::MmioRegion;
-use crate::{bootargs, fs, info, mm, sched, warn};
+use crate::{bootargs, dtb, fs, info, mm, sched, warn};
 use vibe_brcm::Error;
 use vibe_brcm::chip::{self, Backplane, BringUp, BringUpStep, TcmWriter};
 use vibe_brcm::shared::{CONSOLE_INFO_MIN_LEN, ConsoleInfo, SHARED_HEADER_MIN_LEN, SharedInfo};
@@ -42,16 +42,28 @@ pub fn prepare() -> bool {
         warn!("brcmfmac: wifi=on conflicts with pcie=off; not powering the endpoint");
         return false;
     }
-    if !d2186_gpio::set_wlan_vdd(true) {
+    if let Err(error) = d2186_gpio::set_wlan_vdd(true) {
+        reset_after_failure(&format!("REG_ON failed: {:?}", error));
         return false;
     }
-    sched::sleep(Duration::from_micros(100_000));
-    info!("brcmfmac: REG_ON=1; regulator settle delay 100 ms complete");
+    let Some(delay_us) = wlan_settle_delay_us() else {
+        reset_after_failure("wlan regulator has no DT off-on-delay-us");
+        return false;
+    };
+    sched::sleep(Duration::from_micros(u64::from(delay_us)));
+    info!(
+        "brcmfmac: REG_ON=1; regulator settle delay {} us complete",
+        delay_us
+    );
+    if !pcie::set_wifi_perst(false) {
+        reset_after_failure("could not deassert DT-described PERST");
+        return false;
+    }
     POWERED.store(true, Ordering::Release);
     true
 }
 
-/// Reads firmware after the initrd VFS is mounted and starts the CPU-only firmware milestone.
+/// Starts the bounded firmware and console work without holding up the boot path.
 pub fn init_late() {
     if !requested() {
         return;
@@ -60,6 +72,21 @@ pub fn init_late() {
         warn!("brcmfmac: not starting; REG_ON preparation did not complete");
         return;
     }
+    match sched::spawn("apple-brcmfmac", brcmfmac_thread) {
+        Ok(_) => info!("brcmfmac: firmware worker started"),
+        Err(_) => fail("could not start Wi-Fi firmware thread"),
+    }
+}
+
+fn wlan_settle_delay_us() -> Option<u32> {
+    let fdt = dtb::get();
+    let wifi = fdt.find_compatible("pci14e4,43ab").next()?;
+    let regulator = fdt.find_phandle(wifi.prop_u32("vdd-supply")?)?;
+    regulator.prop_u32("off-on-delay-us")
+}
+
+/// Runs chip enumeration, the bounded BringUp state machine and the fixed 10-second console sample.
+fn brcmfmac_thread() {
     let Some(dev) = pcie::wifi_device() else {
         fail("PCIe enumeration produced no Wi-Fi device");
         return;
@@ -130,13 +157,14 @@ pub fn init_late() {
 
     let mut boot = BringUp::new(&firmware, &nvram.bytes, None, BRINGUP_TIMEOUT_MS);
     let mut elapsed_ms = 0;
-    let ready = loop {
+    let (shared_addr, ram_base, ram_size) = loop {
         match boot.step(&mut bp, &mut tcm, elapsed_ms) {
             Ok(BringUpStep::PollAfterMs(ms)) => {
                 info!(
                     "brcmfmac: CR4 released; shared pointer not ready, polling after {} ms",
                     ms
                 );
+                // `vibe-brcm` accumulates the elapsed sleep from each prior poll itself.
                 elapsed_ms = ms;
                 sched::sleep(Duration::from_millis(u64::from(ms)));
             }
@@ -145,7 +173,7 @@ pub fn init_late() {
                 ram_base,
                 ram_size,
             }) => {
-                break Some((shared_addr, ram_base, ram_size));
+                break (shared_addr, ram_base, ram_size);
             }
             Err(e) => {
                 fail_error("firmware bring-up", e);
@@ -153,7 +181,6 @@ pub fn init_late() {
             }
         }
     };
-    let (shared_addr, ram_base, ram_size) = ready.expect("ready branch returns");
     let mut shared_bytes = vec![0; SHARED_HEADER_MIN_LEN];
     if let Err(e) = tcm.read_tcm(shared_addr, &mut shared_bytes) {
         fail_error("shared-area read", e);
@@ -174,16 +201,24 @@ pub fn init_late() {
 }
 
 fn fail(reason: &str) {
-    warn!("brcmfmac: {reason}; asserting PERST and requesting REG_ON=0");
-    pcie::set_wifi_perst(true);
-    d2186_gpio::set_wlan_vdd(false);
-    POWERED.store(false, Ordering::Release);
+    reset_after_failure(reason);
 }
 
 fn fail_error(context: &str, error: Error) {
-    warn!("brcmfmac: {context}: {:?}; asserting reset", error);
-    pcie::set_wifi_perst(true);
-    d2186_gpio::set_wlan_vdd(false);
+    reset_after_failure(&format!("{context}: {:?}", error));
+}
+
+fn reset_after_failure(reason: &str) {
+    warn!("brcmfmac: {reason}; asserting PERST and requesting REG_ON=0");
+    if !pcie::set_wifi_perst(true) {
+        warn!("brcmfmac: could not assert DT-described PERST during cleanup");
+    }
+    if let Err(error) = d2186_gpio::set_wlan_vdd(false) {
+        warn!(
+            "brcmfmac: could not drive REG_ON low during cleanup: {:?}",
+            error
+        );
+    }
     POWERED.store(false, Ordering::Release);
 }
 
