@@ -5,9 +5,10 @@
 //!   - bit 31: `BUSY`
 //!   - bit 25: `SET`
 //!   - bits 24:22: `PS1_S5L8960X` (target P-state index 1..=7)
-//! - `0x50` `APPLE_DVFS_STATUS` (64-bit):
+//! - `0x50` `APPLE_DVFS_STATUS` (32-bit):
 //!   - bits 5:3: `CUR_PS` (current P-state)
 //!   - bits 2:0: `TGT_PS` (target P-state)
+//! - `0xc0` `APPLE_DVFS_PLL_STATUS`, `0xc8` `APPLE_DVFS_PLL_FACTOR` (32-bit diagnostics)
 
 use core::time::Duration;
 
@@ -22,7 +23,9 @@ const APPLE_DVFS_CMD_PS1_MASK: u64 = 0x7 << APPLE_DVFS_CMD_PS1_SHIFT;
 
 const APPLE_DVFS_STATUS: usize = 0x50;
 const APPLE_DVFS_STATUS_CUR_SHIFT: u32 = 3;
-const APPLE_DVFS_STATUS_MASK: u64 = 0x7;
+const APPLE_DVFS_STATUS_MASK: u32 = 0x7;
+const APPLE_DVFS_PLL_STATUS: usize = 0xc0;
+const APPLE_DVFS_PLL_FACTOR: usize = 0xc8;
 
 // Legacy fallback for n61 trees without OPP data. Other boards must supply their OPPs.
 const BOARD_DEFAULTS: &[(&str, (u32, u64))] = &[("apple,n61", (6, 1_392_000_000))];
@@ -141,12 +144,14 @@ fn set_level(regs: MmioRegion, target: u32) -> bool {
     regs.write64(APPLE_DVFS_CMD, cmd);
     if !wait_not_busy(regs) || !wait_level(regs, target) {
         warn!(
-            "apple-cpufreq: P-state {} -> {} transition failed (cur={} cmd={:#x} status={:#x})",
+            "apple-cpufreq: P-state {} -> {} transition failed (cur={} cmd={:#x} status={:#x} pll_status={:#x} pll_factor={:#x})",
             cur_before,
             target,
             current_level(regs),
             regs.read64(APPLE_DVFS_CMD),
-            regs.read64(APPLE_DVFS_STATUS),
+            regs.read32(APPLE_DVFS_STATUS),
+            regs.read32(APPLE_DVFS_PLL_STATUS),
+            regs.read32(APPLE_DVFS_PLL_FACTOR),
         );
         return false;
     }
@@ -154,8 +159,7 @@ fn set_level(regs: MmioRegion, target: u32) -> bool {
 }
 
 fn current_level(regs: MmioRegion) -> u32 {
-    ((regs.read64(APPLE_DVFS_STATUS) >> APPLE_DVFS_STATUS_CUR_SHIFT) & APPLE_DVFS_STATUS_MASK)
-        as u32
+    (regs.read32(APPLE_DVFS_STATUS) >> APPLE_DVFS_STATUS_CUR_SHIFT) & APPLE_DVFS_STATUS_MASK
 }
 
 fn domain_cpus(domain: &dtb::Node<'_>) -> usize {
