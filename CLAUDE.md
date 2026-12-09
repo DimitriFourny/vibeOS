@@ -77,12 +77,13 @@ libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII hand
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
-                             files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
-                             ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
-                             text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
-                             diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
-                             agent), sshd (the SSH server), irqtop (live IRQ and wake-up view), tests, gfxdemo;
-                             every crate here is built and installed as /bin/<name> in the system image
+                             files, editor, calc, monitor, settings, viewer, arcade, browser), network
+                             tools (ping, curl, wget, nc, ifconfig, host, cksum, web: a page as text,
+                             whose lib half is the agent's fetch), text tools (grep, head, tail, wc, find,
+                             env, true, false, sort, uniq, cut, tr, sed, diff, patch), archives (gzip,
+                             gunzip, zcat, tar, unzip), diagnostics (dmesg, irqtop, snap), agent (the
+                             coding/operations agent), sshd (the SSH server), tests, gfxdemo; every crate
+                             here is built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
@@ -102,6 +103,8 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              protected secret store — the Agent entry only (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
                              program it starts, `vibe_rt::secret::take_for_launch`))
+local-firmware/              untracked external device firmware (e.g. Z2 touch firmware, Broadcom Wi-Fi/BT
+                             blobs when passed via `--brcm-fw DIR`), packed into the image, never committed
 ```
 
 Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for

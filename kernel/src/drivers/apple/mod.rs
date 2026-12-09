@@ -34,8 +34,9 @@ pub mod z2;
 
 /// Early Apple hardware bring-up (before `net` and `proc`):
 /// PMGR power domains, CPUFreq boost, entropy source, watchdog, backlight, GPIO/pinctrl,
-/// physical buttons, I2C0/I2C1, PMIC RTC, the SN2400 charger monitor, SPI2, USB DWC2 `usb0`,
-/// PCIe, and the read-only audio probe.
+/// physical buttons, I2C0/I2C1, PMIC RTC, bq27540 HDQ fuel gauge, SN2400 charger monitor,
+/// DRV2604 haptics, SPI2, USB DWC2 `usb0`, BCM4345 REG_ON/PERST prep, PCIe, and the read-only
+/// audio probe.
 pub fn init_early() {
     pmgr::init();
     cpufreq::init();
@@ -60,8 +61,10 @@ pub fn init_early() {
 }
 
 /// Late Apple hardware bring-up (after `proc` / `fs::init`, once `initrd` is mounted):
-/// Apple Z2 touchscreen (loads `/lib/firmware/apple/n61-fwstart.z2fw` from initrd), SmartIO, and
-/// the opt-in MCA3 speaker test tone (`audiotest`).
+/// Apple Z2 touchscreen (loads `/lib/firmware/apple/n61-fwstart.z2fw` from initrd), SmartIO,
+/// MCA/MCA2 PIO test tone (`audiotest`), ANS1 read-only scaffolding (`ans=ro`), BCM4345 Wi-Fi
+/// firmware worker (`wifi=on`), and S5L UART + BCM4345B0 Bluetooth bring-up (`bt=on`).
+/// Note: `display_pipe` page-flip (`pageflip=on`) probes earlier during `drivers::display::init()`.
 pub fn init_late() {
     z2::init();
     sio::init();
