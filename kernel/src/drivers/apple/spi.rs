@@ -57,16 +57,40 @@ fn be32(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-pub fn init() {
-    let fdt = dtb::get();
-    let Some(node) = fdt
+fn is_enabled(node: &dtb::Node<'_>) -> bool {
+    node.prop_str("status")
+        .is_none_or(|s| s == "okay" || s == "ok")
+}
+
+fn has_touchscreen_child(node: &dtb::Node<'_>) -> bool {
+    node.children().any(|child| {
+        is_enabled(&child)
+            && (child.is_compatible("apple,n61-touchscreen")
+                || child.is_compatible("apple,z2-multitouch")
+                || child.name().starts_with("touchscreen"))
+    })
+}
+
+fn find_touch_spi<'a>(fdt: &'a vibe_fdt::Fdt<'a>) -> Option<dtb::Node<'a>> {
+    let mut fallback = None;
+    for node in fdt
         .find_compatible("apple,t7000-spi")
         .chain(fdt.find_compatible("apple,spi"))
-        .find(|n| {
-            n.prop_str("status")
-                .is_none_or(|s| s == "okay" || s == "ok")
-        })
-    else {
+        .filter(is_enabled)
+    {
+        if has_touchscreen_child(&node) {
+            return Some(node);
+        }
+        if fallback.is_none() {
+            fallback = Some(node);
+        }
+    }
+    fallback
+}
+
+pub fn init() {
+    let fdt = dtb::get();
+    let Some(node) = find_touch_spi(fdt) else {
         return;
     };
     let Some((pa, len)) = node.reg().next() else {
@@ -100,7 +124,13 @@ pub fn init() {
         cs_hold_us: AtomicU32::new(0),
         cs_inactive_us: AtomicU32::new(0),
     });
-    info!("apple-spi: SPI2 at {:#x}, cs-gpio {}, div {}", pa, cs_gpio, div);
+    info!(
+        "apple-spi: {} at {:#x}, cs-gpio {}, div {}",
+        node.name(),
+        pa,
+        cs_gpio,
+        div
+    );
 }
 
 pub fn available() -> bool {
@@ -212,3 +242,36 @@ fn pio(spi: &SpiCtrl, tx: &[u8], rx: &mut [u8], len: usize) -> bool {
     r.write32(REG_CTRL, 0);
     true
 }
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn apple_spi_prefers_touchscreen_controller() {
+        use vibe_fdt::tree::{Tree, cells};
+
+        let mut tree = Tree::new();
+        let spi1 = tree.root.child_or_insert("spi@20a084000");
+        spi1.set_prop("compatible", b"apple,t7000-spi\0");
+        spi1.set_prop("reg", &cells(&[0x2, 0x0a08_4000, 0x0, 0x4000]));
+        spi1.set_prop("cs-gpios", &cells(&[0x10, 15, 1]));
+        spi1.set_prop("status", b"okay\0");
+        let codec = spi1.child_or_insert("audio-codec@0");
+        codec.set_prop("compatible", b"cirrus,cs42l67\0");
+        codec.set_prop("status", b"okay\0");
+
+        let spi2 = tree.root.child_or_insert("spi@20a088000");
+        spi2.set_prop("compatible", b"apple,t7000-spi\0");
+        spi2.set_prop("reg", &cells(&[0x2, 0x0a08_8000, 0x0, 0x4000]));
+        spi2.set_prop("cs-gpios", &cells(&[0x10, 185, 1]));
+        spi2.set_prop("status", b"okay\0");
+        let touch = spi2.child_or_insert("touchscreen@0");
+        touch.set_prop("compatible", b"apple,n61-touchscreen\0");
+        touch.set_prop("status", b"okay\0");
+
+        let blob = tree.to_blob();
+        let fdt = vibe_fdt::Fdt::new(&blob).unwrap();
+        let chosen = find_touch_spi(&fdt).expect("touch SPI selected");
+        assert_eq!(chosen.name(), "spi@20a088000");
+        assert_eq!(chosen.reg().next(), Some((0x2_0a08_8000, 0x4000)));
+        assert_eq!(chosen.prop("cs-gpios").and_then(|p| be32(p, 4)), Some(185));
+    }
+);
