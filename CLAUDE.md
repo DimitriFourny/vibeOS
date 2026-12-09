@@ -39,7 +39,7 @@ libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/w
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
 libs/brcm/     vibe-brcm     BCM4345 FullMAC PCIe Wi-Fi protocol (pure library: NVRAM, CR4 bring-up, shared area, msgbuf, ioctl/events)
-libs/bt/       vibe-bt       Bluetooth host library (pure library: H4 framing, HCI, Broadcom patchram, L2CAP, Classic HID boot, SSP pairing)
+libs/bt/       vibe-bt       Bluetooth host library (pure library: H4 framing, HCI, Broadcom patchram, L2CAP, Classic HID boot, SSP pairing, A2DP/SBC with SDP and AVDTP 1.3)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and
                              push), server-sent events (pure library)
 libs/json/     vibe-json     strict JSON (RFC 8259) parser and serializer (pure library)

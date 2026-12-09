@@ -30,6 +30,8 @@ pub mod psm {
     pub const HID_CONTROL: u16 = 0x0011;
     /// Classic HID Interrupt channel (`0x0013`, 19).
     pub const HID_INTERRUPT: u16 = 0x0013;
+    /// Audio/Video Distribution Transport Protocol (`0x0019`, 25).
+    pub const AVDTP: u16 = 0x0019;
 }
 
 /// HCI ACL Packet Boundary (PB) flags (Vol 4, Part E, Sec 5.4.2).

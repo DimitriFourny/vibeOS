@@ -18,6 +18,10 @@
 //!   (Vol 3, Part A).
 //! - [`hid`]: Classic Bluetooth HID Boot Protocol keyboard/mouse report decoding mapped to
 //!   Linux evdev scan codes matching `vibe-wm` and `vibe-abi`.
+//! - [`sdp`]: Service Discovery Protocol (SDP) client/server for A2DP Audio Sink/Source.
+//! - [`avdtp`]: AVDTP 1.3 signalling state machine, capability negotiation, and RTP framing.
+//! - [`sbc`]: A2DP SBC encoder, payload framing, and test-verification decoder.
+//! - [`a2dp`]: High-level A2DP Source glue state machine with sample-exact packet pacing.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -26,6 +30,8 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod a2dp;
+pub mod avdtp;
 pub mod h4;
 pub mod hcd;
 pub mod hci;
@@ -33,6 +39,8 @@ pub mod hid;
 pub mod host;
 pub mod l2cap;
 pub mod pairing;
+pub mod sbc;
+pub mod sdp;
 
 use core::fmt;
 
