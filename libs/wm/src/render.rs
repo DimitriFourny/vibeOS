@@ -2,10 +2,11 @@
 //! (wallpaper, windows with shadows, snap preview, panel, overlays, software cursor),
 //! skipping everything hidden under an opaque window.
 
-use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Surface};
+use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Size, Surface};
 
 use crate::cursor::CursorImage;
 use crate::engine::Engine;
+use crate::Rotation;
 use crate::look::{
     ease_out, progress, subtract, Look, PANEL_RADIUS, SHADOW_BLUR_FOCUS, SHADOW_BLUR_IDLE, SHADOW_OFF_FOCUS, SHADOW_OFF_IDLE,
 };
@@ -383,4 +384,128 @@ impl Engine {
         }
         target.reset_clip();
     }
+
+    /// Renders a frame into the physical framebuffer `target`, applying [`Engine::rotation`].
+    /// At `0°` this delegates directly to [`Engine::render`] with zero extra allocation or
+    /// per-pixel branch. Returns the physical damaged [`Region`] to present.
+    pub fn render_surface(&mut self, now: u64, target: &mut Surface<'_>) -> Region {
+        if self.rotation == Rotation::R0 {
+            return self.render(now, &mut target.canvas());
+        }
+        let logical_damage = self.begin_render(now);
+        if logical_damage.is_empty() {
+            self.end_render(0);
+            return Region::new();
+        }
+        let need = self.screen;
+        let mut stage = self.stage.take().filter(|s| s.size() == need).unwrap_or_else(|| Surface::new(need.w, need.h));
+        {
+            let mut canvas = stage.canvas();
+            self.compose(&mut canvas, &logical_damage);
+        }
+        let phys_damage = blit_rotated(&stage, target, self.phys_screen, self.rotation, &logical_damage);
+        self.stage = Some(stage);
+        self.end_render(phys_damage.area());
+        phys_damage
+    }
+
+    /// Repaints the whole screen into the physical framebuffer `target`, applying
+    /// [`Engine::rotation`], without side effects on frame pacing or clients.
+    pub fn render_full_surface(&mut self, target: &mut Surface<'_>) {
+        if self.rotation == Rotation::R0 {
+            self.render_full(&mut target.canvas());
+            return;
+        }
+        let all = self.prepare_full();
+        let need = self.screen;
+        let mut stage = self.stage.take().filter(|s| s.size() == need).unwrap_or_else(|| Surface::new(need.w, need.h));
+        {
+            let mut canvas = stage.canvas();
+            self.compose(&mut canvas, &all);
+        }
+        let _ = blit_rotated(&stage, target, self.phys_screen, self.rotation, &all);
+        self.stage = Some(stage);
+    }
+}
+
+/// Copies only the damaged logical rectangles from `src` into `target` under `rot`, using
+/// linear row reversal for 180° and L1-resident `32 × 32` stack tiles for 90°/270°.
+fn blit_rotated(src: &Surface<'_>, target: &mut Surface<'_>, phys: Size, rot: Rotation, logical_damage: &Region) -> Region {
+    const TILE: usize = 32;
+    const TILE_I32: i32 = TILE as i32;
+
+    let mut phys_damage = Region::new();
+    let target_bounds = target.bounds();
+    let src_stride = src.stride();
+    let dst_stride = target.stride();
+    let src_px = src.pixels();
+    let dst_px = target.pixels_mut();
+    let mut tile = [0u32; TILE * TILE];
+
+    for &lr in logical_damage.iter() {
+        let pr = rot.rect(phys, lr).intersect(&target_bounds);
+        if pr.is_empty() {
+            continue;
+        }
+        match rot {
+            Rotation::R0 => {}
+            Rotation::R180 => {
+                let lx0 = (phys.w - pr.x - pr.w) as usize;
+                let w = pr.w as usize;
+                let px0 = pr.x as usize;
+                for py in pr.y..pr.bottom() {
+                    let ly = (phys.h - 1 - py) as usize;
+                    let src_row = &src_px[ly * src_stride + lx0..][..w];
+                    let dst_row = &mut dst_px[py as usize * dst_stride + px0..][..w];
+                    for (d, &s) in dst_row.iter_mut().zip(src_row.iter().rev()) {
+                        *d = s;
+                    }
+                }
+            }
+            Rotation::R90 => {
+                for by in (pr.y..pr.bottom()).step_by(TILE) {
+                    let bh = TILE_I32.min(pr.bottom() - by);
+                    let lx0 = by as usize;
+                    for bx in (pr.x..pr.right()).step_by(TILE) {
+                        let bw = TILE_I32.min(pr.right() - bx);
+                        for tx in 0..bw {
+                            let ly = (phys.w - 1 - (bx + tx)) as usize;
+                            let src_row = &src_px[ly * src_stride + lx0..][..bh as usize];
+                            for (ty, &v) in src_row.iter().enumerate() {
+                                tile[ty * TILE + tx as usize] = v;
+                            }
+                        }
+                        for ty in 0..bh {
+                            let py = (by + ty) as usize;
+                            let dst_row = &mut dst_px[py * dst_stride + bx as usize..][..bw as usize];
+                            dst_row.copy_from_slice(&tile[ty as usize * TILE..][..bw as usize]);
+                        }
+                    }
+                }
+            }
+            Rotation::R270 => {
+                for by in (pr.y..pr.bottom()).step_by(TILE) {
+                    let bh = TILE_I32.min(pr.bottom() - by);
+                    let lx0 = (phys.h - (by + bh)) as usize;
+                    for bx in (pr.x..pr.right()).step_by(TILE) {
+                        let bw = TILE_I32.min(pr.right() - bx);
+                        for tx in 0..bw {
+                            let ly = (bx + tx) as usize;
+                            let src_row = &src_px[ly * src_stride + lx0..][..bh as usize];
+                            for (ty, &v) in (0..bh as usize).rev().zip(src_row.iter()) {
+                                tile[ty * TILE + tx as usize] = v;
+                            }
+                        }
+                        for ty in 0..bh {
+                            let py = (by + ty) as usize;
+                            let dst_row = &mut dst_px[py * dst_stride + bx as usize..][..bw as usize];
+                            dst_row.copy_from_slice(&tile[ty as usize * TILE..][..bw as usize]);
+                        }
+                    }
+                }
+            }
+        }
+        phys_damage.add(pr);
+    }
+    phys_damage
 }

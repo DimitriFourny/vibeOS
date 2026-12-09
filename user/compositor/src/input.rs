@@ -94,12 +94,11 @@ impl Decoder {
 
     fn flush(&mut self, eng: &mut Engine, now: u64) {
         if self.x.is_some() || self.y.is_some() {
-            let p = eng.pointer();
-            eng.pointer_motion(
-                now,
-                self.x.take().unwrap_or(p.x),
-                self.y.take().unwrap_or(p.y),
-            );
+            let phys = eng.logical_to_phys(eng.pointer());
+            let px = self.x.take().unwrap_or(phys.x);
+            let py = self.y.take().unwrap_or(phys.y);
+            let lp = eng.phys_to_logical(vibe_gfx::Point::new(px, py));
+            eng.pointer_motion(now, lp.x, lp.y);
         }
         if self.dx != 0 || self.dy != 0 {
             eng.pointer_motion_relative(now, self.dx, self.dy);

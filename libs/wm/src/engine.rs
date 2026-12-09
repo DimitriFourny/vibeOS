@@ -15,7 +15,7 @@ use crate::osk::Osk;
 use crate::phone::{PhoneShell, NAV_RESERVE, STATUS_BAR_H};
 use crate::shell::{ClockFace, Launcher, Menu, Panel, Switcher};
 use crate::window::{Ctl, Window};
-use crate::{AppEntry, ClientId, ClientMemory, Config, FormFactor, HostAction, Status};
+use crate::{AppEntry, ClientId, ClientMemory, Config, FormFactor, HostAction, Rotation, Status};
 
 /// Pointer grab: who receives pointer events while buttons are held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,10 +63,16 @@ pub struct Stats {
 /// The compositor engine: scene, window management, input routing, client protocol, shell
 /// and damage-tracked rendering. Pure: it never blocks, reads no clock and performs no I/O.
 pub struct Engine {
+    /// Logical screen size (width and height swapped at 90° and 270°).
     pub(crate) screen: Size,
+    /// Physical framebuffer size.
+    pub(crate) phys_screen: Size,
+    pub(crate) rotation: Rotation,
     pub(crate) frame_interval: u64,
     pub(crate) reduce_motion: bool,
+    pub(crate) hw_cursor_allowed: bool,
     pub(crate) sw_cursor: bool,
+    pub(crate) stage: Option<Surface<'static>>,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -201,7 +207,11 @@ impl Engine {
     /// Creates the engine for a screen of `cfg.screen` pixels. `fonts` are the desktop fonts
     /// (as for vibe-ui). Renders the wallpaper and rasterizes the cursors (a few ms).
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
-        let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
+        let phys_screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
+        let rotation = cfg.rotation;
+        let screen = rotation.logical_size(phys_screen);
+        let hw_cursor_allowed = !cfg.software_cursor;
+        let sw_cursor = !hw_cursor_allowed || rotation != Rotation::R0;
         let phone_mode = cfg.form_factor.is_touch(screen);
         let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
         let look = Look::new_with_phone(fonts, cfg.dark, scale, phone_mode);
@@ -211,9 +221,13 @@ impl Engine {
         kbd.repeat_interval = cfg.repeat_interval_ms;
         let mut e = Engine {
             screen,
+            phys_screen,
+            rotation,
             frame_interval: cfg.frame_interval_ms.max(1) as u64,
             reduce_motion: cfg.reduce_motion,
-            sw_cursor: cfg.software_cursor,
+            hw_cursor_allowed,
+            sw_cursor,
+            stage: None,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -227,7 +241,7 @@ impl Engine {
             corner_r,
             cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
             cursor_base: cfg.cursor_size,
-            boot_screen: cfg.boot_screen.unwrap_or(screen),
+            boot_screen: cfg.boot_screen.unwrap_or(phys_screen),
             fixed_resolution: cfg.fixed_resolution,
             wins: Vec::new(),
             next_win: 1,
@@ -281,9 +295,43 @@ impl Engine {
     // -----------------------------------------------------------------------------------------
     // Configuration
 
-    /// Screen size.
+    /// Logical screen size (width and height swapped when rotated 90° or 270°).
     pub fn screen_size(&self) -> Size {
         self.screen
+    }
+
+    /// Physical framebuffer size in pixels.
+    pub fn physical_screen_size(&self) -> Size {
+        self.phys_screen
+    }
+
+    /// Current clockwise screen rotation.
+    pub fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    /// True if the compositor is currently drawing the cursor itself (software cursor
+    /// configured, or rotated away from 0°).
+    pub fn software_cursor_active(&self) -> bool {
+        self.sw_cursor
+    }
+
+    /// Maps a physical framebuffer / absolute input point into logical screen coordinates.
+    pub fn phys_to_logical(&self, p: Point) -> Point {
+        let clamped = Point::new(
+            p.x.clamp(0, self.phys_screen.w - 1),
+            p.y.clamp(0, self.phys_screen.h - 1),
+        );
+        self.rotation.inv(self.phys_screen, clamped)
+    }
+
+    /// Maps a logical screen point into physical framebuffer coordinates.
+    pub fn logical_to_phys(&self, p: Point) -> Point {
+        let clamped = Point::new(
+            p.x.clamp(0, self.screen.w - 1),
+            p.y.clamp(0, self.screen.h - 1),
+        );
+        self.rotation.fwd(self.phys_screen, clamped)
     }
 
     /// The area windows maximize into (the screen minus the panel, or status + nav + OSK in phone mode).
@@ -430,21 +478,39 @@ impl Engine {
     }
 
     /// The host switched the display after [`HostAction::SetResolution`] (or tried to):
-    /// `size` is the mode it is in now. A real change re-lays out the desktop
+    /// `size` is the physical mode it is in now. A real change re-lays out the desktop
     /// ([`Engine::resize_screen`]), lowers the scale if it is no longer allowed and emits
     /// [`HostAction::SettingChanged`] for what changed; either way clients get the current
     /// settings (so a failed switch shows the old mode again).
     pub fn resolution_changed(&mut self, size: Size) {
-        let before = (self.screen, self.look.s);
+        let before = (self.phys_screen, self.look.s);
         self.resize_screen(size);
-        if self.screen != before.0 {
-            let r = res_of(self.screen);
+        if self.phys_screen != before.0 {
+            let r = res_of(self.phys_screen);
             self.actions.push_back(HostAction::SettingChanged { setting: vibe_proto::Setting::Resolution { w: r.width, h: r.height } });
         }
         if self.look.s != before.1 {
             self.actions.push_back(HostAction::SettingChanged { setting: vibe_proto::Setting::Scale(self.look.s.percent()) });
         }
         self.broadcast_settings();
+    }
+
+    /// Changes the clockwise screen rotation and re-lays out the desktop in the new logical
+    /// screen space. Falls back to the software cursor while rotated away from 0°.
+    pub fn set_rotation(&mut self, rot: Rotation) {
+        if rot == self.rotation {
+            return;
+        }
+        let old_sw = self.sw_cursor;
+        self.rotation = rot;
+        self.sw_cursor = !self.hw_cursor_allowed || self.rotation != Rotation::R0;
+        if self.sw_cursor != old_sw {
+            self.cursor_changed = true;
+        }
+        if self.rotation == Rotation::R0 {
+            self.stage = None;
+        }
+        self.relayout_screen();
     }
 
     /// Whether the touch shell (home screen, navigation bar, on-screen keyboard) is active.
@@ -495,20 +561,26 @@ impl Engine {
         self.osk.hit(p)
     }
 
-    /// Changes the screen size (mode change): re-renders the wallpaper, re-fits maximized,
-    /// tiled and fullscreen windows, keeps the others reachable, repaints everything.
+    /// Changes the physical screen size (mode change): re-renders the wallpaper, re-fits
+    /// maximized, tiled and fullscreen windows, keeps the others reachable, repaints everything.
     pub fn resize_screen(&mut self, size: Size) {
         let size = Size::new(size.w.clamp(64, vibe_gfx::MAX_DIM), size.h.clamp(64, vibe_gfx::MAX_DIM));
-        if size == self.screen {
+        if size == self.phys_screen {
             return;
         }
+        self.phys_screen = size;
+        self.relayout_screen();
+    }
+
+    fn relayout_screen(&mut self) {
+        let size = self.rotation.logical_size(self.phys_screen);
         self.screen = size;
         self.phone_mode = self.form_factor.is_touch(size);
         self.look.phone = self.phone_mode;
         self.wallpaper = wallpaper(size, self.look.dark);
         let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);
         if s != self.look.s {
-            // The new screen is too small for the scale: lower it first (it re-lays out).
+            // The new logical screen is too small for the scale: lower it first (it re-lays out).
             self.set_scale(s);
         }
         self.panel.place(size, self.look.s);
@@ -517,23 +589,31 @@ impl Engine {
         self.osk.place(size, self.look.s);
         self.launcher.dirty = true;
         self.menu.open = false;
+        self.menu.dirty = true;
         self.switcher.open = false;
+        self.snap = None;
+        self.phone.dirty_all();
+        self.osk.dirty = true;
         for i in 0..self.wins.len() {
             let mode = self.wins[i].mode;
             let id = self.wins[i].id;
+            let restore = self.fit(self.wins[i].restore);
+            self.wins[i].restore = restore;
             if mode != crate::Mode::Normal {
                 let f = self.mode_frame(id, mode);
                 self.wins[i].frame = f;
-                self.wins[i].geo = None;
-                self.wins[i].title_dirty = true;
             } else {
-                let f = self.constrain(self.wins[i].frame);
+                let f = self.fit(self.wins[i].frame);
                 self.wins[i].frame = f;
             }
+            self.wins[i].geo = None;
+            self.wins[i].title_dirty = true;
+            self.wins[i].snap_dirty = true;
             self.configure(i, false);
         }
         self.relayout_panel();
-        self.pointer = Point::new(self.pointer.x.min(size.w - 1), self.pointer.y.min(size.h - 1));
+        self.pointer = Point::new(self.pointer.x.clamp(0, size.w - 1), self.pointer.y.clamp(0, size.h - 1));
+        self.refresh_pointer();
         self.damage_all();
         self.broadcast_settings();
     }
@@ -650,9 +730,10 @@ impl Engine {
             reduce_motion: self.reduce_motion,
             clock_24h: self.clock_24h,
             scale: self.look.s.percent(),
-            resolution: res_of(self.screen),
+            resolution: res_of(self.phys_screen),
             boot_resolution: res_of(self.boot_screen),
             fixed_resolution: self.fixed_resolution,
+            rotation: self.rotation.degrees(),
         }
     }
 
@@ -699,15 +780,28 @@ impl Engine {
             }
             Setting::Resolution { w, h } => {
                 let r = vibe_proto::Resolution::new(*w, *h);
-                if !vibe_proto::resolution_allowed(r, res_of(self.screen), res_of(self.boot_screen)) {
+                if !vibe_proto::resolution_allowed(r, res_of(self.phys_screen), res_of(self.boot_screen)) {
                     return false;
                 }
-                if self.fixed_resolution && r != res_of(self.screen) {
+                if self.fixed_resolution && r != res_of(self.phys_screen) {
                     return false;
                 }
-                if r != res_of(self.screen) {
+                if r != res_of(self.phys_screen) {
                     // Applied by the host; persisted by `resolution_changed` once it worked.
                     self.actions.push_back(HostAction::SetResolution { width: *w as u32, height: *h as u32 });
+                }
+                return true;
+            }
+            Setting::Rotation(deg) => {
+                let Some(rot) = Rotation::from_degrees(*deg) else { return false };
+                let old_rot = self.rotation;
+                let old_scale = self.look.s;
+                self.set_rotation(rot);
+                if self.rotation != old_rot {
+                    self.actions.push_back(HostAction::SettingChanged { setting: Setting::Rotation(self.rotation.degrees()) });
+                }
+                if self.look.s != old_scale {
+                    self.actions.push_back(HostAction::SettingChanged { setting: Setting::Scale(self.look.s.percent()) });
                 }
                 return true;
             }
@@ -743,7 +837,7 @@ impl Engine {
         } else {
             // Exactly what a version-1 client decodes: the newer fields at their defaults.
             let d = vibe_proto::Settings::default();
-            Event::Settings { settings: vibe_proto::Settings { scale: d.scale, resolution: d.resolution, boot_resolution: d.boot_resolution, ..settings } }
+            Event::Settings { settings: vibe_proto::Settings { scale: d.scale, resolution: d.resolution, boot_resolution: d.boot_resolution, rotation: d.rotation, ..settings } }
         };
         self.send(client, ev);
     }
@@ -855,11 +949,7 @@ impl Engine {
         self.wants_frame() && self.last_frame.is_none_or(|t| now >= t + self.frame_interval)
     }
 
-    /// Renders a frame into `target` (the framebuffer, `screen_size()` pixels): advances
-    /// animations to `now`, composites only the damaged area and returns it (present exactly
-    /// these rectangles). Sends [`Event::FrameDone`] to windows that committed since the last
-    /// frame. Returns an empty region (touching no pixel) when nothing changed.
-    pub fn render(&mut self, now: u64, target: &mut Canvas<'_>) -> Region {
+    pub(crate) fn begin_render(&mut self, now: u64) -> Region {
         self.now = self.now.max(now);
         self.step_anims();
         let hidden = self.panel_hidden();
@@ -870,9 +960,12 @@ impl Engine {
         self.prepare();
         let mut damage = core::mem::take(&mut self.damage);
         damage.clip_to(&Rect::new(0, 0, self.screen.w, self.screen.h));
-        self.compose(target, &damage);
+        damage
+    }
+
+    pub(crate) fn end_render(&mut self, pixels: u64) {
         self.stats.frames += 1;
-        self.stats.pixels += damage.area();
+        self.stats.pixels += pixels;
         let now = self.now;
         for i in 0..self.wins.len() {
             // Hidden windows keep their callback owed (no frame is scheduled for them); it is
@@ -890,14 +983,21 @@ impl Engine {
             Some(d) if now >= d && now < d + self.frame_interval => d,
             _ => now,
         });
+    }
+
+    /// Renders a frame into `target` (the framebuffer, `screen_size()` pixels): advances
+    /// animations to `now`, composites only the damaged area and returns it (present exactly
+    /// these rectangles). Sends [`Event::FrameDone`] to windows that committed since the last
+    /// frame. Returns an empty region (touching no pixel) when nothing changed.
+    pub fn render(&mut self, now: u64, target: &mut Canvas<'_>) -> Region {
+        let mut damage = self.begin_render(now);
+        damage.clip_to(&target.bounds());
+        self.compose(target, &damage);
+        self.end_render(damage.area());
         damage
     }
 
-    /// Repaints the whole screen into `target` from the current state, re-rendering every
-    /// cached element first, without any side effect on frame pacing or clients. Used to
-    /// verify incremental rendering (the result must equal the incrementally maintained
-    /// framebuffer) and for screenshots.
-    pub fn render_full(&mut self, target: &mut Canvas<'_>) {
+    pub(crate) fn prepare_full(&mut self) -> Region {
         for w in &mut self.wins {
             w.title_dirty = true;
             w.snap_dirty = true;
@@ -912,6 +1012,15 @@ impl Engine {
         self.prepare();
         let mut all = Region::new();
         all.add(Rect::new(0, 0, self.screen.w, self.screen.h));
+        all
+    }
+
+    /// Repaints the whole screen into `target` from the current state, re-rendering every
+    /// cached element first, without any side effect on frame pacing or clients. Used to
+    /// verify incremental rendering (the result must equal the incrementally maintained
+    /// framebuffer) and for screenshots.
+    pub fn render_full(&mut self, target: &mut Canvas<'_>) {
+        let all = self.prepare_full();
         self.compose(target, &all);
     }
 

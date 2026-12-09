@@ -186,6 +186,88 @@ pub const WHEEL_NOTCH: i32 = 48;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClientId(pub u32);
 
+/// Clockwise screen rotation in 90° steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Rotation {
+    /// Upright / unrotated (0° clockwise).
+    #[default]
+    R0 = 0,
+    /// Rotated 90° clockwise.
+    R90 = 90,
+    /// Rotated 180° clockwise.
+    R180 = 180,
+    /// Rotated 270° clockwise (90° counter-clockwise).
+    R270 = 270,
+}
+
+impl Rotation {
+    /// All four rotations, in clockwise order.
+    pub const ALL: [Rotation; 4] = [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270];
+
+    /// Parses a clockwise rotation in degrees (`0`, `90`, `180`, `270`).
+    pub const fn from_degrees(deg: u16) -> Option<Rotation> {
+        match deg {
+            0 => Some(Rotation::R0),
+            90 => Some(Rotation::R90),
+            180 => Some(Rotation::R180),
+            270 => Some(Rotation::R270),
+            _ => None,
+        }
+    }
+
+    /// Angle in clockwise degrees (`0`, `90`, `180`, or `270`).
+    pub const fn degrees(self) -> u16 {
+        self as u16
+    }
+
+    /// True when width and height are swapped (`90°` or `270°`).
+    pub const fn swaps_axes(self) -> bool {
+        matches!(self, Rotation::R90 | Rotation::R270)
+    }
+
+    /// Logical screen size for a physical framebuffer of `phys` pixels.
+    pub const fn logical_size(self, phys: Size) -> Size {
+        if self.swaps_axes() {
+            Size::new(phys.h, phys.w)
+        } else {
+            phys
+        }
+    }
+
+    /// Maps a logical pixel to physical framebuffer coordinates on a `phys`-sized display.
+    pub const fn fwd(self, phys: Size, p: Point) -> Point {
+        match self {
+            Rotation::R0 => p,
+            Rotation::R90 => Point::new(phys.w - 1 - p.y, p.x),
+            Rotation::R180 => Point::new(phys.w - 1 - p.x, phys.h - 1 - p.y),
+            Rotation::R270 => Point::new(p.y, phys.h - 1 - p.x),
+        }
+    }
+
+    /// Maps a physical framebuffer pixel to logical coordinates on a `phys`-sized display.
+    pub const fn inv(self, phys: Size, p: Point) -> Point {
+        match self {
+            Rotation::R0 => p,
+            Rotation::R90 => Point::new(p.y, phys.w - 1 - p.x),
+            Rotation::R180 => Point::new(phys.w - 1 - p.x, phys.h - 1 - p.y),
+            Rotation::R270 => Point::new(phys.h - 1 - p.y, p.x),
+        }
+    }
+
+    /// Maps a logical rectangle to physical framebuffer coordinates on a `phys`-sized display.
+    pub fn rect(self, phys: Size, r: Rect) -> Rect {
+        if r.is_empty() {
+            return Rect::EMPTY;
+        }
+        match self {
+            Rotation::R0 => r,
+            Rotation::R90 => Rect::new(phys.w - r.y - r.h, r.x, r.h, r.w),
+            Rotation::R180 => Rect::new(phys.w - r.x - r.w, phys.h - r.y - r.h, r.w, r.h),
+            Rotation::R270 => Rect::new(r.y, phys.h - r.x - r.w, r.h, r.w),
+        }
+    }
+}
+
 /// An application the launcher offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
@@ -259,6 +341,8 @@ pub struct Config {
     pub form_factor: FormFactor,
     /// Screen size in pixels.
     pub screen: Size,
+    /// Clockwise screen rotation (`0°`, `90°`, `180°`, `270°`).
+    pub rotation: Rotation,
     /// Start in the dark theme.
     pub dark: bool,
     /// Keyboard layout.
@@ -299,6 +383,7 @@ impl Default for Config {
         Config {
             form_factor: FormFactor::Auto,
             screen: Size::new(1280, 800),
+            rotation: Rotation::R0,
             dark: false,
             layout: Layout::Us,
             reduce_motion: false,

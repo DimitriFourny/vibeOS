@@ -47,6 +47,8 @@ fn requests() -> Vec<Request> {
         Request::SetSetting { setting: Setting::Scale(150) },
         Request::SetSetting { setting: Setting::Scale(u16::MAX) },
         Request::SetSetting { setting: Setting::Resolution { w: 1920, h: 1200 } },
+        Request::SetSetting { setting: Setting::Rotation(90) },
+        Request::SetSetting { setting: Setting::Rotation(u16::MAX) },
         Request::GetFullSettings,
         Request::SetSize { window: 2, width: 1104, height: 708 },
     ]
@@ -88,6 +90,7 @@ fn events() -> Vec<Event> {
                 resolution: Resolution::new(2560, 1600),
                 boot_resolution: Resolution::new(1280, 800),
                 fixed_resolution: true,
+                rotation: 270,
             },
         },
     ]
@@ -274,7 +277,7 @@ fn settings_messages() {
     Request::GetSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [16]);
     // Unknown setting tag, bad bool, over-long layout name.
-    assert_eq!(Request::decode(&[17, 7, 0], &[]), Err(DecodeError::BadValue));
+    assert_eq!(Request::decode(&[17, 8, 0], &[]), Err(DecodeError::BadValue));
     assert_eq!(Request::decode(&[17, 0, 2], &[]), Err(DecodeError::BadValue));
     let long = Request::SetSetting { setting: Setting::Layout("x".repeat(MAX_LAYOUT_NAME + 1)) };
     assert_eq!(long.encode(&mut b, &mut h), Err(EncodeError::TooLong));
@@ -294,6 +297,7 @@ fn settings_messages() {
         Setting::Clock24h(false),
         Setting::Scale(125),
         Setting::Resolution { w: 1440, h: 900 },
+        Setting::Rotation(180),
     ] {
         s.apply(&c);
     }
@@ -309,6 +313,7 @@ fn settings_messages() {
             resolution: Resolution::new(1440, 900),
             boot_resolution: Resolution::default(),
             fixed_resolution: false,
+            rotation: 180,
         }
     );
     // Settings events are not about a window.
@@ -323,10 +328,16 @@ fn display_settings() {
     assert_eq!(b, [17, 5, 150, 0]);
     Request::SetSetting { setting: Setting::Resolution { w: 1920, h: 1200 } }.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [17, 6, 0x80, 0x07, 0xB0, 0x04]);
+    Request::SetSetting { setting: Setting::Rotation(90) }.encode(&mut b, &mut h).unwrap();
+    assert_eq!(b, [17, 7, 90, 0]);
     Request::GetFullSettings.encode(&mut b, &mut h).unwrap();
     assert_eq!(b, [18]);
     // The version-1 event keeps its exact encoding and drops the new fields.
-    let s = Settings { scale: 200, resolution: Resolution::new(2560, 1600), ..Settings::default() };
+    let s = Settings { scale: 200, resolution: Resolution::new(2560, 1600), rotation: 90, ..Settings::default() };
+    assert_eq!(s.resolution.rotated(0), Resolution::new(2560, 1600));
+    assert_eq!(s.resolution.rotated(90), Resolution::new(1600, 2560));
+    assert_eq!(s.resolution.rotated(180), Resolution::new(2560, 1600));
+    assert_eq!(s.resolution.rotated(270), Resolution::new(1600, 2560));
     Event::Settings { settings: s.clone() }.encode(&mut b, &mut h).unwrap();
     assert_eq!(b.len(), 1 + 1 + 2 + 2 + 4 + 1 + 1);
     assert_eq!(Event::decode(&b, &[]), Ok(Event::Settings { settings: Settings::default() }));
