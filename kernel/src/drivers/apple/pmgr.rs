@@ -59,7 +59,7 @@ pub fn init() {
 
 fn enable_offset(off: usize) -> Result<(), PowerError> {
     let pmgr = PMGR.get().ok_or(PowerError::Unavailable)?;
-    if off % 4 != 0 || off.checked_add(4).is_none_or(|end| end > pmgr.len) {
+    if !off.is_multiple_of(4) || off.checked_add(4).is_none_or(|end| end > pmgr.len) {
         return Err(PowerError::InvalidDomain);
     }
     let _g = pmgr.lock.lock();
@@ -97,8 +97,8 @@ fn enable_phandle(phandle: u32, depth: usize) -> Result<(), PowerError> {
         if parents.len() % 4 != 0 {
             return Err(PowerError::InvalidDomain);
         }
-        for chunk in parents.chunks_exact(4) {
-            let pph = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for chunk in parents.as_chunks::<4>().0 {
+            let pph = u32::from_be_bytes(*chunk);
             enable_phandle(pph, depth + 1)?;
         }
     }
@@ -124,7 +124,6 @@ pub fn read_node_state(node: &Node<'_>) -> Option<u32> {
 /// Enables all PMGR power domains referenced by `node`'s `power-domains` property.
 /// Returns an error if any domain or its parents cannot be enabled.
 /// Domains already enabled before an error remain powered on.
-#[must_use]
 pub fn power_on(node: &Node<'_>) -> Result<(), PowerError> {
     // A node without power domains has nothing to switch on: it is ready as it is.
     let Some(pds) = node.prop("power-domains") else {
@@ -133,8 +132,8 @@ pub fn power_on(node: &Node<'_>) -> Result<(), PowerError> {
     if pds.len() % 4 != 0 {
         return Err(PowerError::InvalidDomain);
     }
-    for chunk in pds.chunks_exact(4) {
-        let ph = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in pds.as_chunks::<4>().0 {
+        let ph = u32::from_be_bytes(*chunk);
         enable_phandle(ph, 0)?;
     }
     Ok(())

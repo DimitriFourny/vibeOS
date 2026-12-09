@@ -226,8 +226,7 @@ impl FbCon {
         let x0 = MARGIN + self.col * GLYPH_W;
         let y0 = MARGIN + self.row * LINE_H;
         let ptr = self.va as *mut u32;
-        for gy in 0..8 {
-            let bits = glyph[gy];
+        for (gy, &bits) in glyph.iter().enumerate() {
             for sy in 0..SCALE {
                 let py = y0 + gy * SCALE + sy;
                 let row_off = py * self.stride_px + x0;

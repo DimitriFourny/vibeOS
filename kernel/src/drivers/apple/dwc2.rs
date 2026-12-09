@@ -2009,11 +2009,10 @@ pub fn init() {
                 && child.name() == node.name()
                 && child.reg().next() == Some((pa, len))
         })
-    }) {
-        if let Err(err) = super::pmgr::power_on(&bus) {
-            warn!("apple-dwc2: bus power-on failed: {:?}", err);
-            return;
-        }
+    }) && let Err(err) = super::pmgr::power_on(&bus)
+    {
+        warn!("apple-dwc2: bus power-on failed: {:?}", err);
+        return;
     }
     if let Some(phy) = node
         .prop_u32("phys")
@@ -2024,11 +2023,10 @@ pub fn init() {
                 .find(|(compat, _)| node.is_compatible(compat))
                 .and_then(|(_, path)| fdt.find_path(path))
         })
+        && let Err(err) = super::pmgr::power_on(&phy)
     {
-        if let Err(err) = super::pmgr::power_on(&phy) {
-            warn!("apple-dwc2: PHY power-on failed: {:?}", err);
-            return;
-        }
+        warn!("apple-dwc2: PHY power-on failed: {:?}", err);
+        return;
     }
     if let Err(err) = super::pmgr::power_on(&node) {
         warn!("apple-dwc2: controller power-on failed: {:?}", err);
@@ -2371,7 +2369,7 @@ crate::ktest!(
             [FIFO_ECM_IN, FIFO_ECM_NOTIFY, FIFO_ACM_DATA, FIFO_ACM_NOTIFY],
             [1, 2, 3, 4]
         );
-        assert!(EP_ACM_NOTIFY < EP_COUNT);
+        const { assert!(EP_ACM_NOTIFY < EP_COUNT); }
     }
 );
 

@@ -31,7 +31,7 @@ pub fn init() {
     let Some(pcie) = fdt.find_compatible("apple,t7000-pcie").next() else {
         return;
     };
-    let mapped = resolve_iommu_map(&fdt, &pcie, 0x100);
+    let mapped = resolve_iommu_map(fdt, &pcie, 0x100);
     let Some(node) = mapped
         .map(|(node, _)| node)
         .or_else(|| {
@@ -93,7 +93,7 @@ pub fn init() {
 pub fn resolve_pcie_iommu(requester_id: u32) -> Option<(crate::dtb::Node<'static>, [u32; 5])> {
     let fdt = dtb::get();
     let pcie = fdt.find_compatible("apple,t7000-pcie").next()?;
-    resolve_iommu_map(&fdt, &pcie, requester_id)
+    resolve_iommu_map(fdt, &pcie, requester_id)
 }
 
 fn resolve_iommu_map<'a>(
@@ -105,8 +105,10 @@ fn resolve_iommu_map<'a>(
     let mask = bus.prop_u32("iommu-map-mask").unwrap_or(u32::MAX);
     let rid = requester_id & mask;
     let cells = data
-        .chunks_exact(4)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_be_bytes(*b));
     let values: alloc::vec::Vec<u32> = cells.collect();
     let mut i = 0;
     while i + 8 <= values.len() {

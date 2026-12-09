@@ -537,7 +537,7 @@ fn play(hw: Wiring, sio: &'static Sio, opts: Options) {
     let ring = s.ring.as_ref().expect("just assigned");
     let mut tone = Tone::new(opts.hz, opts.ms);
     for i in 0..PERIODS {
-        tone.fill(&ring, i * PERIOD_BYTES);
+        tone.fill(ring, i * PERIOD_BYTES);
     }
 
     if let Err(why) = s.hw.prepare() {
@@ -613,7 +613,7 @@ fn play(hw: Wiring, sio: &'static Sio, opts: Options) {
                 if slot == usize::MAX || tone.done() {
                     continue;
                 }
-                tone.fill(&ring, slot * PERIOD_BYTES);
+                tone.fill(ring, slot * PERIOD_BYTES);
                 match sio.submit(ep, ring.pa(slot * PERIOD_BYTES).as_u64(), PERIOD_BYTES) {
                     Ok(t) => {
                         slot_of[t as usize & 31] = slot;
