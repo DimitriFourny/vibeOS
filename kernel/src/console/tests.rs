@@ -300,8 +300,14 @@ ktest!(
 static IRQ_FLOOD_DONE: AtomicBool = AtomicBool::new(false);
 static IRQ_FLOOD_NS: AtomicU64 = AtomicU64::new(0);
 const IRQ_FLOOD_LINES: usize = 300;
-/// The watchdog's own bound with one CPU under HVF.
-const IRQ_FLOOD_BOUND_NS: u64 = 10_000_000;
+/// The watchdog's own bound with one CPU (10 ms on HVF, 60 ms under TCG).
+fn irq_flood_bound_ns() -> u64 {
+    if crate::test::emulated() {
+        60_000_000
+    } else {
+        10_000_000
+    }
+}
 
 /// Timer callback (IRQ context): more kernel lines than the ring holds, at once.
 fn irq_flood(_: usize) {
@@ -325,6 +331,7 @@ ktest!(
         // The handler's own time is the masked time these lines cost: no UART write in it. The
         // old design wrote each line out there (27 KiB, 42 ms on HVF, 15 ms on TCG); the
         // watchdog does not see it (each line's own section was short).
+        let bound = irq_flood_bound_ns();
         let mut best = u64::MAX;
         for _ in 0..3 {
             assert!(drained(5000), "console never drained");
@@ -353,12 +360,12 @@ ktest!(
             best = best.min(handler);
             // Measured 0.06-0.09 ms on HVF, 0.7 ms on TCG with 1 CPU, 5-6 ms with 4 (every short
             // section stretches there: see `FLOOD_BOUND_NS`); retried only past the bound.
-            if best < IRQ_FLOOD_BOUND_NS {
+            if best < bound {
                 break;
             }
         }
         assert!(
-            best < IRQ_FLOOD_BOUND_NS,
+            best < bound,
             "{} lines took {} us in an interrupt handler, at best of 3",
             IRQ_FLOOD_LINES,
             best / 1000

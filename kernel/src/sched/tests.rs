@@ -23,8 +23,9 @@ fn ncpu() -> usize {
 
 /// A latency bound in ns for a performance check: `accel` on HVF/KVM, three times that under
 /// TCG, where a loaded host stalls the vCPU threads for milliseconds at a time. Only for
-/// bounds that are about speed; the two tests whose bound encodes a structural delay (a chain
-/// of woken threads, a 15 ms spin) keep their fixed figure, which a misordering exceeds (in every sample, hence the lower quartile under TCG).
+/// bounds that are about speed; tests whose bound encodes a fixed structural delay (such as
+/// a 15 ms spin in `second_woken_thread_preempts_once_due`) keep their fixed figure, which a
+/// misordering exceeds (in every sample, hence the lower quartile under TCG).
 fn perf_ns(accel: u64) -> u64 {
     if crate::test::emulated() {
         accel * 3
@@ -720,7 +721,11 @@ fn with_queue(queued: &[&Arc<Thread>], f: impl FnOnce(&dyn Fn(u64) -> u64)) {
 ktest!(
     fn woken_threads_far_above_do_not_delay_the_lowest() {
         const K: usize = 8;
-        const BOUND_NS: u64 = 10_000_000;
+        let tcg = crate::test::emulated();
+        let bound_ns = perf_ns(10_000_000);
+        let step_us: u64 = if tcg { 5_000 } else { 1_500 };
+        let spin_ns: u64 = if tcg { 15_000_000 } else { 5_000_000 };
+        let ctl_timeout_ms: u64 = if tcg { 200 } else { 100 };
         let c = percpu::online_cpus().last().expect("a CPU").id();
         let mut waits = Vec::new();
         for _ in 0..3 {
@@ -737,8 +742,8 @@ ktest!(
                 }
             })
             .expect("spawn_on");
-            // Worker i wakes worker i + 1 by a timer 1.5 ms after it starts, then spins for
-            // 5 ms of its own CPU time (or until stopped).
+            // Worker i wakes worker i + 1 by a timer `step_us` after it starts, then spins for
+            // `spin_ns` of its own CPU time (or until stopped).
             let go = Arc::new(AtomicBool::new(false));
             let chain: Arc<SpinLock<Vec<Arc<Thread>>>> = Arc::new(SpinLock::new(Vec::new()));
             let ws: Vec<_> = (0..K)
@@ -746,11 +751,11 @@ ktest!(
                     let (ch, st) = (chain.clone(), stop.clone());
                     gated(c, &go, move || {
                         if let Some(n) = ch.lock().get(i + 1).cloned() {
-                            timer::add_wake(Instant::now() + Duration::from_micros(1500), n);
+                            timer::add_wake(Instant::now() + Duration::from_micros(step_us), n);
                         }
                         let me = sched::current();
                         let t0 = me.cpu_time_ns();
-                        while me.cpu_time_ns() - t0 < 5_000_000 && !st.load(Ordering::Relaxed) {
+                        while me.cpu_time_ns() - t0 < spin_ns && !st.load(Ordering::Relaxed) {
                             spin_loop();
                         }
                     })
@@ -778,7 +783,8 @@ ktest!(
                 su2.store(now.as_nanos(), Ordering::Release);
                 irqctl::restore(saved);
                 let t0 = Instant::now();
-                while fi2.load(Ordering::Relaxed) == 0 && t0.elapsed() < Duration::from_millis(100)
+                while fi2.load(Ordering::Relaxed) == 0
+                    && t0.elapsed() < Duration::from_millis(ctl_timeout_ms)
                 {
                     spin_loop();
                 }
@@ -805,7 +811,7 @@ ktest!(
         sorted.sort_unstable();
         let worst = latency_figure(&sorted);
         assert!(
-            worst < BOUND_NS,
+            worst < bound_ns,
             "the lowest thread waited {} us",
             worst / 1000
         );
