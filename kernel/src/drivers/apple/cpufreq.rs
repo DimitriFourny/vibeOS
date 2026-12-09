@@ -118,17 +118,36 @@ fn decide(current: u32, enabled: u8, busy: u64, total: u64, low: &mut u8) -> u32
     current
 }
 
+fn wait_level(regs: MmioRegion, target: u32) -> bool {
+    let deadline = time::now_ns() + 10_000_000; // 10 ms
+    while time::now_ns() < deadline {
+        if current_level(regs) == target {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    current_level(regs) == target
+}
+
 fn set_level(regs: MmioRegion, target: u32) -> bool {
     if !wait_not_busy(regs) {
         warn!("apple-cpufreq: DVFS busy before set");
         return false;
     }
+    let cur_before = current_level(regs);
     let cmd = (regs.read64(APPLE_DVFS_CMD) & !APPLE_DVFS_CMD_PS1_MASK)
         | APPLE_DVFS_CMD_SET
         | (u64::from(target) << APPLE_DVFS_CMD_PS1_SHIFT);
     regs.write64(APPLE_DVFS_CMD, cmd);
-    if !wait_not_busy(regs) || current_level(regs) != target {
-        warn!("apple-cpufreq: P-state {} transition failed", target);
+    if !wait_not_busy(regs) || !wait_level(regs, target) {
+        warn!(
+            "apple-cpufreq: P-state {} -> {} transition failed (cur={} cmd={:#x} status={:#x})",
+            cur_before,
+            target,
+            current_level(regs),
+            regs.read64(APPLE_DVFS_CMD),
+            regs.read64(APPLE_DVFS_STATUS),
+        );
         return false;
     }
     true
