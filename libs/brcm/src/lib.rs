@@ -12,9 +12,12 @@ extern crate std;
 
 pub mod chip;
 pub mod ioctl;
+pub mod join;
 pub mod msgbuf;
 pub mod nvram;
+pub mod scan;
 pub mod shared;
+pub mod wifi_conf;
 
 /// Errors returned by `vibe-brcm` parsers, encoders, and state machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +48,9 @@ pub enum Error {
     RingEmpty,
     /// Item or entry count exceeds the supported limit.
     TooManyEntries,
+    /// WPA3/SAE joins are not attempted: the firmware supplicant for this chip speaks
+    /// WPA2-PSK only.
+    UnsupportedSecurity,
 }
 
 pub(crate) fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, Error> {

@@ -43,6 +43,10 @@ pub const WPA_AUTH_NONE: u32 = 0x0001;
 pub const WPA_AUTH_PSK: u32 = 0x0004;
 pub const WPA2_AUTH_PSK: u32 = 0x0080;
 
+/// 802.11 capability bits (`wl_bss_info_le.capability`).
+pub const CAP_PRIVACY: u16 = 0x0010;
+pub const CAP_IBSS: u16 = 0x0002;
+
 /// Escan action values.
 pub const WL_SCAN_ACTION_START: u16 = 1;
 pub const WL_SCAN_ACTION_CONTINUE: u16 = 2;
@@ -57,7 +61,7 @@ pub const BRCM_OUI: [u8; 3] = [0x00, 0x10, 0x18];
 pub const BRCM_ILCP_SUBTYPE_VENDOR_LONG: u16 = 0x8001;
 pub const BRCM_ILCP_BCM_SUBTYPE_EVENT: u16 = 0x0001;
 
-/// Firmware event types (`WLC_E_*` / `BRCMF_E_*`).
+/// Firmware event types (`WLC_E_*` / `BRCMF_E_*`, fweh.h `BRCMF_FWEH_EVENT_ENUM_DEFLIST`).
 pub const WLC_E_SET_SSID: u32 = 0;
 pub const WLC_E_JOIN: u32 = 1;
 pub const WLC_E_START: u32 = 2;
@@ -65,15 +69,32 @@ pub const WLC_E_AUTH: u32 = 3;
 pub const WLC_E_AUTH_IND: u32 = 4;
 pub const WLC_E_DEAUTH: u32 = 5;
 pub const WLC_E_DEAUTH_IND: u32 = 6;
-pub const WLC_E_DISASSOC: u32 = 7;
-pub const WLC_E_DISASSOC_IND: u32 = 8;
+pub const WLC_E_ASSOC: u32 = 7;
+pub const WLC_E_ASSOC_IND: u32 = 8;
+pub const WLC_E_REASSOC: u32 = 9;
+pub const WLC_E_REASSOC_IND: u32 = 10;
+pub const WLC_E_DISASSOC: u32 = 11;
+pub const WLC_E_DISASSOC_IND: u32 = 12;
 pub const WLC_E_LINK: u32 = 16;
 pub const WLC_E_PSK_SUP: u32 = 46;
 pub const WLC_E_ESCAN_RESULT: u32 = 69;
 
-/// Escan event status codes.
+/// Event frame flags (`brcmf_event_msg_be.flags`).
+pub const EVENT_MSG_LINK: u16 = 0x0001;
+
+/// Escan event status codes (fweh.h, general statuses).
 pub const WLC_E_STATUS_SUCCESS: u32 = 0;
+pub const WLC_E_STATUS_FAIL: u32 = 1;
+pub const WLC_E_STATUS_TIMEOUT: u32 = 2;
+pub const WLC_E_STATUS_NO_NETWORKS: u32 = 3;
+pub const WLC_E_STATUS_ABORT: u32 = 4;
 pub const WLC_E_STATUS_PARTIAL: u32 = 8;
+
+/// PSK_SUP event statuses (fweh.h, firmware-supplicant 4-way handshake progress).
+pub const WLC_E_STATUS_FWSUP_WAIT_M1: u32 = 4;
+pub const WLC_E_STATUS_FWSUP_PREP_M2: u32 = 5;
+pub const WLC_E_STATUS_FWSUP_COMPLETED: u32 = 6;
+pub const WLC_E_STATUS_FWSUP_TIMEOUT: u32 = 7;
 
 /// Supported `wl_bss_info_le` version.
 pub const BSS_INFO_VERSION: u32 = 109;
@@ -149,8 +170,48 @@ pub fn encode_wsec_pmk(pmk: &[u8], flags: u16, out: &mut [u8]) -> Result<usize, 
     Ok(TOTAL)
 }
 
-/// Encodes a `"join\0"` iovar payload (`brcmf_ext_join_params_le`):
-/// `ssid_le (36B)` + `scan_le (16B)` + `assoc_le (12B + 1 * u16 chanspec)`.
+/// The firmware supplicant's PMK record, `brcmf_wsec_pmk_le` (fwil_types.h: `key_len`,
+/// `flags`, `key[128]`; the older layouts cap the array at `2 * BRCMF_WSEC_MAX_PSK_LEN`).
+pub const WSEC_PMK_LE_LEN: usize = 4 + 128;
+
+/// Encodes a 32-byte PMK the way brcmfmac's firmware supplicant does (cfg80211.c
+/// `brcmf_set_pmk`, kernels v4.15..v5.4): the key goes out as the 64-character lowercase hex
+/// form with `flags = WSEC_PASSPHRASE`, `key_len = 2 * pmk_len`, and the whole 132-byte
+/// struct is sent with ioctl `WLC_SET_WSEC_PMK` (268).
+pub fn encode_wsec_pmk_hex(pmk: &[u8; 32], out: &mut [u8]) -> Result<usize, Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let dst = out
+        .get_mut(..WSEC_PMK_LE_LEN)
+        .ok_or(Error::BufferTooShort)?;
+    dst.fill(0);
+    write_u16_le(dst, 0, 64)?;
+    write_u16_le(dst, 2, WSEC_PASSPHRASE)?;
+    for (i, &b) in pmk.iter().enumerate() {
+        dst[4 + 2 * i] = HEX[usize::from(b >> 4)];
+        dst[5 + 2 * i] = HEX[usize::from(b & 0x0F)];
+    }
+    Ok(WSEC_PMK_LE_LEN)
+}
+
+/// Encodes `wl_ssid_le` (`SSID_len` + `SSID[32]`), the `WLC_SET_SSID` (26) payload used as
+/// the join fallback on firmware that refuses the `join` iovar.
+pub fn encode_set_ssid(ssid: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    if ssid.len() > 32 {
+        return Err(Error::InvalidLength);
+    }
+    let dst = out.get_mut(..36).ok_or(Error::BufferTooShort)?;
+    dst.fill(0);
+    write_u32_le(dst, 0, ssid.len() as u32)?;
+    dst[4..4 + ssid.len()].copy_from_slice(ssid);
+    Ok(36)
+}
+
+/// Encodes a `"join\0"` iovar payload (`brcmf_ext_join_params_le`, natural alignment — the
+/// structs are not `__packed` in fwil_types.h): `ssid_le` (36 bytes) + `scan_le` (20 bytes:
+/// `scan_type` u8, 3 pad, `nprobes`, `active_time`, `passive_time`, `home_time`) +
+/// `assoc_le` (`bssid` + `chanspec_num` + one `chanspec_list` entry). The buffer length is
+/// brcmfmac's `join_params_size`: `offsetof(assoc_le) + offsetof(chanspec_list)` (+ 2 with a
+/// chanspec); `scan_type` and `home_time` are -1 as in cfg80211.c, everything else 0.
 pub fn encode_join_iovar(
     ssid: &[u8],
     bssid: [u8; 6],
@@ -160,22 +221,25 @@ pub fn encode_join_iovar(
     if ssid.len() > 32 {
         return Err(Error::InvalidLength);
     }
-    let mut payload = [0u8; 66];
-    // ssid_le: u32 len + u8[32] ssid
-    write_u32_le(&mut payload, 0, ssid.len() as u32)?;
-    payload[4..4 + ssid.len()].copy_from_slice(ssid);
-    // scan_le (offset 36..52): scan_type (u8, 0), nprobes (i32, -1), active (i32, -1), passive (i32, -1)
-    // Wait: scan_le is: scan_type(1) + pad(3) + nprobes(4) + active_time(4) + passive_time(4) = 16 bytes
-    write_u32_le(&mut payload, 40, (-1i32) as u32)?;
-    write_u32_le(&mut payload, 44, (-1i32) as u32)?;
-    write_u32_le(&mut payload, 48, (-1i32) as u32)?;
-    // assoc_le (offset 52..66): bssid[6] + chanspec_num(u32) + chanspec_list[1](u16)
-    payload[52..58].copy_from_slice(&bssid);
+    let payload_len = if chanspec != 0 { 70 } else { 68 };
+    let total = "join\0".len() + payload_len;
+    let dst = out.get_mut(..total).ok_or(Error::BufferTooShort)?;
+    dst.fill(0);
+    dst[..5].copy_from_slice(b"join\0");
+    let p = &mut dst[5..];
+    // ssid_le @0: u32 len + SSID[32]
+    write_u32_le(p, 0, ssid.len() as u32)?;
+    p[4..4 + ssid.len()].copy_from_slice(ssid);
+    // scan_le @36: scan_type u8 = -1, home_time @52 = -1 (nprobes/active/passive stay 0)
+    p[36] = 0xFF;
+    write_u32_le(p, 52, (-1i32) as u32)?;
+    // assoc_le @56: bssid[6], chanspec_num @62, chanspec_list[0] @66
+    p[56..62].copy_from_slice(&bssid);
     if chanspec != 0 {
-        write_u32_le(&mut payload, 60, 1)?;
-        write_u16_le(&mut payload, 64, chanspec)?;
+        write_u32_le(p, 62, 1)?;
+        write_u16_le(p, 66, chanspec)?;
     }
-    encode_iovar_set("join", &payload, out)
+    Ok(total)
 }
 
 /// Encodes an `"escan\0"` iovar payload (`brcmf_escan_params_le` v1).
@@ -352,6 +416,8 @@ fn scan_security_ies(ies: &[u8]) -> Result<SecurityIes<'_>, Error> {
 /// Parsed `brcmf_escan_result_le` header from a `WLC_E_ESCAN_RESULT` event payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EscanResult<'a> {
+    /// The event's declared buffer length (`buflen`), bounds-checked against the payload.
+    pub buflen: usize,
     pub sync_id: u16,
     pub bss_count: u16,
     pub bss: Option<BssInfo<'a>>,
@@ -375,6 +441,7 @@ impl<'a> EscanResult<'a> {
             None
         };
         Ok(Self {
+            buflen,
             sync_id,
             bss_count,
             bss,
@@ -476,7 +543,7 @@ mod tests {
 
     #[test]
     fn iovar_and_command_payload_encoding() {
-        let mut buf = [0u8; 128];
+        let mut buf = [0u8; 256];
 
         let n = encode_iovar_get("cur_etheraddr", &mut buf).unwrap();
         assert_eq!(&buf[..n], b"cur_etheraddr\0");
@@ -504,10 +571,29 @@ mod tests {
         assert_eq!(&buf[..5], b"join\0");
         assert_eq!(read_u32_le(&buf, 5).unwrap(), 6);
         assert_eq!(&buf[9..15], b"MyWifi");
-        assert_eq!(&buf[5 + 52..5 + 58], &[1, 2, 3, 4, 5, 6]);
-        assert_eq!(read_u32_le(&buf, 5 + 60).unwrap(), 1);
-        assert_eq!(read_u16_le(&buf, 5 + 64).unwrap(), 0x1006);
-        assert_eq!(n, 5 + 66);
+        assert_eq!(buf[5 + 36], 0xFF); // scan_type = -1
+        assert_eq!(&buf[5 + 52..5 + 56], &(-1i32).to_le_bytes()); // home_time = -1
+        assert_eq!(&buf[5 + 56..5 + 62], &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(read_u32_le(&buf, 5 + 62).unwrap(), 1);
+        assert_eq!(read_u16_le(&buf, 5 + 66).unwrap(), 0x1006);
+        assert_eq!(n, 5 + 70);
+
+        // Without a chanspec the chanspec_list is omitted (68-byte payload).
+        let n = encode_join_iovar(b"MyWifi", [1, 2, 3, 4, 5, 6], 0, &mut buf).unwrap();
+        assert_eq!(n, 5 + 68);
+        assert_eq!(read_u32_le(&buf, 5 + 62).unwrap(), 0);
+
+        // The firmware-supplicant PMK record: 64 hex characters with the passphrase flag.
+        let pmk = [0xA3_u8, 0x0B]; // 2 bytes only here for the shape check
+        let mut pmk32 = [0u8; 32];
+        pmk32[..2].copy_from_slice(&pmk);
+        let n = encode_wsec_pmk_hex(&pmk32, &mut buf).unwrap();
+        assert_eq!(n, 132);
+        assert_eq!(&buf[..2], &64u16.to_le_bytes());
+        assert_eq!(&buf[2..4], &1u16.to_le_bytes());
+        assert_eq!(&buf[4..8], b"a30b");
+        assert_eq!(&buf[66..68], b"00");
+        assert_eq!(&buf[68..132], &[0u8; 64]);
 
         let n = encode_escan_iovar(
             42,
