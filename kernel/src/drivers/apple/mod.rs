@@ -9,6 +9,7 @@ pub mod buttons;
 pub mod cpufreq;
 pub mod d2186_gpio;
 pub mod dart;
+pub mod display_pipe;
 pub mod dwc2;
 pub mod i2c;
 pub mod max98721;

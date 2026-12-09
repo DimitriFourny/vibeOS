@@ -523,7 +523,12 @@ pub fn init() {
         );
     }
     if get().is_none() && wanted("simplefb") {
-        super::lfb::probe_simplefb();
+        if bootargs::value("pageflip") == Some("on") {
+            super::apple::display_pipe::probe()
+        }
+        if get().is_none() {
+            super::lfb::probe_simplefb();
+        }
     }
     if get().is_none() && wanted("ramfb") {
         super::lfb::probe_ramfb();
