@@ -467,7 +467,7 @@ fn about(b: &mut Builder<'_, Msg>) -> WidgetId {
                         b.column().spacing(2).fill().children(|b| {
                             b.title("vibeOS");
                             b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
+                                "Version {} \u{b7} arm64",
                                 env!("CARGO_PKG_VERSION")
                             ));
                         });

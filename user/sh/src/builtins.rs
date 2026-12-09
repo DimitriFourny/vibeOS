@@ -224,7 +224,7 @@ impl Shell {
                     let cpus = sysinfo::system().map_or(1, |s| s.cpu_count);
                     out!(
                         self,
-                        "vibeOS {} arm64 QEMU virt ({} CPU{})\n",
+                        "vibeOS {} arm64 ({} CPU{})\n",
                         env!("CARGO_PKG_VERSION"),
                         cpus,
                         if cpus == 1 { "" } else { "s" }
