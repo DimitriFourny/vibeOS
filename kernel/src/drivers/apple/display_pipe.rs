@@ -61,6 +61,14 @@ pub fn probe() {
     }
 }
 
+fn find_dart_phandle(node: &dtb::Node<'_>) -> Option<u32> {
+    node.prop_u32("iommus").or_else(|| {
+        node.children()
+            .find(|c| c.name() == "scanout")
+            .and_then(|c| c.prop_u32("iommus"))
+    })
+}
+
 fn try_probe() -> Result<(), &'static str> {
     let fdt = dtb::get();
     let display = fdt
@@ -81,22 +89,23 @@ fn try_probe() -> Result<(), &'static str> {
         .reg()
         .next()
         .ok_or("display-pipe has no register range")?;
-    if len < 0x1100 {
+    if len < 0x4040 {
         return Err("display-pipe register range is too small");
     }
     let regs =
         mm::ioremap(pa as usize, len as usize).map_err(|_| "cannot map display-pipe registers")?;
     let format = regs.read32(PIPE0_FORMAT);
-    if (format != 0x052e4001 && format != 0x053e4001)
-        || regs.read32(PIPE0_STRIDE) != simple.mode.stride
-    {
+    let stride = regs.read32(PIPE0_STRIDE);
+    if (format != 0x052e4001 && format != 0x053e4001) || stride != simple.mode.stride {
+        warn!(
+            "apple-display-pipe: format={:#x} stride={} simple_stride={}",
+            format, stride, simple.mode.stride
+        );
         return Err("pipe0 format or stride differs from firmware mode");
     }
     let irq_spec = node.interrupts().next();
     let spec = irq_spec.ok_or("display-pipe has no interrupt")?;
-    let dart_phandle = node
-        .prop_u32("iommus")
-        .ok_or("display-pipe has no DART reference")?;
+    let dart_phandle = find_dart_phandle(&node).ok_or("display-pipe has no DART reference")?;
     let dart_node = fdt
         .find_phandle(dart_phandle)
         .ok_or("display-pipe DART phandle is unresolved")?;
@@ -111,7 +120,9 @@ fn try_probe() -> Result<(), &'static str> {
         .ok_or("display DART has no register range")?;
     let dart_regs = mm::ioremap(dart_pa as usize, (dart_len as usize).max(0x1000))
         .map_err(|_| "cannot map display DART registers")?;
-    if dart_regs.read32(DART_TCR) & 0x80 != 0 {
+    let tcr = dart_regs.read32(DART_TCR);
+    if tcr & 0x80 != 0 {
+        warn!("apple-display-pipe: dart_tcr={:#x}", tcr);
         return Err("display DART stream is translated; refusing unverified mapping");
     }
     let bytes = simple.mode.stride as u64 * simple.mode.height as u64;
@@ -382,3 +393,37 @@ impl DisplayDevice for Pipe {
         self.observer.set(o);
     }
 }
+
+#[cfg(feature = "selftest")]
+crate::ktest!(
+    fn apple_display_pipe_finds_scanout_dart_phandle() {
+        use vibe_fdt::tree::{Tree, cells};
+
+        // Orchard layout: `iommus` lives on the `scanout` child node.
+        let mut orchard = Tree::new();
+        let disp = orchard.root.child_or_insert("display-controller@206200000");
+        disp.set_prop("compatible", b"apple,t7000-display-pipe\0");
+        let scanout = disp.child_or_insert("scanout");
+        scanout.set_prop("iommus", &cells(&[42, 0, 42, 1]));
+        let blob_orchard = orchard.to_blob();
+        let fdt_orchard = vibe_fdt::Fdt::new(&blob_orchard).unwrap();
+        let node_orchard = fdt_orchard
+            .find_compatible("apple,t7000-display-pipe")
+            .next()
+            .unwrap();
+        assert_eq!(find_dart_phandle(&node_orchard), Some(42));
+
+        // Legacy layout: `iommus` directly on the display-pipe node.
+        let mut legacy = Tree::new();
+        let disp = legacy.root.child_or_insert("display-controller@206200000");
+        disp.set_prop("compatible", b"apple,t7000-display-pipe\0");
+        disp.set_prop("iommus", &cells(&[7, 0]));
+        let blob_legacy = legacy.to_blob();
+        let fdt_legacy = vibe_fdt::Fdt::new(&blob_legacy).unwrap();
+        let node_legacy = fdt_legacy
+            .find_compatible("apple,t7000-display-pipe")
+            .next()
+            .unwrap();
+        assert_eq!(find_dart_phandle(&node_legacy), Some(7));
+    }
+);
