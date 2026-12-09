@@ -149,7 +149,7 @@ options:
                         The disk image FILE then holds the key in clear (run only)
   --agent-origin URL    run, with --agent-key: send that key only to this https://host[:port]
                         instead of the provider's own API
-  --timeout SECS        kill QEMU after SECS (test default 120, 240 with software emulation)
+  --timeout SECS        kill QEMU after SECS (test default 120, 900 with software emulation)
   --qemu-log FILE       TCG: log interrupts and guest errors to FILE
   -- ARGS...            extra raw QEMU arguments
 ";
@@ -757,9 +757,9 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         fs.sync().map_err(|e| e.to_string())?;
     }
     cfg.drives.splice(0..0, drives);
-    // The limit only bounds a hung guest: generous, since the suite alone takes about 60 s under
+    // The limit only bounds a hung guest: generous, since the full suite takes ~350-580 s under
     // software emulation (and several times its usual time with tens of GiB of RAM to set up).
-    let default_secs = if cfg.accel == Accel::Tcg { 240 } else { 120 };
+    let default_secs = if cfg.accel == Accel::Tcg { 900 } else { 120 };
     let timeout = Duration::from_secs(o.timeout.unwrap_or(default_secs));
     eprintln!(
         "xtask: testing with {:?}, {} CPU(s), GICv{}, timeout {}s",
