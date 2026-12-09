@@ -5,6 +5,7 @@
 pub mod audio_probe;
 pub mod backlight;
 pub mod brcmfmac;
+pub mod bt;
 pub mod buttons;
 pub mod cpufreq;
 pub mod d2186_gpio;
@@ -19,6 +20,7 @@ pub mod pinctrl;
 pub mod pmgr;
 pub mod pmic_rtc;
 pub mod rng;
+pub mod s5l_uart;
 pub mod sio;
 pub mod sn2400;
 pub mod spi;
@@ -58,4 +60,5 @@ pub fn init_late() {
     sio::init();
     mca::init();
     brcmfmac::init_late();
+    bt::init();
 }

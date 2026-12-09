@@ -454,6 +454,7 @@ version = "0.1.0"
 dependencies = [
  "vibe-abi",
  "vibe-brcm",
+ "vibe-bt",
  "vibe-crypto",
  "vibe-fdt",
  "vibe-fs",
