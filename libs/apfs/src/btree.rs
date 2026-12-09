@@ -348,6 +348,26 @@ impl BTreeNode {
         }
         Ok(best)
     }
+
+    /// Binary search for the smallest index `i` in `0..=nkeys` with `cmp(key[i]) != Ordering::Less`
+    /// (i.e. the first key `>= target`, or `nkeys` if all keys are `< target`).
+    pub fn first_ge<F>(&self, mut cmp: F) -> Result<usize>
+    where
+        F: FnMut(&[u8]) -> Result<Ordering>,
+    {
+        let mut lo = 0usize;
+        let mut hi = self.nkeys;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (k, _) = self.entry(mid)?;
+            if cmp(k)? == Ordering::Less {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
+    }
 }
 
 /// Object Map physical header (`omap_phys_t`).
@@ -609,20 +629,15 @@ impl<'a, R: NodeReader + ?Sized> BTreeCursor<'a, R> {
 
             if node.level() == 0 {
                 // Find first index i with key[i] >= target (i.e. cmp(key[i]) != Less).
-                let idx = match node.lower_bound_le(&mut cmp)? {
-                    None => 0,
-                    Some(i) => {
-                        let (k, _) = node.entry(i)?;
-                        if cmp(k)? == Ordering::Equal { i } else { i + 1 }
-                    }
-                };
+                let idx = node.first_ge(&mut cmp)?;
                 cursor.stack.push((node, idx));
                 cursor.normalize()?;
                 return Ok(cursor);
             }
 
-            // Internal node: descend largest i with key[i] <= target (or 0 if target < key[0]).
-            let idx = node.lower_bound_le(&mut cmp)?.unwrap_or(0);
+            // Internal node: descend into the last child whose separator < target (or 0 if
+            // separator[0] >= target), so preceding equal-prefix entries are not skipped.
+            let idx = node.first_ge(&mut cmp)?.saturating_sub(1);
             let child_oid = node.child_oid(idx)?;
             cursor.stack.push((node, idx));
             cur_oid = child_oid;
