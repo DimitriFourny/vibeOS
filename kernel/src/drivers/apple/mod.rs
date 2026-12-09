@@ -11,6 +11,7 @@ pub mod buttons;
 pub mod cpufreq;
 pub mod d2186_gpio;
 pub mod dart;
+pub mod drv2604;
 pub mod dwc2;
 pub mod i2c;
 pub mod max98721;
@@ -44,6 +45,7 @@ pub fn init_early() {
     i2c::init();
     pmic_rtc::init();
     sn2400::init();
+    drv2604::init();
     spi::init();
     dwc2::init();
     let wifi_requested = brcmfmac::requested();

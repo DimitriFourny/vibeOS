@@ -173,6 +173,7 @@ fn poll_thread() {
                                 super::backlight::toggle_sleep();
                                 super::backlight::suppress_until_release(id, k.code);
                             } // KEY_POWER
+                            0xac => super::drv2604::on_home_press(), // KEY_HOMEPAGE
                             _ => {}
                         }
                     }
