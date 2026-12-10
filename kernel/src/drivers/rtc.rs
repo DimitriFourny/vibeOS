@@ -10,7 +10,7 @@
 
 use crate::mm::mmio::MmioRegion;
 use crate::sync::{Once, SpinLock};
-use crate::{dtb, info, mm, time, warn};
+use crate::{bootargs, dtb, info, mm, time, warn};
 
 const RTCDR: usize = 0x000;
 const RTCCR: usize = 0x00c;
@@ -19,18 +19,31 @@ const PERIPH_ID0: usize = 0xfe0;
 const NS: i64 = 1_000_000_000;
 
 struct Rtc {
-    regs: MmioRegion,
+    regs: Option<MmioRegion>,
     /// Wall-clock ns minus monotonic ns.
     offset: SpinLock<i64>,
 }
 
 static RTC: Once<Rtc> = Once::new();
 
-/// `LATE_INIT` stage: finds and maps the PL031.
+/// `LATE_INIT` stage: finds and maps the PL031, or seeds wall-clock time from `wall=<secs>`.
 pub fn init() {
     let fdt = dtb::get();
     let Some(node) = fdt.find_compatible("arm,pl031").next() else {
-        info!("rtc: no PL031, wall clock unavailable");
+        if let Some(secs) = bootargs::value("wall").and_then(|v| v.parse::<u64>().ok()) {
+            let mono = time::now_ns() as i64;
+            let _ = RTC.set(Rtc {
+                regs: None,
+                offset: SpinLock::new(secs as i64 * NS - mono),
+            });
+            let (y, mo, d, h, mi, s) = civil(secs);
+            info!(
+                "rtc: seeded from bootargs wall={}, {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                secs, y, mo, d, h, mi, s
+            );
+        } else {
+            info!("rtc: no PL031, wall clock unavailable");
+        }
         return;
     };
     let Some((pa, len)) = node.reg().next() else {
@@ -54,7 +67,7 @@ pub fn init() {
     let secs = regs.read32(RTCDR) as i64;
     let mono = time::now_ns() as i64;
     let _ = RTC.set(Rtc {
-        regs,
+        regs: Some(regs),
         offset: SpinLock::new(secs * NS - mono),
     });
     let (y, mo, d, h, mi, s) = civil(secs as u64);
@@ -64,18 +77,50 @@ pub fn init() {
     );
 }
 
+/// Seeds the wall clock from an external RTC (e.g. Apple PMIC RTC) when neither
+/// PL031 nor `wall=` has already initialized it. Returns `false` if already set or
+/// if `wall_ns` overflows `i64`.
+pub fn seed_wall_ns(wall_ns: u64, source: &str) -> bool {
+    let Ok(wall_i64) = i64::try_from(wall_ns) else {
+        warn!("rtc: {} timestamp {} ns out of i64 range", source, wall_ns);
+        return false;
+    };
+    let mono = time::now_ns() as i64;
+    let Some(offset) = wall_i64.checked_sub(mono) else {
+        warn!("rtc: {} offset overflow", source);
+        return false;
+    };
+    if RTC
+        .set(Rtc {
+            regs: None,
+            offset: SpinLock::new(offset),
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let (y, mo, d, h, mi, s) = civil(wall_ns / NS as u64);
+    info!(
+        "rtc: seeded from {}, {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        source, y, mo, d, h, mi, s
+    );
+    true
+}
+
 /// Nanoseconds since the Unix epoch (UTC), or `None` without an RTC.
 pub fn wall_ns() -> Option<u64> {
     let r = RTC.get()?;
     let mut off = r.offset.lock();
     let mono = time::now_ns() as i64;
-    let lo = r.regs.read32(RTCDR) as i64 * NS;
-    let hi = lo + NS - 1;
-    let est = mono + *off;
-    if est < lo {
-        *off = lo - mono;
-    } else if est > hi {
-        *off = hi - mono;
+    if let Some(regs) = r.regs {
+        let lo = regs.read32(RTCDR) as i64 * NS;
+        let hi = lo + NS - 1;
+        let est = mono + *off;
+        if est < lo {
+            *off = lo - mono;
+        } else if est > hi {
+            *off = hi - mono;
+        }
     }
     Some((mono + *off) as u64)
 }

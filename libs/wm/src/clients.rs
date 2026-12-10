@@ -301,8 +301,13 @@ impl Engine {
         };
         let want = w.clamp_content(Size::new(dim(s[0]), dim(s[1])));
         let frame = self.place(want, kind, parent, flags.has(WindowFlags::CENTERED));
-        w.frame = frame;
         w.restore = frame;
+        if self.phone_mode && kind == WindowKind::Normal {
+            w.mode = Mode::Maximized;
+            w.frame = self.work_area();
+        } else {
+            w.frame = frame;
+        }
         // Insert below utilities (it is raised properly when mapped).
         let pos = self.wins.iter().position(|x| x.kind == WindowKind::Utility).unwrap_or(self.wins.len());
         self.wins.insert(pos, w);

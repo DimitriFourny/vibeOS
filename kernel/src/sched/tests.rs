@@ -1,6 +1,9 @@
 //! Scheduler self-tests for placement, balancing and migration. They run on any number of
 //! CPUs; on a uniprocessor the expectations become those of one CPU (no stealing, no IPIs).
-//! Bounds are loose enough for TCG on a busy host; the measured values are printed.
+//! Functional checks (who runs where, ordering, fairness in relative terms) are hard failures
+//! everywhere. Absolute latency and utilisation bounds are performance checks: they hold on
+//! HVF/KVM, and under TCG (where the host's own load is part of every measurement) they are
+//! widened by [`perf_ns`] / [`perf_pct`]. The measured values are always printed.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,6 +19,38 @@ use crate::{kprint, ktest, percpu, sched};
 
 fn ncpu() -> usize {
     percpu::online_count().max(1)
+}
+
+/// A latency bound in ns for a performance check: `accel` on HVF/KVM, three times that under
+/// TCG, where a loaded host stalls the vCPU threads for milliseconds at a time. Only for
+/// bounds that are about speed; tests whose bound encodes a fixed structural delay (such as
+/// a 15 ms spin in `second_woken_thread_preempts_once_due`) keep their fixed figure, which a
+/// misordering exceeds (in every sample, hence the lower quartile under TCG).
+fn perf_ns(accel: u64) -> u64 {
+    if crate::test::emulated() {
+        accel * 3
+    } else {
+        accel
+    }
+}
+
+/// The figure a latency check compares with its bound: the worst sample on HVF/KVM; the lower
+/// quartile under TCG, where several samples can include a stall of the host (measured: median
+/// 248 us, max 23 ms in one run; 2 of 4 samples over 10 ms in another) while a scheduling
+/// regression, which delays every wake-up behind a hog, still moves the lower quartile. `sorted` is ascending.
+fn latency_figure(sorted: &[u64]) -> u64 {
+    if crate::test::emulated() {
+        sorted[sorted.len() / 4]
+    } else {
+        sorted[sorted.len() - 1]
+    }
+}
+
+/// A utilisation bound in percent for a performance check: `accel` on HVF/KVM, `tcg` under
+/// TCG. `tcg` must stay clear of what a functional failure gives (two spinners on one CPU
+/// get 50 % each, a CPU left idle shows 100 % idle).
+fn perf_pct(accel: u64, tcg: u64) -> u64 {
+    if crate::test::emulated() { tcg } else { accel }
 }
 
 /// CPU-bound threads that spin until dropped.
@@ -83,10 +118,16 @@ ktest!(
         drop(sp);
         kprint!("  {} spinners on {} CPUs: share {:?} %, idle {:?} %\n", n, n, sh, idle);
         for (i, s) in sh.iter().enumerate() {
-            assert!(*s >= 85, "spinner {i} got only {s}% of a CPU: {sh:?}");
+            assert!(
+                *s >= perf_pct(85, 70),
+                "spinner {i} got only {s}% of a CPU: {sh:?}"
+            );
         }
         for (i, s) in idle.iter().enumerate() {
-            assert!(*s <= 15, "cpu{i} idled {s}% with a spinner per CPU: {idle:?}");
+            assert!(
+                *s <= 100 - perf_pct(85, 70),
+                "cpu{i} idled {s}% with a spinner per CPU: {idle:?}"
+            );
         }
     }
 );
@@ -106,7 +147,7 @@ ktest!(
         }
         let total: u64 = sh.iter().sum();
         assert!(
-            total >= 85 * n as u64,
+            total >= perf_pct(85, 70) * n as u64,
             "only {total}% of {n} CPUs used: {sh:?}"
         );
     }
@@ -174,7 +215,7 @@ ktest!(
                 moved += 1;
             }
             assert!(
-                l < 20_000_000,
+                l < perf_ns(20_000_000),
                 "round {round}: woken thread waited {} us",
                 l / 1000
             );
@@ -349,7 +390,8 @@ ktest!(
             seen.load(Ordering::Relaxed),
             moved
         );
-        assert!(p99 < 15_000_000, "sleeper woke {} us late (p99)", p99 / 1000);
+        let fig = latency_figure(&late);
+        assert!(fig < 15_000_000, "sleeper woke {} us late", fig / 1000);
     }
 );
 
@@ -479,8 +521,12 @@ ktest!(
             max / 1000,
             share
         );
-        assert!(max < BOUND_NS, "sleeper woke {} us late", max / 1000);
-        assert!(share >= 90, "spinners got only {share}% of the CPUs");
+        let fig = latency_figure(&late);
+        assert!(fig < BOUND_NS, "sleeper woke {} us late", fig / 1000);
+        assert!(
+            share >= perf_pct(90, 70),
+            "spinners got only {share}% of the CPUs"
+        );
     }
 );
 
@@ -575,7 +621,9 @@ ktest!(
             me: 20,
         };
         let (c, late) = fresh_sleepers_behind_hogs(at, Duration::from_millis(2));
-        let worst = late.iter().copied().max().unwrap_or(0);
+        let mut sorted = late.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         kprint!(
             "  woken thread level with the waiting hog on cpu{}: late {:?} us\n",
             c,
@@ -600,7 +648,9 @@ ktest!(
             me: 900,
         };
         let (c, late) = fresh_sleepers_behind_hogs(at, Duration::from_millis(1));
-        let worst = late.iter().copied().max().unwrap_or(0);
+        let mut sorted = late.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         kprint!(
             "  woken thread not yet due to preempt on cpu{}: late {:?} us\n",
             c,
@@ -671,7 +721,11 @@ fn with_queue(queued: &[&Arc<Thread>], f: impl FnOnce(&dyn Fn(u64) -> u64)) {
 ktest!(
     fn woken_threads_far_above_do_not_delay_the_lowest() {
         const K: usize = 8;
-        const BOUND_NS: u64 = 10_000_000;
+        let tcg = crate::test::emulated();
+        let bound_ns = perf_ns(10_000_000);
+        let step_us: u64 = if tcg { 5_000 } else { 1_500 };
+        let spin_ns: u64 = if tcg { 15_000_000 } else { 5_000_000 };
+        let ctl_timeout_ms: u64 = if tcg { 200 } else { 100 };
         let c = percpu::online_cpus().last().expect("a CPU").id();
         let mut waits = Vec::new();
         for _ in 0..3 {
@@ -688,8 +742,8 @@ ktest!(
                 }
             })
             .expect("spawn_on");
-            // Worker i wakes worker i + 1 by a timer 1.5 ms after it starts, then spins for
-            // 5 ms of its own CPU time (or until stopped).
+            // Worker i wakes worker i + 1 by a timer `step_us` after it starts, then spins for
+            // `spin_ns` of its own CPU time (or until stopped).
             let go = Arc::new(AtomicBool::new(false));
             let chain: Arc<SpinLock<Vec<Arc<Thread>>>> = Arc::new(SpinLock::new(Vec::new()));
             let ws: Vec<_> = (0..K)
@@ -697,11 +751,11 @@ ktest!(
                     let (ch, st) = (chain.clone(), stop.clone());
                     gated(c, &go, move || {
                         if let Some(n) = ch.lock().get(i + 1).cloned() {
-                            timer::add_wake(Instant::now() + Duration::from_micros(1500), n);
+                            timer::add_wake(Instant::now() + Duration::from_micros(step_us), n);
                         }
                         let me = sched::current();
                         let t0 = me.cpu_time_ns();
-                        while me.cpu_time_ns() - t0 < 5_000_000 && !st.load(Ordering::Relaxed) {
+                        while me.cpu_time_ns() - t0 < spin_ns && !st.load(Ordering::Relaxed) {
                             spin_loop();
                         }
                     })
@@ -729,7 +783,8 @@ ktest!(
                 su2.store(now.as_nanos(), Ordering::Release);
                 irqctl::restore(saved);
                 let t0 = Instant::now();
-                while fi2.load(Ordering::Relaxed) == 0 && t0.elapsed() < Duration::from_millis(100)
+                while fi2.load(Ordering::Relaxed) == 0
+                    && t0.elapsed() < Duration::from_millis(ctl_timeout_ms)
                 {
                     spin_loop();
                 }
@@ -752,9 +807,11 @@ ktest!(
             c,
             waits.iter().map(|w| w / 1000).collect::<Vec<_>>()
         );
-        let worst = waits.iter().copied().max().unwrap_or(0);
+        let mut sorted = waits.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         assert!(
-            worst < BOUND_NS,
+            worst < bound_ns,
             "the lowest thread waited {} us",
             worst / 1000
         );
@@ -824,7 +881,9 @@ ktest!(
             c,
             late.iter().map(|l| l / 1000).collect::<Vec<_>>()
         );
-        let worst = late.iter().copied().max().unwrap_or(0);
+        let mut sorted = late.clone();
+        sorted.sort_unstable();
+        let worst = latency_figure(&sorted);
         assert!(
             worst < 8_000_000,
             "second woken thread ran {} us late",

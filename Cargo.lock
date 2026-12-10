@@ -23,6 +23,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcade"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-rt",
+ "vibe-ui",
+]
+
+[[package]]
+name = "browser"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-gfx",
+ "vibe-html",
+ "vibe-rt",
+ "vibe-ui",
+ "web",
+]
+
+[[package]]
 name = "calc"
 version = "0.1.0"
 dependencies = [
@@ -175,6 +197,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "irqtop"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
 name = "monitor"
 version = "0.1.0"
 dependencies = [
@@ -229,6 +258,13 @@ dependencies = [
 
 [[package]]
 name = "sh"
+version = "0.1.0"
+dependencies = [
+ "vibe-rt",
+]
+
+[[package]]
+name = "snap"
 version = "0.1.0"
 dependencies = [
  "vibe-rt",
@@ -343,6 +379,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vibe-apfs"
+version = "0.1.0"
+
+[[package]]
 name = "vibe-app"
 version = "0.1.0"
 dependencies = [
@@ -358,6 +398,21 @@ version = "0.1.0"
 dependencies = [
  "vibe-flate",
 ]
+
+[[package]]
+name = "vibe-audio"
+version = "0.1.0"
+
+[[package]]
+name = "vibe-brcm"
+version = "0.1.0"
+dependencies = [
+ "vibe-crypto",
+]
+
+[[package]]
+name = "vibe-bt"
+version = "0.1.0"
 
 [[package]]
 name = "vibe-crypto"
@@ -409,6 +464,8 @@ name = "vibe-kernel"
 version = "0.1.0"
 dependencies = [
  "vibe-abi",
+ "vibe-brcm",
+ "vibe-bt",
  "vibe-crypto",
  "vibe-fdt",
  "vibe-fs",
@@ -476,6 +533,17 @@ version = "0.1.0"
 dependencies = [
  "vibe-gfx",
  "vibe-proto",
+ "vibe-ui",
+]
+
+[[package]]
+name = "viewer"
+version = "0.1.0"
+dependencies = [
+ "vibe-app",
+ "vibe-flate",
+ "vibe-gfx",
+ "vibe-rt",
  "vibe-ui",
 ]
 

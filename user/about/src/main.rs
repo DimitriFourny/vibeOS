@@ -79,7 +79,7 @@ impl About {
                         b.column().spacing(2).fill().children(|b| {
                             b.title("vibeOS");
                             b.caption(&format!(
-                                "Version {} \u{b7} arm64 \u{b7} QEMU virt",
+                                "Version {} \u{b7} arm64",
                                 env!("CARGO_PKG_VERSION")
                             ));
                         });
@@ -150,7 +150,7 @@ impl About {
     fn summary(&self) -> String {
         let s = sysinfo::system().ok();
         format!(
-            "vibeOS {} (arm64, QEMU virt)\nCPUs: {}\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
+            "vibeOS {} (arm64)\nCPUs: {}\nMemory: {} MiB\nUptime: {}\nCommand line: {}\n",
             env!("CARGO_PKG_VERSION"),
             self.cpus,
             s.map_or(0, |s| mib(s.total_ram)),

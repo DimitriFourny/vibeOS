@@ -17,8 +17,11 @@
 //!   block counter incremented modulo 2^32 (GCM's `inc32`), four counter blocks per batch, the
 //!   keystream XORed into the data (BearSSL's `br_aes_ct64_ctr_run`).
 //!
-//! There is no decryption: GCM (the only mode this crate builds on AES) needs only the
-//! forward cipher.
+//! Decryption (`decrypt_block`, FIPS 197 `InvCipher`) exists for the AES Key Wrap of
+//! [`aes_kw`] (WPA2's group key); GCM, the mode this crate builds on, needs only the forward
+//! cipher. The inverse path mirrors the encryption one (BearSSL's `aes_ct64_dec.c`: the
+//! inverse S-box is the forward circuit between two fixed XOR tweaks, no second circuit and
+//! no table).
 //!
 //! The expanded key (`AesKey`, about 1 KB) is built in place (`set_key` writes the round keys
 //! into the key object, its temporaries are erased), so a key keyed where it lives has no
@@ -35,13 +38,70 @@
 //! slices; loads and stores use addresses computed from those counters only; no
 //! `ldrb`-from-computed-index (table lookup) exists in any of them.
 //!
-//! Throughput (host, release): see `tests/bench.rs`. A hardware AES path (ARMv8 Crypto
-//! Extensions) is a later round; it would replace this module's core, not its API.
+//! Throughput (host, release): see `tests/bench.rs`.
+//!
+//! ## ARMv8 Crypto Extensions (opt-in)
+//! A key made with [`Features::arm_aes`] stores the plain FIPS 197 round keys (16 bytes per
+//! round, in the same array) instead of the bitsliced ones and encrypts with `AESE`/`AESMC`
+//! (counter mode and single blocks). The key schedule still runs through the bitsliced
+//! `sub_word`, so the key expansion stays table free. The hardware instructions have
+//! data-independent timing and the path has no branch or index that depends on key or data:
+//! the round count and the lengths are public. Without caller-asserted [`Features`] (and on
+//! every target without NEON) only the software path exists. This module does no hardware
+//! discovery. The hardware code is compiled only when NEON is a target feature, because
+//! the kernel's soft-float target cannot enable it.
 
 use crate::zeroize::Zeroize;
 
 /// Round keys of AES-256, the larger case: 15 rounds keys of 8 words.
 const SK_WORDS: usize = 8 * 15;
+
+/// Caller-supplied CPU capabilities for AES and GHASH. The default uses software on every
+/// architecture. Keep this value in platform configuration and pass it when keying.
+#[derive(Clone, Copy, Default)]
+pub struct Features {
+    aes: bool,
+    pmull: bool,
+}
+
+impl Features {
+    /// Select the portable constant-time software implementation explicitly.
+    pub const SOFTWARE: Self = Self {
+        aes: false,
+        pmull: false,
+    };
+
+    /// Assert that the ARMv8 AES instructions and NEON are available (GHASH stays software).
+    ///
+    /// # Safety
+    /// The caller must establish that AES and NEON are supported and enabled wherever a key
+    /// made with this value can execute, including after migration. Kernel callers must also
+    /// arrange SIMD register ownership and preservation.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub const unsafe fn arm_aes() -> Self {
+        Self {
+            aes: true,
+            pmull: false,
+        }
+    }
+
+    /// Assert that the ARMv8 AES and 64-bit `PMULL` instructions and NEON are available.
+    ///
+    /// # Safety
+    /// As [`arm_aes`](Self::arm_aes), and the 64x64 -> 128 bit polynomial multiply
+    /// (`FEAT_PMULL`) must be supported too.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub const unsafe fn arm_aes_pmull() -> Self {
+        Self {
+            aes: true,
+            pmull: true,
+        }
+    }
+
+    pub(crate) const fn pmull(self) -> bool {
+        self.pmull
+    }
+}
 
 /// BearSSL `br_aes_ct64_bitslice_Sbox`: the Boyar–Peralta circuit on 8 bit-planes.
 #[inline(always)]
@@ -295,6 +355,91 @@ fn mix_columns(q: &mut [u64; 8]) {
     q[7] = q6 ^ r6 ^ r7 ^ rotr32(q7 ^ r7);
 }
 
+/// BearSSL `br_aes_ct64_bitslice_invSbox`: the inverse S-box is the forward circuit between
+/// two fixed XOR tweaks (the AES affine map's constant folded into them), so no second
+/// circuit and no table lookup exists.
+#[inline(always)]
+fn inv_sbox(q: &mut [u64; 8]) {
+    let (q0, q1, q2, q3, q4, q5, q6, q7) = (!q[0], !q[1], q[2], q[3], q[4], !q[5], !q[6], q[7]);
+    q[7] = q1 ^ q4 ^ q6;
+    q[6] = q0 ^ q3 ^ q5;
+    q[5] = q7 ^ q2 ^ q4;
+    q[4] = q6 ^ q1 ^ q3;
+    q[3] = q5 ^ q0 ^ q2;
+    q[2] = q4 ^ q7 ^ q1;
+    q[1] = q3 ^ q6 ^ q0;
+    q[0] = q2 ^ q5 ^ q7;
+
+    sbox(q);
+
+    let (q0, q1, q2, q3, q4, q5, q6, q7) = (!q[0], !q[1], q[2], q[3], q[4], !q[5], !q[6], q[7]);
+    q[7] = q1 ^ q4 ^ q6;
+    q[6] = q0 ^ q3 ^ q5;
+    q[5] = q7 ^ q2 ^ q4;
+    q[4] = q6 ^ q1 ^ q3;
+    q[3] = q5 ^ q0 ^ q2;
+    q[2] = q4 ^ q7 ^ q1;
+    q[1] = q3 ^ q6 ^ q0;
+    q[0] = q2 ^ q5 ^ q7;
+}
+
+/// BearSSL `inv_shift_rows`: the inverse of [`shift_rows`].
+#[inline(always)]
+fn inv_shift_rows(q: &mut [u64; 8]) {
+    for x in q.iter_mut() {
+        let v = *x;
+        *x = (v & 0x0000_0000_0000_FFFF)
+            | ((v & 0x0000_0000_0FFF_0000) << 4)
+            | ((v & 0x0000_0000_F000_0000) >> 12)
+            | ((v & 0x0000_00FF_0000_0000) << 8)
+            | ((v & 0x0000_FF00_0000_0000) >> 8)
+            | ((v & 0x000F_0000_0000_0000) << 12)
+            | ((v & 0xFFF0_0000_0000_0000) >> 4);
+    }
+}
+
+/// BearSSL `inv_mix_columns`: the inverse of [`mix_columns`] (matrix 0e 0b 0d 09 per column).
+#[inline(always)]
+fn inv_mix_columns(q: &mut [u64; 8]) {
+    let [q0, q1, q2, q3, q4, q5, q6, q7] = *q;
+    let r0 = q0.rotate_right(16);
+    let r1 = q1.rotate_right(16);
+    let r2 = q2.rotate_right(16);
+    let r3 = q3.rotate_right(16);
+    let r4 = q4.rotate_right(16);
+    let r5 = q5.rotate_right(16);
+    let r6 = q6.rotate_right(16);
+    let r7 = q7.rotate_right(16);
+    q[0] = q5 ^ q6 ^ q7 ^ r0 ^ r5 ^ r7 ^ rotr32(q0 ^ q5 ^ q6 ^ r0 ^ r5);
+    q[1] = q0 ^ q5 ^ r0 ^ r1 ^ r5 ^ r6 ^ r7 ^ rotr32(q1 ^ q5 ^ q7 ^ r1 ^ r5 ^ r6);
+    q[2] = q0 ^ q1 ^ q6 ^ r1 ^ r2 ^ r6 ^ r7 ^ rotr32(q0 ^ q2 ^ q6 ^ r2 ^ r6 ^ r7);
+    q[3] = q0
+        ^ q1
+        ^ q2
+        ^ q5
+        ^ q6
+        ^ r0
+        ^ r2
+        ^ r3
+        ^ r5
+        ^ rotr32(q0 ^ q1 ^ q3 ^ q5 ^ q6 ^ q7 ^ r0 ^ r3 ^ r5 ^ r7);
+    q[4] = q1
+        ^ q2
+        ^ q3
+        ^ q5
+        ^ r1
+        ^ r3
+        ^ r4
+        ^ r5
+        ^ r6
+        ^ r7
+        ^ rotr32(q1 ^ q2 ^ q4 ^ q5 ^ q7 ^ r1 ^ r4 ^ r5 ^ r6);
+    q[5] =
+        q2 ^ q3 ^ q4 ^ q6 ^ r2 ^ r4 ^ r5 ^ r6 ^ r7 ^ rotr32(q2 ^ q3 ^ q5 ^ q6 ^ r2 ^ r5 ^ r6 ^ r7);
+    q[6] = q3 ^ q4 ^ q5 ^ q7 ^ r3 ^ r5 ^ r6 ^ r7 ^ rotr32(q3 ^ q4 ^ q6 ^ q7 ^ r3 ^ r6 ^ r7);
+    q[7] = q4 ^ q5 ^ q6 ^ r4 ^ r6 ^ r7 ^ rotr32(q4 ^ q5 ^ q7 ^ r4 ^ r7);
+}
+
 /// FIPS 197 `SubWord` through the bitsliced S-box (BearSSL `sub_word`).
 fn sub_word(x: u32) -> u32 {
     let mut q = [0u64; 8];
@@ -312,8 +457,12 @@ const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x
 /// An expanded AES key (128 or 256 bits) in the bitsliced layout; the common core of
 /// [`Aes128`] and [`Aes256`].
 pub(crate) struct AesKey {
+    /// Bitsliced round keys, or (when `hw` is set) the plain round keys, 16 bytes each.
     sk: [u64; SK_WORDS],
     rounds: usize,
+    /// 1 when the round keys are in the hardware layout (a `usize` keeps the type free of
+    /// padding bytes). Set only by [`Features::arm_aes`] keys.
+    hw: usize,
 }
 
 impl AesKey {
@@ -323,6 +472,7 @@ impl AesKey {
         AesKey {
             sk: [0; SK_WORDS],
             rounds: 0,
+            hw: 0,
         }
     }
 
@@ -344,6 +494,12 @@ impl AesKey {
     /// bytes (callers pass fixed arrays). The temporaries are erased; the dead stack of this
     /// frame is the caller's to scrub (`aead::aes_gcm` does).
     pub(crate) fn set_key(&mut self, key: &[u8]) {
+        self.set_key_with(key, Features::SOFTWARE);
+    }
+
+    /// [`set_key`](Self::set_key) with the round keys laid out for the instructions `features`
+    /// asserts.
+    pub(crate) fn set_key_with(&mut self, key: &[u8], features: Features) {
         let nk = key.len() / 4;
         let rounds = nk + 6;
         let nkf = (rounds + 1) * 4;
@@ -372,6 +528,17 @@ impl AesKey {
 
         self.sk.zeroize();
         self.rounds = rounds;
+        self.hw = usize::from(features.aes);
+        if self.hw != 0 {
+            // Plain round keys: the key-schedule words in memory order (little endian).
+            for (r, words) in w[..nkf].as_chunks::<4>().0.iter().enumerate() {
+                self.sk[2 * r] = u64::from(words[0]) | (u64::from(words[1]) << 32);
+                self.sk[2 * r + 1] = u64::from(words[2]) | (u64::from(words[3]) << 32);
+            }
+            w.zeroize();
+            crate::zeroize::erasure_probe!(w);
+            return;
+        }
         let mut q = [0u64; 8];
         let mut comp = [0u64; 2];
         for (r, words) in w[..nkf].as_chunks::<4>().0.iter().enumerate() {
@@ -442,7 +609,42 @@ impl AesKey {
         q.zeroize();
     }
 
+    /// Decrypts the four blocks in `w` (4 little-endian words each) in place: FIPS 197
+    /// `InvCipher` (BearSSL `br_aes_ct64_bitslice_decrypt`), on the same expanded keys as
+    /// [`encrypt_words`](Self::encrypt_words).
+    #[inline(never)]
+    fn decrypt_words(&self, w: &mut [u32; 16]) {
+        let mut q = [0u64; 8];
+        for i in 0..4 {
+            (q[i], q[i + 4]) = interleave_in(&w[4 * i..4 * i + 4]);
+        }
+        ortho(&mut q);
+        add_round_key(&mut q, &self.sk[self.rounds * 8..self.rounds * 8 + 8]);
+        for u in (1..self.rounds).rev() {
+            inv_shift_rows(&mut q);
+            inv_sbox(&mut q);
+            add_round_key(&mut q, &self.sk[u * 8..u * 8 + 8]);
+            inv_mix_columns(&mut q);
+        }
+        inv_shift_rows(&mut q);
+        inv_sbox(&mut q);
+        add_round_key(&mut q, &self.sk[..8]);
+        ortho(&mut q);
+        for i in 0..4 {
+            interleave_out(&mut w[4 * i..4 * i + 4], q[i], q[i + 4]);
+        }
+        q.zeroize();
+    }
+
     pub(crate) fn encrypt_block(&self, block: &mut [u8; 16]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if self.hw != 0 {
+            // SAFETY: `hw` is set only by a key made with `Features::arm_aes*`, whose caller
+            // asserted AES and NEON; `sk` holds `rounds + 1` plain round keys (rounds is 10
+            // or 14, so at most 240 of the array's 960 bytes).
+            unsafe { arm::encrypt_block(&self.sk, self.rounds, block) };
+            return;
+        }
         let mut w = [0u32; 16];
         for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_le_bytes(*c);
@@ -454,11 +656,32 @@ impl AesKey {
         w.zeroize();
     }
 
+    pub(crate) fn decrypt_block(&self, block: &mut [u8; 16]) {
+        // Only software-keyed `AesKey`s decrypt (AES-KW): no public constructor keys a block
+        // cipher for the ARM instructions, so an AESD path would be code nothing runs or tests.
+        assert!(self.hw == 0, "AES decryption needs a software key schedule");
+        let mut w = [0u32; 16];
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_le_bytes(*c);
+        }
+        self.decrypt_words(&mut w);
+        for (i, c) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *c = w[i].to_le_bytes();
+        }
+        w.zeroize();
+    }
+
     /// Counter mode with a 96-bit IV and a 32-bit big-endian counter starting at `ctr`
     /// (incremented modulo 2^32, GCM's `inc32`): XORs the keystream into `data`. The caller
     /// bounds the length so the counter does not wrap within one message (GCM: at most
     /// 2^32 - 2 blocks after its first counter).
     pub(crate) fn ctr32_xor(&self, iv: &[u8; 12], ctr: u32, data: &mut [u8]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if self.hw != 0 {
+            // SAFETY: as in `encrypt_block`.
+            unsafe { arm::ctr32_xor(&self.sk, self.rounds, iv, ctr, data) };
+            return;
+        }
         let mut ivw = [0u32; 3];
         for (i, c) in iv.as_chunks::<4>().0.iter().enumerate() {
             ivw[i] = u32::from_le_bytes(*c);
@@ -486,6 +709,80 @@ impl AesKey {
     }
 }
 
+/// AESE/AESMC encryption over plain round keys.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod arm {
+    use super::SK_WORDS;
+    use crate::zeroize::Zeroize;
+    use core::arch::aarch64::*;
+
+    /// One block through `rounds` rounds. The loop bound is the public round count.
+    ///
+    /// # Safety
+    /// AES and NEON must be supported; `sk` holds `rounds + 1` round keys (`rounds` is 10
+    /// or 14).
+    #[inline]
+    #[target_feature(enable = "aes")]
+    unsafe fn encrypt_one(sk: &[u64; SK_WORDS], rounds: usize, block: uint8x16_t) -> uint8x16_t {
+        let rk = sk.as_ptr().cast::<u8>();
+        // SAFETY: every load reads 16 bytes at offset 16 * i with i <= rounds <= 14, inside
+        // the 960 byte array; `vld1q_u8` has no alignment requirement. The caller guarantees
+        // the instruction set.
+        unsafe {
+            let mut b = block;
+            for i in 0..rounds - 1 {
+                b = vaesmcq_u8(vaeseq_u8(b, vld1q_u8(rk.add(16 * i))));
+            }
+            b = vaeseq_u8(b, vld1q_u8(rk.add(16 * (rounds - 1))));
+            veorq_u8(b, vld1q_u8(rk.add(16 * rounds)))
+        }
+    }
+
+    /// # Safety
+    /// As [`encrypt_one`].
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn encrypt_block(sk: &[u64; SK_WORDS], rounds: usize, block: &mut [u8; 16]) {
+        // SAFETY: `block` is 16 bytes, loaded then stored; the caller guarantees the rest.
+        unsafe {
+            let b = encrypt_one(sk, rounds, vld1q_u8(block.as_ptr()));
+            vst1q_u8(block.as_mut_ptr(), b);
+        }
+    }
+
+    /// GCM counter mode, one block at a time: `IV || counter (big endian)`.
+    ///
+    /// # Safety
+    /// As [`encrypt_one`].
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ctr32_xor(
+        sk: &[u64; SK_WORDS],
+        rounds: usize,
+        iv: &[u8; 12],
+        ctr: u32,
+        data: &mut [u8],
+    ) {
+        let mut cb = [0u8; 16];
+        cb[..12].copy_from_slice(iv);
+        let mut ks = [0u8; 16];
+        let mut cc = ctr;
+        for chunk in data.chunks_mut(16) {
+            cb[12..].copy_from_slice(&cc.to_be_bytes());
+            // SAFETY: `cb` and `ks` are 16 bytes; the caller guarantees the instruction set.
+            unsafe {
+                let k = encrypt_one(sk, rounds, vld1q_u8(cb.as_ptr()));
+                vst1q_u8(ks.as_mut_ptr(), k);
+            }
+            // The length of the last chunk is public.
+            for (d, k) in chunk.iter_mut().zip(&ks) {
+                *d ^= k;
+            }
+            cc = cc.wrapping_add(1);
+        }
+        cb.zeroize();
+        ks.zeroize();
+    }
+}
+
 impl Drop for AesKey {
     fn drop(&mut self) {
         self.sk.zeroize();
@@ -510,6 +807,12 @@ impl Aes128 {
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         self.0.encrypt_block(block);
     }
+
+    /// Decrypts one block in place (FIPS 197 `InvCipher`), inverse of
+    /// [`encrypt_block`](Self::encrypt_block).
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        self.0.decrypt_block(block);
+    }
 }
 
 impl Aes256 {
@@ -522,6 +825,12 @@ impl Aes256 {
     /// Encrypts one block in place (FIPS 197 `Cipher`).
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         self.0.encrypt_block(block);
+    }
+
+    /// Decrypts one block in place (FIPS 197 `InvCipher`), inverse of
+    /// [`encrypt_block`](Self::encrypt_block).
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        self.0.decrypt_block(block);
     }
 }
 
@@ -674,5 +983,68 @@ mod tests {
             round_key(&k, 14),
             [0xfe4890d1, 0xe6188d0b, 0x046df344, 0x706c631e]
         );
+    }
+
+    /// The inverse S-box undoes the reference S-box on all 256 inputs, batched four blocks
+    /// at a time like `bitsliced_sbox_truth_table` (the batch runs 64 outputs of the
+    /// reference S-box through `inv_sbox` and expects the original bytes back).
+    #[test]
+    fn inv_sbox_undoes_sbox() {
+        for base in (0..256).step_by(64) {
+            let mut bytes = [0u8; 64];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (base + i) as u8;
+            }
+            let mut outputs = [0u8; 64];
+            for (j, b) in bytes.iter().enumerate() {
+                outputs[j] = sbox_reference(*b);
+            }
+            let mut w = [0u32; 16];
+            for (i, c) in outputs.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_le_bytes(*c);
+            }
+            let mut q = [0u64; 8];
+            for i in 0..4 {
+                (q[i], q[i + 4]) = interleave_in(&w[4 * i..4 * i + 4]);
+            }
+            ortho(&mut q);
+            inv_sbox(&mut q);
+            ortho(&mut q);
+            for i in 0..4 {
+                interleave_out(&mut w[4 * i..4 * i + 4], q[i], q[i + 4]);
+            }
+            for (i, x) in w.iter().enumerate() {
+                for (j, b) in x.to_le_bytes().iter().enumerate() {
+                    assert_eq!(*b, bytes[4 * i + j], "S^-1(S({:#04x}))", bytes[4 * i + j]);
+                }
+            }
+        }
+    }
+
+    /// encrypt_block then decrypt_block is the identity, both key sizes (the RFC 3394
+    /// vectors in `tests/w01_wpa.rs` are the full inverse cipher's known answers).
+    #[test]
+    fn block_round_trip() {
+        for k in 0..4u8 {
+            let mut key = [0u8; 16];
+            key.fill(k);
+            let aes = Aes128::new(&key);
+            let mut block = [0u8; 16];
+            block[..8].fill(k);
+            let plain = block;
+            aes.encrypt_block(&mut block);
+            assert_ne!(block, plain);
+            aes.decrypt_block(&mut block);
+            assert_eq!(block, plain);
+
+            let mut key = [0u8; 32];
+            key[..16].fill(k);
+            key[16..].fill(k.wrapping_add(1));
+            let aes = Aes256::new(&key);
+            let mut block = plain;
+            aes.encrypt_block(&mut block);
+            aes.decrypt_block(&mut block);
+            assert_eq!(block, plain);
+        }
     }
 }

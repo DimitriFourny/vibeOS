@@ -2,12 +2,17 @@
 //! (wallpaper, windows with shadows, snap preview, panel, overlays, software cursor),
 //! skipping everything hidden under an opaque window.
 
-use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Surface};
+use vibe_gfx::{blend_over, mul_alpha, BlitMode, Canvas, Color, Filter, Point, Rect, Region, ShadowCache, Size, Surface};
 
 use crate::cursor::CursorImage;
 use crate::engine::Engine;
+use crate::Rotation;
 use crate::look::{
     ease_out, progress, subtract, Look, PANEL_RADIUS, SHADOW_BLUR_FOCUS, SHADOW_BLUR_IDLE, SHADOW_OFF_FOCUS, SHADOW_OFF_IDLE,
+};
+use crate::osk::{render_osk, Osk};
+use crate::phone::{
+    blit_surface, render_phone_home, render_phone_nav, render_phone_status, PhoneRenderState, PhoneShell,
 };
 use crate::shell::{
     blit_overlay, render_launcher, render_menu, render_panel, render_switcher, Launcher, Menu, MenuState, Panel, PanelState,
@@ -32,6 +37,10 @@ struct Scene<'a> {
     wallpaper: &'a Surface<'static>,
     panel: &'a Panel,
     panel_hidden: bool,
+    phone_mode: bool,
+    phone: &'a PhoneShell,
+    show_phone_home: bool,
+    osk: &'a Osk,
     launcher: &'a Launcher,
     menu: &'a Menu,
     switcher: &'a Switcher,
@@ -143,6 +152,9 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
     c.set_clip(r);
     if start.is_none() {
         c.blit(&s.wallpaper.view(), r, r.origin(), BlitMode::Copy);
+        if s.phone_mode && s.show_phone_home && s.phone.home_rect.intersects(&r) {
+            blit_surface(c, &s.phone.home_cache, s.phone.home_rect.origin());
+        }
     }
     for w in &s.wins[start.unwrap_or(0)..] {
         if !w.drawn() {
@@ -163,7 +175,23 @@ fn paint(c: &mut Canvas<'_>, ctx: &mut Ctx<'_>, s: &Scene<'_>, r: Rect, start: O
             c.fill_rounded_rect(sr, pxf(14.0), accent.fade(40));
             c.stroke_rounded_rect(sr, pxf(14.0), px(2) as f32, accent.fade(160));
         }
-    if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
+    if s.phone_mode {
+        if s.phone.status_rect.intersects(&r) {
+            blit_surface(c, &s.phone.status_cache, s.phone.status_rect.origin());
+        }
+        if s.osk.open && s.osk.rect.intersects(&r) {
+            blit_surface(c, &s.osk.cache, s.osk.rect.origin());
+        }
+        if s.phone.nav_rect.outset(reach).intersects(&r) {
+            let nr = s.phone.nav_rect;
+            c.draw_shadow(
+                ctx.shadows.get_for(pxf(18.0), px(14), nr.size()),
+                nr.translate(0, px(3)),
+                look.panel_shadow,
+            );
+            blit_surface(c, &s.phone.nav_cache, nr.origin());
+        }
+    } else if !s.panel_hidden && s.panel.rect.outset(reach).intersects(&r) {
         let pr = s.panel.rect;
         let pr_rad = px(PANEL_RADIUS) as f32;
         c.draw_shadow(ctx.shadows.get_for(pr_rad, px(16), pr.size()), pr.translate(0, px(4)), look.panel_shadow);
@@ -263,7 +291,37 @@ impl Engine {
                 w.scaled = Some(sc);
             }
         }
-        if self.panel.dirty || !self.panel.part.is_empty() {
+        if self.phone_mode {
+            let active_title = self
+                .focus
+                .and_then(|id| self.idx(id))
+                .filter(|&i| !self.wins[i].minimized && !self.wins[i].dying)
+                .map(|i| self.wins[i].title.as_str());
+            let has_open_window = self.has_visible_window();
+            let window_count = self.wins.iter().filter(|w| w.mapped && !w.dying).count();
+            let st = PhoneRenderState {
+                apps: &self.apps,
+                active_title,
+                has_open_window,
+                window_count,
+                osk_open: self.osk.open,
+                menu_open: self.menu.open,
+                clock: self.clock_face,
+                status: self.status,
+            };
+            if self.phone.status_dirty {
+                render_phone_status(&mut self.phone, &st, &look, &mut self.glyphs, &mut self.icons);
+            }
+            if self.phone.nav_dirty {
+                render_phone_nav(&mut self.phone, &st, &look, &mut self.glyphs, &mut self.icons);
+            }
+            if !has_open_window && self.phone.home_dirty {
+                render_phone_home(&mut self.phone, &st, &look, &mut self.glyphs, &mut self.icons);
+            }
+            if self.osk.open && self.osk.dirty {
+                render_osk(&mut self.osk, &look, &mut self.glyphs);
+            }
+        } else if self.panel.dirty || !self.panel.part.is_empty() {
             let st = PanelState {
                 wins: &self.wins,
                 focus: self.focus,
@@ -292,12 +350,21 @@ impl Engine {
             return;
         }
         let panel_hidden = self.panel_hidden();
-        let cursor = if self.sw_cursor { self.cursor.map(|k| (self.cursors.get(k), self.pointer)) } else { None };
+        let show_phone_home = self.phone_mode && !self.has_visible_window();
+        let cursor = if self.sw_cursor && !self.phone_mode {
+            self.cursor.map(|k| (self.cursors.get(k), self.pointer))
+        } else {
+            None
+        };
         let scene = Scene {
             wins: &self.wins,
             wallpaper: &self.wallpaper,
             panel: &self.panel,
             panel_hidden,
+            phone_mode: self.phone_mode,
+            phone: &self.phone,
+            show_phone_home,
+            osk: &self.osk,
             launcher: &self.launcher,
             menu: &self.menu,
             switcher: &self.switcher,
@@ -317,4 +384,128 @@ impl Engine {
         }
         target.reset_clip();
     }
+
+    /// Renders a frame into the physical framebuffer `target`, applying [`Engine::rotation`].
+    /// At `0°` this delegates directly to [`Engine::render`] with zero extra allocation or
+    /// per-pixel branch. Returns the physical damaged [`Region`] to present.
+    pub fn render_surface(&mut self, now: u64, target: &mut Surface<'_>) -> Region {
+        if self.rotation == Rotation::R0 {
+            return self.render(now, &mut target.canvas());
+        }
+        let logical_damage = self.begin_render(now);
+        if logical_damage.is_empty() {
+            self.end_render(0);
+            return Region::new();
+        }
+        let need = self.screen;
+        let mut stage = self.stage.take().filter(|s| s.size() == need).unwrap_or_else(|| Surface::new(need.w, need.h));
+        {
+            let mut canvas = stage.canvas();
+            self.compose(&mut canvas, &logical_damage);
+        }
+        let phys_damage = blit_rotated(&stage, target, self.phys_screen, self.rotation, &logical_damage);
+        self.stage = Some(stage);
+        self.end_render(phys_damage.area());
+        phys_damage
+    }
+
+    /// Repaints the whole screen into the physical framebuffer `target`, applying
+    /// [`Engine::rotation`], without side effects on frame pacing or clients.
+    pub fn render_full_surface(&mut self, target: &mut Surface<'_>) {
+        if self.rotation == Rotation::R0 {
+            self.render_full(&mut target.canvas());
+            return;
+        }
+        let all = self.prepare_full();
+        let need = self.screen;
+        let mut stage = self.stage.take().filter(|s| s.size() == need).unwrap_or_else(|| Surface::new(need.w, need.h));
+        {
+            let mut canvas = stage.canvas();
+            self.compose(&mut canvas, &all);
+        }
+        let _ = blit_rotated(&stage, target, self.phys_screen, self.rotation, &all);
+        self.stage = Some(stage);
+    }
+}
+
+/// Copies only the damaged logical rectangles from `src` into `target` under `rot`, using
+/// linear row reversal for 180° and L1-resident `32 × 32` stack tiles for 90°/270°.
+fn blit_rotated(src: &Surface<'_>, target: &mut Surface<'_>, phys: Size, rot: Rotation, logical_damage: &Region) -> Region {
+    const TILE: usize = 32;
+    const TILE_I32: i32 = TILE as i32;
+
+    let mut phys_damage = Region::new();
+    let target_bounds = target.bounds();
+    let src_stride = src.stride();
+    let dst_stride = target.stride();
+    let src_px = src.pixels();
+    let dst_px = target.pixels_mut();
+    let mut tile = [0u32; TILE * TILE];
+
+    for &lr in logical_damage.iter() {
+        let pr = rot.rect(phys, lr).intersect(&target_bounds);
+        if pr.is_empty() {
+            continue;
+        }
+        match rot {
+            Rotation::R0 => {}
+            Rotation::R180 => {
+                let lx0 = (phys.w - pr.x - pr.w) as usize;
+                let w = pr.w as usize;
+                let px0 = pr.x as usize;
+                for py in pr.y..pr.bottom() {
+                    let ly = (phys.h - 1 - py) as usize;
+                    let src_row = &src_px[ly * src_stride + lx0..][..w];
+                    let dst_row = &mut dst_px[py as usize * dst_stride + px0..][..w];
+                    for (d, &s) in dst_row.iter_mut().zip(src_row.iter().rev()) {
+                        *d = s;
+                    }
+                }
+            }
+            Rotation::R90 => {
+                for by in (pr.y..pr.bottom()).step_by(TILE) {
+                    let bh = TILE_I32.min(pr.bottom() - by);
+                    let lx0 = by as usize;
+                    for bx in (pr.x..pr.right()).step_by(TILE) {
+                        let bw = TILE_I32.min(pr.right() - bx);
+                        for tx in 0..bw {
+                            let ly = (phys.w - 1 - (bx + tx)) as usize;
+                            let src_row = &src_px[ly * src_stride + lx0..][..bh as usize];
+                            for (ty, &v) in src_row.iter().enumerate() {
+                                tile[ty * TILE + tx as usize] = v;
+                            }
+                        }
+                        for ty in 0..bh {
+                            let py = (by + ty) as usize;
+                            let dst_row = &mut dst_px[py * dst_stride + bx as usize..][..bw as usize];
+                            dst_row.copy_from_slice(&tile[ty as usize * TILE..][..bw as usize]);
+                        }
+                    }
+                }
+            }
+            Rotation::R270 => {
+                for by in (pr.y..pr.bottom()).step_by(TILE) {
+                    let bh = TILE_I32.min(pr.bottom() - by);
+                    let lx0 = (phys.h - (by + bh)) as usize;
+                    for bx in (pr.x..pr.right()).step_by(TILE) {
+                        let bw = TILE_I32.min(pr.right() - bx);
+                        for tx in 0..bw {
+                            let ly = (bx + tx) as usize;
+                            let src_row = &src_px[ly * src_stride + lx0..][..bh as usize];
+                            for (ty, &v) in (0..bh as usize).rev().zip(src_row.iter()) {
+                                tile[ty * TILE + tx as usize] = v;
+                            }
+                        }
+                        for ty in 0..bh {
+                            let py = (by + ty) as usize;
+                            let dst_row = &mut dst_px[py * dst_stride + bx as usize..][..bw as usize];
+                            dst_row.copy_from_slice(&tile[ty as usize * TILE..][..bw as usize]);
+                        }
+                    }
+                }
+            }
+        }
+        phys_damage.add(pr);
+    }
+    phys_damage
 }

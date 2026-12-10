@@ -15,6 +15,7 @@ pub mod console;
 pub mod disk;
 pub mod fairlock;
 pub mod initrd;
+pub mod klogdump;
 pub mod ops;
 pub mod secrets;
 pub mod writeback;
@@ -28,7 +29,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use vibe_abi::{DirEntry, Stat, StatFs, fs as vfs, limits, obj};
+use vibe_abi::{DirEntry, SnapInfo, Stat, StatFs, fs as vfs, limits, obj};
 
 use crate::object::vmo::Vmo;
 use crate::object::{Error, KResult, KernelObject, new_koid};
@@ -166,6 +167,18 @@ pub trait FileSystem: Send + Sync {
         };
         put_name(&mut s.name, self.name());
         Ok(s)
+    }
+    fn snap_create(&self, _name: &str) -> KResult<SnapInfo> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn snap_list(&self) -> KResult<Vec<SnapInfo>> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn snap_restore(&self, _name: &str) -> KResult<()> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn snap_delete(&self, _name: &str) -> KResult<()> {
+        Err(Error::UNSUPPORTED)
     }
 }
 
@@ -312,6 +325,15 @@ pub fn secret_volume() -> Option<Arc<dyn FileSystem>> {
         .lock()
         .iter()
         .find(|m| m.protect)
+        .map(|m| m.fs.clone())
+}
+
+/// The filesystem mounted at `/data`, if any.
+pub fn data_volume() -> Option<Arc<dyn FileSystem>> {
+    MOUNTS
+        .lock()
+        .iter()
+        .find(|m| m.path == "/data")
         .map(|m| m.fs.clone())
 }
 

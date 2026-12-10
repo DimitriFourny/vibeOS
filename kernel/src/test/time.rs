@@ -54,20 +54,24 @@ fn record(slot: usize) {
 ktest!(
     fn timers_fire_in_order() {
         ORDER.store(0, Ordering::Relaxed);
+        for f in &FIRED {
+            f.store(0, Ordering::Relaxed);
+        }
         let now = Instant::now();
-        // Armed out of order; slot i should fire i-th.
-        for (slot, ms) in [(2usize, 6u64), (0, 2), (3, 8), (1, 4)] {
+        // Armed out of order; slot i should fire i-th. 10x margins prevent QEMU TCG host
+        // scheduling stalls (>3 ms) from firing `cancelled` before `timer::cancel` runs.
+        for (slot, ms) in [(2usize, 60u64), (0, 20), (3, 80), (1, 40)] {
             timer::add(
                 now + Duration::from_millis(ms),
                 timer::TimerAction::Call(record, slot),
             );
         }
         let cancelled = timer::add(
-            now + Duration::from_millis(3),
+            now + Duration::from_millis(30),
             timer::TimerAction::Call(|_| panic!("cancelled timer fired"), 0),
         );
         assert!(timer::cancel(cancelled));
-        sched::sleep(Duration::from_millis(12));
+        sched::sleep(Duration::from_millis(100));
         for (i, f) in FIRED.iter().enumerate() {
             assert_eq!(
                 f.load(Ordering::Acquire),

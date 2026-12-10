@@ -231,8 +231,17 @@ pub struct Framebuffer {
 }
 
 impl Framebuffer {
-    fn alloc(width: u32, height: u32, format: PixelFormat, pieces: bool) -> Option<Self> {
-        let stride = width.checked_mul(4)?;
+    fn alloc_with_stride(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        pieces: bool,
+    ) -> Option<Self> {
+        let min_stride = width.checked_mul(4)?;
+        if width == 0 || height == 0 || !stride.is_multiple_of(4) || stride < min_stride {
+            return None;
+        }
         let bytes = (stride as usize).checked_mul(height as usize)?;
         let pages = bytes.div_ceil(PAGE_SIZE).max(1);
         if pages > MAX_FB_PAGES {
@@ -261,14 +270,20 @@ impl Framebuffer {
 
     /// Zeroed, physically contiguous framebuffer for `width x height` 32-bit pixels.
     pub fn new(width: u32, height: u32, format: PixelFormat) -> Option<Self> {
-        Self::alloc(width, height, format, false)
+        Self::alloc_with_stride(width, height, width.checked_mul(4)?, format, false)
+    }
+
+    /// Zeroed, physically contiguous framebuffer matching `mode` verbatim (preserving padded
+    /// firmware scanout strides such as `3072` bytes on a `750`-pixel row).
+    pub fn new_with_mode(mode: ModeInfo) -> Option<Self> {
+        Self::alloc_with_stride(mode.width, mode.height, mode.stride, mode.format, false)
     }
 
     /// Like [`new`](Self::new), but when free memory has no run large enough the buffer is
     /// made of up to [`MAX_RUNS`] runs ([`runs`](Self::runs)): for devices that take a list of
     /// entries, so a mode change does not fail while plenty of memory is free.
     pub fn new_pieced(width: u32, height: u32, format: PixelFormat) -> Option<Self> {
-        Self::alloc(width, height, format, true)
+        Self::alloc_with_stride(width, height, width.checked_mul(4)?, format, true)
     }
 
     /// A framebuffer the firmware set up at `pa` (page aligned, `mode.stride * mode.height`
@@ -523,13 +538,23 @@ pub fn init() {
         );
     }
     if get().is_none() && wanted("simplefb") {
-        super::lfb::probe_simplefb();
+        if bootargs::value("pageflip") == Some("on") {
+            super::apple::display_pipe::probe()
+        }
+        if get().is_none() {
+            super::lfb::probe_simplefb();
+        }
     }
     if get().is_none() && wanted("ramfb") {
         super::lfb::probe_ramfb();
     }
     match get() {
         Some(d) => {
+            // The early fbcon draws into the firmware framebuffer; once another device owns the
+            // screen (virtio-gpu, ramfb) that memory is no longer shown, so stop drawing into it.
+            if d.name() != "simplefb" {
+                crate::console::fbcon::handover();
+            }
             let m = d.mode();
             info!(
                 "display: {} {}x{} (stride {}){}{}",

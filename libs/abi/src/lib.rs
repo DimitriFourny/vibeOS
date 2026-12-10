@@ -263,6 +263,19 @@ pub mod sys {
     /// `secret_remove(resource_h, name, name_len) -> 0`. Removes the record and commits the
     /// volume (**blocks**). Errors: `NOT_FOUND`, `READ_ONLY`, `IO`.
     pub const SECRET_REMOVE: u64 = 85;
+    /// `fs_snap_create(resource_h, name, len) -> 0`. Creates a named CoW snapshot of `/data`.
+    /// Requires a `RESOURCE` with `MANAGE`; missing or insufficient authority returns `ACCESS`
+    /// before name validation. Commits the volume (**blocks**).
+    pub const FS_SNAP_CREATE: u64 = 86;
+    /// `fs_snap_list(buf: *mut SnapInfo, cap_bytes) -> total_count`. Unprivileged: lists only
+    /// snapshot names, creation times and sequence numbers (`SnapInfo::nodes` is zero).
+    pub const FS_SNAP_LIST: u64 = 87;
+    /// `fs_snap_restore(resource_h, name, len) -> 0`. Restores all of `/data`, including
+    /// settings and secret records. Same authority check as `FS_SNAP_CREATE` (**blocks**).
+    pub const FS_SNAP_RESTORE: u64 = 88;
+    /// `fs_snap_delete(resource_h, name, len) -> 0`. Deletes the named snapshot on `/data`.
+    /// Same authority check as `FS_SNAP_CREATE`; releases unreferenced blocks (**blocks**).
+    pub const FS_SNAP_DELETE: u64 = 89;
 
     /// First and last numbers of the filesystem range (`NOSYS` for unassigned ones).
     pub const FS_FIRST: u64 = 70;
@@ -434,6 +447,16 @@ pub mod sys {
     /// `NET_INFO` is called with it. `NetInfo::generation` counts those changes. Waiting on a
     /// watch costs nothing while the network is quiet. Errors: `LIMIT`, `NO_MEMORY`.
     pub const NET_WATCH: u64 = 154;
+    /// `net_ifaces(out: *mut NetIfaceInfo, cap, watch_h) -> total`. Lists every present
+    /// network interface (sorted by `id`), filling up to `cap` records and returning the
+    /// total number of present interfaces. `watch_h`: 0, or a `NET_WATCH` handle (`READ`)
+    /// cleared *before* the snapshot is taken.
+    pub const NET_IFACES: u64 = 155;
+    /// `net_configure_iface(resource_h, iface_id, cfg: *const NetConfig, len) -> 0`. Same
+    /// authority and request struct as `NET_CONFIGURE`, targeting interface `iface_id`
+    /// (`NET_CONFIGURE` targets interface 0). Also supports `net::CONFIG_METRIC` (metric in
+    /// `cfg.prefix`). Errors: `ACCESS`, `NOT_FOUND` (no such interface), `NET_DOWN`, `INVALID`.
+    pub const NET_CONFIGURE_IFACE: u64 = 156;
     /// First and last numbers of the network range (`NOSYS` for unassigned ones).
     pub const NET_FIRST: u64 = 140;
     pub const NET_LAST: u64 = 159;
@@ -664,6 +687,18 @@ pub mod fs {
             && name
                 .iter()
                 .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+    }
+
+    /// A valid snapshot name: 1..=`limits::SNAP_NAME_MAX` bytes, not `.` or `..`, ASCII
+    /// alphanumeric plus `-`, `_`, `.`.
+    pub fn valid_snap_name(name: &[u8]) -> bool {
+        !name.is_empty()
+            && name.len() <= super::limits::SNAP_NAME_MAX
+            && name != b"."
+            && name != b".."
+            && name
+                .iter()
+                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
     }
 }
 
@@ -942,14 +977,19 @@ const _: () = assert!(
 /// Network constants (`SOCKET_*`, `NET_*` syscalls).
 ///
 /// # Model
-/// One Ethernet interface (virtio-net) plus loopback (127.0.0.0/8 and the interface's own
-/// address, which work even without a NIC). IPv4 only today: every address crosses the ABI
-/// as a [`SockAddr`] with a `family` field and 16 address bytes, so IPv6 needs no new calls.
-/// Configured by DHCP at boot unless the kernel command line says `ip=ADDR/PREFIX,GATEWAY[,DNS]`
-/// (static) or `net=off`. The kernel does not resolve names: `vibe_rt::net` reads the DNS
-/// servers from `NET_INFO` and resolves in userspace. `NET_CONFIGURE` needs `MANAGE` or
-/// `rights::NET_ADMIN` on a resource; whoever shows the interface follows it with a net watch
-/// (`sys::NET_WATCH`, signalled on link and configuration changes) rather than polling.
+/// Up to `net::IFACES_MAX` Ethernet interfaces (e.g. virtio-net, USB CDC-ECM, Wi-Fi —
+/// registered at boot or hot-plugged later) plus loopback (127.0.0.0/8 and every
+/// configured interface's own address, which work even without a NIC). IPv4 only today:
+/// every address crosses the ABI as a [`SockAddr`] with a `family` field and 16 address
+/// bytes, so IPv6 needs no new calls. Configured by DHCP at boot unless the kernel command
+/// line says `ip=ADDR/PREFIX,GATEWAY[,DNS]` (static on interface 0) or `net=off`. The
+/// kernel does not resolve names: `vibe_rt::net` reads DNS servers from the interfaces and
+/// resolves in userspace. `NET_INFO` and `NET_CONFIGURE` continue to target interface 0;
+/// `NET_IFACES` lists every interface (`NetIfaceInfo`), and `NET_CONFIGURE_IFACE` targets
+/// a specific interface id. `NET_CONFIGURE` / `NET_CONFIGURE_IFACE` need `MANAGE` or
+/// `rights::NET_ADMIN` on a resource; whoever shows interfaces follows them with a net watch
+/// (`sys::NET_WATCH`, signalled on link, address, configuration, metric, or hot-plug changes
+/// on *any* interface, never for traffic) rather than polling.
 ///
 /// Sockets are ordinary handles: wait on them with `OBJECT_WAIT_MANY` together with anything
 /// else (see [`super::signals`]); every blocking call takes an absolute `deadline`
@@ -1006,11 +1046,17 @@ pub mod net {
     pub const DHCP_RENEWING: u32 = 4;
     pub const DHCP_REBINDING: u32 = 5;
     pub const DNS_MAX: usize = 3;
+    /// Maximum network interfaces supported by the stack.
+    pub const IFACES_MAX: usize = 4;
+    /// Maximum UTF-8 bytes in `NetIfaceInfo::name`.
+    pub const IFACE_NAME_MAX: usize = 16;
     /// `NetConfig::op`.
     pub const CONFIG_DHCP: u32 = 1;
     pub const CONFIG_STATIC: u32 = 2;
     pub const CONFIG_LINK_DOWN: u32 = 3;
     pub const CONFIG_LINK_UP: u32 = 4;
+    /// Set the target interface's routing metric (value in `NetConfig::prefix`; lower wins).
+    pub const CONFIG_METRIC: u32 = 5;
     /// `NetSocket::flags`: no handle refers to it any more (closing in the background).
     pub const SOCK_ORPHAN: u32 = 1 << 0;
     /// `NetSocket::flags`: established by a listener, not accepted yet.
@@ -1171,6 +1217,53 @@ pub struct NetConfig {
     pub dns: [SockAddr; net::DNS_MAX],
 }
 
+/// `NET_IFACES` record (288 bytes): per-interface state, routing metric, and counters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetIfaceInfo {
+    /// Stable interface slot index (`0..net::IFACES_MAX`).
+    pub id: u32,
+    /// `net::FLAG_*`.
+    pub flags: u32,
+    /// UTF-8 interface name in `name[..name_len]` (e.g. `"eth0"`, `"eth1"`, `"usb0"`).
+    pub name: [u8; net::IFACE_NAME_MAX],
+    pub name_len: u32,
+    /// Routing metric (lower wins for default and tied routes).
+    pub metric: u32,
+    pub mtu: u32,
+    /// `net::DHCP_*`.
+    pub dhcp_state: u32,
+    /// MAC address in `mac[..6]`.
+    pub mac: [u8; 8],
+    pub addr: SockAddr,
+    pub prefix: u32,
+    /// DHCP lease duration (s); 0 without a lease.
+    pub lease_secs: u32,
+    pub gateway: SockAddr,
+    /// Unused entries have family 0.
+    pub dns: [SockAddr; net::DNS_MAX],
+    /// Remaining DHCP lease time (ns); 0 without a lease.
+    pub lease_remaining_ns: u64,
+    /// Monotonic time (ns) this interface got its current address, 0 if none.
+    pub configured_ns: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_dropped: u64,
+    pub tx_dropped: u64,
+    /// Network-wide change generation (see `sys::NET_WATCH`).
+    pub generation: u32,
+    pub _reserved: u32,
+}
+
+impl NetIfaceInfo {
+    pub fn name(&self) -> &str {
+        let n = (self.name_len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("?")
+    }
+}
+
 const _: () = assert!(
     core::mem::size_of::<SockAddr>() == 32
         && core::mem::size_of::<DatagramInfo>() == 40
@@ -1178,6 +1271,7 @@ const _: () = assert!(
         && core::mem::size_of::<NetInfo>() == 280
         && core::mem::size_of::<NetConfig>() == 168
         && core::mem::size_of::<NetSocket>() == 112
+        && core::mem::size_of::<NetIfaceInfo>() == 288
 );
 
 /// `OBJECT_INFO` / `SYS_INFO` topics.
@@ -1203,6 +1297,38 @@ pub mod info {
     pub const CMDLINE: u32 = 19;
     /// `SYS_INFO`: `MemInfo` (physical memory and the kernel heap in detail).
     pub const MEMORY: u32 = 20;
+    /// `SYS_INFO`: non-destructive kernel log snapshot (UTF-8, no terminator), oldest first,
+    /// followed by loss counters. Copies up to `len` bytes; returns this snapshot's full size.
+    /// Only enabled kernel log levels are retained; userspace console output is excluded.
+    pub const KLOG: u32 = 21;
+    /// Upper bound including the 64 KiB ring and its textual loss counters.
+    pub const KLOG_MAX: usize = 64 * 1024 + 256;
+    /// `SYS_INFO`: one native-endian `u64` of `cpu_features` bits; returns 8, or
+    /// `BUFFER_TOO_SMALL` if `len < 8`. Features are available on every online CPU, including
+    /// after migration, and never withdrawn. Unknown bits are reserved (currently zero).
+    pub const CPU_FEATURES: u32 = 22;
+    /// `SYS_INFO`: `IrqStats` (per-IRQ dispatch counts and optional driver names, plus per-CPU
+    /// timer, IPI and WFI wake-up counters). Returns `size_of::<IrqStats>()`, or
+    /// `BUFFER_TOO_SMALL` if `len < size_of::<IrqStats>()`.
+    pub const IRQ_STATS: u32 = 23;
+}
+
+/// ARM instruction capabilities reported by `info::CPU_FEATURES`. These describe
+/// instructions, not the availability of accelerated implementations in a library.
+/// Userspace has NEON enabled and its SIMD state preserved across context switches.
+pub mod cpu_features {
+    /// FEAT_SHA256: SHA-256 compression instructions (ISAR0.SHA2 >= 1).
+    pub const SHA2: u64 = 1 << 0;
+    /// FEAT_AES: AES round instructions (ISAR0.AES >= 1).
+    pub const AES: u64 = 1 << 1;
+    /// FEAT_PMULL: 64-bit polynomial multiply (ISAR0.AES >= 2).
+    pub const PMULL: u64 = 1 << 2;
+    /// FEAT_SHA512: SHA-512 compression instructions (ISAR0.SHA2 >= 2).
+    pub const SHA512: u64 = 1 << 3;
+    /// FEAT_SHA1: SHA-1 compression instructions (ISAR0.SHA1 >= 1).
+    pub const SHA1: u64 = 1 << 4;
+    /// FEAT_CRC32: CRC32 instructions (ISAR0.CRC32 >= 1).
+    pub const CRC32: u64 = 1 << 5;
 }
 
 /// Exit codes the kernel assigns.
@@ -1239,6 +1365,10 @@ pub mod limits {
     pub const SECRET_MAX: usize = 4096;
     /// Longest record name of the secret store.
     pub const SECRET_NAME_MAX: usize = 32;
+    /// Longest snapshot name (bytes).
+    pub const SNAP_NAME_MAX: usize = 32;
+    /// Maximum number of named snapshots per volume.
+    pub const SNAP_MAX: usize = 32;
     pub const ARGS_MAX: usize = 4096;
     /// Handles passed to `PROCESS_SPAWN`.
     pub const SPAWN_HANDLES_MAX: usize = 16;
@@ -1449,6 +1579,82 @@ pub struct MemInfo {
     pub fallback_taken: u64,
 }
 
+/// Bounded array sizes for [`IrqStats`].
+pub const IRQ_STATS_MAX: usize = 64;
+pub const IRQ_NAME_MAX: usize = 16;
+pub const IRQ_CPUS_MAX: usize = 8;
+
+/// One interrupt line's counter entry inside [`IrqStats`] (32 bytes, no pointers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrqEntry {
+    pub intid: u32,
+    pub name_len: u32,
+    pub count: u64,
+    /// Optional driver name (UTF-8, zero-padded to `IRQ_NAME_MAX`).
+    pub name: [u8; IRQ_NAME_MAX],
+}
+
+/// Per-CPU wake-up counters inside [`IrqStats`] (24 bytes, no pointers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuWakeStats {
+    pub timer_irqs: u64,
+    pub ipis: u64,
+    pub wfi_wakeups: u64,
+}
+
+/// `info::IRQ_STATS`: per-IRQ dispatch counts (top [`IRQ_STATS_MAX`]) and per-CPU timer,
+/// IPI and WFI wake-up counters (2264 bytes, no pointers).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IrqStats {
+    pub uptime_ns: u64,
+    pub cpu_count: u32,
+    /// Number of valid entries in `irqs` (`<= IRQ_STATS_MAX`).
+    pub irq_count: u32,
+    /// Active interrupt lines omitted beyond `IRQ_STATS_MAX`.
+    pub overflow_irqs: u32,
+    pub _reserved: u32,
+    pub cpus: [CpuWakeStats; IRQ_CPUS_MAX],
+    pub irqs: [IrqEntry; IRQ_STATS_MAX],
+}
+
+impl IrqStats {
+    pub const fn zeroed() -> Self {
+        Self {
+            uptime_ns: 0,
+            cpu_count: 0,
+            irq_count: 0,
+            overflow_irqs: 0,
+            _reserved: 0,
+            cpus: [CpuWakeStats {
+                timer_irqs: 0,
+                ipis: 0,
+                wfi_wakeups: 0,
+            }; IRQ_CPUS_MAX],
+            irqs: [IrqEntry {
+                intid: 0,
+                name_len: 0,
+                count: 0,
+                name: [0; IRQ_NAME_MAX],
+            }; IRQ_STATS_MAX],
+        }
+    }
+}
+
+impl Default for IrqStats {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+const _: () = assert!(
+    core::mem::size_of::<IrqEntry>() == 32
+        && core::mem::size_of::<CpuWakeStats>() == 24
+        && core::mem::size_of::<IrqStats>() == 2264
+);
+
 /// `info::VMO`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1541,10 +1747,41 @@ pub struct StatFs {
     pub name: [u8; 32],
 }
 
+/// `FS_SNAP_LIST` record (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapInfo {
+    pub seq: u64,
+    pub created: u64,
+    /// Reserved in the userspace listing; always zero.
+    pub nodes: u64,
+    pub name_len: u32,
+    pub _pad: u32,
+    pub name: [u8; limits::SNAP_NAME_MAX],
+}
+
+impl SnapInfo {
+    pub const fn empty() -> Self {
+        Self {
+            seq: 0,
+            created: 0,
+            nodes: 0,
+            name_len: 0,
+            _pad: 0,
+            name: [0; limits::SNAP_NAME_MAX],
+        }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(limits::SNAP_NAME_MAX)]
+    }
+}
+
 const _: () = assert!(
     core::mem::size_of::<DirEntry>() == 280
         && core::mem::size_of::<Stat>() == 64
         && core::mem::size_of::<StatFs>() == 72
+        && core::mem::size_of::<SnapInfo>() == 64
 );
 
 /// The system image ("vibe image"): a read-only archive loaded with QEMU `-initrd`, packed by

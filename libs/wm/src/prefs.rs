@@ -12,6 +12,7 @@
 //! | `clock_24h` | the same booleans | `true` |
 //! | `scale` | UI scale in percent: `100`, `125`, `150`, `175`, `200` | `100` |
 //! | `resolution` | screen mode `WIDTHxHEIGHT` (`1920x1200`) | the mode the display booted in |
+//! | `orientation` | clockwise rotation: `0`, `90`, `180`, `270` | `0` |
 //!
 //! Parsing is total and tolerant: garbage (binary bytes, lines without `=`, bad values, a file
 //! larger than [`MAX_FILE`]) is skipped with a warning and the setting keeps its default, so
@@ -20,14 +21,14 @@
 //!
 //! **Precedence** ([`resolve`]): built-in defaults < `hosttz=` on the command line (the host's
 //! zone, a default only) < the file < explicit command-line options (`theme=`, `kbd=`, `tz=`,
-//! `reducemotion`, `clock=`, `scale=`, `res=`). Command-line values apply to that boot only: the host persists
+//! `reducemotion`, `clock=`, `scale=`, `res=`, `orientation=`/`rotate=`/`rot=`). Command-line values apply to that boot only: the host persists
 //! only settings the user changes ([`crate::HostAction::SettingChanged`] → [`store`]).
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use vibe_proto::{Resolution, Setting, Settings, MAX_MODE_SIDE, SCALES, TZ_MAX_MINUTES, TZ_MIN_MINUTES};
+use vibe_proto::{Resolution, Setting, Settings, MAX_MODE_SIDE, ROTATIONS, SCALES, TZ_MAX_MINUTES, TZ_MIN_MINUTES};
 
 use crate::keymap::Layout;
 
@@ -52,6 +53,8 @@ pub const KEY_CLOCK_24H: &str = "clock_24h";
 pub const KEY_SCALE: &str = "scale";
 /// Key of the screen resolution.
 pub const KEY_RESOLUTION: &str = "resolution";
+/// Key of the screen orientation (rotation in degrees).
+pub const KEY_ORIENTATION: &str = "orientation";
 
 const HEADER: &str =
     "# vibeOS desktop preferences (written by the Settings app; edits are kept).\n";
@@ -282,6 +285,7 @@ pub fn entry(s: &Setting) -> (&'static str, String) {
         Setting::Clock24h(v) => (KEY_CLOCK_24H, b(*v)),
         Setting::Scale(v) => (KEY_SCALE, format!("{}", v)),
         Setting::Resolution { w, h } => (KEY_RESOLUTION, format!("{}x{}", w, h)),
+        Setting::Rotation(deg) => (KEY_ORIENTATION, format!("{}", deg)),
     }
 }
 
@@ -338,6 +342,20 @@ pub fn apply_file(p: &Prefs, s: &mut Settings, warnings: &mut Vec<String>) {
             None => bad(KEY_RESOLUTION, v),
         }
     }
+    if let Some(v) = p.get(KEY_ORIENTATION) {
+        match parse_rotation(v) {
+            Some(r) => s.rotation = r,
+            None => bad(KEY_ORIENTATION, v),
+        }
+    }
+}
+
+/// Parses a clockwise rotation in degrees (`0`, `90`, `180`, `270`), with an optional `°`.
+pub fn parse_rotation(v: &str) -> Option<u16> {
+    let v = v.trim();
+    let v = v.strip_suffix('°').unwrap_or(v).trim_end();
+    let n = parse_int(v)?;
+    ROTATIONS.iter().copied().find(|&r| r as i32 == n)
 }
 
 /// Parses a UI scale: one of [`vibe_proto::SCALES`], with an optional `%`.
@@ -376,6 +394,8 @@ pub struct Overrides {
     pub scale: Option<u16>,
     /// `res=1920x1200`.
     pub resolution: Option<Resolution>,
+    /// `orientation=90` / `rotate=90` / `rot=90`.
+    pub rotation: Option<u16>,
 }
 
 impl Overrides {
@@ -421,6 +441,10 @@ impl Overrides {
                 Some(("res", v)) => match parse_resolution(v) {
                     Some(r) => o.resolution = Some(r),
                     None => warnings.push(format!("bad res={} (WIDTHxHEIGHT)", v)),
+                },
+                Some((k @ ("orientation" | "rotate" | "rot"), v)) => match parse_rotation(v) {
+                    Some(r) => o.rotation = Some(r),
+                    None => warnings.push(format!("bad {}={} (0, 90, 180 or 270)", k, v)),
                 },
                 _ if a == "reducemotion" || a == "reduce_motion" => o.reduce_motion = Some(true),
                 _ => {}
@@ -473,6 +497,9 @@ pub fn resolve(file: Option<&[u8]>, o: &Overrides) -> Resolved {
     }
     if let Some(r) = o.resolution {
         s.resolution = r;
+    }
+    if let Some(r) = o.rotation {
+        s.rotation = r;
     }
     Resolved {
         settings: s,
@@ -614,9 +641,10 @@ mod tests {
         let mut p = Prefs::new();
         store(&mut p, &Setting::Scale(175));
         store(&mut p, &Setting::Resolution { w: 1440, h: 900 });
-        assert!(p.to_text().ends_with("scale = 175\nresolution = 1440x900\n"));
+        store(&mut p, &Setting::Rotation(90));
+        assert!(p.to_text().ends_with("scale = 175\nresolution = 1440x900\norientation = 90\n"));
         let r = resolve(Some(p.to_text().as_bytes()), &Overrides::default());
-        assert_eq!((r.settings.scale, r.settings.resolution), (175, Resolution::new(1440, 900)));
+        assert_eq!((r.settings.scale, r.settings.resolution, r.settings.rotation), (175, Resolution::new(1440, 900), 90));
     }
 
     #[test]

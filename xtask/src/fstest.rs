@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::qemu::{Accel, Display, Drive};
 
 const USAGE: &str = "\
-usage: cargo xtask fstest [--iterations N] [--only persist|foreign|powercut|bench] [--bench]
+usage: cargo xtask fstest [--iterations N] [--only persist|foreign|powercut|klogdump|bench] [--bench]
                           [--verbose] [common options: --release --tcg --smp N ...]
 ";
 
@@ -342,6 +342,46 @@ fn powercut(c: &Ctx, iterations: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn klogdump(c: &Ctx) -> Result<(), String> {
+    eprintln!("fstest: klogdump");
+    let img = c.img("fstest-klogdump.img");
+    blank(&img, 32)?;
+    let r = c.boot_pass(
+        "klogdump",
+        "utest=manual::klogdump_verify klogdump=1 data=vda",
+        vec![drive(&img)],
+    )?;
+    if !r.has("KLOGDUMP-OK") || !r.has("klogdump: writing kernel log") {
+        r.dump();
+        return Err("klogdump: missing markers".into());
+    }
+    let fsck_report = fsck(&img)?;
+    let mut fs = vibe_fs::host::open_image(&img, true)?;
+    let raw = fs
+        .read_file("/dmesg.log")
+        .map_err(|e| format!("host read /dmesg.log: {e}"))?;
+    let max = 64 * 1024 + 256;
+    if raw.is_empty() || raw.len() > max {
+        return Err(format!("host /dmesg.log unexpected length: {}", raw.len()));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|e| format!("host /dmesg.log invalid utf-8: {e}"))?;
+    for needle in [
+        "vibeOS:",
+        "init: boot complete",
+        "[klog] overwritten_lines=",
+    ] {
+        if !text.contains(needle) {
+            return Err(format!("host /dmesg.log missing {needle:?}"));
+        }
+    }
+    eprintln!(
+        "  klogdump verified ({} bytes on disk, host fsck: {fsck_report})",
+        raw.len()
+    );
+    Ok(())
+}
+
 fn bench(c: &Ctx) -> Result<(), String> {
     eprintln!("fstest: bench");
     let img = c.img("fstest-bench.img");
@@ -408,6 +448,9 @@ pub fn main(args: &[String]) -> Result<ExitCode, String> {
     }
     if run("powercut") && iterations > 0 {
         powercut(&c, iterations)?;
+    }
+    if run("klogdump") {
+        klogdump(&c)?;
     }
     if want_bench || only.as_deref() == Some("bench") {
         bench(&c)?;

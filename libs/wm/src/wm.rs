@@ -59,7 +59,14 @@ impl Engine {
 
     pub(crate) fn dirty_panel(&mut self) {
         self.panel.dirty = true;
-        self.damage.add(self.panel.rect);
+        if self.phone_mode {
+            self.phone.status_dirty = true;
+            self.phone.nav_dirty = true;
+            self.damage.add(self.phone.status_rect);
+            self.damage.add(self.phone.nav_rect);
+        } else {
+            self.damage.add(self.panel.rect);
+        }
     }
 
     /// Only switcher tile `k` changed: repaint (and damage) that tile.

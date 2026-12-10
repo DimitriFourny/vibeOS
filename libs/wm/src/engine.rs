@@ -11,9 +11,11 @@ use vibe_ui::{Fonts, IconCache, Scale};
 use crate::cursor::{CursorImage, CursorKind, CursorSet};
 use crate::keymap::{Keyboard, Layout};
 use crate::look::{wallpaper, Look};
+use crate::osk::Osk;
+use crate::phone::{PhoneShell, NAV_RESERVE, STATUS_BAR_H};
 use crate::shell::{ClockFace, Launcher, Menu, Panel, Switcher};
 use crate::window::{Ctl, Window};
-use crate::{AppEntry, ClientId, ClientMemory, Config, HostAction, Status};
+use crate::{AppEntry, ClientId, ClientMemory, Config, FormFactor, HostAction, Rotation, Status};
 
 /// Pointer grab: who receives pointer events while buttons are held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,10 +63,16 @@ pub struct Stats {
 /// The compositor engine: scene, window management, input routing, client protocol, shell
 /// and damage-tracked rendering. Pure: it never blocks, reads no clock and performs no I/O.
 pub struct Engine {
+    /// Logical screen size (width and height swapped at 90° and 270°).
     pub(crate) screen: Size,
+    /// Physical framebuffer size.
+    pub(crate) phys_screen: Size,
+    pub(crate) rotation: Rotation,
     pub(crate) frame_interval: u64,
     pub(crate) reduce_motion: bool,
+    pub(crate) hw_cursor_allowed: bool,
     pub(crate) sw_cursor: bool,
+    pub(crate) stage: Option<Surface<'static>>,
     pub(crate) show_clock: bool,
     pub(crate) tz_minutes: i32,
     pub(crate) clock_24h: bool,
@@ -116,6 +124,12 @@ pub struct Engine {
     pub(crate) launcher: Launcher,
     pub(crate) menu: Menu,
     pub(crate) switcher: Switcher,
+    pub(crate) phone_mode: bool,
+    form_factor: FormFactor,
+    pub(crate) phone: PhoneShell,
+    pub(crate) osk: Osk,
+    /// Active touch-drag scroll in phone mode: (win_id, start_pt, last_y, scrolling).
+    pub(crate) touch_scroll: Option<(u32, Point, i32, bool)>,
     pub(crate) clipboard: String,
 
     pub(crate) now: u64,
@@ -193,18 +207,27 @@ impl Engine {
     /// Creates the engine for a screen of `cfg.screen` pixels. `fonts` are the desktop fonts
     /// (as for vibe-ui). Renders the wallpaper and rasterizes the cursors (a few ms).
     pub fn new(cfg: Config, fonts: Fonts) -> Engine {
-        let screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
+        let phys_screen = Size::new(cfg.screen.w.clamp(64, vibe_gfx::MAX_DIM), cfg.screen.h.clamp(64, vibe_gfx::MAX_DIM));
+        let rotation = cfg.rotation;
+        let screen = rotation.logical_size(phys_screen);
+        let hw_cursor_allowed = !cfg.software_cursor;
+        let sw_cursor = !hw_cursor_allowed || rotation != Rotation::R0;
+        let phone_mode = cfg.form_factor.is_touch(screen);
         let scale = Scale::new(vibe_proto::clamp_scale(res_of(screen), cfg.scale)).unwrap_or(Scale::ONE);
-        let look = Look::new(fonts, cfg.dark, scale);
+        let look = Look::new_with_phone(fonts, cfg.dark, scale, phone_mode);
         let corner_r = look.radius - look.line;
         let mut kbd = Keyboard::new(cfg.layout);
         kbd.repeat_delay = cfg.repeat_delay_ms;
         kbd.repeat_interval = cfg.repeat_interval_ms;
         let mut e = Engine {
             screen,
+            phys_screen,
+            rotation,
             frame_interval: cfg.frame_interval_ms.max(1) as u64,
             reduce_motion: cfg.reduce_motion,
-            sw_cursor: cfg.software_cursor,
+            hw_cursor_allowed,
+            sw_cursor,
+            stage: None,
             show_clock: cfg.clock,
             tz_minutes: cfg.tz_minutes,
             clock_24h: cfg.clock_24h,
@@ -218,7 +241,7 @@ impl Engine {
             corner_r,
             cursors: CursorSet::new(cursor_px(cfg.cursor_size, scale)),
             cursor_base: cfg.cursor_size,
-            boot_screen: cfg.boot_screen.unwrap_or(screen),
+            boot_screen: cfg.boot_screen.unwrap_or(phys_screen),
             fixed_resolution: cfg.fixed_resolution,
             wins: Vec::new(),
             next_win: 1,
@@ -246,6 +269,11 @@ impl Engine {
             launcher: Launcher::new(),
             menu: Menu::new(),
             switcher: Switcher::new(),
+            phone_mode,
+            form_factor: cfg.form_factor,
+            phone: PhoneShell::new(screen, scale),
+            osk: Osk::new(),
+            touch_scroll: None,
             clipboard: String::new(),
             now: 0,
             panel_was_hidden: false,
@@ -256,6 +284,7 @@ impl Engine {
             stats: Stats::default(),
         };
         e.launcher.place(e.panel.rect, scale);
+        e.osk.place(screen, scale);
         let apps = core::mem::take(&mut e.apps);
         e.launcher.filter(&apps);
         e.apps = apps;
@@ -266,14 +295,103 @@ impl Engine {
     // -----------------------------------------------------------------------------------------
     // Configuration
 
-    /// Screen size.
+    /// Logical screen size (width and height swapped when rotated 90° or 270°).
     pub fn screen_size(&self) -> Size {
         self.screen
     }
 
-    /// The area windows maximize into (the screen minus the panel).
+    /// Physical framebuffer size in pixels.
+    pub fn physical_screen_size(&self) -> Size {
+        self.phys_screen
+    }
+
+    /// Current clockwise screen rotation.
+    pub fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    /// True if the compositor is currently drawing the cursor itself (software cursor
+    /// configured, or rotated away from 0°).
+    pub fn software_cursor_active(&self) -> bool {
+        self.sw_cursor
+    }
+
+    /// Maps a physical framebuffer / absolute input point into logical screen coordinates.
+    pub fn phys_to_logical(&self, p: Point) -> Point {
+        let clamped = Point::new(
+            p.x.clamp(0, self.phys_screen.w - 1),
+            p.y.clamp(0, self.phys_screen.h - 1),
+        );
+        self.rotation.inv(self.phys_screen, clamped)
+    }
+
+    /// Maps a logical screen point into physical framebuffer coordinates.
+    pub fn logical_to_phys(&self, p: Point) -> Point {
+        let clamped = Point::new(
+            p.x.clamp(0, self.screen.w - 1),
+            p.y.clamp(0, self.screen.h - 1),
+        );
+        self.rotation.fwd(self.phys_screen, clamped)
+    }
+
+    /// The area windows maximize into (the screen minus the panel, or status + nav + OSK in phone mode).
     pub fn work_area(&self) -> Rect {
-        Rect::new(0, 0, self.screen.w, self.screen.h - self.look.panel_reserve())
+        if self.phone_mode {
+            let top = self.look.px(STATUS_BAR_H);
+            let osk_h = if self.osk.open { self.osk.rect.h } else { 0 };
+            let bot = self.screen.h - self.look.px(NAV_RESERVE) - osk_h;
+            Rect::new(0, top, self.screen.w, (bot - top).max(1))
+        } else {
+            Rect::new(0, 0, self.screen.w, self.screen.h - self.look.panel_reserve())
+        }
+    }
+
+    pub(crate) fn has_visible_window(&self) -> bool {
+        self.wins.iter().any(|w| w.mapped && !w.minimized && !w.dying)
+    }
+
+    pub(crate) fn toggle_osk(&mut self) {
+        if !self.phone_mode {
+            return;
+        }
+        self.osk.open = !self.osk.open;
+        self.osk.pressed = None;
+        self.osk.dirty = true;
+        self.phone.nav_dirty = true;
+        // Refit maximized windows above the keyboard so input fields stay visible.
+        for i in 0..self.wins.len() {
+            if self.wins[i].mode == crate::Mode::Maximized && !self.wins[i].dying {
+                let f = self.work_area();
+                self.wins[i].frame = f;
+                self.wins[i].geo = None;
+                self.wins[i].title_dirty = true;
+                self.configure(i, true);
+            }
+        }
+        self.damage_all();
+    }
+
+    pub(crate) fn phone_go_home(&mut self) {
+        if self.menu.open {
+            self.close_menu();
+        }
+        if self.switcher.open {
+            self.close_switcher(false);
+        }
+        if self.osk.open {
+            self.toggle_osk();
+        }
+        let ids: Vec<u32> = self
+            .wins
+            .iter()
+            .filter(|w| w.mapped && !w.minimized && !w.dying && w.kind == vibe_proto::WindowKind::Normal)
+            .map(|w| w.id)
+            .collect();
+        for id in ids {
+            self.minimize(id);
+        }
+        self.phone.dirty_all();
+        self.damage_all();
     }
 
     /// The UI scale.
@@ -291,7 +409,7 @@ impl Engine {
         if scale == old {
             return;
         }
-        self.look = Look::new(self.fonts, self.look.dark, scale);
+        self.look = Look::new_with_phone(self.fonts, self.look.dark, scale, self.phone_mode);
         self.corner_r = self.look.radius - self.look.line;
         self.corner = corner_mask(self.corner_r);
         self.glyphs = GlyphCache::new(glyph_budget(scale));
@@ -301,6 +419,8 @@ impl Engine {
         self.cursor_changed = true;
         self.panel.place(self.screen, scale);
         self.launcher.place(self.panel.rect, scale);
+        self.phone.place(self.screen, scale);
+        self.osk.place(self.screen, scale);
         self.launcher.dirty = true;
         self.menu.open = false;
         self.menu.dirty = true;
@@ -358,15 +478,15 @@ impl Engine {
     }
 
     /// The host switched the display after [`HostAction::SetResolution`] (or tried to):
-    /// `size` is the mode it is in now. A real change re-lays out the desktop
+    /// `size` is the physical mode it is in now. A real change re-lays out the desktop
     /// ([`Engine::resize_screen`]), lowers the scale if it is no longer allowed and emits
     /// [`HostAction::SettingChanged`] for what changed; either way clients get the current
     /// settings (so a failed switch shows the old mode again).
     pub fn resolution_changed(&mut self, size: Size) {
-        let before = (self.screen, self.look.s);
+        let before = (self.phys_screen, self.look.s);
         self.resize_screen(size);
-        if self.screen != before.0 {
-            let r = res_of(self.screen);
+        if self.phys_screen != before.0 {
+            let r = res_of(self.phys_screen);
             self.actions.push_back(HostAction::SettingChanged { setting: vibe_proto::Setting::Resolution { w: r.width, h: r.height } });
         }
         if self.look.s != before.1 {
@@ -375,41 +495,125 @@ impl Engine {
         self.broadcast_settings();
     }
 
-    /// Changes the screen size (mode change): re-renders the wallpaper, re-fits maximized,
-    /// tiled and fullscreen windows, keeps the others reachable, repaints everything.
-    pub fn resize_screen(&mut self, size: Size) {
-        let size = Size::new(size.w.clamp(64, vibe_gfx::MAX_DIM), size.h.clamp(64, vibe_gfx::MAX_DIM));
-        if size == self.screen {
+    /// Changes the clockwise screen rotation and re-lays out the desktop in the new logical
+    /// screen space. Falls back to the software cursor while rotated away from 0°.
+    pub fn set_rotation(&mut self, rot: Rotation) {
+        if rot == self.rotation {
             return;
         }
+        let old_sw = self.sw_cursor;
+        self.rotation = rot;
+        self.sw_cursor = !self.hw_cursor_allowed || self.rotation != Rotation::R0;
+        if self.sw_cursor != old_sw {
+            self.cursor_changed = true;
+        }
+        if self.rotation == Rotation::R0 {
+            self.stage = None;
+        }
+        self.relayout_screen();
+    }
+
+    /// Whether the touch shell (home screen, navigation bar, on-screen keyboard) is active.
+    pub fn phone_mode(&self) -> bool {
+        self.phone_mode
+    }
+
+    /// Opens or closes the on-screen keyboard (phone mode) — what the shell's "Keys" button
+    /// does. Tests reach the keyboard through this instead of tapping the nav bar.
+    pub fn set_osk_open(&mut self, open: bool) {
+        if self.phone_mode && self.osk.open != open {
+            self.toggle_osk();
+        }
+    }
+
+    /// Whether the on-screen keyboard is open (phone mode only).
+    pub fn osk_open(&self) -> bool {
+        self.phone_mode && self.osk.open
+    }
+
+    /// The on-screen keyboard's rect for key `(row, col)` in screen coordinates. `None` in
+    /// desktop mode or outside its grid of 4 rows (the key count of a row is
+    /// [`Engine::osk_row_len`]); an empty keyboard gives empty rects.
+    pub fn osk_key_rect(&self, row: usize, col: usize) -> Option<Rect> {
+        if !self.phone_mode || row >= 4 {
+            return None;
+        }
+        let r = self.osk.key_rect(row, col);
+        (r != Rect::EMPTY).then(|| r.translate(self.osk.rect.x, self.osk.rect.y))
+    }
+
+    /// How many keys the on-screen keyboard's row `row` has. `None` in desktop mode or for
+    /// a row out of range.
+    pub fn osk_row_len(&self, row: usize) -> Option<usize> {
+        if !self.phone_mode || row >= 4 {
+            return None;
+        }
+        self.osk.row_len(row)
+    }
+
+    /// What a screen point means to the on-screen keyboard: its key, or `None` for a point
+    /// that types nothing. Tests audit touch hit-testing with this; the shell routes taps
+    /// through the same code.
+    pub fn osk_hit(&self, p: Point) -> Option<(usize, usize)> {
+        if !self.phone_mode {
+            return None;
+        }
+        self.osk.hit(p)
+    }
+
+    /// Changes the physical screen size (mode change): re-renders the wallpaper, re-fits
+    /// maximized, tiled and fullscreen windows, keeps the others reachable, repaints everything.
+    pub fn resize_screen(&mut self, size: Size) {
+        let size = Size::new(size.w.clamp(64, vibe_gfx::MAX_DIM), size.h.clamp(64, vibe_gfx::MAX_DIM));
+        if size == self.phys_screen {
+            return;
+        }
+        self.phys_screen = size;
+        self.relayout_screen();
+    }
+
+    fn relayout_screen(&mut self) {
+        let size = self.rotation.logical_size(self.phys_screen);
         self.screen = size;
+        self.phone_mode = self.form_factor.is_touch(size);
+        self.look.phone = self.phone_mode;
         self.wallpaper = wallpaper(size, self.look.dark);
         let s = Scale::new(vibe_proto::clamp_scale(res_of(size), self.look.s.percent())).unwrap_or(Scale::ONE);
         if s != self.look.s {
-            // The new screen is too small for the scale: lower it first (it re-lays out).
+            // The new logical screen is too small for the scale: lower it first (it re-lays out).
             self.set_scale(s);
         }
         self.panel.place(size, self.look.s);
         self.launcher.place(self.panel.rect, self.look.s);
+        self.phone.place(size, self.look.s);
+        self.osk.place(size, self.look.s);
         self.launcher.dirty = true;
         self.menu.open = false;
+        self.menu.dirty = true;
         self.switcher.open = false;
+        self.snap = None;
+        self.phone.dirty_all();
+        self.osk.dirty = true;
         for i in 0..self.wins.len() {
             let mode = self.wins[i].mode;
             let id = self.wins[i].id;
+            let restore = self.fit(self.wins[i].restore);
+            self.wins[i].restore = restore;
             if mode != crate::Mode::Normal {
                 let f = self.mode_frame(id, mode);
                 self.wins[i].frame = f;
-                self.wins[i].geo = None;
-                self.wins[i].title_dirty = true;
             } else {
-                let f = self.constrain(self.wins[i].frame);
+                let f = self.fit(self.wins[i].frame);
                 self.wins[i].frame = f;
             }
+            self.wins[i].geo = None;
+            self.wins[i].title_dirty = true;
+            self.wins[i].snap_dirty = true;
             self.configure(i, false);
         }
         self.relayout_panel();
-        self.pointer = Point::new(self.pointer.x.min(size.w - 1), self.pointer.y.min(size.h - 1));
+        self.pointer = Point::new(self.pointer.x.clamp(0, size.w - 1), self.pointer.y.clamp(0, size.h - 1));
+        self.refresh_pointer();
         self.damage_all();
         self.broadcast_settings();
     }
@@ -424,7 +628,7 @@ impl Engine {
         if dark == self.look.dark {
             return;
         }
-        self.look = Look::new(self.fonts, dark, self.look.s);
+        self.look = Look::new_with_phone(self.fonts, dark, self.look.s, self.phone_mode);
         self.wallpaper = wallpaper(self.screen, dark);
         for w in &mut self.wins {
             w.title_dirty = true;
@@ -434,6 +638,8 @@ impl Engine {
         self.launcher.dirty = true;
         self.menu.dirty = true;
         self.switcher.dirty = true;
+        self.phone.dirty_all();
+        self.osk.dirty = true;
         let ids: Vec<ClientId> = self.clients.iter().filter(|c| c.greeted).map(|c| c.id).collect();
         for c in ids {
             self.send(c, Event::ThemeChanged { dark });
@@ -524,9 +730,10 @@ impl Engine {
             reduce_motion: self.reduce_motion,
             clock_24h: self.clock_24h,
             scale: self.look.s.percent(),
-            resolution: res_of(self.screen),
+            resolution: res_of(self.phys_screen),
             boot_resolution: res_of(self.boot_screen),
             fixed_resolution: self.fixed_resolution,
+            rotation: self.rotation.degrees(),
         }
     }
 
@@ -573,15 +780,28 @@ impl Engine {
             }
             Setting::Resolution { w, h } => {
                 let r = vibe_proto::Resolution::new(*w, *h);
-                if !vibe_proto::resolution_allowed(r, res_of(self.screen), res_of(self.boot_screen)) {
+                if !vibe_proto::resolution_allowed(r, res_of(self.phys_screen), res_of(self.boot_screen)) {
                     return false;
                 }
-                if self.fixed_resolution && r != res_of(self.screen) {
+                if self.fixed_resolution && r != res_of(self.phys_screen) {
                     return false;
                 }
-                if r != res_of(self.screen) {
+                if r != res_of(self.phys_screen) {
                     // Applied by the host; persisted by `resolution_changed` once it worked.
                     self.actions.push_back(HostAction::SetResolution { width: *w as u32, height: *h as u32 });
+                }
+                return true;
+            }
+            Setting::Rotation(deg) => {
+                let Some(rot) = Rotation::from_degrees(*deg) else { return false };
+                let old_rot = self.rotation;
+                let old_scale = self.look.s;
+                self.set_rotation(rot);
+                if self.rotation != old_rot {
+                    self.actions.push_back(HostAction::SettingChanged { setting: Setting::Rotation(self.rotation.degrees()) });
+                }
+                if self.look.s != old_scale {
+                    self.actions.push_back(HostAction::SettingChanged { setting: Setting::Scale(self.look.s.percent()) });
                 }
                 return true;
             }
@@ -617,7 +837,7 @@ impl Engine {
         } else {
             // Exactly what a version-1 client decodes: the newer fields at their defaults.
             let d = vibe_proto::Settings::default();
-            Event::Settings { settings: vibe_proto::Settings { scale: d.scale, resolution: d.resolution, boot_resolution: d.boot_resolution, ..settings } }
+            Event::Settings { settings: vibe_proto::Settings { scale: d.scale, resolution: d.resolution, boot_resolution: d.boot_resolution, rotation: d.rotation, ..settings } }
         };
         self.send(client, ev);
     }
@@ -626,8 +846,12 @@ impl Engine {
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.apps = apps;
         self.launcher.filter(&self.apps);
+        self.phone.home_dirty = true;
         if self.launcher.open {
             self.damage.add(self.launcher.rect);
+        }
+        if self.phone_mode {
+            self.damage.add(self.phone.home_rect);
         }
     }
 
@@ -638,6 +862,14 @@ impl Engine {
         let pct = |u: u64, t: u64| u.min(t).saturating_mul(100).checked_div(t).unwrap_or(0);
         if old.cpu != s.cpu || pct(old.mem_used, old.mem_total) != pct(s.mem_used, s.mem_total) {
             self.dirty_panel_item(crate::shell::PanelHit::Status);
+            if self.phone_mode {
+                self.phone.status_dirty = true;
+                self.damage.add(self.phone.status_rect);
+                if !self.has_visible_window() {
+                    self.phone.home_dirty = true;
+                    self.damage.add(self.phone.home_rect);
+                }
+            }
         }
     }
 
@@ -695,6 +927,14 @@ impl Engine {
             self.clock_face = face;
             if self.show_clock {
                 self.dirty_panel_item(crate::shell::PanelHit::Clock);
+                if self.phone_mode {
+                    self.phone.status_dirty = true;
+                    self.phone.home_dirty = true;
+                    self.damage.add(self.phone.status_rect);
+                    if !self.has_visible_window() {
+                        self.damage.add(self.phone.home_rect);
+                    }
+                }
             }
         }
     }
@@ -705,7 +945,7 @@ impl Engine {
 
     /// True if a frame should be rendered (damage, animation or owed frame callbacks).
     pub fn wants_frame(&self) -> bool {
-        !self.damage.is_empty() || self.anims_active() || self.wins.iter().any(|w| w.frame_cb)
+        !self.damage.is_empty() || self.anims_active() || self.wins.iter().any(|w| w.frame_cb && w.interactive())
     }
 
     /// True if a frame is wanted and the frame interval since the last one has passed.
@@ -713,11 +953,7 @@ impl Engine {
         self.wants_frame() && self.last_frame.is_none_or(|t| now >= t + self.frame_interval)
     }
 
-    /// Renders a frame into `target` (the framebuffer, `screen_size()` pixels): advances
-    /// animations to `now`, composites only the damaged area and returns it (present exactly
-    /// these rectangles). Sends [`Event::FrameDone`] to windows that committed since the last
-    /// frame. Returns an empty region (touching no pixel) when nothing changed.
-    pub fn render(&mut self, now: u64, target: &mut Canvas<'_>) -> Region {
+    pub(crate) fn begin_render(&mut self, now: u64) -> Region {
         self.now = self.now.max(now);
         self.step_anims();
         let hidden = self.panel_hidden();
@@ -728,12 +964,17 @@ impl Engine {
         self.prepare();
         let mut damage = core::mem::take(&mut self.damage);
         damage.clip_to(&Rect::new(0, 0, self.screen.w, self.screen.h));
-        self.compose(target, &damage);
+        damage
+    }
+
+    pub(crate) fn end_render(&mut self, pixels: u64) {
         self.stats.frames += 1;
-        self.stats.pixels += damage.area();
+        self.stats.pixels += pixels;
         let now = self.now;
         for i in 0..self.wins.len() {
-            if self.wins[i].frame_cb {
+            // Hidden windows keep their callback owed (no frame is scheduled for them); it is
+            // answered once they are visible again.
+            if self.wins[i].frame_cb && self.wins[i].interactive() {
                 self.wins[i].frame_cb = false;
                 let (c, id) = (self.wins[i].client, self.wins[i].cid);
                 self.send(c, Event::FrameDone { window: id, time_ms: now });
@@ -746,14 +987,21 @@ impl Engine {
             Some(d) if now >= d && now < d + self.frame_interval => d,
             _ => now,
         });
+    }
+
+    /// Renders a frame into `target` (the framebuffer, `screen_size()` pixels): advances
+    /// animations to `now`, composites only the damaged area and returns it (present exactly
+    /// these rectangles). Sends [`Event::FrameDone`] to windows that committed since the last
+    /// frame. Returns an empty region (touching no pixel) when nothing changed.
+    pub fn render(&mut self, now: u64, target: &mut Canvas<'_>) -> Region {
+        let mut damage = self.begin_render(now);
+        damage.clip_to(&target.bounds());
+        self.compose(target, &damage);
+        self.end_render(damage.area());
         damage
     }
 
-    /// Repaints the whole screen into `target` from the current state, re-rendering every
-    /// cached element first, without any side effect on frame pacing or clients. Used to
-    /// verify incremental rendering (the result must equal the incrementally maintained
-    /// framebuffer) and for screenshots.
-    pub fn render_full(&mut self, target: &mut Canvas<'_>) {
+    pub(crate) fn prepare_full(&mut self) -> Region {
         for w in &mut self.wins {
             w.title_dirty = true;
             w.snap_dirty = true;
@@ -768,6 +1016,15 @@ impl Engine {
         self.prepare();
         let mut all = Region::new();
         all.add(Rect::new(0, 0, self.screen.w, self.screen.h));
+        all
+    }
+
+    /// Repaints the whole screen into `target` from the current state, re-rendering every
+    /// cached element first, without any side effect on frame pacing or clients. Used to
+    /// verify incremental rendering (the result must equal the incrementally maintained
+    /// framebuffer) and for screenshots.
+    pub fn render_full(&mut self, target: &mut Canvas<'_>) {
+        let all = self.prepare_full();
         self.compose(target, &all);
     }
 

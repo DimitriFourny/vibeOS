@@ -6,7 +6,14 @@
 //! every block device is considered in discovery order. A device holding a vibe-fs volume is
 //! mounted (read-only if the device is); a **blank** writable device (both superblock slots
 //! all zeros) is formatted first; anything else (foreign or damaged data) is logged and left
-//! untouched. The first success is mounted at `/data`. No disk: no `/data`, boot goes on.
+//! untouched. The first success is mounted at `/data`. No disk: no `/data`, boot goes on, unless
+//! `ramdata=<MiB>` is given: then a volatile RAM disk of that size (clamped, see
+//! [`crate::drivers::ramdisk`]) is created, formatted and mounted instead.
+//!
+//! `nbd=<ip>:<port>[/<export>]` comes before all of that: the NBD export it names (see
+//! [`crate::drivers::nbd`]) is the only candidate, and boot waits until it is connected (or
+//! [`crate::drivers::nbd::BOOT_TIMEOUT`], or `nbdwait=SECS`, passes: then there is no `/data`). `data=none` still
+//! means no data disk at all.
 //!
 //! # Locking
 //! One [`FairMutex`] per volume around the [`Fs`] (vibe-fs has no internal locking and sleeps
@@ -35,7 +42,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use vibe_abi::{DirEntry, Stat, StatFs, fs as vfs, limits};
+use vibe_abi::{DirEntry, SnapInfo, Stat, StatFs, fs as vfs, limits};
 use vibe_fs::{FormatOptions, Fs, Ino, Kind, MountOptions, Probe, ROOT_INO};
 
 use super::fairlock::{FairGuard, FairMutex};
@@ -469,6 +476,43 @@ impl FileSystem for DiskFs {
         put_name(&mut s.name, &self.label);
         Ok(s)
     }
+
+    fn snap_create(&self, name: &str) -> KResult<SnapInfo> {
+        let s = self.op_mut(|fs| fs.snapshot_create(name))?;
+        self.due.store(0, Ordering::Release);
+        info!("fs: {}: created snapshot '{}'", self.label, name);
+        Ok(to_snap_info(&s))
+    }
+
+    fn snap_list(&self) -> KResult<Vec<SnapInfo>> {
+        self.op(|fs| Ok(fs.snapshot_list().iter().map(to_snap_info).collect()))
+    }
+
+    fn snap_restore(&self, name: &str) -> KResult<()> {
+        self.op_mut(|fs| fs.snapshot_restore(name))?;
+        self.due.store(0, Ordering::Release);
+        info!("fs: {}: restored snapshot '{}'", self.label, name);
+        Ok(())
+    }
+
+    fn snap_delete(&self, name: &str) -> KResult<()> {
+        self.op_mut(|fs| fs.snapshot_delete(name))?;
+        self.due.store(0, Ordering::Release);
+        info!("fs: {}: deleted snapshot '{}'", self.label, name);
+        Ok(())
+    }
+}
+
+fn to_snap_info(s: &vibe_fs::SnapshotInfo) -> SnapInfo {
+    let mut out = SnapInfo::empty();
+    out.seq = s.seq;
+    out.created = s.created;
+    out.nodes = s.nodes;
+    let bytes = s.name().as_bytes();
+    let n = bytes.len().min(limits::SNAP_NAME_MAX);
+    out.name_len = n as u32;
+    out.name[..n].copy_from_slice(&bytes[..n]);
+    out
 }
 
 fn lookup_path(fs: &mut Fs<KDev>, comps: &[&str]) -> vibe_fs::Result<Ino> {
@@ -645,15 +689,36 @@ pub fn mount_data() {
         info!("fs: data=none, no data disk");
         return;
     }
-    let devs: Vec<_> = match want {
-        Some(name) => match block::find(name) {
-            Some(d) => vec![d],
+    // `nbd=<ip>:<port>[/<export>]`: that export is the only candidate.
+    let devs: Vec<_> = if let Some(spec) = bootargs::value("nbd") {
+        if let Some(name) = want {
+            warn!("fs: data={name}: ignored, nbd= is given");
+        }
+        match crate::drivers::nbd::create_from_bootargs(spec) {
+            Some(d) => {
+                block::register(d.clone());
+                vec![d]
+            }
             None => {
-                warn!("fs: data={}: no such block device", name);
+                info!("fs: no nbd device, no /data");
                 return;
             }
-        },
-        None => block::devices(),
+        }
+    } else {
+        // `ramdata=<MiB>`: a volatile RAM disk, only when there is no other block device.
+        if want.is_none() && block::devices().is_empty() {
+            crate::drivers::ramdisk::create_from_bootargs();
+        }
+        match want {
+            Some(name) => match block::find(name) {
+                Some(d) => vec![d],
+                None => {
+                    warn!("fs: data={}: no such block device", name);
+                    return;
+                }
+            },
+            None => block::devices(),
+        }
     };
     if devs.is_empty() {
         info!("fs: no block device, no /data");

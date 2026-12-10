@@ -258,7 +258,13 @@ impl RecordOut {
         let l = (len as u16).to_be_bytes();
         let header = [APPLICATION_DATA, 0x03, 0x03, l[0], l[1]];
         let at = self.out.len();
-        // The whole record before any plaintext: no reallocation until it is sealed.
+        // The whole record before any plaintext: no reallocation until it is sealed. A block
+        // that is about to be freed by growing, and the block's spare capacity afterwards,
+        // may hold stale bytes of earlier secrets (the allocator hands blocks out unscrubbed):
+        // they are cleared too.
+        if self.out.capacity() - at < HEADER + len {
+            scrub_spare(&mut self.out);
+        }
         self.out.reserve(HEADER + len);
         self.out.extend_from_slice(&header);
         self.out.extend_from_slice(chunk);
@@ -285,6 +291,14 @@ impl RecordOut {
         {
             self.moved_after_copy |= copied_at != self.out.as_ptr();
         }
+        scrub_spare(&mut self.out);
         r
+    }
+}
+
+/// Overwrites the spare capacity of `v` (after its length) with zeros.
+fn scrub_spare(v: &mut Vec<u8>) {
+    for b in v.spare_capacity_mut() {
+        b.write(0);
     }
 }

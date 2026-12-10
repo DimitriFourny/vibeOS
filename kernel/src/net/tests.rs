@@ -343,3 +343,80 @@ ktest!(
         assert_eq!(info.kind, Some(Kind::Ping));
     }
 );
+
+ktest!(
+    fn net_hotplug_register_unregister() {
+        use crate::drivers::net::{self as drv_net, NetDevice};
+        struct FakeNic;
+        impl NetDevice for FakeNic {
+            fn name(&self) -> &str {
+                "fake0"
+            }
+            fn mac(&self) -> [u8; 6] {
+                [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]
+            }
+            fn link_up(&self) -> bool {
+                true
+            }
+            fn mtu(&self) -> usize {
+                1500
+            }
+            fn receive(&self, _budget: usize, _f: &mut dyn FnMut(&[u8])) -> usize {
+                0
+            }
+            fn tx_slot(&self) -> Option<(*mut u8, usize)> {
+                None
+            }
+            fn tx_commit(&self, _len: usize) {}
+            fn tx_flush(&self) {}
+            fn rx_dropped(&self) -> u64 {
+                0
+            }
+        }
+        static FAKE: FakeNic = FakeNic;
+
+        let n = get().expect("net initialised");
+        if n.disabled() {
+            kprint!("  (net=off: skipped)\n");
+            return;
+        }
+        let before = n.iface_snapshots().len();
+        if before >= vibe_net::MAX_IFACES {
+            kprint!("  (interface table full: skipped)\n");
+            return;
+        }
+        let gen0 = n.generation();
+        drv_net::register(&FAKE);
+        let mut attached = false;
+        for _ in 0..200 {
+            let snaps = n.iface_snapshots();
+            if snaps.iter().any(|s| s.name() == "fake0") {
+                attached = true;
+                break;
+            }
+            sched::sleep(Duration::from_millis(5));
+        }
+        assert!(attached, "hot-plugged fake0 did not appear in iface_snapshots");
+        assert!(
+            n.generation() != gen0,
+            "hot-plug did not bump net watch generation"
+        );
+
+        let gen1 = n.generation();
+        drv_net::unregister(&FAKE);
+        let mut removed = false;
+        for _ in 0..200 {
+            let snaps = n.iface_snapshots();
+            if !snaps.iter().any(|s| s.name() == "fake0") && snaps.len() == before {
+                removed = true;
+                break;
+            }
+            sched::sleep(Duration::from_millis(5));
+        }
+        assert!(removed, "unregistered fake0 was not removed from stack");
+        assert!(
+            n.generation() != gen1,
+            "unregister did not bump net watch generation"
+        );
+    }
+);

@@ -57,10 +57,15 @@ impl TrapFrame {
         } else {
             0
         };
+        let fiq_mask = if super::cpu::fiq_enabled() {
+            0
+        } else {
+            SPSR_EL0T
+        };
         let mut tf = Self {
             elr: entry,
             sp_el0: sp,
-            spsr: SPSR_EL0T | dit,
+            spsr: fiq_mask | dit,
             ..Default::default()
         };
         tf.x[0] = arg;
@@ -289,11 +294,11 @@ v_sp0_fiq:      UNEXPECTED_ENTRY 2
 v_sp0_serror:   UNEXPECTED_ENTRY 3
 v_el1_sync:     KERNEL_ENTRY el1_sync
 v_el1_irq:      KERNEL_ENTRY el1_irq
-v_el1_fiq:      UNEXPECTED_ENTRY 6
+v_el1_fiq:      KERNEL_ENTRY el1_fiq
 v_el1_serror:   UNEXPECTED_ENTRY 7
 v_el0_sync:     USER_ENTRY el0_sync
 v_el0_irq:      USER_ENTRY el0_irq
-v_el0_fiq:      UNEXPECTED_ENTRY 10
+v_el0_fiq:      USER_ENTRY el0_fiq
 v_el0_serror:   USER_ENTRY el0_serror
 v_el0_32:       UNEXPECTED_ENTRY 12
 
@@ -389,6 +394,19 @@ extern "C" fn el1_irq(_tf: &mut TrapFrame) {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn el1_fiq(tf: &mut TrapFrame) {
+    if super::cpu::fiq_enabled() {
+        // The timer FIQ is an interrupt like any other for the scheduler's accounting.
+        crate::sched::irq_enter();
+        crate::time::timer::handle_fiq();
+        crate::sched::irq_exit();
+        crate::sched::preempt_from_irq();
+    } else {
+        exception_unexpected(tf, 6);
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn el0_sync(tf: &mut TrapFrame) {
     let ec = tf.esr >> 26;
     if ec == ec::SVC64 {
@@ -408,6 +426,20 @@ extern "C" fn el0_irq(tf: &mut TrapFrame) {
     crate::irq::dispatch();
     crate::sched::preempt_from_irq();
     crate::proc::return_to_user_hook(tf);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn el0_fiq(tf: &mut TrapFrame) {
+    if super::cpu::fiq_enabled() {
+        // The timer FIQ is an interrupt like any other for the scheduler's accounting.
+        crate::sched::irq_enter();
+        crate::time::timer::handle_fiq();
+        crate::sched::irq_exit();
+        crate::sched::preempt_from_irq();
+        crate::proc::return_to_user_hook(tf);
+    } else {
+        exception_unexpected(tf, 10);
+    }
 }
 
 /// An SError while EL0 ran: blame the process (kill it) unless the RAS syndrome says the error

@@ -1,9 +1,11 @@
 //! On-disk encodings: superblock, bitmap blocks, tree keys and item values.
 //! All integers are little-endian. See the crate docs for the overall layout.
 
+use alloc::vec::Vec;
+
 use crate::crc::crc32c;
 use crate::node::Key;
-use crate::{BS, Error, Kind, Result};
+use crate::{BS, Error, Kind, MAX_SNAPSHOTS, Result, SNAP_NAME_MAX, SnapshotInfo};
 
 pub(crate) fn get16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -47,12 +49,55 @@ pub(crate) fn bitmap_blocks(total: u64) -> u64 {
 
 pub(crate) const SB_MAGIC: [u8; 8] = *b"VIBEFS\0\x01";
 pub(crate) const VERSION: u32 = 1;
+/// Volume contains named copy-on-write snapshots pinning older blocks.
+pub(crate) const RO_COMPAT_SNAPSHOTS: u32 = 1 << 0;
 /// Feature bits this implementation understands. Unknown `incompat` bits refuse the mount,
 /// unknown `ro_compat` bits force a read-only mount, unknown `compat` bits are ignored.
 pub(crate) const INCOMPAT_KNOWN: u32 = 0;
-pub(crate) const RO_COMPAT_KNOWN: u32 = 0;
+pub(crate) const RO_COMPAT_KNOWN: u32 = RO_COMPAT_SNAPSHOTS;
 
-#[derive(Clone, Copy, Debug, Default)]
+pub(crate) const SNAP_TABLE_OFF: usize = 128;
+pub(crate) const SNAP_ENTRY_LEN: usize = 72;
+const _: () = assert!(SNAP_TABLE_OFF + 8 + MAX_SNAPSHOTS * SNAP_ENTRY_LEN <= BS - 4);
+
+pub(crate) fn valid_snap_name_bytes(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= SNAP_NAME_MAX
+        && name != b"."
+        && name != b".."
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapEntry {
+    pub name_len: u8,
+    pub root_level: u8,
+    pub root: u64,
+    pub nodes: u64,
+    pub seq: u64,
+    pub created: u64,
+    pub name: [u8; SNAP_NAME_MAX],
+}
+
+impl SnapEntry {
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+
+    pub fn to_info(self) -> SnapshotInfo {
+        SnapshotInfo::new(
+            self.name_bytes(),
+            self.seq,
+            self.created,
+            self.root,
+            self.nodes,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Super {
     pub incompat: u32,
     pub ro_compat: u32,
@@ -70,6 +115,7 @@ pub(crate) struct Super {
     pub uuid: u64,
     pub format_time: u64,
     pub commit_time: u64,
+    pub snaps: Vec<SnapEntry>,
 }
 
 impl Super {
@@ -94,6 +140,20 @@ impl Super {
         put64(b, 104, self.format_time);
         put64(b, 112, self.commit_time);
         put64(b, 120, self.nodes);
+        put32(b, SNAP_TABLE_OFF, self.snaps.len() as u32);
+        put32(b, SNAP_TABLE_OFF + 4, 0);
+        for (idx, s) in self.snaps.iter().take(MAX_SNAPSHOTS).enumerate() {
+            let off = SNAP_TABLE_OFF + 8 + idx * SNAP_ENTRY_LEN;
+            b[off] = s.name_len;
+            b[off + 1] = s.root_level;
+            put16(b, off + 2, 0);
+            put32(b, off + 4, 0);
+            put64(b, off + 8, s.root);
+            put64(b, off + 16, s.nodes);
+            put64(b, off + 24, s.seq);
+            put64(b, off + 32, s.created);
+            b[off + 40..off + 40 + SNAP_NAME_MAX].copy_from_slice(&s.name);
+        }
         let c = crc32c(&b[..BS - 4]);
         put32(b, BS - 4, c);
     }
@@ -105,6 +165,45 @@ impl Super {
         }
         if get32(b, 8) != VERSION || get32(b, 24) != BS as u32 {
             return None;
+        }
+        let snap_count = get32(b, SNAP_TABLE_OFF) as usize;
+        if snap_count > MAX_SNAPSHOTS || get32(b, SNAP_TABLE_OFF + 4) != 0 {
+            return None;
+        }
+        let mut snaps = Vec::with_capacity(snap_count);
+        for idx in 0..snap_count {
+            let off = SNAP_TABLE_OFF + 8 + idx * SNAP_ENTRY_LEN;
+            let name_len = b[off];
+            let root_level = b[off + 1];
+            if name_len == 0
+                || name_len as usize > SNAP_NAME_MAX
+                || get16(b, off + 2) != 0
+                || get32(b, off + 4) != 0
+            {
+                return None;
+            }
+            let mut name = [0u8; SNAP_NAME_MAX];
+            name.copy_from_slice(&b[off + 40..off + 40 + SNAP_NAME_MAX]);
+            if name[name_len as usize..].iter().any(|&x| x != 0)
+                || !valid_snap_name_bytes(&name[..name_len as usize])
+            {
+                return None;
+            }
+            if snaps
+                .iter()
+                .any(|prev: &SnapEntry| prev.name_bytes() == &name[..name_len as usize])
+            {
+                return None;
+            }
+            snaps.push(SnapEntry {
+                name_len,
+                root_level,
+                root: get64(b, off + 8),
+                nodes: get64(b, off + 16),
+                seq: get64(b, off + 24),
+                created: get64(b, off + 32),
+                name,
+            });
         }
         Some(Super {
             incompat: get32(b, 12),
@@ -122,6 +221,7 @@ impl Super {
             format_time: get64(b, 104),
             commit_time: get64(b, 112),
             nodes: get64(b, 120),
+            snaps,
         })
     }
 
@@ -129,7 +229,7 @@ impl Super {
     pub fn sane(&self, dev_blocks: u64) -> bool {
         let nbm = bitmap_blocks(self.total);
         let data_start = SB_SLOTS + 2 * nbm;
-        self.total >= MIN_BLOCKS
+        let live_ok = self.total >= MIN_BLOCKS
             && self.total <= MAX_BLOCKS
             && self.total <= dev_blocks
             && self.bm_blocks == nbm
@@ -142,7 +242,17 @@ impl Super {
             && self.nodes >= 1
             && self.nodes <= self.used
             && self.seq > 0
-            && self.next_ino > crate::ROOT_INO
+            && self.next_ino > crate::ROOT_INO;
+        live_ok
+            && self.snaps.iter().all(|s| {
+                s.root >= data_start
+                    && s.root < self.total
+                    && (s.root_level as usize) < crate::node::MAX_LEVELS
+                    && s.nodes >= 1
+                    && s.nodes <= self.used
+                    && s.seq > 0
+                    && s.seq <= self.seq
+            })
     }
 }
 

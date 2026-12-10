@@ -3,8 +3,8 @@
 //! Straight from the standard: 64-byte blocks, a 16-word rolling message schedule, the
 //! standard padding (`0x80`, zeros, 64-bit big-endian bit length). Data-independent control
 //! flow and no tables indexed by data, so it is constant time in the message contents.
-//! (The ARMv8 SHA-2 instructions, `sha256h`/`sha256su0`, would speed this up several times
-//! in a later round.)
+//! ARMv8 SHA2 acceleration is opt-in through caller-verified [`Features`]. Unknown CPU
+//! capabilities use the software path; this module performs no hardware discovery.
 
 use super::{Hash, absorb};
 use crate::zeroize::Zeroize;
@@ -24,8 +24,32 @@ const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
+/// Caller-supplied CPU capabilities. The default uses software on every architecture.
+/// Keep this value in platform configuration and pass it to each new hash state.
+#[derive(Clone, Copy, Default)]
+pub struct Features {
+    sha2: bool,
+}
+
+impl Features {
+    /// Select the portable software implementation explicitly.
+    pub const SOFTWARE: Self = Self { sha2: false };
+
+    /// Assert that ARMv8 SHA2 and NEON instructions are available.
+    ///
+    /// # Safety
+    /// The caller must establish that SHA2 and NEON are supported and enabled wherever
+    /// this value or a hash constructed with it can execute, including after migration.
+    /// Kernel callers must also arrange SIMD register ownership and preservation.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub const unsafe fn arm_sha2() -> Self {
+        Self { sha2: true }
+    }
+}
+
 #[derive(Clone)]
 pub struct Sha256 {
+    features: Features,
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -36,9 +60,32 @@ pub struct Sha256 {
 impl Sha256 {
     pub const OUTPUT_LEN: usize = 32;
     pub const BLOCK_LEN: usize = 64;
+
+    /// Start a hash with capabilities established by the caller; no syscalls are made.
+    pub fn with_features(features: Features) -> Self {
+        Self {
+            features,
+            state: IV,
+            buf: [0; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+fn compress(features: Features, state: &mut [u32; 8], block: &[u8; 64]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if features.sha2 {
+        // SAFETY: Features::arm_sha2 requires SHA2/NEON on every executing CPU.
+        unsafe { compress_arm(state, block) };
+        return;
+    }
+    // Read the flag on all architectures without compiling any ARM code elsewhere.
+    let _ = features.sha2;
+    compress_soft(state, block);
+}
+
+fn compress_soft(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 16];
     for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_be_bytes(*c);
@@ -92,18 +139,16 @@ impl Hash for Sha256 {
     const BLOCK_LEN: usize = 64;
 
     fn new() -> Self {
-        Sha256 {
-            state: IV,
-            buf: [0; 64],
-            buf_len: 0,
-            total: 0,
-        }
+        Self::with_features(Features::SOFTWARE)
     }
 
     fn update(&mut self, data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
+        let features = self.features;
         let state = &mut self.state;
-        self.buf_len = absorb(&mut self.buf, self.buf_len, data, |b| compress(state, b));
+        self.buf_len = absorb(&mut self.buf, self.buf_len, data, |b| {
+            compress(features, state, b)
+        });
     }
 
     fn finalize(mut self) -> [u8; 32] {
@@ -129,5 +174,53 @@ impl Drop for Sha256 {
     fn drop(&mut self) {
         self.state.zeroize();
         self.buf.zeroize();
+    }
+}
+
+/// Four rounds per SHA2 instruction pair, with a four-vector rolling schedule.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "sha2")]
+unsafe fn compress_arm(state: &mut [u32; 8], block: &[u8; 64]) {
+    use core::arch::aarch64::*;
+
+    // SAFETY: All loads/stores cover initialized arrays of the indicated lane count;
+    // unaligned accesses are supported. The caller guarantees SHA2 and NEON support.
+    unsafe {
+        let mut words = [0u32; 16];
+        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        let mut w = [
+            vld1q_u32(words.as_ptr()),
+            vld1q_u32(words.as_ptr().add(4)),
+            vld1q_u32(words.as_ptr().add(8)),
+            vld1q_u32(words.as_ptr().add(12)),
+        ];
+        let initial_abcd = vld1q_u32(state.as_ptr());
+        let initial_efgh = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd = initial_abcd;
+        let mut efgh = initial_efgh;
+        for round in 0..16 {
+            let i = round & 3;
+            let wk = vaddq_u32(w[i], vld1q_u32(K.as_ptr().add(4 * round)));
+            // H2 consumes ABCD from before H, not the newly updated first half.
+            let previous_abcd = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, previous_abcd, wk);
+            if round < 12 {
+                w[i] = vsha256su1q_u32(
+                    vsha256su0q_u32(w[i], w[(i + 1) & 3]),
+                    w[(i + 2) & 3],
+                    w[(i + 3) & 3],
+                );
+            }
+        }
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, initial_abcd));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, initial_efgh));
+        words.zeroize();
+        // Volatile erasure also covers the message schedule's addressable SIMD storage.
+        for vector in &mut w {
+            core::ptr::write_volatile(vector, vdupq_n_u32(0));
+        }
     }
 }

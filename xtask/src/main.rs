@@ -23,6 +23,7 @@ mod fat;
 mod fstest;
 mod gpt;
 mod image;
+mod nbdserve;
 mod netserve;
 mod qemu;
 mod qmp;
@@ -84,6 +85,11 @@ commands:
                         ANTHROPIC_API_KEY / DEEPSEEK_API_KEY; `--port N`, `--upstream URL`)
   disk <cmd> [args]     inspect/modify the persistent disk image from the host (`vibefs`
                         tool: ls, cat, put, get, fsck, mkfs, ...; `cargo xtask disk help`)
+  nbd-serve             host NBD server for the kernel's client (`nbd=<ip>:<port>/<export>`):
+                        newstyle handshake, READ/WRITE/FLUSH/DISC, one client at a time;
+                        serves --disk FILE (created and formatted when missing), listening
+                        on --listen ADDR:PORT (default 0.0.0.0:10809), export --export NAME;
+                        `test` also boots the /data kernel test against one of these
 
 options:
   --release             release profile
@@ -127,6 +133,8 @@ options:
   --ca-bundle FILE      build: the PEM CA bundle the image's trust store (/etc/ssl/roots.bin)
                         is made from (default: the host's, e.g. /etc/ssl/cert.pem)
                         (`test` adds `norng` to the command line so the suite expects it)
+  --brcm-fw DIR         build/run/image: copy the n61 BCM4345 firmware and board NVRAM from DIR
+                        into the image at /lib/firmware/brcm (never stored in the repository)
   --hostfwd RULE        run: forward a host port to the guest (QEMU syntax, repeatable),
                         e.g. --hostfwd tcp::8080-:80
   --relay               run: also start the agent's relay (`cargo xtask relay`) on 127.0.0.1:8787
@@ -141,7 +149,7 @@ options:
                         The disk image FILE then holds the key in clear (run only)
   --agent-origin URL    run, with --agent-key: send that key only to this https://host[:port]
                         instead of the provider's own API
-  --timeout SECS        kill QEMU after SECS (test default 120, 240 with software emulation)
+  --timeout SECS        kill QEMU after SECS (test default 120, 900 with software emulation)
   --qemu-log FILE       TCG: log interrupts and guest errors to FILE
   -- ARGS...            extra raw QEMU arguments
 ";
@@ -169,6 +177,8 @@ struct Opts {
     uefi: bool,
     /// No virtio-net NIC.
     no_net: bool,
+    /// Second virtio-net NIC on 10.0.3.0/24 (`--net2`).
+    net2: bool,
     /// No virtio-rng.
     no_rng: bool,
     /// `--bus`: where the virtio devices sit.
@@ -185,6 +195,8 @@ struct Opts {
     agent_key: Option<String>,
     /// `run --agent-origin`: where that key may be sent (default: the provider's API).
     agent_origin: Option<String>,
+    /// External directory containing proprietary n61 BCM4345 firmware blobs.
+    brcm_fw: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -207,6 +219,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         gpu: Gpu::Virtio,
         uefi: false,
         no_net: false,
+        net2: false,
         no_rng: false,
         bus: Bus::Mmio,
         hostfwd: Vec::new(),
@@ -215,6 +228,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         ssh_key: None,
         agent_key: None,
         agent_origin: None,
+        brcm_fw: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -245,6 +259,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-disk" => o.no_disk = true,
             "--uefi" => o.uefi = true,
             "--no-net" => o.no_net = true,
+            "--net2" => o.net2 = true,
             "--no-rng" => o.no_rng = true,
             "--ca-bundle" => {
                 let v = val("--ca-bundle")?;
@@ -253,6 +268,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 }
                 let _ = tlsserve::CA_BUNDLE.set(v);
             }
+            "--brcm-fw" => o.brcm_fw = Some(val("--brcm-fw")?),
             "--bus" => {
                 let v = val("--bus")?;
                 o.bus =
@@ -350,7 +366,7 @@ fn build(o: &Opts) -> Result<PathBuf, String> {
         "kernel.bin"
     });
     std::fs::write(&out, &flat).map_err(|e| e.to_string())?;
-    userland::build(&root, o.release)?;
+    userland::build(&root, o.release, o.brcm_fw.as_deref())?;
     eprintln!(
         "xtask: kernel image {} ({} KiB)",
         out.display(),
@@ -529,6 +545,7 @@ fn qemu_config(o: &Opts, kernel: PathBuf, display: Display, append: &str) -> Qem
         gpu: o.gpu,
         uefi,
         net: (!o.no_net).then(|| o.hostfwd.clone()),
+        net2: !o.no_net && o.net2,
         bus: o.bus,
         rng: !o.no_rng,
     }
@@ -740,9 +757,9 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
         fs.sync().map_err(|e| e.to_string())?;
     }
     cfg.drives.splice(0..0, drives);
-    // The limit only bounds a hung guest: generous, since the suite alone takes about 60 s under
+    // The limit only bounds a hung guest: generous, since the full suite takes ~350-580 s under
     // software emulation (and several times its usual time with tens of GiB of RAM to set up).
-    let default_secs = if cfg.accel == Accel::Tcg { 240 } else { 120 };
+    let default_secs = if cfg.accel == Accel::Tcg { 900 } else { 120 };
     let timeout = Duration::from_secs(o.timeout.unwrap_or(default_secs));
     eprintln!(
         "xtask: testing with {:?}, {} CPU(s), GICv{}, timeout {}s",
@@ -862,6 +879,17 @@ fn test(o: &Opts) -> Result<ExitCode, String> {
             f.auth_seen().len()
         );
     }
+    // The kernel's own /data test against the host's NBD server: a real boot over the
+    // network (skipped when the run is filtered or has no NIC — it needs both).
+    if verdict == Some(true)
+        && !o.no_net
+        && !o.append.contains("test=")
+        && !o.append.contains("utest=")
+        && let Err(e) = nbdserve::e2e_boot(o)
+    {
+        eprintln!("xtask: NBD-SERVE E2E FAILED: {e}");
+        verdict = Some(false);
+    }
     if !key_problems.is_empty() {
         for p in &key_problems {
             eprintln!("xtask: KEY CHECK FAILED: {p}");
@@ -944,6 +972,7 @@ fn main() -> ExitCode {
         "fstest" => Some(fstest::main(&args[1..])),
         "disk" => Some(disk::main(&args[1..])),
         "image" => Some(image_cmd(&args[1..])),
+        "nbd-serve" => Some(nbdserve::main(&args[1..])),
         "relay" => Some(relay::main(&args[1..])),
         _ => None,
     };

@@ -142,6 +142,8 @@ pub const TZ_MIN_MINUTES: i32 = -12 * 60;
 pub const TZ_MAX_MINUTES: i32 = 14 * 60;
 /// The UI scales (percent) accepted by [`Setting::Scale`].
 pub const SCALES: [u16; 5] = [100, 125, 150, 175, 200];
+/// Screen rotations (clockwise degrees) accepted by [`Setting::Rotation`].
+pub const ROTATIONS: [u16; 4] = [0, 90, 180, 270];
 /// Smallest logical screen width a scale may leave ([`scale_allowed`]).
 pub const MIN_LOGICAL_W: u32 = 800;
 /// Smallest logical screen height a scale may leave ([`scale_allowed`]).
@@ -166,15 +168,23 @@ pub const MAX_MODE_PIXELS: u32 = 3840 * 2160;
 /// Largest mode side accepted.
 pub const MAX_MODE_SIDE: u16 = 4096;
 
-/// True if `scale` (percent) is one of [`SCALES`] and leaves a logical screen of at least
-/// [`MIN_LOGICAL_W`] × [`MIN_LOGICAL_H`] on a `res` screen. 100 % is always allowed.
+/// True if `scale` (percent) is one of [`SCALES`] and leaves a usable logical screen on a
+/// `res` screen (`MIN_LOGICAL_W × MIN_LOGICAL_H` in landscape, or `360 × 600` in portrait
+/// phone mode). 100 % is always allowed.
 pub fn scale_allowed(res: Resolution, scale: u16) -> bool {
     if !SCALES.contains(&scale) {
         return false;
     }
-    scale == 100
-        || (res.width as u32 * 100 >= MIN_LOGICAL_W * scale as u32
-            && res.height as u32 * 100 >= MIN_LOGICAL_H * scale as u32)
+    if scale == 100 {
+        return true;
+    }
+    let (min_w, min_h) = if res.height > res.width {
+        (360u32, 600u32)
+    } else {
+        (MIN_LOGICAL_W, MIN_LOGICAL_H)
+    };
+    res.width as u32 * 100 >= min_w * scale as u32
+        && res.height as u32 * 100 >= min_h * scale as u32
 }
 
 /// The largest allowed scale at or below `scale` on a `res` screen (100 at worst).
@@ -621,6 +631,15 @@ impl Resolution {
         self.width as u32 * self.height as u32
     }
 
+    /// Logical resolution after rotating clockwise by `deg` degrees (swapping width and height at 90° and 270°).
+    pub const fn rotated(self, deg: u16) -> Resolution {
+        if deg == 90 || deg == 270 {
+            Resolution::new(self.height, self.width)
+        } else {
+            self
+        }
+    }
+
     /// Parses `"1920x1200"` (also `X` or `×`).
     pub fn parse(s: &str) -> Option<Resolution> {
         let s = s.trim();
@@ -666,11 +685,13 @@ pub struct Settings {
     /// The display cannot change mode (a firmware framebuffer): only the current resolution
     /// is offered, and [`Setting::Resolution`] accepts nothing else.
     pub fixed_resolution: bool,
+    /// Clockwise screen rotation in degrees (`0`, `90`, `180`, `270`).
+    pub rotation: u16,
 }
 
 impl Default for Settings {
     /// The built-in defaults: light, US layout, UTC, animations on, 24-hour clock, 100 %,
-    /// resolution unknown.
+    /// resolution unknown, rotation 0°.
     fn default() -> Self {
         Settings {
             dark: false,
@@ -682,6 +703,7 @@ impl Default for Settings {
             resolution: Resolution::default(),
             boot_resolution: Resolution::default(),
             fixed_resolution: false,
+            rotation: 0,
         }
     }
 }
@@ -697,6 +719,7 @@ impl Settings {
             Setting::Clock24h(v) => self.clock_24h = *v,
             Setting::Scale(v) => self.scale = *v,
             Setting::Resolution { w, h } => self.resolution = Resolution::new(*w, *h),
+            Setting::Rotation(deg) => self.rotation = *deg,
         }
     }
 
@@ -734,6 +757,8 @@ pub enum Setting {
         /// Height.
         h: u16,
     },
+    /// Clockwise screen rotation in degrees: one of [`ROTATIONS`]; others are rejected.
+    Rotation(u16),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1295,6 +1320,10 @@ impl Setting {
                 w.u16(*width);
                 w.u16(*h);
             }
+            Setting::Rotation(deg) => {
+                w.u8(7);
+                w.u16(*deg);
+            }
         }
         Ok(())
     }
@@ -1308,6 +1337,7 @@ impl Setting {
             4 => Setting::Clock24h(r.bool()?),
             5 => Setting::Scale(r.u16()?),
             6 => Setting::Resolution { w: r.u16()?, h: r.u16()? },
+            7 => Setting::Rotation(r.u16()?),
             _ => return Err(DecodeError::BadValue),
         })
     }
@@ -1673,6 +1703,7 @@ impl Event {
                 w.u16(settings.boot_resolution.width);
                 w.u16(settings.boot_resolution.height);
                 w.bool(settings.fixed_resolution);
+                w.u16(settings.rotation);
             }
         }
         Ok(())
@@ -1743,6 +1774,7 @@ impl Event {
                     resolution: Resolution::new(r.u16()?, r.u16()?),
                     boot_resolution: Resolution::new(r.u16()?, r.u16()?),
                     fixed_resolution: r.bool()?,
+                    rotation: r.u16()?,
                 },
             },
             op => return Err(DecodeError::UnknownOpcode(op)),

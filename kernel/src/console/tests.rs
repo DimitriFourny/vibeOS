@@ -300,8 +300,14 @@ ktest!(
 static IRQ_FLOOD_DONE: AtomicBool = AtomicBool::new(false);
 static IRQ_FLOOD_NS: AtomicU64 = AtomicU64::new(0);
 const IRQ_FLOOD_LINES: usize = 300;
-/// The watchdog's own bound with one CPU under HVF.
-const IRQ_FLOOD_BOUND_NS: u64 = 10_000_000;
+/// The watchdog's own bound with one CPU (10 ms on HVF, 60 ms under TCG).
+fn irq_flood_bound_ns() -> u64 {
+    if crate::test::emulated() {
+        60_000_000
+    } else {
+        10_000_000
+    }
+}
 
 /// Timer callback (IRQ context): more kernel lines than the ring holds, at once.
 fn irq_flood(_: usize) {
@@ -325,6 +331,7 @@ ktest!(
         // The handler's own time is the masked time these lines cost: no UART write in it. The
         // old design wrote each line out there (27 KiB, 42 ms on HVF, 15 ms on TCG); the
         // watchdog does not see it (each line's own section was short).
+        let bound = irq_flood_bound_ns();
         let mut best = u64::MAX;
         for _ in 0..3 {
             assert!(drained(5000), "console never drained");
@@ -353,12 +360,12 @@ ktest!(
             best = best.min(handler);
             // Measured 0.06-0.09 ms on HVF, 0.7 ms on TCG with 1 CPU, 5-6 ms with 4 (every short
             // section stretches there: see `FLOOD_BOUND_NS`); retried only past the bound.
-            if best < IRQ_FLOOD_BOUND_NS {
+            if best < bound {
                 break;
             }
         }
         assert!(
-            best < IRQ_FLOOD_BOUND_NS,
+            best < bound,
             "{} lines took {} us in an interrupt handler, at best of 3",
             IRQ_FLOOD_LINES,
             best / 1000
@@ -497,6 +504,11 @@ static STARVE_STOP: AtomicBool = AtomicBool::new(false);
 static STARVE_DONE: AtomicBool = AtomicBool::new(false);
 static STARVE_WRITES: AtomicU64 = AtomicU64::new(0);
 
+fn starve_write(b: &[u8]) {
+    assert_eq!(write_bytes(b), b.len());
+    STARVE_WRITES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Writer A writes 4 KiB of short lines again and again; meanwhile writer B writes `b`. B must
 /// finish while A goes on (no writer starves another), and the waiting writers must not be
 /// woken more than a few times per write whatever A does.
@@ -509,25 +521,22 @@ fn busy_writer_and(b: fn()) {
     STARVE_STOP.store(false, Ordering::Release);
     STARVE_DONE.store(false, Ordering::Release);
     STARVE_WRITES.store(0, Ordering::Release);
+    let wakes0 = room_wakes();
     let a = crate::sched::spawn("ktest-busywriter", || {
         let mut chunk = [b'a'; 4096];
         for l in 0..64 {
             chunk[l * 64 + 63] = b'\n';
         }
         while !STARVE_STOP.load(Ordering::Acquire) {
-            assert_eq!(write_bytes(&chunk), 4096);
-            STARVE_WRITES.fetch_add(1, Ordering::Relaxed);
+            starve_write(&chunk);
         }
     })
     .expect("spawn");
     // A keeps the ring full from here on.
     crate::sched::sleep(Duration::from_millis(50));
-    let wakes0 = room_wakes();
-    let writes0 = STARVE_WRITES.load(Ordering::Relaxed);
     let t0 = Instant::now();
     let bt = crate::sched::spawn("ktest-otherwriter", move || {
         b();
-        STARVE_WRITES.fetch_add(1, Ordering::Relaxed);
         STARVE_DONE.store(true, Ordering::Release);
     })
     .expect("spawn");
@@ -538,17 +547,21 @@ fn busy_writer_and(b: fn()) {
     let took = t0.elapsed();
     // A goes on a little after B, as it would.
     crate::sched::sleep(Duration::from_millis(20));
-    let wakes = room_wakes() - wakes0;
-    let writes = STARVE_WRITES.load(Ordering::Relaxed) - writes0;
-    crate::kprint!(
-        "  the other writer finished after {} ms; {writes} writes, {wakes} wake-ups of waiting writers\n",
-        took.as_millis()
-    );
     // Before joining: a writer that is never woken would hang the join.
     assert!(done, "a writer was starved by another for 1.5 s");
     STARVE_STOP.store(true, Ordering::Release);
     a.join();
     bt.join();
+    // Measure complete calls, including warm-up and the tail. A timed snapshot can count
+    // wake-ups for a call still in flight without counting that call; its position within
+    // the 20 ms tail depends on emulation speed. B's separate calls count separately too:
+    // each can wait for its turn and for room. Keep the same per-call ratio, not a time budget.
+    let wakes = room_wakes() - wakes0;
+    let writes = STARVE_WRITES.load(Ordering::Relaxed);
+    crate::kprint!(
+        "  the other writer finished after {} ms; {writes} writes, {wakes} wake-ups of waiting writers\n",
+        took.as_millis()
+    );
     assert!(drained(10000), "console never drained");
     assert!(
         wakes <= 4 * (writes + 1),
@@ -561,7 +574,7 @@ ktest!(
         busy_writer_and(|| {
             let mut l = alloc::vec![b'b'; 8192];
             l[8191] = b'\n';
-            assert_eq!(write_bytes(&l), l.len());
+            starve_write(&l);
         });
     }
 );
@@ -571,9 +584,9 @@ ktest!(
         busy_writer_and(|| {
             let l = alloc::vec![b'c'; 4096];
             for _ in 0..4 {
-                assert_eq!(write_bytes(&l), l.len());
+                starve_write(&l);
             }
-            assert_eq!(write_bytes(b"\n"), 1);
+            starve_write(b"\n");
         });
     }
 );
@@ -758,20 +771,22 @@ fn state() -> alloc::string::String {
 static SYNC_STOP: AtomicBool = AtomicBool::new(false);
 static SYNC_ARMED: AtomicBool = AtomicBool::new(false);
 static SYNC_PROGRESS: AtomicUsize = AtomicUsize::new(0);
+static SYNC_IRQ_LINES: AtomicUsize = AtomicUsize::new(0);
 static SYNC_FINISHED: AtomicBool = AtomicBool::new(false);
 static SYNC_LOCK: crate::sync::SpinLock<u32> = crate::sync::SpinLock::new(0);
 const SYNC_LINES: usize = 400;
 
-/// Timer callback (IRQ context), every 300 us until stopped.
-fn sync_irq_line(_: usize) {
+/// Timer callback (IRQ context), every 300 us until stopped or its finite budget is spent.
+fn sync_irq_line(remaining: usize) {
     crate::info!("console-sync: a line from a timer interrupt");
-    SYNC_PROGRESS.fetch_add(1, Ordering::Relaxed);
-    if SYNC_STOP.load(Ordering::Acquire) {
+    // IRQ output must not disguise a stuck thread from the watchdog.
+    SYNC_IRQ_LINES.fetch_add(1, Ordering::Relaxed);
+    if remaining == 1 || SYNC_STOP.load(Ordering::Acquire) {
         SYNC_ARMED.store(false, Ordering::Release);
     } else {
         timer::add(
             Instant::now() + Duration::from_micros(300),
-            TimerAction::Call(sync_irq_line, 0),
+            TimerAction::Call(sync_irq_line, remaining - 1),
         );
     }
 }
@@ -881,9 +896,14 @@ ktest!(
             crate::sched::spawn_on(cpu, "ktest-sync", || {
                 SYNC_STOP.store(false, Ordering::Release);
                 SYNC_ARMED.store(true, Ordering::Release);
+                SYNC_IRQ_LINES.store(0, Ordering::Relaxed);
+                // Under slow TCG, IRQ output can arrive faster than the synchronous holder
+                // drains it, or the next timer can be due before IRQ dispatch returns. The
+                // thread then cannot finish its log call to set SYNC_STOP. Bound the producer
+                // independently of thread progress, while still interrupting real output.
                 timer::add(
                     Instant::now() + Duration::from_micros(300),
-                    TimerAction::Call(sync_irq_line, 0),
+                    TimerAction::Call(sync_irq_line, SYNC_LINES),
                 );
                 for i in 0..SYNC_LINES {
                     crate::info!("console-sync: thread line {i}, interrupts enabled");
@@ -893,6 +913,9 @@ ktest!(
                 while SYNC_ARMED.load(Ordering::Acquire) {
                     crate::sched::sleep(Duration::from_millis(1));
                 }
+                let irq_lines = SYNC_IRQ_LINES.load(Ordering::Relaxed);
+                assert!((1..=SYNC_LINES).contains(&irq_lines));
+                assert_eq!(SYNC_PROGRESS.load(Ordering::Relaxed), SYNC_LINES);
             })
             .expect("spawn")
             .join();

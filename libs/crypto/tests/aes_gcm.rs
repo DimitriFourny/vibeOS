@@ -16,6 +16,7 @@ use std::process::Command;
 
 use common::{Json, Rng, hex, hex_n, vectors, wycheproof};
 use vibe_crypto::Error;
+use vibe_crypto::aead::aes_gcm::Features;
 use vibe_crypto::aead::{Aead, Aes128Gcm, Aes256Gcm, OpeningKey, SealingKey, aes_gcm};
 use vibe_crypto::cipher::{Aes128, Aes256};
 use vibe_crypto::mac::Tag16;
@@ -27,11 +28,18 @@ enum Gcm {
     A256(Aes256Gcm),
 }
 
+thread_local! {
+    /// What `Gcm::new` keys with: software unless a test of the ARMv8 paths (each test runs on
+    /// its own thread) says otherwise, so the same vector runners cover every back-end.
+    static FEATURES: std::cell::Cell<Features> = const { std::cell::Cell::new(Features::SOFTWARE) };
+}
+
 impl Gcm {
     fn new(key: &[u8]) -> Gcm {
+        let f = FEATURES.with(std::cell::Cell::get);
         match key.len() {
-            16 => Gcm::A128(Aes128Gcm::new(key.try_into().unwrap())),
-            32 => Gcm::A256(Aes256Gcm::new(key.try_into().unwrap())),
+            16 => Gcm::A128(Aes128Gcm::new_with_features(key.try_into().unwrap(), f)),
+            32 => Gcm::A256(Aes256Gcm::new_with_features(key.try_into().unwrap(), f)),
             n => panic!("key length {n}"),
         }
     }
@@ -760,4 +768,86 @@ fn encrypt_errors_leave_no_plaintext_in_out() {
         Err(Error::InvalidLength)
     );
     assert_eq!(long, [0u8; 49]);
+}
+
+// ---- ARMv8 AES / PMULL paths (compiled and run only for aarch64 with NEON) ---------------------------
+
+/// The vectors above through the hardware paths, and the hardware against the software on
+/// random messages. The CPU is checked with the host OS's own feature detection.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod arm {
+    use super::*;
+
+    fn paths() -> Vec<(&'static str, Features)> {
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        assert!(std::arch::is_aarch64_feature_detected!("aes"));
+        // SAFETY: the host OS feature detection above establishes AES and NEON.
+        let mut v = vec![("aes", unsafe { Features::arm_aes() })];
+        if std::arch::is_aarch64_feature_detected!("pmull") {
+            // SAFETY: AES and NEON as above, and PMULL was just detected.
+            v.push(("aes+pmull", unsafe { Features::arm_aes_pmull() }));
+        }
+        v
+    }
+
+    fn on_each_path(run: fn()) {
+        for (name, f) in paths() {
+            FEATURES.with(|c| c.set(f));
+            eprintln!("path {name}");
+            run();
+        }
+        FEATURES.with(|c| c.set(Features::SOFTWARE));
+    }
+
+    #[test]
+    fn specification_oracle_and_wycheproof_vectors() {
+        on_each_path(gcm_specification_cases);
+        on_each_path(oracle_vectors);
+        on_each_path(wycheproof_aes_gcm);
+        on_each_path(every_tag_bit_and_every_byte_matters);
+        on_each_path(empty_inputs_and_zero_tag);
+        on_each_path(keystream_blocks_are_distinct);
+    }
+
+    #[test]
+    fn hardware_matches_software_on_random_messages() {
+        let mut rng = Rng(77_000);
+        for (name, f) in paths() {
+            for klen in [16, 32] {
+                for n in (0..200).chain([255, 256, 257, 1000, 4097]) {
+                    let key = rng.vec(klen);
+                    let iv: [u8; 12] = rng.bytes();
+                    let aad = rng.vec(n % 41);
+                    let pt = rng.vec(n);
+                    FEATURES.with(|c| c.set(Features::SOFTWARE));
+                    let want = Gcm::new(&key).seal(&iv, &aad, &pt);
+                    FEATURES.with(|c| c.set(f));
+                    let g = Gcm::new(&key);
+                    assert_eq!(g.seal(&iv, &aad, &pt), want, "{name} key {klen} len {n}");
+                    assert_eq!(g.open(&iv, &aad, &want.0, &want.1).unwrap(), pt);
+                }
+            }
+        }
+        FEATURES.with(|c| c.set(Features::SOFTWARE));
+    }
+
+    /// Re-keying with `set_key` goes back to the software layout, and a hardware key can be
+    /// re-keyed in place.
+    #[test]
+    fn rekeying_switches_layout() {
+        let (iv, key) = ([7u8; 12], [9u8; 16]);
+        let want = Gcm::new(&key).seal(&iv, b"a", b"hello");
+        for (_, f) in paths() {
+            let mut g = Aes128Gcm::unkeyed();
+            g.set_key_with_features(&[1; 16], f);
+            g.set_key_with_features(&key, f);
+            let mut buf = *b"hello";
+            let tag = g.encrypt_in_place_detached(&iv, b"a", &mut buf).unwrap();
+            assert_eq!((buf.to_vec(), tag.into_bytes()), want);
+            g.set_key(&key);
+            let mut buf = *b"hello";
+            let tag = g.encrypt_in_place_detached(&iv, b"a", &mut buf).unwrap();
+            assert_eq!((buf.to_vec(), tag.into_bytes()), want);
+        }
+    }
 }

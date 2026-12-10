@@ -17,7 +17,7 @@ pub const NAMES: &[&str] = &[
     "shift", "stat", "sync", "threads", "touch", "uname", "unset", "uptime", "write", ":", ".",
     "[", "break", "continue", "false", "local", "printf", "read", "return", "set", "source",
     "test", "true", "wait", "basename", "command", "dirname", "mktemp", "seq", "sleep", "tee",
-    "type", "which",
+    "type", "which", "dmesg",
 ];
 
 /// `name` runs inside the shell rather than as `/bin/<name>` (the bash builtins the shell
@@ -73,6 +73,11 @@ const HELP: &[(&str, &str, &str)] = &[
     ("", "jobs, kill <pid>", "list / stop background jobs"),
     ("System", "ps, threads", "processes, threads"),
     ("", "mem, uptime", "memory and CPU use; time since boot"),
+    (
+        "",
+        "dmesg",
+        "retained kernel log and loss counters (does not clear)",
+    ),
     ("", "uname [-a], date", "system name; date and time"),
     ("", "poweroff, reboot", "turn the machine off / restart it"),
     (
@@ -181,6 +186,31 @@ impl Shell {
                 }
             },
             "help" => self.help(),
+            "dmesg" => {
+                if !args.is_empty() {
+                    err!(self, "usage: dmesg\n");
+                } else {
+                    let mut bytes = alloc::vec![0; vibe_rt::abi::info::KLOG_MAX];
+                    match vibe_rt::sys::sys_info(
+                        vibe_rt::abi::info::KLOG,
+                        bytes.as_mut_ptr(),
+                        bytes.len(),
+                    ) {
+                        Ok(n) => {
+                            let n = (n as usize).min(bytes.len());
+                            if let Err(e) = self.write_out(&bytes[..n]) {
+                                self.failed = true;
+                                if e != vibe_rt::Error::PEER_CLOSED {
+                                    err!(self, "dmesg: {}\n", crate::files::msg(e));
+                                }
+                            } else if !self.flush_out() {
+                                self.failed = true;
+                            }
+                        }
+                        Err(e) => err!(self, "dmesg: {}\n", crate::files::msg(e)),
+                    }
+                }
+            }
             "shift" => self.shift(args.first().copied()),
             "clear" => self.out.push(b"\x1b[H\x1b[2J\x1b[3J"),
             "history" => {
@@ -194,7 +224,7 @@ impl Shell {
                     let cpus = sysinfo::system().map_or(1, |s| s.cpu_count);
                     out!(
                         self,
-                        "vibeOS {} arm64 QEMU virt ({} CPU{})\n",
+                        "vibeOS {} arm64 ({} CPU{})\n",
                         env!("CARGO_PKG_VERSION"),
                         cpus,
                         if cpus == 1 { "" } else { "s" }

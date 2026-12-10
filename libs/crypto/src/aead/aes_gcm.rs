@@ -29,6 +29,11 @@
 //! `encrypt_words`), so explicit erasure of named temporaries alone cannot cover them
 //! (`tests/stack_residue.rs` on the host, `t_crypto` on the target, both profiles).
 //!
+//! ARMv8 acceleration is opt-in: key with [`Aes128Gcm::new_with_features`] /
+//! [`set_key_with_features`](Aes128Gcm::set_key_with_features) and a caller-asserted
+//! [`Features`] (AES instructions, optionally `PMULL` for GHASH). Everything else, and every
+//! target without NEON, uses the constant-time software paths; no CPU discovery happens here.
+//!
 //! Decryption computes the tag over the ciphertext and compares it in constant time
 //! ([`Tag16`]) **before** decrypting: a bad tag releases no plaintext (the buffer keeps the
 //! ciphertext; [`decrypt`](Aes128Gcm::decrypt)'s output is zero-filled).
@@ -40,6 +45,7 @@
 //! for AES-GCM (2^24.5 records, RFC 8446 section 5.5), which is the record layer's job.
 
 use crate::aead::ghash::{Ghash, GhashState};
+pub use crate::cipher::aes::Features;
 use crate::cipher::aes::AesKey;
 use crate::error::{Error, Result};
 use crate::mac::tag::Tag16;
@@ -77,17 +83,17 @@ impl Gcm {
     }
 
     /// Expands `key` into `self` and derives `H`, then scrubs the dead stack of the work.
-    fn set_key(&mut self, key: &[u8]) {
-        self.set_key_inner(key);
+    fn set_key(&mut self, key: &[u8], features: Features) {
+        self.set_key_inner(key, features);
         crate::zeroize::scrub_stack();
     }
 
     #[inline(never)]
-    fn set_key_inner(&mut self, key: &[u8]) {
-        self.aes.set_key(key);
+    fn set_key_inner(&mut self, key: &[u8], features: Features) {
+        self.aes.set_key_with(key, features);
         let mut h = [0u8; 16];
         self.aes.encrypt_block(&mut h);
-        self.ghash.set_h(&h);
+        self.ghash.set_h(&h, features.pmull());
         h.zeroize();
     }
 
@@ -210,8 +216,13 @@ macro_rules! gcm_type {
             /// place, use [`unkeyed`](Self::unkeyed) + [`set_key`](Self::set_key) where it
             /// will stay.
             pub fn new(key: &[u8; $klen]) -> Self {
+                Self::new_with_features(key, Features::SOFTWARE)
+            }
+
+            /// [`new`](Self::new) with the hardware paths `features` asserts.
+            pub fn new_with_features(key: &[u8; $klen], features: Features) -> Self {
                 let mut g = Self::unkeyed();
-                g.set_key(key);
+                g.set_key_with_features(key, features);
                 g
             }
 
@@ -224,7 +235,13 @@ macro_rules! gcm_type {
             /// Keys (or re-keys) `self` in place: the round keys and `H` are written into it
             /// directly, the temporaries erased and the dead stack scrubbed.
             pub fn set_key(&mut self, key: &[u8; $klen]) {
-                self.0.set_key(key);
+                self.set_key_with_features(key, Features::SOFTWARE);
+            }
+
+            /// [`set_key`](Self::set_key) with the hardware paths `features` asserts (it
+            /// replaces the previous choice: `set_key` goes back to software).
+            pub fn set_key_with_features(&mut self, key: &[u8; $klen], features: Features) {
+                self.0.set_key(key, features);
             }
 
             /// Whether [`set_key`](Self::set_key) (or `new`) gave it a key.

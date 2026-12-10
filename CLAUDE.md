@@ -34,9 +34,12 @@ libs/proto/    vibe-proto    client <-> compositor wire protocol (no deps)
 libs/wm/       vibe-wm       compositor engine + desktop shell as a pure library (host-testable)
 libs/term/     vibe-term     terminal emulator core: VT parser, screen model, renderer (host-testable)
 libs/fs/       vibe-fs       persistent copy-on-write filesystem (pure library, linked into the kernel and xtask)
+libs/apfs/     vibe-apfs     read-only GPT + APFS reader (pure library, host-tested)
 libs/fdt/      vibe-fdt      device tree reader (the kernel's) + editable tree/writer (the loader's), host-tested
 libs/net/      vibe-net      IPv4 network stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, loopback (pure library,
                              linked into the kernel; time, frames and randomness fed in)
+libs/brcm/     vibe-brcm     BCM4345 FullMAC PCIe Wi-Fi protocol (pure library: NVRAM, CR4 bring-up, shared area, msgbuf, ioctl/events)
+libs/bt/       vibe-bt       Bluetooth host library (pure library: H4 framing, HCI, Broadcom patchram, L2CAP, Classic HID boot, SSP pairing, A2DP/SBC with SDP and AVDTP 1.3)
 libs/http/     vibe-http     network wire formats for userspace: URLs, DNS messages, HTTP/1.1 client (pull and
                              push), server-sent events (pure library)
 libs/json/     vibe-json     strict JSON (RFC 8259) parser and serializer (pure library)
@@ -47,8 +50,9 @@ libs/html/     vibe-html     reading web pages (pure library): a tolerant HTML t
 libs/agent/    vibe-agent    the agent's core: provider wire formats (Anthropic Messages, DeepSeek Chat Completions),
                              the loop as a state machine, tools, sessions, agent.conf (pure library; also the
                              scripted fake model the tests use)
-libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, HMAC, HKDF, ChaCha20, Poly1305,
-                             ChaCha20-Poly1305, AES-128/256-GCM (bitsliced, constant time), X25519, Ed25519,
+libs/crypto/   vibe-crypto   cryptography (pure, no_std, no alloc): SHA-2, SHA-1 (legacy), HMAC, HKDF, PBKDF2,
+                             ChaCha20, Poly1305, AES-KW, AES-CMAC, WPA2 key derivation, ChaCha20-Poly1305,
+                             AES-128/256-GCM (bitsliced, constant time), X25519, Ed25519,
                              verify-only ECDSA P-256/P-384 and RSA PKCS#1 v1.5/PSS, constant-time helpers,
                              zeroization, and the ChaCha20 fast-key-erasure `Csprng` the kernel uses; vectors in
                              libs/crypto/tests/vectors
@@ -65,6 +69,7 @@ libs/archive/  vibe-archive  tar (ustar, pax, GNU long names) read/write, zip re
 libs/text/     vibe-text     text processing (pure library): linear-time regular expressions (Pike VM; POSIX ERE/BRE
                              plus `\d \w \s \b`), diff (Myers, bounded work), unified-patch parsing and applying (path
                              checks), sed's parser and executor, tr, sort keys and field lists, a line reader
+libs/audio/    vibe-audio    pure audio core: PCM/WAV formats, TPDF dither, polyphase resampler, mixer, volume, tones (pure library)
 libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII handles, allocator, threads,
                              std-like sockets and the DNS resolver (`net`), TLS streams and the trust store
                              (`tls`), command-line plumbing (`cli`),
@@ -74,17 +79,18 @@ libs/rt/       vibe-rt       userspace runtime: entry point, syscalls, RAII hand
 libs/app/      vibe-app      GUI app glue: compositor connection, window buffers, event loop (`run`),
                              shared dialogs (file chooser, message box), desktop settings
 user/*/                      userspace programs: init, sh, compositor, the apps (about, widgets, terminal,
-                             files, editor, calc, monitor, settings), network tools (ping, curl, wget, nc,
-                             ifconfig, host, cksum, web: a page as text, whose lib half is the agent's fetch),
-                             text tools (grep, head, tail, wc, find, env, true, false, sort, uniq, cut, tr, sed,
-                             diff, patch), archives (gzip, gunzip, zcat, tar, unzip), agent (the coding/operations
-                             agent), sshd (the SSH server), tests, gfxdemo; every crate here is built and installed
-                             as /bin/<name> in the system image
+                             files, editor, calc, monitor, settings, viewer, arcade, browser), network
+                             tools (ping, curl, wget, nc, ifconfig, host, cksum, web: a page as text,
+                             whose lib half is the agent's fetch), text tools (grep, head, tail, wc, find,
+                             env, true, false, sort, uniq, cut, tr, sed, diff, patch), archives (gzip,
+                             gunzip, zcat, tar, unzip), diagnostics (dmesg, irqtop, snap), agent (the
+                             coding/operations agent), sshd (the SSH server), tests, gfxdemo; every crate
+                             here is built and installed as /bin/<name> in the system image
 xtask/                       host build tool: build, image packing, run/test/e2e QEMU, screenshots with input
 ```
 
-Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `net`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
-`tls`, `flate`, `archive`, `text`) never make syscalls: OS glue feeds them events and time.
+Pure libraries (`gfx`, `ui`, `proto`, `wm`, `term`, `fs`, `apfs`, `net`, `brcm`, `bt`, `http`, `json`, `html`, `agent`, `crypto`, `ssh`,
+`tls`, `flate`, `archive`, `text`, `audio`) never make syscalls: OS glue feeds them events and time.
 That keeps them testable on the host with pixel-exact damage harnesses — keep it that way.
 
 ```
@@ -99,6 +105,8 @@ assets/                      fonts (OFL-licensed) and other data baked into the 
                              protected secret store — the Agent entry only (a separate resource
                              with exactly `BASIC | SECRETS`, which `/bin/terminal` moves into the
                              program it starts, `vibe_rt::secret::take_for_launch`))
+local-firmware/              untracked external device firmware (e.g. Z2 touch firmware, Broadcom Wi-Fi/BT
+                             blobs when passed via `--brcm-fw DIR`), packed into the image, never committed
 ```
 
 Userspace is built for `aarch64-unknown-none` (hard float, NEON allowed). The kernel is built for
@@ -165,7 +173,9 @@ userspace).
 - **Filesystem**: read-only system image at `/` (loaded by QEMU `-initrd`, files mapped zero-copy) and the
   persistent `vibe-fs` volume on virtio-blk at `/data` (`kernel/src/fs/disk.rs`; copy-on-write, committed in
   the background, on sync and at power off). A small VFS with a mount table in the kernel. Userspace uses
-  the std-like API in `libs/rt/src/fs.rs`.
+  the std-like API in `libs/rt/src/fs.rs`. Named copy-on-write snapshots cover all of `/data`
+  (`/bin/snap`): create, restore and delete require a resource with `MANAGE` (init, the session,
+  the serial console shell; not SSH shells or `/bin/tests`). Listing names, times and sequences is public.
 - **Secret store** (`kernel/src/fs/secrets.rs`, `vibe_rt::secret`): records in `/data/.secrets`
   (`vibe_abi::fs::SECRETS_DIR` at the root of the data volume). No path-taking call reaches it: every path from
   userspace becomes a `fs::UserPath` (normalised lexically: `.`, `..`, repeated slashes; then the mount that serves
@@ -179,21 +189,26 @@ userspace).
   `SecretKeeper::from_startup` keeps the handle reduced to exactly
   `SECRETS` (it can be neither moved nor duplicated). Not protected: the disk image on the host (no encryption
   at rest), old blocks of a replaced or removed record (copy-on-write, no secure delete), and a kernel without
-  this guard booted on the same disk.
-- **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): one virtio-net interface plus loopback, IPv4 only (TLS is
-  userspace: see TLS below). The `vibe-net` stack runs behind one mutex; a `net` kernel thread does the device- and
-  time-driven work (woken by the NIC interrupt and the stack's one-shot deadline: an idle network takes no wakeups).
-  Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net` documents
-  the model). DHCP in the background by default; kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` or `net=off`. Name
-  resolution is userspace (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`. Whoever shows
-  the interface waits on a net watch (`NET_WATCH`, signalled on link and configuration changes, never for traffic)
-  instead of polling. The saved configuration is `/data/etc/net.conf` (format and checks in `vibe_http::netconf`;
-  written by Settings, applied by init): defaults (DHCP) < the file < the command line. Memory: no network
-  allocation needs a block above one page except a datagram's own bytes (fallible: refused or dropped, counted).
-  TCP buffers (`vibe_net::ring`) have a fixed capacity charged to the buffer budget at setup but hold 4 KiB pages
-  only while data sits in them (an idle connection: none); a page that cannot be had refuses a send
-  (`NO_MEMORY`) or drops a segment (resent). Syscalls move stream data a page at a time; the socket table,
-  readiness batches and `NET_SOCKETS` work in page-sized pieces; loopback segments shrink to a page when no
+  this guard booted on the same disk. A removed record survives in every snapshot taken while it existed
+  and comes back on restore.
+- **Network** (`kernel/src/net/`, `drivers/virtio/net.rs`): up to 4 Ethernet interfaces (boot-registered or hot-plugged
+  via `drivers::net::register`/`unregister`) plus loopback, IPv4 only (TLS is userspace: see TLS below). The `vibe-net`
+  stack runs behind one mutex; a `net` kernel thread synchronises devices, drains every NIC (`ingest_on`), and runs
+  timers and transmission across all interfaces in one pass (`process_all`) on a single earliest one-shot deadline (an
+  idle network takes no wakeups). Socket binds are per-`(ip, port)` (`0.0.0.0:port` conflicts with any specific bind on
+  that port). Sockets are `Socket` objects (`READABLE`/`WRITABLE`/`PEER_CLOSED`), syscalls 140..=159 (`vibe_abi::net`
+  documents the model; `NET_INFO`/`NET_CONFIGURE` keep targeting interface 0, `NET_IFACES` lists every interface as
+  `NetIfaceInfo`, `NET_CONFIGURE_IFACE` configures any interface including metric). DHCP in the background by default;
+  kernel command line `ip=ADDR/PREFIX,GATEWAY[,DNS]` (interface 0) or `net=off`. Name resolution is userspace
+  (`vibe_rt::net::Resolver`, `/etc/hosts`). Userspace uses `libs/rt/src/net.rs`; `/bin/ifconfig` shows every interface.
+  Whoever shows interfaces waits on a net watch (`NET_WATCH`, signalled on link, configuration, metric, or hot-plug
+  changes on any interface, never for traffic) instead of polling. The saved configuration is `/data/etc/net.conf`
+  (format and checks in `vibe_http::netconf`; written by Settings, applied to interface 0 by init): defaults (DHCP) <
+  the file < the command line. Memory: no network allocation needs a block above one page except a datagram's own bytes
+  (fallible: refused or dropped, counted). TCP buffers (`vibe_net::ring`) have a fixed capacity charged to the buffer
+  budget at setup but hold 4 KiB pages only while data sits in them (an idle connection: none); a page that cannot be
+  had refuses a send (`NO_MEMORY`) or drops a segment (resent). Syscalls move stream data a page at a time; the socket
+  table, readiness batches and `NET_SOCKETS` work in page-sized pieces; loopback segments shrink to a page when no
   larger block is free.
 - **Randomness** (`kernel/src/random.rs`): one kernel CSPRNG (`vibe_crypto::rand::Csprng`, ChaCha20 with
   fast key erasure) seeded from virtio-rng (`drivers/entropy.rs`) on first use and reseeded at most once a
@@ -243,6 +258,7 @@ userspace).
   them into physical pixels (the rounding and hairline rule lives there), so layout, damage and drawing stay in
   integer pixels and text/icons are rasterized at the scaled size. The wire protocol and the compositor are
   physical; custom canvases scale their own lengths with `CanvasDraw::px`. At 100 % output is unchanged.
+- **Screen rotation** (`0`/`90`/`180`/`270`° clockwise, a desktop setting applied live): the compositor engine lays out windows and shells in logical space (swapping width and height at 90°/270°), blits damaged rectangles into the physical framebuffer (zero-overhead direct path at 0°, software cursor fallback when rotated), and inverse-transforms absolute pointer and touch coordinates.
 
 ## Command line
 
@@ -478,6 +494,9 @@ cargo xtask run --headless   # serial console only
 cargo xtask test             # boot headless, run kernel self-tests then the userspace suite; exit code = pass/fail
 cargo xtask fstest           # persistence across reboot + power-cut tests on scratch disk images
 cargo xtask disk ls /        # inspect the persistent disk image (target/vibeos/disk.img) from the host
+cargo xtask nbd-serve        # serve a disk image over NBD (`nbd=<ip>:<port>/<export>` boots with it as /data;
+                             # boot waits 15 s for it, `nbdwait=SECS` up to 600);
+                             # created and formatted when missing; `test` boots the /data kernel test against one
 cargo xtask image --check    # UEFI-bootable GPT disk image target/vibeos/<profile>/vibeos.img, re-read + host tools
 cargo xtask e2e              # boot headless, check screen pixels and injected input end to end
 cargo xtask relay            # the agent's relay on 127.0.0.1:8787 (guest: http://10.0.2.2:8787); keys from the
@@ -489,8 +508,8 @@ cargo xtask run --ssh [PORT] --ssh-key FILE.pub   # + sshd, 127.0.0.1:PORT (2222
                              # in the data disk (target/vibeos/disk.img unless --disk)
 cargo xtask e2e --only ssh   # the host's OpenSSH client against the guest's sshd (two boots; skipped without ssh)
 cargo test -p vibe-gfx       # host unit tests for pure libraries (same for vibe-ui, vibe-wm, vibe-term, vibe-proto,
-                             # vibe-fs, vibe-net, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
-                             # vibe-tls, vibe-flate, vibe-archive, vibe-text; `-p sh` the shell's parser and patterns,
+                             # vibe-fs, vibe-apfs, vibe-net, vibe-brcm, vibe-bt, vibe-http, vibe-json, vibe-html, vibe-agent, vibe-crypto, vibe-ssh,
+                             # vibe-tls, vibe-flate, vibe-archive, vibe-text, vibe-audio; `-p sh` the shell's parser and patterns,
                              # `-p vibe-rt` the runtime's pure parts: paths, environment encoding, line editor;
                              # `-p gzip`, `-p tar`, `-p unzip` the tools' options and names)
 cargo test -p vibe-flate --release -- --ignored      # + 2M mutations, host gzip and python3 zlib both ways, ratio and speed
@@ -507,6 +526,7 @@ through EDK2 from the disk image; `--no-rng` boots without virtio-rng (the CSPRN
 `--gpu virtio|ramfb|none` picks the display device; `--ca-bundle FILE` picks the CA bundle the image's trust
 store is built from; `--bus pci` puts the
 virtio devices on PCI (`--bus mixed`: some on each bus).
+`--brcm-fw DIR` on `build`/`run`/`image` packs n61 BCM4345 firmware from that external directory into the image only.
 `run`/`build`/`screenshot` ship the production kernel and an image without `/bin/tests`; `test`/`e2e`/`fstest`
 (or `--selftest`) use the test configuration: kernel `selftest` feature (self-tests, `gfxdemo`) and `/bin/tests`.
 Every QEMU boot gets a virtio-net NIC on QEMU user networking (guest 10.0.2.15, host = 10.0.2.2) unless `--no-net`.

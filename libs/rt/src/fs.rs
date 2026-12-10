@@ -53,6 +53,7 @@ use crate::handle::{AsHandle, Handle};
 use crate::sys;
 use crate::vmo::Vmo;
 
+pub use vibe_abi::SnapInfo;
 pub use vibe_abi::fs::{KIND_DEVICE, KIND_DIR, KIND_FILE};
 pub use vibe_abi::limits::{NAME_MAX, PATH_MAX};
 
@@ -665,6 +666,35 @@ pub fn statfs(path: &str) -> Result<FsStats> {
 /// Commits every filesystem (blocks until durable).
 pub fn sync() -> Result<()> {
     raw::sync()
+}
+
+/// Creates a named copy-on-write snapshot of `/data`; requires a resource with `MANAGE`.
+pub fn snap_create(resource: &Handle, name: &str) -> Result<()> {
+    sys::fs_snap_create(resource.raw(), name).map(drop)
+}
+
+/// Lists snapshot names, creation times and sequences on `/data` without a capability.
+pub fn snap_list() -> Result<Vec<SnapInfo>> {
+    let mut buf = alloc::vec![SnapInfo::empty(); vibe_abi::limits::SNAP_MAX];
+    let total = sys::fs_snap_list(&mut buf)? as usize;
+    if total > buf.len() {
+        buf.resize(total, SnapInfo::empty());
+        let total2 = sys::fs_snap_list(&mut buf)? as usize;
+        buf.truncate(total2.min(buf.len()));
+    } else {
+        buf.truncate(total);
+    }
+    Ok(buf)
+}
+
+/// Restores all of `/data`, including settings and secrets; requires a resource with `MANAGE`.
+pub fn snap_restore(resource: &Handle, name: &str) -> Result<()> {
+    sys::fs_snap_restore(resource.raw(), name).map(drop)
+}
+
+/// Deletes the named snapshot on `/data`; requires a resource with `MANAGE`.
+pub fn snap_delete(resource: &Handle, name: &str) -> Result<()> {
+    sys::fs_snap_delete(resource.raw(), name).map(drop)
 }
 
 /// Maps a whole file read-only for the rest of the process and returns its bytes: zero-copy

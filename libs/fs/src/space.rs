@@ -66,6 +66,10 @@ impl Space {
         self.words[(b / 64) as usize] & (1 << (b % 64)) != 0
     }
 
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.words
+    }
+
     fn mark_dirty(&mut self, b: u64) {
         let g = (b / BM_BITS) as usize;
         self.dirty_cur[g / 64] |= 1 << (g % 64);

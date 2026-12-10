@@ -4,6 +4,7 @@
 //! Interrupt IDs: 0-15 SGI (IPIs), 16-31 PPI (per-CPU, e.g. timers), 32-1019 SPI (devices).
 //! Every interrupt is configured as non-secure group 1 with one priority; no nesting.
 
+pub mod aic;
 pub mod v2;
 pub mod v3;
 
@@ -25,9 +26,14 @@ pub struct Ack {
 pub enum Gic {
     V2(v2::GicV2),
     V3(v3::GicV3),
+    AppleAic(aic::AppleAic),
 }
 
 static GIC: Once<Gic> = Once::new();
+
+pub fn is_apple_aic() -> bool {
+    matches!(GIC.get(), Some(Gic::AppleAic(_)))
+}
 
 /// Finds the interrupt controller in the device tree and initialises the distributor plus the
 /// boot CPU's interface.
@@ -44,6 +50,13 @@ pub fn init(fdt: &Fdt) -> Result<&'static Gic, &'static str> {
     .find_map(|c| fdt.find_compatible(c).next())
     {
         Gic::V2(v2::GicV2::new(&node)?)
+    } else if let Some(node) = ["apple,t7000-aic", "apple,aic"]
+        .iter()
+        .find_map(|c| fdt.find_compatible(c).next())
+    {
+        let aic = aic::AppleAic::new(&node)?;
+        super::cpu::set_fiq_enabled(true);
+        Gic::AppleAic(aic)
     } else {
         return Err("no supported interrupt controller in device tree");
     };
@@ -67,6 +80,7 @@ impl Gic {
         match self {
             Gic::V2(_) => 2,
             Gic::V3(_) => 3,
+            Gic::AppleAic(_) => 1,
         }
     }
 
@@ -74,6 +88,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.init_distributor(),
             Gic::V3(g) => g.init_distributor(),
+            Gic::AppleAic(a) => a.init_distributor(),
         }
     }
 
@@ -82,6 +97,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.init_cpu(),
             Gic::V3(g) => g.init_cpu(),
+            Gic::AppleAic(a) => a.init_cpu(),
         }
     }
 
@@ -90,6 +106,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.num_irqs(),
             Gic::V3(g) => g.num_irqs(),
+            Gic::AppleAic(a) => a.num_irqs(),
         }
     }
 
@@ -99,6 +116,7 @@ impl Gic {
         let raw = match self {
             Gic::V2(g) => g.ack(),
             Gic::V3(_) => v3::ack(),
+            Gic::AppleAic(a) => a.ack(),
         };
         let intid = raw & 0x3ff;
         if intid >= SPURIOUS {
@@ -113,6 +131,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.eoi(ack.raw),
             Gic::V3(_) => v3::eoi(ack.raw),
+            Gic::AppleAic(a) => a.eoi(ack.raw),
         }
     }
 
@@ -121,6 +140,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.set_enabled(intid, true),
             Gic::V3(g) => g.set_enabled(intid, true),
+            Gic::AppleAic(a) => a.set_enabled(intid, true),
         }
     }
 
@@ -128,6 +148,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.set_enabled(intid, false),
             Gic::V3(g) => g.set_enabled(intid, false),
+            Gic::AppleAic(a) => a.set_enabled(intid, false),
         }
     }
 
@@ -136,6 +157,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.set_trigger(intid, edge),
             Gic::V3(g) => g.set_trigger(intid, edge),
+            Gic::AppleAic(_) => {}
         }
     }
 
@@ -144,16 +166,17 @@ impl Gic {
         match self {
             Gic::V2(g) => g.set_target(intid, cpu),
             Gic::V3(g) => g.set_target(intid, cpu),
+            Gic::AppleAic(a) => a.set_target(intid, cpu),
         }
     }
 
     /// Marks SPI `intid` pending by software (tests, or kicking a handler).
     pub fn set_pending(&self, intid: u32) {
-        let (gicd, bit) = match self {
-            Gic::V2(g) => (g.gicd(), intid),
-            Gic::V3(g) => (g.gicd(), intid),
-        };
-        gicd.write32(0x200 + (bit as usize / 32) * 4, 1 << (bit % 32));
+        match self {
+            Gic::V2(g) => g.gicd().write32(0x200 + (intid as usize / 32) * 4, 1 << (intid % 32)),
+            Gic::V3(g) => g.gicd().write32(0x200 + (intid as usize / 32) * 4, 1 << (intid % 32)),
+            Gic::AppleAic(a) => a.set_pending(intid),
+        }
     }
 
     /// Sends SGI `intid` (0-15) to CPU `cpu` (kernel CPU index).
@@ -161,6 +184,7 @@ impl Gic {
         match self {
             Gic::V2(g) => g.send_sgi(intid, cpu),
             Gic::V3(_) => v3::send_sgi(intid, cpu),
+            Gic::AppleAic(a) => a.send_sgi(intid, cpu),
         }
     }
 }

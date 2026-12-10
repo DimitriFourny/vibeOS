@@ -37,7 +37,7 @@ mod prefs;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use vibe_gfx::{Canvas, Font, Size};
+use vibe_gfx::{Font, Point, Size, Surface};
 use vibe_proto::Request;
 use vibe_rt::abi::{WaitItem, limits, obj, signals};
 use vibe_rt::display::{self, Display, Framebuffer};
@@ -130,6 +130,7 @@ struct ThemeProbe {
 struct Compositor {
     opts: Options,
     eng: Engine,
+    sw_cursor: bool,
     store: prefs::Store,
     theme_probe: Option<ThemeProbe>,
     display: Display,
@@ -244,8 +245,11 @@ fn main() -> i32 {
         println!("compositor: no timer");
         return 1;
     };
+    let rotation = vibe_wm::Rotation::from_degrees(settings.rotation).unwrap_or_default();
     let cfg = Config {
+        form_factor: opts.form_factor,
         screen,
+        rotation,
         scale: settings.scale,
         boot_screen: Some(Size::new(info.width as i32, info.height as i32)),
         fixed_resolution: fixed,
@@ -260,9 +264,16 @@ fn main() -> i32 {
     };
     let napps = cfg.apps.len();
     let eng = Engine::new(cfg, fonts);
+    let sw_cursor = eng.software_cursor_active();
+    let rot_tag = match eng.rotation() {
+        vibe_wm::Rotation::R0 => "",
+        vibe_wm::Rotation::R90 => ", rot 90",
+        vibe_wm::Rotation::R180 => ", rot 180",
+        vibe_wm::Rotation::R270 => ", rot 270",
+    };
     let t_engine = Instant::now().as_nanos();
     println!(
-        "compositor: {}x{}, {} apps, layout {}, {} theme, tz {:+} min, scale {} %{}{}{} (setup {} us, engine {} us)",
+        "compositor: {}x{}, {} apps, layout {}, {} theme, tz {:+} min, scale {} %{}{}{}{} (setup {} us, engine {} us)",
         screen.w,
         screen.h,
         napps,
@@ -270,6 +281,7 @@ fn main() -> i32 {
         if settings.dark { "dark" } else { "light" },
         settings.tz_minutes,
         eng.scale().percent(),
+        rot_tag,
         if opts.sw_cursor {
             ", software cursor"
         } else {
@@ -287,6 +299,7 @@ fn main() -> i32 {
     let mut c = Compositor {
         opts,
         eng,
+        sw_cursor,
         store,
         theme_probe: None,
         display,
@@ -330,16 +343,27 @@ impl Compositor {
             && (0..i.height as i32).contains(&i.cursor_y)
             && (i.cursor_x, i.cursor_y) != (0, 0)
         {
-            self.eng.pointer_motion(0, i.cursor_x, i.cursor_y);
+            let p = self
+                .eng
+                .phys_to_logical(Point::new(i.cursor_x, i.cursor_y));
+            self.eng.pointer_motion(0, p.x, p.y);
         }
-        let p = self.eng.pointer();
-        let _ = self.display.move_cursor(p.x, p.y);
-        if self.opts.sw_cursor {
+        self.sync_cursor_mode();
+    }
+
+    fn sync_cursor_mode(&mut self) {
+        let sw = self.eng.software_cursor_active();
+        self.sw_cursor = sw;
+        if sw {
             let _ = self.display.hide_cursor();
             let _ = self.display.track_cursor(false);
             let _ = self.eng.take_cursor();
         } else {
             let _ = self.display.track_cursor(true);
+            let p = self.eng.logical_to_phys(self.eng.pointer());
+            let _ = self.display.move_cursor(p.x, p.y);
+            self.upload_cursor(self.eng.cursor());
+            let _ = self.eng.take_cursor();
         }
     }
 
@@ -413,10 +437,10 @@ impl Compositor {
             self.fb.height() as i32,
             self.fb.stride(),
         );
-        let Some(mut canvas) = Canvas::new(self.fb.pixels(), w, h, stride) else {
+        let Some(mut surface) = Surface::from_slice(self.fb.pixels(), w, h, stride) else {
             return;
         };
-        let damage = self.eng.render(now, &mut canvas);
+        let damage = self.eng.render_surface(now, &mut surface);
         let t1 = Instant::now().as_nanos();
         for c in &mut self.clients {
             c.commits = 0;
@@ -712,7 +736,10 @@ impl Compositor {
                     launch(&command, hs)
                 }
                 HostAction::SettingChanged { setting } => {
-                    if matches!(setting, vibe_proto::Setting::Scale(_)) {
+                    if matches!(
+                        setting,
+                        vibe_proto::Setting::Scale(_) | vibe_proto::Setting::Rotation(_)
+                    ) {
                         self.log_display();
                     }
                     self.store.changed(&setting, now)
@@ -740,6 +767,9 @@ impl Compositor {
         if self.clients.iter().any(|c| c.dead) {
             self.reap(now);
         }
+        if self.sw_cursor != self.eng.software_cursor_active() {
+            self.sync_cursor_mode();
+        }
         if let Some(c) = self.eng.take_cursor() {
             self.upload_cursor(c);
         }
@@ -750,12 +780,19 @@ impl Compositor {
 
     /// Logs the display mode and UI scale (startup line style; tests read it).
     fn log_display(&self) {
-        let s = self.eng.screen_size();
+        let s = self.eng.physical_screen_size();
+        let rot_tag = match self.eng.rotation() {
+            vibe_wm::Rotation::R0 => "",
+            vibe_wm::Rotation::R90 => " rot 90",
+            vibe_wm::Rotation::R180 => " rot 180",
+            vibe_wm::Rotation::R270 => " rot 270",
+        };
         println!(
-            "compositor: display {}x{} scale {} %",
+            "compositor: display {}x{} scale {} %{}",
             s.w,
             s.h,
-            self.eng.scale().percent()
+            self.eng.scale().percent(),
+            rot_tag
         );
     }
 
@@ -783,13 +820,14 @@ impl Compositor {
                 let size = Size::new(self.fb.width() as i32, self.fb.height() as i32);
                 let p = self.eng.pointer();
                 self.eng.resolution_changed(size);
+                let new_logical = self.eng.screen_size();
                 let (x, y) = (
-                    (p.x as i64 * size.w as i64 / old.w.max(1) as i64) as i32,
-                    (p.y as i64 * size.h as i64 / old.h.max(1) as i64) as i32,
+                    (p.x as i64 * new_logical.w as i64 / old.w.max(1) as i64) as i32,
+                    (p.y as i64 * new_logical.h as i64 / old.h.max(1) as i64) as i32,
                 );
                 self.eng.pointer_motion(now, x, y);
-                let p = self.eng.pointer();
-                let _ = self.display.move_cursor(p.x, p.y);
+                let phys_p = self.eng.logical_to_phys(self.eng.pointer());
+                let _ = self.display.move_cursor(phys_p.x, phys_p.y);
                 println!(
                     "compositor: mode {}x{} in {} us",
                     size.w,
@@ -799,16 +837,17 @@ impl Compositor {
                 self.log_display();
             }
             Err(e) => {
+                let old_phys = self.eng.physical_screen_size();
                 println!(
                     "compositor: cannot switch to {}x{}: {:?}, staying at {}x{}",
-                    w, h, e, old.w, old.h
+                    w, h, e, old_phys.w, old_phys.h
                 );
                 if self.fb.mode_serial() != self.display.info().map_or(0, |i| i.mode_serial) {
                     // The mode changed but mapping failed: there is no way back; stay up
                     // with the old mapping (not shown) rather than crash.
                     println!("compositor: framebuffer lost after a mode switch");
                 }
-                self.eng.resolution_changed(old);
+                self.eng.resolution_changed(old_phys);
             }
         }
     }
@@ -851,7 +890,7 @@ impl Compositor {
     }
 
     fn upload_cursor(&mut self, kind: Option<vibe_wm::CursorKind>) {
-        if self.opts.sw_cursor {
+        if self.eng.software_cursor_active() {
             return;
         }
         let Some(kind) = kind else {

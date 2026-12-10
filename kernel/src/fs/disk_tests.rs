@@ -440,6 +440,36 @@ ktest!(
     }
 );
 
+ktest!(
+    fn ramdisk_block_roundtrip_and_diskfs() {
+        use crate::drivers::ramdisk::RamBlock;
+        // 8 MiB; high LBAs keep the superblock slots blank for the format below.
+        let ram = RamBlock::new(String::from("ramtest"), 8 << 20).expect("ram disk");
+        assert_eq!(ram.num_blocks(), (8 << 20) / 512);
+        let pat: Vec<u8> = (0..4096 * 3).map(|i| (i * 7 + 1) as u8).collect();
+        ram.write_blocks(10_001, &pat).unwrap();
+        let mut back = vec![0u8; pat.len()];
+        ram.read_blocks(10_001, &mut back).unwrap();
+        assert_eq!(back, pat);
+        let mut edge = [0u8; 512];
+        ram.read_blocks(10_000, &mut edge).unwrap();
+        assert!(edge.iter().all(|&b| b == 0));
+        assert_eq!(ram.read_blocks(ram.num_blocks(), &mut edge), Err(BlockError::OutOfRange));
+        // vibe-fs on it: blank -> format -> mount -> write and read back a file.
+        let dev: Arc<dyn BlockDevice> = ram;
+        assert_eq!(
+            vibe_fs::probe(&super::disk::KDev(dev.clone())),
+            Ok(vibe_fs::Probe::Blank)
+        );
+        DiskFs::format(&dev).expect("format");
+        let fs = DiskFs::mount(dev, false, false).expect("mount");
+        let root = fs.root();
+        let f = fs.create(&*root, "a.txt", vfs::KIND_FILE, true).unwrap();
+        write_all(&*f, 0, b"volatile");
+        assert_eq!(read_all(&*f), b"volatile");
+    }
+);
+
 /// Every path-taking operation on `p`, each expected to fail with `ACCESS`.
 fn assert_all_refused(p: &str) {
     let a = Some(Error::ACCESS);

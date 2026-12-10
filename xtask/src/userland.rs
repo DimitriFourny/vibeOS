@@ -158,7 +158,7 @@ fn collect_assets(dir: &Path, rel: &str, out: &mut Vec<(String, Vec<u8>)>) -> Re
 }
 
 /// Builds all user programs and packs the system image; returns its path.
-pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
+pub fn build(root: &Path, release: bool, brcm_fw: Option<&str>) -> Result<PathBuf, String> {
     let profile = if release { "release" } else { "debug" };
     let mut progs = programs(root)?;
     if !crate::selftest() {
@@ -191,6 +191,10 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         eprintln!("xtask: user programs: {}", sizes.join(", "));
     }
     collect_assets(&root.join("assets"), "", &mut files)?;
+    collect_assets(&root.join("local-firmware"), "lib/firmware", &mut files)?;
+    if let Some(dir) = brcm_fw {
+        collect_brcm_firmware(Path::new(dir), &mut files)?;
+    }
     let list = image_path(root, release).with_file_name(if crate::selftest() {
         "roots-selftest.txt"
     } else {
@@ -216,6 +220,40 @@ pub fn build(root: &Path, release: bool) -> Result<PathBuf, String> {
         img.len().div_ceil(1024)
     );
     Ok(out)
+}
+
+/// Reads only the requested n61 firmware filenames into the generated image; source files stay external.
+fn collect_brcm_firmware(dir: &Path, files: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    const PREFIX: &str = "brcmfmac4345-pcie.apple,tempranillo";
+    const BT_PREFIX: &str = "BCM.apple,n61-";
+    const FIXED: [&str; 3] = [
+        "brcmfmac4345-pcie.apple,tempranillo.bin",
+        "brcmfmac4345-pcie.apple,tempranillo.clm_blob",
+        "brcmfmac4345-pcie.apple,tempranillo.txcap_blob",
+    ];
+    let mut entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let include = FIXED.contains(&name.as_str())
+            || (name.starts_with(&format!("{PREFIX}-")) && name.ends_with(".txt"))
+            || (name.starts_with(BT_PREFIX) && name.ends_with(".hcd"));
+        if !include {
+            continue;
+        }
+        let image_path = format!("lib/firmware/brcm/{name}");
+        let data =
+            std::fs::read(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        files.retain(|(path, _)| path != &image_path);
+        files.push((image_path, data));
+    }
+    Ok(())
 }
 
 /// The test suite program, installed only in the test configuration.

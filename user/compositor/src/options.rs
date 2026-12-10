@@ -16,6 +16,7 @@ pub const APPS_CONF: &str = "/etc/apps.conf";
 ///
 /// | token | effect |
 /// |---|---|
+/// | `ui=auto\|desktop\|phone\|tablet` | shell layout (default `auto`: phone when the screen is portrait) |
 /// | `swcursor` | draw the pointer into the framebuffer (screenshots show it) |
 /// | `perf` | log frame / latency statistics every few seconds |
 /// | `perfpanel` | (measurement) offset every other CPU sample so each status period repaints the panel's gauges: with `perf`, one panel-tick frame per 2 s window |
@@ -28,6 +29,7 @@ pub struct Options {
     pub perf_panel: bool,
     pub wmlog: bool,
     pub debug_keys: bool,
+    pub form_factor: vibe_wm::FormFactor,
 }
 
 impl Options {
@@ -36,6 +38,7 @@ impl Options {
         for a in args {
             match a.split_once('=') {
                 Some(("cursor", "sw")) => o.sw_cursor = true,
+                Some(("ui", v)) => o.form_factor = vibe_wm::FormFactor::from_code(v).unwrap_or_default(),
                 _ => match a {
                     "swcursor" => o.sw_cursor = true,
                     "perf" => o.perf = true,
