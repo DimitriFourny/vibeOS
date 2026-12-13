@@ -1,0 +1,259 @@
+name: vibeOS CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  host-checks:
+    name: Format and host unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache Rust build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-host-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-host-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+
+      - name: Install host integration-test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            openssl \
+            openssh-client \
+            python3
+          openssl version
+          ssh-keygen -V 2>&1 || true
+          python3 --version
+
+      - name: Check pinned Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Check formatting (informational; upstream source stays untouched)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Run host-side library tests
+        run: |
+          cargo test --locked \
+            -p vibe-abi \
+            -p vibe-efi \
+            -p vibe-gfx \
+            -p vibe-ui \
+            -p vibe-proto \
+            -p vibe-wm \
+            -p vibe-term \
+            -p vibe-fs \
+            -p vibe-fdt \
+            -p vibe-http \
+            -p vibe-html \
+            -p vibe-json \
+            -p vibe-agent \
+            -p vibe-net \
+            -p vibe-crypto \
+            -p vibe-ssh \
+            -p vibe-tls \
+            -p vibe-flate \
+            -p vibe-archive \
+            -p vibe-text
+
+  qemu-tests:
+    name: Kernel and userspace tests (QEMU TCG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            qemu-system-arm \
+            openssl
+          qemu-system-aarch64 --version
+          openssl version
+
+      - name: Cache Rust build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-qemu-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-qemu-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+
+      - name: Check pinned Rust toolchain
+        run: rustc --version
+
+      - name: Run kernel self-tests and userspace suite
+        run: cargo xtask test --release --tcg --smp 1 --timeout 600
+
+  desktop-e2e:
+    name: Desktop end-to-end tests (QEMU TCG)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            qemu-system-arm \
+            openssl \
+            openssh-client
+          qemu-system-aarch64 --version
+          ssh -V
+          openssl version
+
+      - name: Cache Rust build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-e2e-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-e2e-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+
+      - name: Check pinned Rust toolchain
+        run: rustc --version
+
+      - name: Run desktop, input, network and SSH end-to-end tests
+        run: cargo xtask e2e --release --tcg --smp 1 --timeout 600
+
+  release-build:
+    name: Build ARM64 images and upload artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache Rust build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+
+      - name: Check pinned Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      - name: Build and verify UEFI disk image
+        run: cargo xtask image --release --check
+
+      - name: Assemble distributable files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          cp target/vibeos/release/kernel.bin dist/
+          cp target/vibeos/release/system.img dist/
+          cp target/vibeos/release/vibeos.img dist/
+          cp target/aarch64-unknown-uefi/release/vibe-efi.efi dist/
+          cp target/aarch64-unknown-none-softfloat/release/vibe-kernel dist/vibe-kernel.elf
+
+          cat > dist/README.txt <<'EOF'
+          vibeOS ARM64 build artifacts
+
+          kernel.bin
+            Flat AArch64 kernel image for the QEMU -kernel boot path.
+
+          system.img
+            Packed userspace system image used by the kernel.
+
+          vibeos.img
+            GPT disk image with an EFI System Partition, BOOTAA64.EFI,
+            the kernel, system image, and a 256 MiB vibeOS data partition.
+            The image was verified by cargo xtask image --check.
+
+          vibe-efi.efi
+            Standalone AArch64 UEFI loader.
+
+          vibe-kernel.elf
+            Kernel ELF with symbols, useful for debugging.
+          EOF
+
+          {
+            echo "Repository: ${GITHUB_REPOSITORY}"
+            echo "Commit: ${GITHUB_SHA}"
+            echo "Built at: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "Rust: $(rustc --version)"
+            echo "Target: aarch64"
+            echo "Profile: release"
+          } > dist/BUILD-INFO.txt
+
+          (
+            cd dist
+            sha256sum \
+              kernel.bin \
+              system.img \
+              vibeos.img \
+              vibe-efi.efi \
+              vibe-kernel.elf > SHA256SUMS
+          )
+
+          tar -C dist -czf "vibeOS-aarch64-${GITHUB_SHA:0:12}.tar.gz" .
+
+          ls -lh dist
+          ls -lh "vibeOS-aarch64-${GITHUB_SHA:0:12}.tar.gz"
+
+      - name: Upload ARM64 build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: vibeOS-aarch64-${{ github.sha }}
+          path: |
+            dist/
+            vibeOS-aarch64-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
