@@ -42,6 +42,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-host-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
 
+      - name: Install host integration-test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            openssl \
+            openssh-client \
+            python3
+          openssl version
+          ssh-keygen -V 2>&1 || true
+          python3 --version
+
       - name: Check pinned Rust toolchain
         run: |
           rustup show active-toolchain
@@ -53,7 +64,7 @@ jobs:
 
       - name: Run host-side library tests
         run: |
-          cargo test --locked --lib \
+          cargo test --locked \
             -p vibe-abi \
             -p vibe-efi \
             -p vibe-gfx \
