@@ -1,0 +1,89 @@
+name: vibeOS Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vibeos-nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  smp-matrix:
+    name: QEMU self-tests (${{ matrix.smp }} CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        smp: [1, 2, 4, 8]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU and TLS test dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-arm openssl
+          qemu-system-aarch64 --version
+          openssl version
+
+      - name: Cache Rust build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-nightly-smp-${{ matrix.smp }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-nightly-smp-${{ matrix.smp }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+
+      - name: Check pinned Rust toolchain
+        run: rustc --version
+
+      - name: Run self-tests
+        run: cargo xtask test --release --tcg --smp ${{ matrix.smp }} --timeout 600
+
+  filesystem-resilience:
+    name: Persistent filesystem and power-cut tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-arm
+          qemu-system-aarch64 --version
+
+      - name: Cache Rust build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-nightly-fs-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-nightly-fs-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+
+      - name: Check pinned Rust toolchain
+        run: rustc --version
+
+      - name: Run persistence, recovery and power-cut tests
+        run: cargo xtask fstest --release --tcg --smp 2 --iterations 8
