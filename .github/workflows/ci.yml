@@ -86,7 +86,6 @@ jobs:
             -p vibe-flate \
             -p vibe-archive \
             -p vibe-text \
-            -p vibe-rt \
             -p vibe-app
 
   qemu-tests:
