@@ -85,8 +85,7 @@ jobs:
             -p vibe-tls \
             -p vibe-flate \
             -p vibe-archive \
-            -p vibe-text \
-            -p vibe-app
+            -p vibe-text
 
   qemu-tests:
     name: Kernel and userspace tests (QEMU TCG)
